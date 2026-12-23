@@ -1126,6 +1126,18 @@ def _unwrap(value: Any) -> Any:
     return getattr(value, "raw", value)
 
 
+# 💡 discord.py は view=None の明示を送信系で受け付けないため、
+# 部品が無いときは引数自体を渡さない（2026-12-23実機で発見）
+def _view_kwargs(view: Any) -> dict[str, Any]:
+    return {} if view is None else {"view": view}
+
+
+# 💡 応答が3秒を超えるとインタラクションが期限切れになる判定
+def _is_unknown_interaction(exc: BaseException) -> bool:
+    return (type(exc).__name__ == "NotFound"
+            and getattr(exc, "code", None) == 10062)
+
+
 def run_bot(program: ast.Program, token: str,
             store_path: str | None = None,
             shared_store_path: str | None = None,
@@ -1498,18 +1510,21 @@ def run_bot(program: ast.Program, token: str,
             "component": _ComponentView(target_id),
         }
         context.update(extra or {})
+        adapter = InteractionAdapter(interaction, view)
         runtime = Runtime(
-            program, InteractionAdapter(interaction, view), context, event,
+            program, adapter, context, event,
             store=store_backend,
             shared_store=shared_store_backend)
+        adapter.start_auto_defer()
         try:
             await runtime.run_body(handler.body)
         except Exception as exc:  # 💡 利用者には詳細を出さない
             await report_error(f"on {event} {target_id}", exc)
-            adapter = InteractionAdapter(interaction, view)
             await adapter.reply(
                 {"content": "エラーが発生しました。", "embeds": [],
                  "components": []}, ephemeral=True)
+        finally:
+            adapter.stop_auto_defer()
 
     def wrap_selected(kind: str, values: list[Any]) -> list[Any]:
         wrapped = []
@@ -2537,7 +2552,7 @@ def run_bot(program: ast.Program, token: str,
                            "components": []}
             view = make_view(payload)
             sent = await _unwrap(member).send(
-                view=view, **await payload_kwargs(payload, reference=True))
+                **_view_kwargs(view), **await payload_kwargs(payload, reference=True))
             if view is not None:
                 view.message = sent
             payload["message"] = _MessageView(sent)
@@ -2742,7 +2757,7 @@ def run_bot(program: ast.Program, token: str,
             if payload.get("avatar_url"):
                 kwargs["avatar_url"] = payload["avatar_url"]
             sent = await _unwrap(webhook).send(
-                view=view, wait=True, **kwargs)
+                **_view_kwargs(view), wait=True, **kwargs)
             if view is not None:
                 view.message = sent
             payload["message"] = _MessageView(sent)
@@ -4119,11 +4134,11 @@ def run_bot(program: ast.Program, token: str,
             view = make_view(payload, self.message.author.id)
             if payload.get("reference") is not None:
                 sent = await self.message.channel.send(
-                    view=view, **await payload_kwargs(payload, reference=True))
+                    **_view_kwargs(view), **await payload_kwargs(payload, reference=True))
             else:
                 allowed = payload.get("allowed_mentions") or {}
                 sent = await self.message.reply(
-                    view=view, mention_author=bool(
+                    **_view_kwargs(view), mention_author=bool(
                         allowed.get("replied_user")),
                     **await payload_kwargs(payload))
             if view is not None:
@@ -4136,7 +4151,7 @@ def run_bot(program: ast.Program, token: str,
                 payload = {"content": payload, "embeds": [], "components": []}
             view = make_view(payload, self.message.author.id)
             sent = await _unwrap(channel).send(
-                view=view, **await payload_kwargs(payload, reference=True))
+                **_view_kwargs(view), **await payload_kwargs(payload, reference=True))
             if view is not None:
                 view.message = sent
             payload["message"] = _MessageView(sent)
@@ -4159,20 +4174,89 @@ def run_bot(program: ast.Program, token: str,
             log_message(level, text)
 
     class InteractionAdapter(ModerationMixin):
+        # 💡 応答期限（3秒）対策: 処理が長引いたら自動で defer し、
+        # それでも期限切れになったらチャンネル送信へ倒す
+        # （2026-12-23実機で /ranking の応答が期限切れになった）
+        AUTO_DEFER_SECONDS = 2.0
+
         def __init__(self, interaction: Any, view: Any = None) -> None:
             self.interaction = interaction
             self.view = view
+            self._response_lock = asyncio.Lock()
+            self._responding = False
+            self._auto_deferred = False
+            self._auto_defer_task: Any = None
 
         def _guild_raw(self) -> Any:
             return getattr(self.interaction, "guild", None)
 
+        def start_auto_defer(self) -> None:
+            if self._auto_defer_task is None:
+                self._auto_defer_task = asyncio.ensure_future(
+                    self._auto_defer())
+
+        def stop_auto_defer(self) -> None:
+            task = self._auto_defer_task
+            self._auto_defer_task = None
+            if task is not None and not task.done():
+                task.cancel()
+
+        async def _auto_defer(self) -> None:
+            try:
+                await asyncio.sleep(self.AUTO_DEFER_SECONDS)
+                async with self._response_lock:
+                    if (self._responding
+                            or self.interaction.response.is_done()):
+                        return
+                    self._responding = True
+                    try:
+                        await self.interaction.response.defer(
+                            thinking=True)
+                        self._auto_deferred = True
+                    finally:
+                        self._responding = False
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # 💡 自動defer失敗時は通常の応答経路に任せる
+                pass
+
+        async def _fallback_send(self, payload: dict[str, Any],
+                                 view: Any, ephemeral: bool) -> Any:
+            """期限切れ時に通常メッセージとして届ける。"""
+            kwargs = await payload_kwargs(payload)
+            if ephemeral:
+                # 💡 本人だけに見せる意図を保つためDMへ送る
+                return await self.interaction.user.send(
+                    **_view_kwargs(view), **kwargs)
+            channel = getattr(self.interaction, "channel", None)
+            if channel is None:
+                raise SabaError(
+                    "応答の期限が切れ、送信先も分かりませんでした。")
+            return await channel.send(
+                **_view_kwargs(view), **kwargs)
+
+        async def _cleanup_auto_defer(self) -> None:
+            if not self._auto_deferred:
+                return
+            self._auto_deferred = False
+            try:
+                await self.interaction.delete_original_response()
+            except Exception:
+                pass
+
         async def defer(self, ephemeral: bool = False,
                         thinking: bool = False) -> None:
-            if self.interaction.response.is_done():
-                raise SabaError(
-                    "defer は最初の応答として1回だけ使えます。")
-            await self.interaction.response.defer(
-                ephemeral=ephemeral, thinking=thinking)
+            async with self._response_lock:
+                if self.interaction.response.is_done():
+                    raise SabaError(
+                        "defer は最初の応答として1回だけ使えます。")
+                self._responding = True
+                try:
+                    await self.interaction.response.defer(
+                        ephemeral=ephemeral, thinking=thinking)
+                finally:
+                    self._responding = False
 
         async def followup(self, payload: Any,
                            ephemeral: bool = False) -> None:
@@ -4187,9 +4271,15 @@ def run_bot(program: ast.Program, token: str,
                     "followup に reply_to は使えません。"
                     "send で送ってください。")
             view = make_view(payload, self.interaction.user.id)
-            sent = await self.interaction.followup.send(
-                ephemeral=ephemeral, view=view, wait=True,
-                **await payload_kwargs(payload))
+            try:
+                sent = await self.interaction.followup.send(
+                    ephemeral=ephemeral, **_view_kwargs(view), wait=True,
+                    **await payload_kwargs(payload))
+            except Exception as exc:
+                if not _is_unknown_interaction(exc):
+                    raise
+                sent = await self._fallback_send(payload, view, ephemeral)
+            await self._cleanup_auto_defer()
             if view is not None:
                 view.message = sent
             payload["message"] = _MessageView(sent)
@@ -4197,21 +4287,48 @@ def run_bot(program: ast.Program, token: str,
 
         async def reply(self, payload: Any, ephemeral: bool = False) -> None:
             if isinstance(payload, str):
-                payload = {"content": payload, "embeds": [], "components": []}
+                payload = {"content": payload, "embeds": [],
+                           "components": []}
             if payload.get("reference") is not None:
                 raise SabaError(
                     "コマンドや部品の reply に reply_to は使えません。"
                     "send で送ってください。")
             view = make_view(payload, self.interaction.user.id)
-            if self.interaction.response.is_done():
-                sent = await self.interaction.followup.send(
-                    ephemeral=ephemeral, view=view,
-                    wait=True, **await payload_kwargs(payload))
-            else:
-                await self.interaction.response.send_message(
-                    ephemeral=ephemeral, view=view,
-                    **await payload_kwargs(payload))
-                sent = await self.interaction.original_response()
+            async with self._response_lock:
+                self._responding = True
+                try:
+                    if self.interaction.response.is_done():
+                        sent = await self.interaction.followup.send(
+                            ephemeral=ephemeral, **_view_kwargs(view),
+                            wait=True, **await payload_kwargs(payload))
+                    else:
+                        response = await (
+                            self.interaction.response.send_message(
+                                ephemeral=ephemeral,
+                                **_view_kwargs(view),
+                                **await payload_kwargs(payload)))
+                        try:
+                            sent = await (
+                                self.interaction.original_response())
+                        except Exception:
+                            # 💡 送信自体は済んでいるため、IDだけの
+                            # 表示で続行する
+                            sent = SimpleNamespace(
+                                id=getattr(response, "message_id", 0),
+                                author=getattr(client, "user", None)
+                                or self.interaction.user,
+                                channel=self.interaction.channel,
+                                guild=getattr(
+                                    self.interaction, "guild", None),
+                                content=payload.get("content", ""))
+                except Exception as exc:
+                    if not _is_unknown_interaction(exc):
+                        raise
+                    sent = await self._fallback_send(
+                        payload, view, ephemeral)
+                finally:
+                    self._responding = False
+            await self._cleanup_auto_defer()
             if view is not None:
                 view.message = sent
             payload["message"] = _MessageView(sent)
@@ -4219,10 +4336,11 @@ def run_bot(program: ast.Program, token: str,
 
         async def send(self, channel: Any, payload: Any) -> None:
             if isinstance(payload, str):
-                payload = {"content": payload, "embeds": [], "components": []}
+                payload = {"content": payload, "embeds": [],
+                           "components": []}
             view = make_view(payload, self.interaction.user.id)
             sent = await _unwrap(channel).send(
-                view=view, **await payload_kwargs(payload, reference=True))
+                **_view_kwargs(view), **await payload_kwargs(payload, reference=True))
             if view is not None:
                 view.message = sent
             payload["message"] = _MessageView(sent)
@@ -4230,25 +4348,39 @@ def run_bot(program: ast.Program, token: str,
 
         async def update(self, payload: Any) -> None:
             if isinstance(payload, str):
-                payload = {"content": payload, "embeds": [], "components": []}
+                payload = {"content": payload, "embeds": [],
+                           "components": []}
             view = make_view(payload, self.interaction.user.id)
             kwargs = await edit_kwargs(payload)
-            if self.interaction.response.is_done():
-                message = getattr(self.interaction, "message", None)
-                if message is not None:
-                    await message.edit(view=view, **kwargs)
-            else:
-                await self.interaction.response.edit_message(
-                    view=view, **kwargs)
+            async with self._response_lock:
+                self._responding = True
+                try:
+                    if self.interaction.response.is_done():
+                        message = getattr(
+                            self.interaction, "message", None)
+                        if message is not None:
+                            await message.edit(view=view, **kwargs)
+                    else:
+                        await self.interaction.response.edit_message(
+                            view=view, **kwargs)
+                finally:
+                    self._responding = False
+            self._auto_deferred = False
             if view is not None:
                 view.message = getattr(self.interaction, "message", None)
 
         async def show_modal(self, modal: dict[str, Any]) -> None:
-            if self.interaction.response.is_done():
-                raise SabaError(
-                    "モーダルは最初の応答として開いてください。"
-                    "defer や reply の後には開けません。")
-            await self.interaction.response.send_modal(build_modal(modal))
+            async with self._response_lock:
+                if self.interaction.response.is_done():
+                    raise SabaError(
+                        "モーダルは最初の応答として開いてください。"
+                        "defer や reply の後には開けません。")
+                self._responding = True
+                try:
+                    await self.interaction.response.send_modal(
+                        build_modal(modal))
+                finally:
+                    self._responding = False
 
         async def disable_components(self) -> None:
             if self.view is None:
@@ -4287,11 +4419,11 @@ def run_bot(program: ast.Program, token: str,
                 view = make_view(payload)
                 if payload.get("reference") is not None:
                     sent = await self.message.channel.send(
-                        view=view,
+                        **_view_kwargs(view),
                         **await payload_kwargs(payload, reference=True))
                 else:
                     sent = await self.message.reply(
-                        view=view, **await payload_kwargs(payload))
+                        **_view_kwargs(view), **await payload_kwargs(payload))
                 if view is not None:
                     view.message = sent
                 payload["message"] = _MessageView(sent)
@@ -4304,7 +4436,7 @@ def run_bot(program: ast.Program, token: str,
                 payload = {"content": payload, "embeds": [], "components": []}
             view = make_view(payload)
             sent = await _unwrap(channel).send(
-                view=view, **await payload_kwargs(payload, reference=True))
+                **_view_kwargs(view), **await payload_kwargs(payload, reference=True))
             if view is not None:
                 view.message = sent
             payload["message"] = _MessageView(sent)
@@ -5654,12 +5786,15 @@ def run_bot(program: ast.Program, token: str,
         runtime = Runtime(
             program, adapter, context, "command", store=store_backend,
             shared_store=shared_store_backend)
+        adapter.start_auto_defer()
         try:
             await runtime.run_body(command.body)
         except Exception as exc:  # 💡 利用者には詳細を出さない
             await report_error(
                 f"command {command.qualified_name}", exc)
             await notice("エラーが発生しました。")
+        finally:
+            adapter.stop_auto_defer()
 
     def make_callback(command: ast.Command) -> Any:
         async def callback(interaction: Any, **kwargs: Any) -> None:

@@ -513,6 +513,33 @@ class RealAdapterChannelViewTest(unittest.TestCase):
         view = _ChannelView(raw)
         self.assertEqual(view.overwrites, [])
 
+    # 💡 部品なし送信で view=None を渡さないこと
+    # （2026-12-23実機で /omikuji 等が送信後に例外になった）
+    def test_view_kwargs_omits_none(self):
+        from sabalang.discord_adapter import _view_kwargs
+
+        self.assertEqual(_view_kwargs(None), {})
+        marker = object()
+        self.assertEqual(_view_kwargs(marker), {"view": marker})
+
+    # 💡 応答期限切れ（Unknown interaction）の判定
+    # （2026-12-23実機で /ranking が期限切れになった）
+    def test_unknown_interaction_detection(self):
+        from sabalang.discord_adapter import _is_unknown_interaction
+
+        class NotFound(Exception):
+            code = 10062
+
+        class OtherNotFound(Exception):
+            code = 10008
+
+        # 💡 クラス名で判定するため名前を合わせる
+        NotFound.__name__ = "NotFound"
+        OtherNotFound.__name__ = "NotFound"
+        self.assertTrue(_is_unknown_interaction(NotFound()))
+        self.assertFalse(_is_unknown_interaction(OtherNotFound()))
+        self.assertFalse(_is_unknown_interaction(ValueError()))
+
 
 if __name__ == "__main__":
     unittest.main()

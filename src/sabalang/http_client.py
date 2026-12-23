@@ -409,7 +409,7 @@ def prepare_request(method: str, url: str,
             "してください。", line, filename)
     headers = _clean_headers(opts.get("headers"), line, filename)
     headers.update(_env_headers(opts, line, filename))
-    headers.setdefault("User-Agent", "SabaLang/0.20.1")
+    headers.setdefault("User-Agent", "SabaLang/0.20.2")
     headers.setdefault("Accept", "application/json, text/plain, */*")
     body: bytes | None = None
     if "json" in opts and "body" in opts:
