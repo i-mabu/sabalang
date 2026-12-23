@@ -4,8 +4,8 @@ Discordbot専用言語。拡張子は `.saba`、コマンドは `saba` です。
 
 | 項目 | 内容 |
 |---|---|
-| バージョン | v0.10.0 |
-| 状態 | 第10段階（イベント・メンバー・ロール・チャンネル） |
+| バージョン | v0.11.0 |
+| 状態 | 第11段階（スレッド・フォーラム・ステージ、スケジュールイベント・監査ログ・AutoMod） |
 | 実装 | Python 3.11+ |
 | ライセンス | MIT |
 
@@ -1646,6 +1646,157 @@ command notify {
   名前に `discord` / `clyde` は含められません。
 
 
+## スレッド・フォーラム・ステージ、イベント・監査ログ・AutoMod（第11段階）
+
+対応範囲表の「10. スレッド・フォーラム・ステージ」
+「11. スケジュールイベント・監査ログ・AutoMod」への対応です。
+サンプルは `examples/threads.saba` です。
+作成系は値を返す組み込み関数、変更系は操作文という
+既存の慣習に合わせています。危険な操作はすべて
+`permission` 宣言が必須です。
+
+### スレッド・フォーラム
+
+- `create_thread(channel, 名前, {message, private,
+  auto_archive_minutes, slowmode, invitable, reason})` で
+  スレッドを作ります。公開スレッドには
+  `permission create_public_threads`、`private: true` には
+  `permission create_private_threads` が必要です。
+  `private` が式の場合は安全側として両方の宣言が必要です。
+  `auto_archive_minutes` は 60 / 1440 / 4320 / 10080 の
+  どれかです。フォーラムへは `create_forum_post` を使います。
+- `create_forum_post(channel, 名前, 本文, {tags,
+  auto_archive_minutes, slowmode, reason})` でフォーラム投稿を
+  作ります。本文は必須で2000文字以内、`tags` はタグ名・ID・
+  タグオブジェクトのリストで最大5件です。
+- `create_forum_tag(channel, 名前, {emoji, moderated, reason})`
+  （`permission manage_channels`）と
+  `list_forum_tags(channel)` でタグを管理します。
+  スレッドの `applied_tags` / `tag_names`、
+  チャンネルの `available_tags` も参照できます。
+- `list_threads(guild)` / `list_threads(channel, 件数)`（1〜100）と
+  `find_thread(guild, 名前かID)` で一覧・検索できます。
+- 操作文: `join_thread` / `leave_thread`
+  （`permission send_messages_in_threads`）、
+  `add_thread_member` / `remove_thread_member`、
+  `archive_thread` / `unarchive_thread`、
+  `lock_thread` / `unlock_thread`、
+  `edit_thread thread name "..." archived true locked true
+  invitable true pinned true slowmode 秒数
+  auto_archive_minutes 分 tags [...] reason "..."`、
+  `delete_thread`、`add_thread_tags` / `remove_thread_tags` /
+  `set_thread_tags`（いずれも `permission manage_threads`）。
+- `crosspost message`（別名 `publish_message`、
+  `permission manage_messages`）でアナウンスチャンネルの
+  メッセージをフォロー先へ公開します。アナウンス以外の
+  メッセージでは日本語エラーになります。
+
+### ステージ
+
+- `start_stage(channel, トピック, {privacy,
+  send_start_notification, scheduled_event, reason})`
+  （`permission manage_channels`）でステージを開始し、
+  `stage_instance(channel)` で現在のステージを取得します
+  （始まっていなければ `none`）。
+- `edit_stage stage topic "..." privacy "guild_only"` と
+  `end_stage stage` で編集・終了します。対象には
+  ステージでもステージチャンネルでも書けます。
+- `invite_speaker member` / `move_to_audience member`
+  （`permission mute_members`）でスピーカーと聴衆を
+  切り替えます。
+
+### スケジュールイベント・監査ログ・AutoMod
+
+- `create_scheduled_event(名前, {start_at, end_at, channel,
+  location, description, entity_type, privacy, reason})`
+  （`permission manage_events`）でイベントを作ります。
+  日時はタイムゾーン付き ISO 8601
+  （例: `"2027-01-01T19:00:00+09:00"`）が必須です。
+  `entity_type` は `voice` / `stage_instance` / `external` で、
+  省略時はチャンネルの種類から推定します。`external` には
+  `location` と `end_at` が必要で、`end_at` は `start_at`
+  より後でなければなりません。
+- `list_scheduled_events(guild)` /
+  `find_scheduled_event(guild, 名前かID)` と、操作文
+  `edit_scheduled_event` / `delete_scheduled_event` /
+  `start_scheduled_event` / `end_scheduled_event` /
+  `cancel_scheduled_event` が使えます。
+- `fetch_audit_logs(guild, 件数, {action, user, before, after,
+  oldest_first})`（`permission view_audit_log`）で監査ログを
+  取得します。件数は必須で1〜100、`action` は discord.py の
+  `AuditLogAction` 名（`ban`、`channel_create` など）です。
+- `create_automod_rule(名前, {trigger_type, event_type,
+  keywords, regex_patterns, presets, allow_list, mention_limit,
+  mention_raid_protection, actions, alert_channel,
+  timeout_minutes, custom_message, enabled, exempt_roles,
+  exempt_channels, reason})`（`permission manage_guild`）で
+  AutoModルールを作ります。安全側の既定値として、既定では
+  `enabled: false`（無効）で作成し、`edit_automod_rule rule
+  enabled true` で有効化します。既定の `trigger_type` は
+  `keyword`、`event_type` は `message_send`、`actions` は
+  `["block_message"]` です。`keyword` / `member_profile` には
+  `keywords` か `regex_patterns`、`keyword_preset` には
+  `presets`、`mention_spam` には `mention_limit` が必要です。
+  `send_alert_message` には `alert_channel`、`timeout` には
+  `timeout_minutes` が必要です。
+- `list_automod_rules(guild)`（`permission manage_guild`）が
+  正規の取得方法です。`guild.automod_rules` プロパティは
+  実接続ではキャッシュを持たないため空になります。
+  `edit_automod_rule` / `delete_automod_rule` も使えます。
+  トリガーの種類自体は変更できません。
+
+### サーバー設定・絵文字・ステッカー・サウンドボード
+
+- `edit_guild guild name "..." description "..."
+  icon "assets/icon.png" banner "assets/banner.png"
+  clear_icon clear_banner afk_channel channel afk_timeout 秒数
+  system_channel channel rules_channel channel
+  public_updates_channel channel preferred_locale "ja"
+  verification_level "low" default_notifications "only_mentions"
+  explicit_content_filter "all_members"
+  premium_progress_bar true reason "..."`
+  （`permission manage_guild`）でサーバー設定を変更します。
+  `icon` と `clear_icon`、`banner` と `clear_banner` は
+  同時指定できません。owner譲渡、vanity URL、コミュニティ化、
+  発見可能化など波及の大きい項目は意図的に露出していません。
+- `create_emoji(名前, パス, {roles, reason})` /
+  `list_emojis(guild)` / `find_emoji(guild, 名前かID)` /
+  `edit_emoji` / `delete_emoji` で絵文字を管理します。
+  名前は英数字と `_` で2〜32文字、作成には
+  `permission create_expressions`、編集・削除には
+  `permission manage_expressions` が必要です。
+- `create_sticker(名前, パス, {description, emoji, reason})` /
+  `list_stickers(guild)` / `find_sticker(guild, 名前かID)` /
+  `edit_sticker` / `delete_sticker` でステッカーを管理します。
+  `emoji` は必須です。
+- `create_soundboard_sound(名前, パス, {volume, emoji, reason})` /
+  `list_soundboard_sounds(guild)` /
+  `find_soundboard_sound(guild, 名前かID)` /
+  `edit_soundboard_sound` / `delete_soundboard_sound` と、
+  `play_soundboard_sound channel sound`（別名
+  `send_soundboard_sound`）でサウンドボードを管理・再生します。
+  再生には `permission use_soundboard` と
+  `permission speak` の両宣言が必要です。discord.py 2.7 で
+  可能な範囲を実装しています。
+- 素材ファイル（絵文字・ステッカー・サウンドボード・
+  サーバーアイコン／バナー）は Botフォルダ内の相対パスだけを
+  受け付けます。URL・絶対パス・`..` を含むパスは検査で
+  弾きます。拡張子は絵文字が png/jpg/jpeg/gif、ステッカーが
+  png/apng/gif/json、サウンドボードが mp3/ogg です。
+  実接続ではサイズ上限（絵文字256KB、ステッカー・
+  サウンドボード512KB）も確認します。偽Discordでは
+  実ファイルを読まず、名前・拡張子などを検証して記録します。
+- 新しい型 `forum_tag` / `stage_instance` /
+  `soundboard_sound` と、`guild.scheduled_events` /
+  `guild.soundboard_sounds` / `guild.stage_instances` /
+  `guild.forums` / `guild.stage_channels` などの
+  プロパティが使えます。権限名には `create_expressions`、
+  `manage_expressions`、`use_external_sounds`、
+  `pin_messages` なども追加しました。
+- スケジュールイベントのカバー画像、フォーラムの
+  デフォルトリアクションや並び順などの細部は今回の
+  範囲に含めていません。
+
 ## 安全側の既定値
 
 - トークンは環境変数 `DISCORD_TOKEN` のみ。値は表示しません。
@@ -1689,6 +1840,14 @@ command notify {
 - 招待リンクの既定の有効期限は1日です。WebhookのURLと
   トークンは表示・記録しません。
 - `on disconnect` の中では送信できません。
+- AutoModルールは既定で無効（`enabled: false`）で作成し、
+  明示的に有効化するまで働きません。
+- 監査ログ取得は件数必須で上限100件です。
+- 絵文字・ステッカー・サウンドボード・サーバー画像の素材は
+  Botフォルダ内の相対パスだけで、URL・絶対パス・`..` は
+  受け付けません。実接続ではサイズ上限も確認します。
+- サーバー設定では owner譲渡・vanity URL・コミュニティ化・
+  発見可能化など波及の大きい項目を露出していません。
 
 ## CLI
 
@@ -1706,6 +1865,8 @@ saba run --dry-run examples/moderation.saba --event member_join
 saba run --dry-run examples/moderation.saba --event reaction_add --emoji 📌
 saba run --dry-run examples/community.saba --event presence_update
 saba run --dry-run examples/community.saba --command webhook_demo
+saba run --dry-run examples/threads.saba --command thread_demo
+saba test examples/threads.saba
 saba run --dry-run examples/moderation.saba --command timeout --option member=bad --option minutes=10
 saba run --dry-run examples/points.saba --message "おはよう" --command points --schedule morning
 saba run --dry-run examples/points.saba --store /tmp/points.db --command points
@@ -1800,7 +1961,7 @@ python -m unittest discover -s tests -v
 
 ## 未実装範囲
 
-第1〜10段階の範囲は実装済みです。次の段階は未定です。
+第1〜11段階の範囲は実装済みです。次の段階は未定です。
 添付ファイルの送信・画像処理は後段階で扱います。
 Components V2 とモーダル内ファイルアップロードは
 discord.py 2.7 以上で可能な範囲を実装済みです。

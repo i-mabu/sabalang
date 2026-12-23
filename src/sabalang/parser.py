@@ -1605,7 +1605,23 @@ class Parser:
                 "set_channel_category", "set_channel_position",
                 "set_channel_overwrite", "clear_channel_overwrite",
                 "delete_invite", "delete_webhook", "edit_webhook",
-                "send_webhook", "set_presence"}:
+                "send_webhook", "set_presence",
+                "join_thread", "leave_thread", "add_thread_member",
+                "remove_thread_member", "archive_thread",
+                "unarchive_thread", "lock_thread", "unlock_thread",
+                "edit_thread", "delete_thread", "add_thread_tags",
+                "remove_thread_tags", "set_thread_tags",
+                "crosspost", "publish_message",
+                "edit_stage", "end_stage", "invite_speaker",
+                "move_to_audience",
+                "edit_scheduled_event", "delete_scheduled_event",
+                "start_scheduled_event", "end_scheduled_event",
+                "cancel_scheduled_event",
+                "edit_automod_rule", "delete_automod_rule",
+                "edit_guild", "edit_emoji", "delete_emoji",
+                "edit_sticker", "delete_sticker",
+                "edit_soundboard_sound", "delete_soundboard_sound",
+                "play_soundboard_sound", "send_soundboard_sound"}:
             return self.parse_action_statement()
         if self._is_ident("return"):
             self.advance()
@@ -1698,13 +1714,51 @@ class Parser:
             "set_channel_overwrite": 2, "clear_channel_overwrite": 2,
             "delete_invite": 1, "delete_webhook": 1, "edit_webhook": 1,
             "send_webhook": 1,
+            "join_thread": 1, "leave_thread": 1,
+            "add_thread_member": 2, "remove_thread_member": 2,
+            "archive_thread": 1, "unarchive_thread": 1,
+            "lock_thread": 1, "unlock_thread": 1,
+            "edit_thread": 1, "delete_thread": 1,
+            "add_thread_tags": 2, "remove_thread_tags": 2,
+            "set_thread_tags": 2,
+            "crosspost": 1, "publish_message": 1,
+            "edit_stage": 1, "end_stage": 1,
+            "invite_speaker": 1, "move_to_audience": 1,
+            "edit_scheduled_event": 1, "delete_scheduled_event": 1,
+            "start_scheduled_event": 1, "end_scheduled_event": 1,
+            "cancel_scheduled_event": 1,
+            "edit_automod_rule": 1, "delete_automod_rule": 1,
+            "edit_guild": 1, "edit_emoji": 1, "delete_emoji": 1,
+            "edit_sticker": 1, "delete_sticker": 1,
+            "edit_soundboard_sound": 1,
+            "delete_soundboard_sound": 1,
+            "play_soundboard_sound": 2,
+            "send_soundboard_sound": 2,
         }[kind]
         # 💡 修飾語と衝突しないよう、対象は単独の式として読む操作
         unary_first = kind in {
             "edit_role", "edit_channel", "edit_webhook",
-            "set_channel_overwrite", "clear_channel_overwrite"}
+            "set_channel_overwrite", "clear_channel_overwrite",
+            "edit_thread", "edit_stage", "edit_scheduled_event",
+            "edit_automod_rule", "edit_guild", "edit_emoji",
+            "edit_sticker", "edit_soundboard_sound",
+            "add_thread_member", "remove_thread_member",
+            "add_thread_tags", "remove_thread_tags",
+            "set_thread_tags", "play_soundboard_sound",
+            "send_soundboard_sound"}
         for index in range(arity):
-            if unary_first and index < 2:
+            if kind in {"add_thread_tags", "remove_thread_tags",
+                        "set_thread_tags"} and index == 0:
+                # 💡 後ろのリストを添字と読み違えないよう対象だけ読む
+                target = self.parse_primary()
+                while self._is_symbol("."):
+                    dot = self.advance()
+                    prop = self.expect_ident("プロパティ名")
+                    target = ast.Property(
+                        target=target, name=str(prop.value),
+                        line=dot.line)
+                args.append(target)
+            elif unary_first and index < 2:
                 args.append(self.parse_unary())
             else:
                 args.append(self.parse_expression())
@@ -1720,19 +1774,44 @@ class Parser:
             "name", "color", "position", "hoist", "mentionable",
             "permissions", "category", "topic", "slowmode", "nsfw",
             "allow", "deny", "username", "avatar_url",
+            "archived", "locked", "invitable", "pinned",
+            "auto_archive_minutes", "tags",
+            "description", "location", "channel", "start_at",
+            "end_at", "entity_type", "privacy",
+            "enabled", "keywords", "regex_patterns", "presets",
+            "allow_list", "mention_limit", "mention_raid_protection",
+            "actions", "alert_channel", "timeout_minutes",
+            "custom_message", "exempt_roles", "exempt_channels",
+            "event_type", "trigger_type",
+            "icon", "banner", "afk_channel", "afk_timeout",
+            "system_channel", "rules_channel",
+            "public_updates_channel", "preferred_locale",
+            "verification_level", "default_notifications",
+            "explicit_content_filter", "premium_progress_bar",
+            "clear_icon", "clear_banner",
+            "roles", "emoji", "volume",
         }
         while self.peek().kind == "IDENT" and self.peek().value in modifiers:
             key_token = self.advance()
             key = str(key_token.value)
             if key in options:
                 raise self.error(f"{key} が重なっています。", start)
-            if key == "loop":
-                # 💡 loop は値なしの旗
+            if key in {"loop", "clear_icon", "clear_banner"}:
+                # 💡 値なしの旗
                 options[key] = ast.Literal(value=True, line=key_token.line)
             elif key in {"permissions", "allow", "deny"}:
                 options[key] = self._parse_permission_list(key_token)
             elif key in {"category", "position", "slowmode", "hoist",
-                         "mentionable", "nsfw"}:
+                         "mentionable", "nsfw", "archived", "locked",
+                         "invitable", "pinned", "auto_archive_minutes",
+                         "tags", "channel", "enabled", "keywords",
+                         "regex_patterns", "presets", "allow_list",
+                         "mention_limit", "mention_raid_protection",
+                         "actions", "alert_channel", "timeout_minutes",
+                         "exempt_roles", "exempt_channels",
+                         "afk_channel", "afk_timeout", "system_channel",
+                         "rules_channel", "public_updates_channel",
+                         "premium_progress_bar", "roles", "volume"}:
                 options[key] = self.parse_unary()
             else:
                 options[key] = self.parse_additive()
@@ -1746,11 +1825,14 @@ class Parser:
             "set_nsfw": ("edit_channel", "nsfw"),
             "set_channel_category": ("edit_channel", "category"),
             "set_channel_position": ("edit_channel", "position"),
+            "publish_message": ("crosspost", None),
+            "send_soundboard_sound": ("play_soundboard_sound", None),
         }
         if kind in aliases:
             target_kind, option_key = aliases[kind]
             if option_key is None:
-                args.append(ast.Literal(value="", line=start.line))
+                if kind == "clear_nickname":
+                    args.append(ast.Literal(value="", line=start.line))
             else:
                 if option_key in options:
                     raise self.error(

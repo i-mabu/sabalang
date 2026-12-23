@@ -64,6 +64,73 @@ PERMISSION_NAMES = {
     "send_voice_messages": "ボイスメッセージの送信",
     "send_polls": "投票の作成",
     "use_external_apps": "外部アプリの使用",
+    "create_expressions": "絵文字・ステッカー・サウンドの作成",
+    "manage_expressions": "絵文字・ステッカー・サウンドの管理",
+    "use_external_sounds": "外部サウンドボードの使用",
+    "pin_messages": "メッセージのピン留め",
+    "bypass_slowmode": "スローモードの回避",
+    "manage_permissions": "権限の管理",
+    "set_voice_channel_status": "ボイスチャンネル状態の設定",
+    "create_polls": "投票の作成",
+}
+
+# 📌 スレッド・フォーラム・ステージの定数
+THREAD_AUTO_ARCHIVE_MINUTES = {60, 1440, 4320, 10080}
+STAGE_PRIVACY_LEVELS = {"guild_only"}
+
+# 📌 スケジュールイベントの定数
+SCHEDULED_EVENT_ENTITY_TYPES = {"voice", "stage_instance", "external"}
+SCHEDULED_EVENT_PRIVACY_LEVELS = {"guild_only"}
+
+# 📌 AutoMod の定数
+AUTOMOD_EVENT_TYPES = {"message_send", "member_update"}
+AUTOMOD_TRIGGER_TYPES = {
+    "keyword", "spam", "keyword_preset", "mention_spam",
+    "member_profile", "harmful_link",
+}
+AUTOMOD_ACTION_TYPES = {
+    "block_message", "send_alert_message", "timeout",
+    "block_member_interactions",
+}
+AUTOMOD_PRESETS = {"profanity", "sexual_content", "slurs"}
+
+# 📌 監査ログの操作名（discord.py AuditLogAction と同じ名前）
+AUDIT_LOG_ACTIONS = {
+    "app_command_permission_update", "automod_block_message",
+    "automod_flag_message", "automod_quarantine_user",
+    "automod_rule_create", "automod_rule_delete",
+    "automod_rule_update", "automod_timeout_member", "ban",
+    "bot_add", "channel_create", "channel_delete", "channel_update",
+    "creator_monetization_request_created",
+    "creator_monetization_terms_accepted", "emoji_create",
+    "emoji_delete", "emoji_update", "guild_update",
+    "home_settings_create", "home_settings_update",
+    "integration_create", "integration_delete", "integration_update",
+    "invite_create", "invite_delete", "invite_update", "kick",
+    "member_disconnect", "member_move", "member_prune",
+    "member_role_update", "member_update", "message_bulk_delete",
+    "message_delete", "message_pin", "message_unpin",
+    "onboarding_create", "onboarding_prompt_create",
+    "onboarding_prompt_delete", "onboarding_prompt_update",
+    "onboarding_update", "overwrite_create", "overwrite_delete",
+    "overwrite_update", "role_create", "role_delete", "role_update",
+    "scheduled_event_create", "scheduled_event_delete",
+    "scheduled_event_update", "soundboard_sound_create",
+    "soundboard_sound_delete", "soundboard_sound_update",
+    "stage_instance_create", "stage_instance_delete",
+    "stage_instance_update", "sticker_create", "sticker_delete",
+    "sticker_update", "thread_create", "thread_delete",
+    "thread_update", "unban", "webhook_create", "webhook_delete",
+    "webhook_update",
+}
+
+# 📌 サーバー設定の定数
+GUILD_VERIFICATION_LEVELS = {
+    "none", "low", "medium", "high", "highest",
+}
+GUILD_NOTIFICATION_LEVELS = {"all_messages", "only_mentions"}
+GUILD_CONTENT_FILTERS = {
+    "disabled", "no_role", "all_members",
 }
 
 # 📌 プレゼンスの状態とアクティビティ種別

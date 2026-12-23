@@ -1,0 +1,122 @@
+# 📌 スレッド・フォーラム・ステージ・イベント・AutoMod のサンプル
+bot "threadsbot" {
+  intents guilds, guild_members, guild_messages, message_content, guild_scheduled_events, auto_moderation_configuration, auto_moderation_execution, guild_moderation, guild_emojis_and_stickers
+}
+
+on thread_create {
+  log "スレッド {thread.name} が作られました"
+}
+
+on scheduled_event_start {
+  log "イベント {event.name} が始まりました"
+}
+
+on automod_execution {
+  log "AutoMod {execution.rule_name} が反応しました"
+}
+
+command thread_demo {
+  description "スレッドを作って管理します"
+  permission create_public_threads, send_messages_in_threads, manage_threads
+  guild_only
+  let thread = create_thread(channel, "相談スレッド", {auto_archive_minutes: 1440, reason: "相談用"})
+  join_thread thread
+  add_thread_member thread member
+  edit_thread thread name "相談スレッド（対応中）" slowmode 5
+  archive_thread thread reason "一時的に閉じます"
+  unarchive_thread thread
+  lock_thread thread
+  unlock_thread thread
+  let threads = list_threads(guild, 10)
+  reply ephemeral "スレッド {thread.mention} を作りました（{count(threads)} 件）"
+}
+
+command forum_demo {
+  description "フォーラムへタグ付きで投稿します"
+  permission manage_channels, create_public_threads, manage_threads
+  guild_only
+  let forum = create_channel("質問フォーラム", "forum", {topic: "質問を受け付けます"})
+  let tag = create_forum_tag(forum, "質問", {emoji: "📌"})
+  let post = create_forum_post(forum, "使い方を教えてください", "本文です", {tags: ["質問"]})
+  set_thread_tags post ["質問"]
+  let tags = list_forum_tags(forum)
+  reply ephemeral "フォーラム投稿 {post.mention} を作りました（タグ {join(post.tag_names, \", \")} / {count(tags)} 件）"
+}
+
+command stage_demo {
+  description "ステージを開始してスピーカーを管理します"
+  permission manage_channels, mute_members
+  guild_only
+  let stage_channel = create_channel("雑談ステージ", "stage_voice")
+  let stage = start_stage(stage_channel, "雑談しましょう")
+  edit_stage stage topic "雑談しましょう（質問歓迎）"
+  invite_speaker member reason "スピーカーへ招待"
+  move_to_audience member
+  end_stage stage reason "終了"
+  reply ephemeral "ステージ {stage.topic} を開始して終了しました"
+}
+
+command crosspost_demo {
+  description "アナウンスを公開します"
+  permission manage_channels, manage_messages, read_message_history
+  guild_only
+  let announcement = create_channel("お知らせ", "news")
+  send announcement "お知らせです"
+  let messages = fetch_messages(announcement, 1)
+  crosspost messages[0]
+  reply ephemeral "アナウンスを公開しました"
+}
+
+command event_demo {
+  description "スケジュールイベントを作って開始・終了します"
+  permission manage_events
+  guild_only
+  let event = create_scheduled_event("集会", {start_at: "2027-01-01T19:00:00+09:00", end_at: "2027-01-01T21:00:00+09:00", location: "オンライン", description: "みんなで集まります"})
+  edit_scheduled_event event name "集会（更新）" reason "名前変更"
+  start_scheduled_event event
+  end_scheduled_event event
+  let events = list_scheduled_events(guild)
+  reply ephemeral "イベント {event.name} は {event.status} です（{count(events)} 件）"
+}
+
+command automod_demo {
+  description "AutoModルールを作って有効化します"
+  permission manage_guild
+  guild_only
+  let rule = create_automod_rule("禁止語", {keywords: ["badword"], actions: ["block_message"], custom_message: "その言葉は使えません"})
+  edit_automod_rule rule enabled true reason "有効化"
+  let rules = list_automod_rules(guild)
+  reply ephemeral "AutoModルール {rule.name} を有効化しました（{count(rules)} 件）"
+}
+
+command audit_demo {
+  description "監査ログとサーバー設定を確認します"
+  permission view_audit_log, manage_guild
+  guild_only
+  let logs = fetch_audit_logs(guild, 10)
+  edit_guild guild description "SabaLang のテストサーバー" verification_level "low" reason "設定調整"
+  reply ephemeral "監査ログ {count(logs)} 件 / サーバー {guild.name}（認証レベル {guild.verification_level}）"
+}
+
+command expression_demo {
+  description "絵文字・ステッカー・サウンドボードを管理します"
+  permission create_expressions, manage_expressions, use_soundboard, speak
+  guild_only
+
+  option target_channel: voice_channel {
+    description "音声を送るボイスチャンネル"
+    required
+  }
+
+  let my_emoji = create_emoji("saba", "assets/saba.png")
+  edit_emoji my_emoji name "saba2"
+  let sticker = create_sticker("saba", "assets/saba.png", {emoji: "📌", description: "さばのステッカー"})
+  edit_sticker sticker name "saba2"
+  let sound = create_soundboard_sound("saba", "assets/saba.mp3", {volume: 0.5, emoji: "📌"})
+  edit_soundboard_sound sound volume 0.8
+  play_soundboard_sound target_channel sound
+  let emojis = list_emojis(guild)
+  let stickers = list_stickers(guild)
+  let sounds = list_soundboard_sounds(guild)
+  reply ephemeral "絵文字 {my_emoji.mention} / ステッカー {sticker.name} / サウンド {sound.name}（{count(emojis)}・{count(stickers)}・{count(sounds)} 件）"
+}

@@ -11,6 +11,7 @@ from .fake import (
     FakeChannel,
     FakeDiscord,
     FakeEmoji,
+    FakeForumTag,
     FakeGuild,
     FakeInvite,
     FakeMember,
@@ -22,6 +23,8 @@ from .fake import (
     FakeReaction,
     FakeRole,
     FakeScheduledEvent,
+    FakeSoundboardSound,
+    FakeStageInstance,
     FakeSticker,
     FakeThread,
     FakeTrack,
@@ -42,7 +45,7 @@ from .parser import parse_source
 from .store import MemoryStore, SqliteStore
 from .tts import TextToSpeech
 
-__version__ = "0.10.0"
+__version__ = "0.11.0"
 
 __all__ = [
     "CheckResult",
@@ -53,6 +56,7 @@ __all__ = [
     "FakeChannel",
     "FakeDiscord",
     "FakeEmoji",
+    "FakeForumTag",
     "FakeGuild",
     "FakeInvite",
     "FakeMember",
@@ -64,6 +68,8 @@ __all__ = [
     "FakeReaction",
     "FakeRole",
     "FakeScheduledEvent",
+    "FakeSoundboardSound",
+    "FakeStageInstance",
     "FakeSticker",
     "FakeThread",
     "FakeTrack",

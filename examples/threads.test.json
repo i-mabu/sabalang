@@ -1,0 +1,12 @@
+{
+  "expect": {
+    "command:thread_demo": ["スレッド"],
+    "command:forum_demo": ["フォーラム投稿"],
+    "command:stage_demo": ["ステージ"],
+    "command:crosspost_demo": ["アナウンスを公開しました"],
+    "command:event_demo": ["イベント"],
+    "command:automod_demo": ["AutoModルール"],
+    "command:audit_demo": ["監査ログ"],
+    "command:expression_demo": ["絵文字"]
+  }
+}

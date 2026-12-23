@@ -93,6 +93,8 @@ class FakeMember:
     is_on_mobile: bool = False
     guild: Any = None
     dm_channel: Any = None
+    suppress: bool = True
+    speaker: bool = False
 
     def __post_init__(self) -> None:
         if not self.global_name:
@@ -214,6 +216,10 @@ class FakeChannel:
     overwrites: list[dict[str, Any]] = field(default_factory=list)
     invites: list[Any] = field(default_factory=list)
     webhooks: list[Any] = field(default_factory=list)
+    available_tags: list[Any] = field(default_factory=list)
+    applied_tags: list[Any] = field(default_factory=list)
+    stage_instance: Any = None
+    threads: list[Any] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.parent is not None and self.category is None:
@@ -254,6 +260,14 @@ class FakeThread(FakeChannel):
     message_count: int = 0
     archived_at: str = ""
     members_count: int = 0
+    pinned: bool = False
+    invitable: bool = True
+    starter_message: Any = None
+
+    @property
+    def tag_names(self) -> list[str]:
+        return [str(getattr(tag, "name", tag))
+                for tag in self.applied_tags]
 
     @property
     def member_count(self) -> int:  # type: ignore[override]
@@ -299,6 +313,8 @@ class FakeEmoji:
     require_colons: bool = True
     created_at: str = "2026-01-01T00:00:00+00:00"
     guild: Any = None
+    roles: list[Any] = field(default_factory=list)
+    deleted: bool = False
 
     @property
     def mention(self) -> str:
@@ -317,6 +333,7 @@ class FakeSticker:
     tags: str = ""
     emoji: str = ""
     guild: Any = None
+    deleted: bool = False
 
 
 @dataclass
@@ -335,6 +352,8 @@ class FakeScheduledEvent:
     user_count: int = 0
     cover_url: str = ""
     created_at: str = "2026-01-01T00:00:00+00:00"
+    privacy_level: str = "guild_only"
+    deleted: bool = False
 
     @property
     def url(self) -> str:
@@ -354,6 +373,14 @@ class FakeAutoModRule:
     actions: list[Any] = field(default_factory=list)
     exempt_role_ids: list[str] = field(default_factory=list)
     exempt_channel_ids: list[str] = field(default_factory=list)
+    keywords: list[str] = field(default_factory=list)
+    regex_patterns: list[str] = field(default_factory=list)
+    presets: list[str] = field(default_factory=list)
+    allow_list: list[str] = field(default_factory=list)
+    mention_limit: int = 0
+    mention_raid_protection: bool = False
+    creator: Any = None
+    deleted: bool = False
 
 
 @dataclass
@@ -391,6 +418,51 @@ class FakeAuditLogEntry:
     def member(self) -> Any:
         return self.user
 
+
+
+@dataclass
+class FakeForumTag:
+    id: str = "860000000000000001"
+    name: str = "質問"
+    emoji: str = ""
+    moderated: bool = False
+    channel: Any = None
+    guild: Any = None
+    deleted: bool = False
+
+    def __str__(self) -> str:
+        return self.name
+
+
+@dataclass
+class FakeStageInstance:
+    id: str = "870000000000000001"
+    topic: str = "ステージ"
+    privacy_level: str = "guild_only"
+    channel: Any = None
+    guild: Any = None
+    scheduled_event: Any = None
+    deleted: bool = False
+
+    def __str__(self) -> str:
+        return self.topic
+
+
+@dataclass
+class FakeSoundboardSound:
+    id: str = "880000000000000001"
+    name: str = "saba"
+    volume: float = 1.0
+    emoji: str = ""
+    url: str = ""
+    available: bool = True
+    created_at: str = "2026-01-01T00:00:00+00:00"
+    guild: Any = None
+    creator: Any = None
+    deleted: bool = False
+
+    def __str__(self) -> str:
+        return self.name
 
 @dataclass
 class FakeWebhook:
@@ -433,6 +505,24 @@ class FakeGuild:
     webhooks: list[FakeWebhook] = field(default_factory=list)
     scheduled_events: list[FakeScheduledEvent] = field(
         default_factory=list)
+    automod_rules: list[FakeAutoModRule] = field(default_factory=list)
+    audit_log_entries: list[FakeAuditLogEntry] = field(
+        default_factory=list)
+    soundboard_sounds: list[FakeSoundboardSound] = field(
+        default_factory=list)
+    stage_instances: list[FakeStageInstance] = field(
+        default_factory=list)
+    afk_channel: Any = None
+    afk_timeout: int = 300
+    system_channel: Any = None
+    rules_channel: Any = None
+    public_updates_channel: Any = None
+    verification_level: str = "none"
+    default_notifications: str = "all_messages"
+    explicit_content_filter: str = "disabled"
+    preferred_locale: str = "ja"
+    premium_progress_bar_enabled: bool = False
+    features: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.sync()
@@ -456,6 +546,20 @@ class FakeGuild:
         for thread in self.threads:
             if thread.guild is None:
                 thread.guild = self
+        for collection in (self.emojis, self.stickers,
+                           self.scheduled_events, self.automod_rules,
+                           self.audit_log_entries,
+                           self.soundboard_sounds,
+                           self.stage_instances):
+            for item in collection:
+                if getattr(item, "guild", None) is None:
+                    item.guild = self
+        for channel in self.channels:
+            for tag in channel.available_tags:
+                if getattr(tag, "channel", None) is None:
+                    tag.channel = channel
+                if getattr(tag, "guild", None) is None:
+                    tag.guild = self
 
     @property
     def role_count(self) -> int:
@@ -487,6 +591,16 @@ class FakeGuild:
     def voice_channels(self) -> list[FakeChannel]:
         return [c for c in self.channels
                 if c.type in {"voice", "stage_voice"} and not c.deleted]
+
+    @property
+    def forums(self) -> list[FakeChannel]:
+        return [c for c in self.channels
+                if c.type in {"forum", "media"} and not c.deleted]
+
+    @property
+    def stage_channels(self) -> list[FakeChannel]:
+        return [c for c in self.channels
+                if c.type == "stage_voice" and not c.deleted]
 
 
 @dataclass
@@ -548,6 +662,7 @@ class FakeMessage:
     poll: FakePoll | None = None
     layout: dict[str, Any] | None = None
     components: list[dict[str, Any]] = field(default_factory=list)
+    crossposted: bool = False
 
     @property
     def jump_url(self) -> str:
@@ -666,6 +781,14 @@ class _RecordingAdapter:
         self._next_webhook_id = 850000000000000100
         self._next_channel_id = 200000000000000100
         self._next_role_id = 600000000000000100
+        self._next_thread_id = 200000000000001000
+        self._next_tag_id = 860000000000000100
+        self._next_stage_id = 870000000000000100
+        self._next_sound_id = 880000000000000100
+        self._next_event_id = 820000000000000100
+        self._next_rule_id = 830000000000000100
+        self._next_emoji_id = 800000000000000100
+        self._next_sticker_id = 810000000000000100
 
     def set_context(self, context: dict[str, Any]) -> None:
         self.current_channel = context.get("channel")
@@ -1307,6 +1430,643 @@ class _RecordingAdapter:
         if state["queue"]:
             state["current"] = state["queue"].pop(0)
         return finished, state["guild"]
+
+    # 📌 スレッド・フォーラム・ステージ（偽の状態へ反映する）
+    def _resolve_tags(self, channel: Any,
+                      tags: list[Any]) -> list[Any]:
+        available = list(getattr(channel, "available_tags", []) or [])
+        parent = getattr(channel, "parent", None)
+        if parent is not None:
+            available.extend(
+                getattr(parent, "available_tags", []) or [])
+        resolved: list[Any] = []
+        for tag in tags:
+            if isinstance(tag, str):
+                found = next(
+                    (item for item in available
+                     if tag in {str(getattr(item, "id", "")),
+                                str(getattr(item, "name", ""))}),
+                    None)
+                if found is None:
+                    raise SabaError(
+                        f"フォーラムタグ {tag} が見つかりません。"
+                        "list_forum_tags で確認してください。")
+                resolved.append(found)
+            else:
+                resolved.append(tag)
+        return resolved
+
+    def create_thread(self, channel: Any, name: str,
+                      options: dict[str, Any]) -> FakeThread:
+        self._next_thread_id += 1
+        guild = getattr(channel, "guild", None) or self.current_guild
+        private = bool(options.get("private", False))
+        thread = FakeThread(
+            id=str(self._next_thread_id), name=name,
+            type="private_thread" if private else "public_thread",
+            guild=guild, parent=channel, category=channel,
+            owner=self.current_author, private=private,
+            auto_archive_duration=int(
+                options.get("auto_archive_minutes", 1440)),
+            slowmode_delay=int(options.get("slowmode_delay", 0)),
+            invitable=bool(options.get("invitable", True)),
+            members=[self.bot_member])
+        message = options.get("message")
+        if message is not None:
+            thread.starter_message = message
+        if guild is not None and thread not in guild.threads:
+            guild.threads.append(thread)
+        if thread not in channel.threads:
+            channel.threads.append(thread)
+        recorded = {k: v for k, v in options.items()
+                    if k != "message"}
+        self._record("create_thread", thread, recorded, text=name)
+        return thread
+
+    def create_forum_post(self, channel: Any, name: str,
+                          content: str,
+                          options: dict[str, Any]) -> FakeThread:
+        self._next_thread_id += 1
+        guild = getattr(channel, "guild", None) or self.current_guild
+        tags = self._resolve_tags(channel, options.get("tags", []))
+        thread = FakeThread(
+            id=str(self._next_thread_id), name=name,
+            type="public_thread", guild=guild, parent=channel,
+            category=channel, owner=self.current_author,
+            auto_archive_duration=int(
+                options.get("auto_archive_minutes", 1440)),
+            slowmode_delay=int(options.get("slowmode_delay", 0)),
+            applied_tags=list(tags), members=[self.bot_member])
+        message = FakeMessage(
+            content=content, author=self.bot_member, channel=thread,
+            guild=guild or FakeGuild(), is_self=True)
+        self._next_message_id += 1
+        message.id = str(self._next_message_id)
+        thread.starter_message = message
+        thread.message_count = 1
+        self.register_message(message)
+        if guild is not None and thread not in guild.threads:
+            guild.threads.append(thread)
+        if thread not in channel.threads:
+            channel.threads.append(thread)
+        recorded = {k: v for k, v in options.items() if k != "tags"}
+        recorded["tags"] = [tag.name for tag in tags]
+        recorded["content"] = content
+        self._record("create_forum_post", thread, recorded, text=name)
+        return thread
+
+    def list_threads(self, target: Any,
+                     limit: int = 100) -> list[Any]:
+        threads = getattr(target, "threads", []) or []
+        return [t for t in threads
+                if not getattr(t, "deleted", False)][:limit]
+
+    def find_thread(self, guild: Any, wanted: str) -> Any:
+        return self._find(guild, "threads", wanted)
+
+    def create_forum_tag(self, channel: Any, name: str,
+                         options: dict[str, Any]) -> FakeForumTag:
+        self._next_tag_id += 1
+        guild = getattr(channel, "guild", None) or self.current_guild
+        tag = FakeForumTag(
+            id=str(self._next_tag_id), name=name,
+            emoji=str(options.get("emoji", "") or ""),
+            moderated=bool(options.get("moderated", False)),
+            channel=channel, guild=guild)
+        channel.available_tags.append(tag)
+        self._record("create_forum_tag", tag, options, text=name)
+        return tag
+
+    def list_forum_tags(self, channel: Any) -> list[Any]:
+        return [tag for tag in channel.available_tags
+                if not tag.deleted]
+
+    def join_thread(self, thread: Any,
+                    options: dict[str, Any]) -> None:
+        if self.bot_member not in thread.members:
+            thread.members.append(self.bot_member)
+        thread.archived = False
+        self._record("join_thread", thread, options,
+                     text=thread.name)
+
+    def leave_thread(self, thread: Any,
+                     options: dict[str, Any]) -> None:
+        if self.bot_member in thread.members:
+            thread.members.remove(self.bot_member)
+        self._record("leave_thread", thread, options,
+                     text=thread.name)
+
+    def add_thread_member(self, thread: Any, member: Any,
+                          options: dict[str, Any]) -> None:
+        if member not in thread.members:
+            thread.members.append(member)
+        self._record("add_thread_member", thread, options,
+                     text=str(getattr(member, "name", "") or ""))
+
+    def remove_thread_member(self, thread: Any, member: Any,
+                             options: dict[str, Any]) -> None:
+        if member in thread.members:
+            thread.members.remove(member)
+        self._record("remove_thread_member", thread, options,
+                     text=str(getattr(member, "name", "") or ""))
+
+    def archive_thread(self, thread: Any,
+                       options: dict[str, Any]) -> None:
+        thread.archived = True
+        self._record("archive_thread", thread, options,
+                     text=thread.name)
+
+    def unarchive_thread(self, thread: Any,
+                         options: dict[str, Any]) -> None:
+        thread.archived = False
+        self._record("unarchive_thread", thread, options,
+                     text=thread.name)
+
+    def lock_thread(self, thread: Any,
+                    options: dict[str, Any]) -> None:
+        thread.locked = True
+        self._record("lock_thread", thread, options,
+                     text=thread.name)
+
+    def unlock_thread(self, thread: Any,
+                      options: dict[str, Any]) -> None:
+        thread.locked = False
+        self._record("unlock_thread", thread, options,
+                     text=thread.name)
+
+    def edit_thread(self, thread: Any,
+                    options: dict[str, Any]) -> None:
+        for key in ("name", "archived", "locked", "invitable",
+                    "pinned", "slowmode_delay"):
+            if key in options:
+                setattr(thread, key, options[key])
+        if "auto_archive_minutes" in options:
+            thread.auto_archive_duration = int(
+                options["auto_archive_minutes"])
+        recorded = dict(options)
+        if "tags" in options:
+            parent = getattr(thread, "parent", None) or thread
+            thread.applied_tags = self._resolve_tags(
+                parent, options["tags"])
+            recorded["tags"] = [
+                tag.name for tag in thread.applied_tags]
+        self._record("edit_thread", thread, recorded,
+                     text=str(options.get("name", "")))
+
+    def delete_thread(self, thread: Any,
+                      options: dict[str, Any]) -> None:
+        thread.deleted = True
+        self._record("delete_thread", thread, options,
+                     text=thread.name)
+
+    def _change_thread_tags(self, kind: str, thread: Any,
+                            tags: list[Any],
+                            options: dict[str, Any]) -> None:
+        parent = getattr(thread, "parent", None) or thread
+        resolved = self._resolve_tags(parent, tags)
+        if kind == "set_thread_tags":
+            thread.applied_tags = list(resolved)
+        elif kind == "add_thread_tags":
+            for tag in resolved:
+                if tag not in thread.applied_tags:
+                    thread.applied_tags.append(tag)
+            if len(thread.applied_tags) > 5:
+                raise SabaError("tags は5件までにしてください。")
+        else:
+            thread.applied_tags = [
+                tag for tag in thread.applied_tags
+                if tag not in resolved]
+        recorded = dict(options)
+        recorded["tags"] = [tag.name for tag in resolved]
+        self._record(kind, thread, recorded,
+                     text="、".join(recorded["tags"]))
+
+    def add_thread_tags(self, thread: Any, tags: list[Any],
+                        options: dict[str, Any]) -> None:
+        self._change_thread_tags(
+            "add_thread_tags", thread, tags, options)
+
+    def remove_thread_tags(self, thread: Any, tags: list[Any],
+                           options: dict[str, Any]) -> None:
+        self._change_thread_tags(
+            "remove_thread_tags", thread, tags, options)
+
+    def set_thread_tags(self, thread: Any, tags: list[Any],
+                        options: dict[str, Any]) -> None:
+        self._change_thread_tags(
+            "set_thread_tags", thread, tags, options)
+
+    def crosspost(self, message: Any,
+                  options: dict[str, Any]) -> None:
+        channel = getattr(message, "channel", None)
+        if str(getattr(channel, "type", "") or "") not in {
+                "news", ""}:
+            raise SabaError(
+                "crosspost はアナウンスチャンネルのメッセージだけに"
+                "使えます。")
+        message.crossposted = True
+        self._record("crosspost", message, options,
+                     text=str(getattr(message, "content", "") or ""))
+
+    def start_stage(self, channel: Any, topic: str,
+                    options: dict[str, Any]) -> FakeStageInstance:
+        if getattr(channel, "stage_instance", None) is not None and (
+                not channel.stage_instance.deleted):
+            raise SabaError(
+                "このステージチャンネルでは既にステージが"
+                "始まっています。")
+        self._next_stage_id += 1
+        guild = getattr(channel, "guild", None) or self.current_guild
+        instance = FakeStageInstance(
+            id=str(self._next_stage_id), topic=topic,
+            privacy_level=str(options.get("privacy", "guild_only")),
+            channel=channel, guild=guild,
+            scheduled_event=options.get("scheduled_event"))
+        channel.stage_instance = instance
+        if guild is not None and instance not in guild.stage_instances:
+            guild.stage_instances.append(instance)
+        recorded = {k: v for k, v in options.items()
+                    if k != "scheduled_event"}
+        self._record("start_stage", instance, recorded, text=topic)
+        return instance
+
+    def stage_instance(self, channel: Any) -> Any:
+        instance = getattr(channel, "stage_instance", None)
+        if instance is not None and instance.deleted:
+            return None
+        return instance
+
+    def _stage_target(self, target: Any) -> FakeStageInstance:
+        instance = target
+        if not isinstance(target, FakeStageInstance):
+            instance = getattr(target, "stage_instance", None)
+        if instance is None or instance.deleted:
+            raise SabaError("ステージが始まっていません。")
+        return instance
+
+    def edit_stage(self, target: Any,
+                   options: dict[str, Any]) -> None:
+        instance = self._stage_target(target)
+        if "topic" in options:
+            instance.topic = options["topic"]
+        if "privacy" in options:
+            instance.privacy_level = options["privacy"]
+        self._record("edit_stage", instance, options,
+                     text=str(options.get("topic", "")))
+
+    def end_stage(self, target: Any,
+                  options: dict[str, Any]) -> None:
+        instance = self._stage_target(target)
+        instance.deleted = True
+        channel = getattr(instance, "channel", None)
+        if channel is not None:
+            channel.stage_instance = None
+        guild = getattr(instance, "guild", None)
+        if guild is not None and instance in guild.stage_instances:
+            guild.stage_instances.remove(instance)
+        self._record("end_stage", instance, options,
+                     text=instance.topic)
+
+    def invite_speaker(self, member: Any,
+                       options: dict[str, Any]) -> None:
+        member.suppress = False
+        member.speaker = True
+        self._record("invite_speaker", member, options,
+                     text=str(getattr(member, "name", "") or ""))
+
+    def move_to_audience(self, member: Any,
+                         options: dict[str, Any]) -> None:
+        member.suppress = True
+        member.speaker = False
+        self._record("move_to_audience", member, options,
+                     text=str(getattr(member, "name", "") or ""))
+
+    # 📌 スケジュールイベント・監査ログ・AutoMod（偽の状態へ反映する）
+    def create_scheduled_event(
+            self, guild: Any, name: str,
+            options: dict[str, Any]) -> FakeScheduledEvent:
+        self._next_event_id += 1
+        start_at = options["start_at"]
+        end_at = options.get("end_at")
+        event = FakeScheduledEvent(
+            id=str(self._next_event_id), name=name,
+            description=str(options.get("description", "") or ""),
+            location=str(options.get("location", "") or ""),
+            channel=options.get("channel"), guild=guild,
+            creator=self.current_author,
+            start_at=start_at.isoformat()
+            if hasattr(start_at, "isoformat") else str(start_at),
+            end_at=end_at.isoformat()
+            if hasattr(end_at, "isoformat") else str(end_at or ""),
+            entity_type=str(options.get("entity_type", "external")),
+            privacy_level=str(options.get("privacy", "guild_only")))
+        guild.scheduled_events.append(event)
+        recorded = {
+            key: (value.isoformat()
+                  if hasattr(value, "isoformat") else value)
+            for key, value in options.items() if key != "channel"}
+        self._record("create_scheduled_event", event, recorded,
+                     text=name)
+        return event
+
+    def list_scheduled_events(self, guild: Any) -> list[Any]:
+        return [event for event in guild.scheduled_events
+                if not event.deleted]
+
+    def find_scheduled_event(self, guild: Any,
+                             wanted: str) -> Any:
+        return self._find(guild, "scheduled_events", wanted)
+
+    def edit_scheduled_event(self, event: Any,
+                             options: dict[str, Any]) -> None:
+        for key in ("name", "description", "location", "channel"):
+            if key in options:
+                setattr(event, key, options[key])
+        if "entity_type" in options:
+            event.entity_type = options["entity_type"]
+        if "privacy" in options:
+            event.privacy_level = options["privacy"]
+        for key, attr in (("start_at", "start_at"),
+                          ("end_at", "end_at")):
+            if key in options:
+                value = options[key]
+                setattr(event, attr, value.isoformat()
+                        if hasattr(value, "isoformat")
+                        else str(value or ""))
+        recorded = {
+            key: (value.isoformat()
+                  if hasattr(value, "isoformat") else value)
+            for key, value in options.items() if key != "channel"}
+        self._record("edit_scheduled_event", event, recorded,
+                     text=str(options.get("name", "")))
+
+    def delete_scheduled_event(self, event: Any,
+                               options: dict[str, Any]) -> None:
+        event.deleted = True
+        self._record("delete_scheduled_event", event, options,
+                     text=event.name)
+
+    def start_scheduled_event(self, event: Any,
+                              options: dict[str, Any]) -> None:
+        event.status = "active"
+        self._record("start_scheduled_event", event, options,
+                     text=event.name)
+
+    def end_scheduled_event(self, event: Any,
+                            options: dict[str, Any]) -> None:
+        event.status = "completed"
+        self._record("end_scheduled_event", event, options,
+                     text=event.name)
+
+    def cancel_scheduled_event(self, event: Any,
+                               options: dict[str, Any]) -> None:
+        event.status = "canceled"
+        self._record("cancel_scheduled_event", event, options,
+                     text=event.name)
+
+    def fetch_audit_logs(self, guild: Any, limit: int,
+                         options: dict[str, Any]) -> list[Any]:
+        entries = [entry for entry in guild.audit_log_entries]
+        action = options.get("action")
+        if action:
+            entries = [e for e in entries if e.action == action]
+        user = options.get("user")
+        if user is not None:
+            user_id = str(getattr(user, "id", user))
+            entries = [
+                e for e in entries
+                if str(getattr(getattr(e, "user", None), "id", ""))
+                == user_id]
+        before = options.get("before")
+        if before is not None:
+            before_id = int(getattr(before, "id", before))
+            entries = [e for e in entries if int(e.id) < before_id]
+        after = options.get("after")
+        if after is not None:
+            after_id = int(getattr(after, "id", after))
+            entries = [e for e in entries if int(e.id) > after_id]
+        entries.sort(key=lambda e: int(e.id),
+                     reverse=not options.get("oldest_first", False))
+        return entries[:limit]
+
+    def create_automod_rule(self, guild: Any, name: str,
+                            options: dict[str, Any]
+                            ) -> FakeAutoModRule:
+        self._next_rule_id += 1
+        rule = FakeAutoModRule(
+            id=str(self._next_rule_id), name=name, guild=guild,
+            enabled=bool(options.get("enabled", False)),
+            event_type=str(options.get("event_type", "message_send")),
+            trigger_type=str(options.get("trigger_type", "keyword")),
+            actions=list(options.get("actions", ["block_message"])),
+            exempt_role_ids=[
+                str(getattr(role, "id", role))
+                for role in options.get("exempt_roles", [])],
+            exempt_channel_ids=[
+                str(getattr(channel, "id", channel))
+                for channel in options.get("exempt_channels", [])],
+            keywords=list(options.get("keywords", [])),
+            regex_patterns=list(options.get("regex_patterns", [])),
+            presets=list(options.get("presets", [])),
+            allow_list=list(options.get("allow_list", [])),
+            mention_limit=int(options.get("mention_limit", 0)),
+            mention_raid_protection=bool(
+                options.get("mention_raid_protection", False)),
+            creator=self.current_author)
+        guild.automod_rules.append(rule)
+        recorded = {k: v for k, v in options.items()
+                    if k not in {"alert_channel", "exempt_roles",
+                                 "exempt_channels"}}
+        self._record("create_automod_rule", rule, recorded, text=name)
+        return rule
+
+    def list_automod_rules(self, guild: Any) -> list[Any]:
+        return [rule for rule in guild.automod_rules
+                if not rule.deleted]
+
+    def edit_automod_rule(self, rule: Any,
+                          options: dict[str, Any]) -> None:
+        for key in ("name", "enabled", "event_type", "actions",
+                    "keywords", "regex_patterns", "presets",
+                    "allow_list", "mention_limit",
+                    "mention_raid_protection"):
+            if key in options:
+                setattr(rule, key, options[key])
+        if "exempt_roles" in options:
+            rule.exempt_role_ids = [
+                str(getattr(role, "id", role))
+                for role in options["exempt_roles"]]
+        if "exempt_channels" in options:
+            rule.exempt_channel_ids = [
+                str(getattr(channel, "id", channel))
+                for channel in options["exempt_channels"]]
+        recorded = {k: v for k, v in options.items()
+                    if k not in {"alert_channel", "exempt_roles",
+                                 "exempt_channels"}}
+        self._record("edit_automod_rule", rule, recorded,
+                     text=str(options.get("name", "")))
+
+    def delete_automod_rule(self, rule: Any,
+                            options: dict[str, Any]) -> None:
+        rule.deleted = True
+        self._record("delete_automod_rule", rule, options,
+                     text=rule.name)
+
+    # 📌 サーバー設定・絵文字・ステッカー・サウンドボード
+    def edit_guild(self, guild: Any,
+                   options: dict[str, Any]) -> None:
+        for key in ("name", "description", "afk_channel",
+                    "afk_timeout", "system_channel", "rules_channel",
+                    "public_updates_channel", "preferred_locale",
+                    "verification_level", "default_notifications",
+                    "explicit_content_filter"):
+            if key in options:
+                setattr(guild, key, options[key])
+        if "premium_progress_bar" in options:
+            guild.premium_progress_bar_enabled = bool(
+                options["premium_progress_bar"])
+        if "icon" in options:
+            guild.icon_url = str(options["icon"])
+        if options.get("clear_icon"):
+            guild.icon_url = ""
+        if "banner" in options:
+            guild.banner_url = str(options["banner"])
+        if options.get("clear_banner"):
+            guild.banner_url = ""
+        recorded = {
+            key: value for key, value in options.items()
+            if key not in {"afk_channel", "system_channel",
+                           "rules_channel", "public_updates_channel"}}
+        self._record("edit_guild", guild, recorded,
+                     text=str(options.get("name", "")))
+
+    def create_emoji(self, guild: Any, name: str, path: str,
+                     options: dict[str, Any]) -> FakeEmoji:
+        self._next_emoji_id += 1
+        emoji = FakeEmoji(
+            id=str(self._next_emoji_id), name=name,
+            url=f"https://cdn.discordapp.com/emojis/"
+                f"{self._next_emoji_id}.png",
+            animated=path.lower().endswith(".gif"), guild=guild,
+            roles=list(options.get("roles", [])))
+        guild.emojis.append(emoji)
+        recorded = {k: v for k, v in options.items() if k != "roles"}
+        recorded["path"] = path
+        self._record("create_emoji", emoji, recorded, text=name)
+        return emoji
+
+    def list_emojis(self, guild: Any) -> list[Any]:
+        return [emoji for emoji in guild.emojis if not emoji.deleted]
+
+    def find_emoji(self, guild: Any, wanted: str) -> Any:
+        return self._find(guild, "emojis", wanted)
+
+    def edit_emoji(self, emoji: Any,
+                   options: dict[str, Any]) -> None:
+        if "name" in options:
+            emoji.name = options["name"]
+        if "roles" in options:
+            emoji.roles = list(options["roles"])
+        recorded = {k: v for k, v in options.items() if k != "roles"}
+        self._record("edit_emoji", emoji, recorded,
+                     text=str(options.get("name", "")))
+
+    def delete_emoji(self, emoji: Any,
+                     options: dict[str, Any]) -> None:
+        emoji.deleted = True
+        self._record("delete_emoji", emoji, options, text=emoji.name)
+
+    def create_sticker(self, guild: Any, name: str, path: str,
+                       options: dict[str, Any]) -> FakeSticker:
+        self._next_sticker_id += 1
+        suffix = path.rsplit(".", 1)[-1].lower()
+        sticker = FakeSticker(
+            id=str(self._next_sticker_id), name=name,
+            description=str(options.get("description", "") or ""),
+            format=suffix,
+            url=f"https://cdn.discordapp.com/stickers/"
+                f"{self._next_sticker_id}.png",
+            emoji=str(options.get("emoji", "") or ""), guild=guild)
+        guild.stickers.append(sticker)
+        recorded = dict(options)
+        recorded["path"] = path
+        self._record("create_sticker", sticker, recorded, text=name)
+        return sticker
+
+    def list_stickers(self, guild: Any) -> list[Any]:
+        return [sticker for sticker in guild.stickers
+                if not sticker.deleted]
+
+    def find_sticker(self, guild: Any, wanted: str) -> Any:
+        return self._find(guild, "stickers", wanted)
+
+    def edit_sticker(self, sticker: Any,
+                     options: dict[str, Any]) -> None:
+        for key in ("name", "description", "emoji"):
+            if key in options:
+                setattr(sticker, key, options[key])
+        self._record("edit_sticker", sticker, options,
+                     text=str(options.get("name", "")))
+
+    def delete_sticker(self, sticker: Any,
+                       options: dict[str, Any]) -> None:
+        sticker.deleted = True
+        self._record("delete_sticker", sticker, options,
+                     text=sticker.name)
+
+    def create_soundboard_sound(
+            self, guild: Any, name: str, path: str,
+            options: dict[str, Any]) -> FakeSoundboardSound:
+        self._next_sound_id += 1
+        sound = FakeSoundboardSound(
+            id=str(self._next_sound_id), name=name,
+            volume=float(options.get("volume", 1)),
+            emoji=str(options.get("emoji", "") or ""),
+            guild=guild, creator=self.current_author)
+        guild.soundboard_sounds.append(sound)
+        recorded = dict(options)
+        recorded["path"] = path
+        self._record("create_soundboard_sound", sound, recorded,
+                     text=name)
+        return sound
+
+    def list_soundboard_sounds(self, guild: Any) -> list[Any]:
+        return [sound for sound in guild.soundboard_sounds
+                if not sound.deleted]
+
+    def find_soundboard_sound(self, guild: Any,
+                              wanted: str) -> Any:
+        return self._find(guild, "soundboard_sounds", wanted)
+
+    def edit_soundboard_sound(self, sound: Any,
+                              options: dict[str, Any]) -> None:
+        for key in ("name", "volume", "emoji"):
+            if key in options:
+                setattr(sound, key, options[key])
+        self._record("edit_soundboard_sound", sound, options,
+                     text=str(options.get("name", "")))
+
+    def delete_soundboard_sound(self, sound: Any,
+                                options: dict[str, Any]) -> None:
+        sound.deleted = True
+        self._record("delete_soundboard_sound", sound, options,
+                     text=sound.name)
+
+    def play_soundboard_sound(self, channel: Any, sound: Any,
+                              options: dict[str, Any]) -> None:
+        if isinstance(sound, str):
+            guild = getattr(channel, "guild", None) or (
+                self.current_guild)
+            found = self.find_soundboard_sound(guild, sound) \
+                if guild is not None else None
+            if found is None:
+                raise SabaError(
+                    f"サウンドボード音声 {sound} が見つかりません。")
+            sound = found
+        if getattr(sound, "deleted", False):
+            raise SabaError("このサウンドボード音声は削除されています。")
+        self._record("play_soundboard_sound", sound, options,
+                     text=str(getattr(sound, "name", "") or ""))
 
     def create_role(self, guild: Any, name: str, color: str,
                     options: dict[str, Any] | None = None) -> FakeRole:

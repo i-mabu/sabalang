@@ -1,5 +1,78 @@
 # 📝 更新履歴
 
+## v0.11.0 - 2026-12-23
+
+第11段階（スレッド・フォーラム・ステージ、
+スケジュールイベント・監査ログ・AutoMod）。
+対応範囲表「10. スレッド・フォーラム・ステージ」
+「11. スケジュールイベント・監査ログ・AutoMod」の
+未対応・一部対応をまとめて実装した（#7）。
+
+- スレッド: `create_thread`（公開／非公開、メッセージ起点、
+  自動アーカイブ 60/1440/4320/10080 分、スローモード、
+  invitable）、`list_threads` / `find_thread`、操作文
+  `join_thread` / `leave_thread` / `add_thread_member` /
+  `remove_thread_member` / `archive_thread` /
+  `unarchive_thread` / `lock_thread` / `unlock_thread` /
+  `edit_thread` / `delete_thread`。非公開は
+  `permission create_private_threads` が必須で、`private` が
+  式の場合は公開・非公開の両宣言を要する
+- フォーラム: `create_forum_post`（本文必須・2000文字以内、
+  タグ最大5件）、`create_forum_tag` / `list_forum_tags`、
+  `add_thread_tags` / `remove_thread_tags` /
+  `set_thread_tags`。存在しないタグは日本語エラー
+- ステージ: `start_stage` / `stage_instance` / `edit_stage` /
+  `end_stage`、`invite_speaker` / `move_to_audience`。
+  既に始まっているステージの再開始は日本語エラー
+- アナウンス公開: `crosspost`（別名 `publish_message`）。
+  アナウンスチャンネル以外では日本語エラー
+- スケジュールイベント: `create_scheduled_event` /
+  `list_scheduled_events` / `find_scheduled_event` と操作文
+  `edit_scheduled_event` / `delete_scheduled_event` /
+  `start_scheduled_event` / `end_scheduled_event` /
+  `cancel_scheduled_event`。日時はタイムゾーン付き
+  ISO 8601 必須、`entity_type` はチャンネルから推定可能、
+  `external` は `location` と `end_at` が必須
+- 監査ログ: `fetch_audit_logs`（`permission view_audit_log`、
+  件数必須・1〜100、`action` は `AuditLogAction` 名で検証、
+  user・before・after・oldest_first 対応）
+- AutoMod: `create_automod_rule` / `list_automod_rules` /
+  `edit_automod_rule` / `delete_automod_rule`
+  （`permission manage_guild`）。安全側既定値として既定では
+  無効で作成する。トリガー種別ごとの必須項目
+  （keywords / presets / mention_limit 等）と、アクション
+  ごとの必須項目（alert_channel / timeout_minutes）を検査する
+- サーバー設定: `edit_guild`（名前・説明・アイコン・
+  バナーとその消去、AFK、システム／ルール／
+  公開更新チャンネル、ロケール、認証レベル、通知設定、
+  コンテンツフィルター、ブースト進捗バー）。
+  owner譲渡・vanity・コミュニティ化・発見可能化は
+  意図的に露出しない
+- 絵文字・ステッカー・サウンドボード: `create_emoji` /
+  `list_emojis` / `find_emoji` / `edit_emoji` /
+  `delete_emoji`、`create_sticker` / `list_stickers` /
+  `find_sticker` / `edit_sticker` / `delete_sticker`、
+  `create_soundboard_sound` / `list_soundboard_sounds` /
+  `find_soundboard_sound` / `edit_soundboard_sound` /
+  `delete_soundboard_sound` / `play_soundboard_sound`
+  （別名 `send_soundboard_sound`、`permission use_soundboard`
+  と `speak` の両宣言必須）。素材は Botフォルダ内の
+  相対パスだけで、URL・絶対パス・`..` と拡張子を検査し、
+  実接続ではサイズ上限も確認する。サウンドボードは
+  discord.py 2.7 で可能な範囲を実装した
+- 型・プロパティ: `forum_tag` / `stage_instance` /
+  `soundboard_sound` を追加し、channel / thread / guild /
+  emoji / scheduled_event / automod_rule のプロパティを
+  拡充した。権限名に `create_expressions`、
+  `manage_expressions`、`use_external_sounds`、
+  `pin_messages`、`bypass_slowmode`、`manage_permissions`、
+  `set_voice_channel_status`、`create_polls` を追加した
+  （既存の `send_polls` / `manage_emojis_and_stickers` は
+  後方互換のため残す）
+- 偽Discord・dry-run・`saba test` の仮メンバー権限へ
+  新しい権限を追加し、サンプル `examples/threads.saba` と
+  テスト `tests/test_phase11.py` を追加した
+
 ## v0.10.0 - 2026-12-23
 
 第10段階（イベント・メンバー・ロール・チャンネル）。

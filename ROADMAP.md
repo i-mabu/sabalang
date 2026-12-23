@@ -163,3 +163,42 @@
 - 権限名の拡充（manage_nicknames、create_instant_invite、
   manage_webhooks など）と `administrator` 付与のガード
 - サンプル `examples/community.saba`
+
+## ✅ 第11段階: スレッド・フォーラム・ステージ、スケジュールイベント・監査ログ・AutoMod（v0.11.0）
+
+対応範囲表「10. スレッド・フォーラム・ステージ」
+「11. スケジュールイベント・監査ログ・AutoMod」の
+未対応・一部対応への対応。
+
+- スレッド: `create_thread`（公開／非公開、メッセージ起点、
+  自動アーカイブ、スローモード）、参加・退出、メンバー
+  追加・削除、アーカイブ・ロック・編集・削除、一覧・検索。
+  非公開スレッドは専用権限宣言が必須で、`private` が式の
+  場合は公開・非公開の両宣言を要する
+- フォーラム: `create_forum_post`（タグ付き投稿、本文必須）、
+  `create_forum_tag` / `list_forum_tags`、タグの
+  追加・削除・設定（最大5件）
+- ステージ: `start_stage` / `stage_instance` / `edit_stage` /
+  `end_stage`、スピーカー招待・聴衆へ移動
+- アナウンス公開: `crosspost`（別名 `publish_message`）
+- スケジュールイベント: 作成・編集・削除・開始・終了・
+  キャンセル、一覧・検索。日時はタイムゾーン付き
+  ISO 8601 必須、`external` は場所と終了日時が必須
+- 監査ログ: `fetch_audit_logs`（件数必須・上限100、
+  action・user・before・after・oldest_first で絞り込み）
+- AutoMod: ルール作成・編集・削除・一覧。既定では無効で
+  作成し、明示的に有効化する。トリガー種別ごとの必須項目と
+  アクションごとの必須項目を検査する
+- サーバー設定: `edit_guild`（名前・説明・アイコン・
+  バナー・AFK・システムチャンネル・ロケール・認証レベル等）。
+  owner譲渡・vanity・コミュニティ化・発見可能化は
+  意図的に露出しない
+- 絵文字・ステッカー・サウンドボード: 作成・編集・削除・
+  一覧・検索とサウンドボード再生（discord.py 2.7 で可能な
+  範囲）。素材は Botフォルダ内の相対パスだけで、実接続では
+  サイズ上限も確認する
+- 新しい型（`forum_tag` / `stage_instance` /
+  `soundboard_sound`）と権限名の拡充
+  （`create_expressions`、`manage_expressions` など）
+- サンプル `examples/threads.saba`
+

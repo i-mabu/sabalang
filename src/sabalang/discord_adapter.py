@@ -219,6 +219,24 @@ class _ChannelView:
                 for member in getattr(self.raw, "members", []) or []]
 
     @property
+    def available_tags(self) -> list[Any]:
+        return [_ForumTagView(tag, self.raw)
+                for tag in getattr(self.raw, "available_tags", [])
+                or []]
+
+    @property
+    def applied_tags(self) -> list[Any]:
+        return [_ForumTagView(tag, getattr(self.raw, "parent", None))
+                for tag in getattr(self.raw, "applied_tags", [])
+                or []]
+
+    @property
+    def stage_instance(self) -> Any:
+        raw_instance = getattr(self.raw, "instance", None)
+        return (_StageInstanceView(raw_instance)
+                if raw_instance is not None else None)
+
+    @property
     def member_count(self) -> int:
         count = getattr(self.raw, "member_count", None)
         if isinstance(count, int):
@@ -237,6 +255,14 @@ class _ThreadView(_ChannelView):
         self.message_count = int(
             getattr(raw, "message_count", 0) or 0)
         self.archived_at = _iso(getattr(raw, "archive_timestamp", None))
+        self.pinned = bool(getattr(raw, "pinned", False))
+        self.invitable = bool(getattr(raw, "invitable", True))
+
+    @property
+    def tag_names(self) -> list[str]:
+        return [str(getattr(tag, "name", "") or "")
+                for tag in getattr(self.raw, "applied_tags", [])
+                or []]
 
     @property
     def owner(self) -> Any:
@@ -272,6 +298,18 @@ class _GuildView:
         self.boost_count = int(
             getattr(raw, "premium_subscription_count", 0) or 0
         ) if raw else 0
+        self.afk_timeout = int(
+            getattr(raw, "afk_timeout", 0) or 0) if raw else 0
+        for attr in ("verification_level", "default_notifications",
+                     "explicit_content_filter", "preferred_locale"):
+            value = getattr(raw, attr, "") if raw else ""
+            setattr(self, attr,
+                    str(getattr(value, "name", value) or ""))
+        self.premium_progress_bar_enabled = bool(
+            getattr(raw, "premium_progress_bar_enabled", False)
+        ) if raw else False
+        self.features = list(
+            getattr(raw, "features", []) or []) if raw else []
 
     @property
     def members(self) -> list[Any]:
@@ -330,6 +368,71 @@ class _GuildView:
             return []
         return [_StickerView(s) for s in getattr(self.raw, "stickers", [])]
 
+    @property
+    def scheduled_events(self) -> list[Any]:
+        if self.raw is None:
+            return []
+        return [_ScheduledEventView(event) for event in
+                getattr(self.raw, "scheduled_events", []) or []]
+
+    @property
+    def automod_rules(self) -> list[Any]:
+        # 💡 一覧は list_automod_rules で取得する（キャッシュなし）
+        return []
+
+    @property
+    def soundboard_sounds(self) -> list[Any]:
+        if self.raw is None:
+            return []
+        return [_SoundboardSoundView(sound) for sound in
+                getattr(self.raw, "soundboard_sounds", []) or []]
+
+    @property
+    def stage_instances(self) -> list[Any]:
+        if self.raw is None:
+            return []
+        return [_StageInstanceView(instance) for instance in
+                getattr(self.raw, "stage_instances", []) or []]
+
+    @property
+    def forums(self) -> list[Any]:
+        if self.raw is None:
+            return []
+        return [_ChannelView(c)
+                for c in getattr(self.raw, "forums", []) or []]
+
+    @property
+    def stage_channels(self) -> list[Any]:
+        if self.raw is None:
+            return []
+        return [_ChannelView(c) for c in
+                getattr(self.raw, "stage_channels", []) or []]
+
+    @property
+    def afk_channel(self) -> Any:
+        raw_channel = getattr(self.raw, "afk_channel", None)
+        return (_ChannelView(raw_channel)
+                if raw_channel is not None else None)
+
+    @property
+    def system_channel(self) -> Any:
+        raw_channel = getattr(self.raw, "system_channel", None)
+        return (_ChannelView(raw_channel)
+                if raw_channel is not None else None)
+
+    @property
+    def rules_channel(self) -> Any:
+        raw_channel = getattr(self.raw, "rules_channel", None)
+        return (_ChannelView(raw_channel)
+                if raw_channel is not None else None)
+
+    @property
+    def public_updates_channel(self) -> Any:
+        raw_channel = getattr(
+            self.raw, "public_updates_channel", None)
+        return (_ChannelView(raw_channel)
+                if raw_channel is not None else None)
+
 
 class _InviteView:
     def __init__(self, raw: Any) -> None:
@@ -379,6 +482,11 @@ class _EmojiView:
         self.created_at = _iso(getattr(raw, "created_at", None))
         prefix = "a" if self.animated else ""
         self.mention = f"<{prefix}:{self.name}:{self.id}>"
+
+    @property
+    def roles(self) -> list[Any]:
+        return [_RoleView(role)
+                for role in getattr(self.raw, "roles", []) or []]
 
     @property
     def guild(self) -> Any:
@@ -446,6 +554,8 @@ class _ScheduledEventView:
         self.cover_url = _asset_url(getattr(raw, "cover", None))
         self.url = str(getattr(raw, "url", "") or "")
         self.created_at = _iso(getattr(raw, "created_at", None))
+        privacy = getattr(raw, "privacy_level", "")
+        self.privacy_level = str(getattr(privacy, "name", privacy))
 
     @property
     def channel(self) -> Any:
@@ -487,6 +597,26 @@ class _AutoModRuleView:
         self.exempt_channel_ids = [
             str(channel_id) for channel_id in
             getattr(raw, "exempt_channel_ids", []) or []]
+        self.keywords = list(
+            getattr(trigger, "keyword_filter", []) or [])
+        self.regex_patterns = list(
+            getattr(trigger, "regex_patterns", []) or [])
+        presets = getattr(trigger, "presets", None)
+        self.presets = [
+            name for name in ("profanity", "sexual_content", "slurs")
+            if presets is not None and getattr(presets, name, False)]
+        self.allow_list = list(
+            getattr(trigger, "allow_list", []) or [])
+        self.mention_limit = int(
+            getattr(trigger, "mention_limit", 0) or 0)
+        self.mention_raid_protection = bool(
+            getattr(trigger, "mention_raid_protection", False))
+
+    @property
+    def creator(self) -> Any:
+        raw_creator = getattr(self.raw, "creator", None)
+        return (_MemberView(raw_creator)
+                if raw_creator is not None else None)
 
     @property
     def guild(self) -> Any:
@@ -560,6 +690,83 @@ class _AuditLogEntryView:
         raw_guild = getattr(self.raw, "guild", None)
         return _GuildView(raw_guild) if raw_guild is not None else None
 
+
+
+class _ForumTagView:
+    def __init__(self, raw: Any, channel: Any = None) -> None:
+        self.raw = raw
+        self.id = str(getattr(raw, "id", "") or "")
+        self.name = str(getattr(raw, "name", "") or "")
+        self.emoji = str(getattr(raw, "emoji", "") or "")
+        self.moderated = bool(getattr(raw, "moderated", False))
+        self._channel = channel
+
+    @property
+    def channel(self) -> Any:
+        return (_ChannelView(self._channel)
+                if self._channel is not None else None)
+
+    @property
+    def guild(self) -> Any:
+        raw_guild = getattr(self._channel, "guild", None)
+        return _GuildView(raw_guild) if raw_guild is not None else None
+
+    def __str__(self) -> str:
+        return self.name
+
+
+class _StageInstanceView:
+    def __init__(self, raw: Any) -> None:
+        self.raw = raw
+        self.id = str(getattr(raw, "id", "") or "")
+        self.topic = str(getattr(raw, "topic", "") or "")
+        privacy = getattr(raw, "privacy_level", "")
+        self.privacy_level = str(getattr(privacy, "name", privacy))
+
+    @property
+    def channel(self) -> Any:
+        raw_channel = getattr(self.raw, "channel", None)
+        return (_ChannelView(raw_channel)
+                if raw_channel is not None else None)
+
+    @property
+    def guild(self) -> Any:
+        raw_guild = getattr(self.raw, "guild", None)
+        return _GuildView(raw_guild) if raw_guild is not None else None
+
+    @property
+    def scheduled_event(self) -> Any:
+        raw_event = getattr(self.raw, "scheduled_event", None)
+        return (_ScheduledEventView(raw_event)
+                if raw_event is not None else None)
+
+    def __str__(self) -> str:
+        return self.topic
+
+
+class _SoundboardSoundView:
+    def __init__(self, raw: Any) -> None:
+        self.raw = raw
+        self.id = str(getattr(raw, "id", "") or "")
+        self.name = str(getattr(raw, "name", "") or "")
+        self.volume = float(getattr(raw, "volume", 1) or 0)
+        self.emoji = str(getattr(raw, "emoji", "") or "")
+        self.url = str(getattr(raw, "url", "") or "")
+        self.available = bool(getattr(raw, "available", True))
+        self.created_at = _iso(getattr(raw, "created_at", None))
+
+    @property
+    def guild(self) -> Any:
+        raw_guild = getattr(self.raw, "guild", None)
+        return _GuildView(raw_guild) if raw_guild is not None else None
+
+    @property
+    def creator(self) -> Any:
+        raw_user = getattr(self.raw, "user", None)
+        return _MemberView(raw_user) if raw_user is not None else None
+
+    def __str__(self) -> str:
+        return self.name
 
 class _WebhookView:
     # 💡 URLとトークンは秘密情報のため公開しない
@@ -678,6 +885,9 @@ class _MessageView:
         self.webhook_id = str(getattr(raw, "webhook_id", "") or "")
         poll = getattr(raw, "poll", None)
         self.poll = _PollView(poll) if poll is not None else None
+        self.crossposted = bool(
+            getattr(getattr(raw, "flags", None),
+                    "crossposted", False))
 
 
 class _InteractionView:
@@ -2049,6 +2259,719 @@ def run_bot(program: ast.Program, token: str,
                         type=discord.ChannelType.news,
                         reason=self._reason(options))
             return _ChannelView(created)
+
+        # 📌 素材ファイル（Botフォルダ内だけ）
+        def _read_asset(self, source: str,
+                        max_bytes: int) -> bytes:
+            path = (audio_base / source).resolve()
+            if not path.is_relative_to(audio_base):
+                raise SabaError(
+                    "ファイルのパスはBotフォルダ内の相対パスに"
+                    "してください。")
+            if not path.is_file():
+                raise SabaError(
+                    f"ファイル {source} が見つかりません。"
+                    "Botフォルダからの相対パスを確認してください。")
+            if path.stat().st_size > max_bytes:
+                raise SabaError(
+                    f"ファイル {source} が大きすぎます"
+                    f"（{max_bytes}バイトまで）。")
+            return path.read_bytes()
+
+        def _resolve_tags(self, channel: Any,
+                          tags: list[Any]) -> list[Any]:
+            raw_channel = _unwrap(channel)
+            parent = getattr(raw_channel, "parent", None) or raw_channel
+            available = list(
+                getattr(parent, "available_tags", []) or [])
+            resolved = []
+            for tag in tags:
+                if isinstance(tag, str):
+                    found = next(
+                        (item for item in available
+                         if tag in {str(getattr(item, "id", "")),
+                                    str(getattr(item, "name", ""))}),
+                        None)
+                    if found is None:
+                        raise SabaError(
+                            f"フォーラムタグ {tag} が見つかりません。"
+                            "list_forum_tags で確認してください。")
+                    resolved.append(found)
+                else:
+                    resolved.append(_unwrap(tag))
+            return resolved
+
+        # 📌 スレッド・フォーラム・ステージ（実Discord）
+        async def create_thread(self, channel: Any, name: str,
+                                options: dict[str, Any]) -> Any:
+            kwargs: dict[str, Any] = {
+                "name": name, "reason": self._reason(options)}
+            if options.get("message") is not None:
+                kwargs["message"] = _unwrap(options["message"])
+            if "auto_archive_minutes" in options:
+                kwargs["auto_archive_duration"] = int(
+                    options["auto_archive_minutes"])
+            if "slowmode_delay" in options:
+                kwargs["slowmode_delay"] = int(
+                    options["slowmode_delay"])
+            if "invitable" in options:
+                kwargs["invitable"] = bool(options["invitable"])
+            if options.get("private"):
+                kwargs["type"] = discord.ChannelType.private_thread
+            created = await _unwrap(channel).create_thread(**kwargs)
+            return _ThreadView(created)
+
+        async def create_forum_post(
+                self, channel: Any, name: str, content: str,
+                options: dict[str, Any]) -> Any:
+            kwargs: dict[str, Any] = {
+                "name": name, "content": content,
+                "allowed_mentions": discord.AllowedMentions.none(),
+                "reason": self._reason(options)}
+            if "auto_archive_minutes" in options:
+                kwargs["auto_archive_duration"] = int(
+                    options["auto_archive_minutes"])
+            if "slowmode_delay" in options:
+                kwargs["slowmode_delay"] = int(
+                    options["slowmode_delay"])
+            if options.get("tags"):
+                kwargs["applied_tags"] = self._resolve_tags(
+                    channel, options["tags"])
+            created = await _unwrap(channel).create_thread(**kwargs)
+            # 💡 フォーラム投稿は ThreadWithMessage で返る
+            thread = getattr(created, "thread", created)
+            return _ThreadView(thread)
+
+        async def list_threads(self, target: Any,
+                               limit: int = 100) -> list[Any]:
+            raw_target = _unwrap(target)
+            threads = list(getattr(raw_target, "threads", []) or [])
+            if not threads and hasattr(raw_target, "active_threads"):
+                threads = await raw_target.active_threads()
+            return [_ThreadView(thread) for thread in threads[:limit]]
+
+        def find_thread(self, guild: Any, wanted: str) -> Any:
+            found = self._find(_unwrap(guild).threads, wanted)
+            return _ThreadView(found) if found is not None else None
+
+        async def create_forum_tag(
+                self, channel: Any, name: str,
+                options: dict[str, Any]) -> Any:
+            emoji = options.get("emoji") or None
+            if isinstance(emoji, str) and emoji:
+                emoji = discord.PartialEmoji.from_str(emoji)
+            tag = await _unwrap(channel).create_tag(
+                name=name, emoji=emoji,
+                moderated=bool(options.get("moderated", False)),
+                reason=self._reason(options))
+            return _ForumTagView(tag, _unwrap(channel))
+
+        async def list_forum_tags(self, channel: Any) -> list[Any]:
+            raw_channel = _unwrap(channel)
+            return [_ForumTagView(tag, raw_channel) for tag in
+                    getattr(raw_channel, "available_tags", []) or []]
+
+        async def join_thread(self, thread: Any,
+                              options: dict[str, Any]) -> None:
+            await _unwrap(thread).join()
+
+        async def leave_thread(self, thread: Any,
+                               options: dict[str, Any]) -> None:
+            await _unwrap(thread).leave()
+
+        async def add_thread_member(
+                self, thread: Any, member: Any,
+                options: dict[str, Any]) -> None:
+            await _unwrap(thread).add_user(_unwrap(member))
+
+        async def remove_thread_member(
+                self, thread: Any, member: Any,
+                options: dict[str, Any]) -> None:
+            await _unwrap(thread).remove_user(_unwrap(member))
+
+        async def archive_thread(self, thread: Any,
+                                 options: dict[str, Any]) -> None:
+            await _unwrap(thread).edit(
+                archived=True, reason=self._reason(options))
+
+        async def unarchive_thread(self, thread: Any,
+                                   options: dict[str, Any]) -> None:
+            await _unwrap(thread).edit(
+                archived=False, reason=self._reason(options))
+
+        async def lock_thread(self, thread: Any,
+                              options: dict[str, Any]) -> None:
+            await _unwrap(thread).edit(
+                locked=True, reason=self._reason(options))
+
+        async def unlock_thread(self, thread: Any,
+                                options: dict[str, Any]) -> None:
+            await _unwrap(thread).edit(
+                locked=False, reason=self._reason(options))
+
+        async def edit_thread(self, thread: Any,
+                              options: dict[str, Any]) -> None:
+            kwargs: dict[str, Any] = {}
+            for key in ("name", "archived", "locked", "invitable",
+                        "pinned"):
+                if key in options:
+                    kwargs[key] = options[key]
+            if "slowmode_delay" in options:
+                kwargs["slowmode_delay"] = int(
+                    options["slowmode_delay"])
+            if "auto_archive_minutes" in options:
+                kwargs["auto_archive_duration"] = int(
+                    options["auto_archive_minutes"])
+            if "tags" in options:
+                kwargs["applied_tags"] = self._resolve_tags(
+                    thread, options["tags"])
+            await _unwrap(thread).edit(
+                reason=self._reason(options), **kwargs)
+
+        async def delete_thread(self, thread: Any,
+                                options: dict[str, Any]) -> None:
+            await _unwrap(thread).delete(
+                reason=self._reason(options))
+
+        async def add_thread_tags(
+                self, thread: Any, tags: list[Any],
+                options: dict[str, Any]) -> None:
+            await _unwrap(thread).add_tags(
+                *self._resolve_tags(thread, tags),
+                reason=self._reason(options))
+
+        async def remove_thread_tags(
+                self, thread: Any, tags: list[Any],
+                options: dict[str, Any]) -> None:
+            await _unwrap(thread).remove_tags(
+                *self._resolve_tags(thread, tags),
+                reason=self._reason(options))
+
+        async def set_thread_tags(
+                self, thread: Any, tags: list[Any],
+                options: dict[str, Any]) -> None:
+            await _unwrap(thread).edit(
+                applied_tags=self._resolve_tags(thread, tags),
+                reason=self._reason(options))
+
+        async def crosspost(self, message: Any,
+                            options: dict[str, Any]) -> None:
+            await _unwrap(message).publish()
+
+        async def start_stage(self, channel: Any, topic: str,
+                              options: dict[str, Any]) -> Any:
+            kwargs: dict[str, Any] = {
+                "topic": topic,
+                "privacy_level": discord.PrivacyLevel.guild_only,
+                "send_start_notification": bool(
+                    options.get("send_start_notification", False)),
+                "reason": self._reason(options)}
+            if options.get("scheduled_event") is not None:
+                kwargs["scheduled_event"] = _unwrap(
+                    options["scheduled_event"])
+            instance = await _unwrap(channel).create_instance(
+                **kwargs)
+            return _StageInstanceView(instance)
+
+        async def stage_instance(self, channel: Any) -> Any:
+            raw_channel = _unwrap(channel)
+            instance = getattr(raw_channel, "instance", None)
+            if instance is None:
+                try:
+                    instance = await raw_channel.fetch_instance()
+                except Exception as exc:
+                    if type(exc).__name__ == "NotFound":
+                        return None
+                    raise
+            return (_StageInstanceView(instance)
+                    if instance is not None else None)
+
+        def _stage_raw(self, target: Any) -> Any:
+            raw_target = _unwrap(target)
+            instance = getattr(raw_target, "instance", None)
+            return instance if instance is not None else raw_target
+
+        async def edit_stage(self, target: Any,
+                             options: dict[str, Any]) -> None:
+            kwargs: dict[str, Any] = {}
+            if "topic" in options:
+                kwargs["topic"] = options["topic"]
+            if "privacy" in options:
+                kwargs["privacy_level"] = (
+                    discord.PrivacyLevel.guild_only)
+            await self._stage_raw(target).edit(
+                reason=self._reason(options), **kwargs)
+
+        async def end_stage(self, target: Any,
+                            options: dict[str, Any]) -> None:
+            await self._stage_raw(target).delete(
+                reason=self._reason(options))
+
+        async def invite_speaker(
+                self, member: Any,
+                options: dict[str, Any]) -> None:
+            await _unwrap(member).edit(
+                suppress=False, reason=self._reason(options))
+
+        async def move_to_audience(
+                self, member: Any,
+                options: dict[str, Any]) -> None:
+            await _unwrap(member).edit(
+                suppress=True, reason=self._reason(options))
+
+        # 📌 スケジュールイベント・監査ログ・AutoMod（実Discord）
+        def _scheduled_kwargs(self, options: dict[str, Any]
+                              ) -> dict[str, Any]:
+            kwargs: dict[str, Any] = {}
+            if "name" in options:
+                kwargs["name"] = options["name"]
+            if "description" in options:
+                kwargs["description"] = options["description"]
+            if "location" in options:
+                kwargs["location"] = options["location"]
+            if "channel" in options:
+                channel = options["channel"]
+                kwargs["channel"] = (
+                    _unwrap(channel) if channel is not None else None)
+            if "start_at" in options:
+                kwargs["start_time"] = options["start_at"]
+            if "end_at" in options:
+                kwargs["end_time"] = options["end_at"]
+            if "entity_type" in options:
+                kwargs["entity_type"] = getattr(
+                    discord.EntityType, options["entity_type"])
+            if "privacy" in options:
+                kwargs["privacy_level"] = (
+                    discord.PrivacyLevel.guild_only)
+            kwargs["reason"] = self._reason(options)
+            return kwargs
+
+        async def create_scheduled_event(
+                self, guild: Any, name: str,
+                options: dict[str, Any]) -> Any:
+            kwargs = self._scheduled_kwargs(options)
+            kwargs["name"] = name
+            kwargs.setdefault(
+                "privacy_level", discord.PrivacyLevel.guild_only)
+            created = await _unwrap(guild).create_scheduled_event(
+                **kwargs)
+            return _ScheduledEventView(created)
+
+        async def list_scheduled_events(
+                self, guild: Any) -> list[Any]:
+            events = await _unwrap(guild).fetch_scheduled_events()
+            return [_ScheduledEventView(event) for event in events]
+
+        def find_scheduled_event(self, guild: Any,
+                                 wanted: str) -> Any:
+            found = self._find(
+                _unwrap(guild).scheduled_events, wanted)
+            return (_ScheduledEventView(found)
+                    if found is not None else None)
+
+        async def edit_scheduled_event(
+                self, event: Any,
+                options: dict[str, Any]) -> None:
+            await _unwrap(event).edit(
+                **self._scheduled_kwargs(options))
+
+        async def delete_scheduled_event(
+                self, event: Any,
+                options: dict[str, Any]) -> None:
+            await _unwrap(event).delete(
+                reason=self._reason(options))
+
+        async def start_scheduled_event(
+                self, event: Any,
+                options: dict[str, Any]) -> None:
+            await _unwrap(event).start(
+                reason=self._reason(options))
+
+        async def end_scheduled_event(
+                self, event: Any,
+                options: dict[str, Any]) -> None:
+            await _unwrap(event).end(reason=self._reason(options))
+
+        async def cancel_scheduled_event(
+                self, event: Any,
+                options: dict[str, Any]) -> None:
+            await _unwrap(event).cancel(
+                reason=self._reason(options))
+
+        async def fetch_audit_logs(
+                self, guild: Any, limit: int,
+                options: dict[str, Any]) -> list[Any]:
+            kwargs: dict[str, Any] = {"limit": limit}
+            if options.get("action"):
+                kwargs["action"] = getattr(
+                    discord.AuditLogAction, options["action"])
+            if options.get("user") is not None:
+                kwargs["user"] = _unwrap(options["user"])
+            for key in ("before", "after"):
+                if options.get(key) is not None:
+                    value = options[key]
+                    kwargs[key] = (
+                        _unwrap(value)
+                        if hasattr(value, "id")
+                        else discord.Object(id=int(value)))
+            if "oldest_first" in options:
+                kwargs["oldest_first"] = bool(
+                    options["oldest_first"])
+            entries = []
+            async for entry in _unwrap(guild).audit_logs(**kwargs):
+                entries.append(_AuditLogEntryView(entry))
+            return entries
+
+        def _automod_trigger(self, options: dict[str, Any],
+                             current: Any = None) -> Any:
+            trigger_type = options.get("trigger_type")
+            if trigger_type is None and current is not None:
+                trigger_type = str(getattr(
+                    getattr(current, "type", ""), "name", "keyword"))
+            kwargs: dict[str, Any] = {
+                "type": getattr(
+                    discord.AutoModRuleTriggerType,
+                    trigger_type or "keyword")}
+            if "keywords" in options:
+                kwargs["keyword_filter"] = list(options["keywords"])
+            elif current is not None:
+                kwargs["keyword_filter"] = list(
+                    getattr(current, "keyword_filter", []) or [])
+            if "regex_patterns" in options:
+                kwargs["regex_patterns"] = list(
+                    options["regex_patterns"])
+            elif current is not None:
+                kwargs["regex_patterns"] = list(
+                    getattr(current, "regex_patterns", []) or [])
+            if "allow_list" in options:
+                kwargs["allow_list"] = list(options["allow_list"])
+            elif current is not None:
+                kwargs["allow_list"] = list(
+                    getattr(current, "allow_list", []) or [])
+            presets = options.get("presets")
+            if presets is not None:
+                kwargs["presets"] = discord.AutoModPresets(
+                    **{name: name in presets for name in (
+                        "profanity", "sexual_content", "slurs")})
+            elif current is not None:
+                kwargs["presets"] = getattr(
+                    current, "presets", None)
+            if "mention_limit" in options:
+                kwargs["mention_limit"] = int(
+                    options["mention_limit"])
+            elif current is not None:
+                kwargs["mention_limit"] = getattr(
+                    current, "mention_limit", None)
+            if "mention_raid_protection" in options:
+                kwargs["mention_raid_protection"] = bool(
+                    options["mention_raid_protection"])
+            elif current is not None:
+                kwargs["mention_raid_protection"] = getattr(
+                    current, "mention_raid_protection", None)
+            return discord.AutoModTrigger(**kwargs)
+
+        def _automod_actions(self, options: dict[str, Any],
+                             current: Any = None) -> list[Any]:
+            names = options.get("actions")
+            if names is None:
+                return list(current or [])
+            actions = []
+            for name in names:
+                kwargs: dict[str, Any] = {
+                    "type": getattr(
+                        discord.AutoModRuleActionType, name)}
+                if name == "block_message" and options.get(
+                        "custom_message"):
+                    kwargs["custom_message"] = options[
+                        "custom_message"]
+                if name == "send_alert_message":
+                    channel = options.get("alert_channel")
+                    kwargs["channel_id"] = int(
+                        getattr(channel, "id", channel))
+                if name == "timeout":
+                    kwargs["duration"] = timedelta(
+                        minutes=int(options["timeout_minutes"]))
+                actions.append(discord.AutoModRuleAction(**kwargs))
+            return actions
+
+        async def create_automod_rule(
+                self, guild: Any, name: str,
+                options: dict[str, Any]) -> Any:
+            created = await _unwrap(guild).create_automod_rule(
+                name=name,
+                event_type=getattr(
+                    discord.AutoModRuleEventType,
+                    options.get("event_type", "message_send")),
+                trigger=self._automod_trigger(options),
+                actions=self._automod_actions(options),
+                enabled=bool(options.get("enabled", False)),
+                exempt_roles=[
+                    _unwrap(role)
+                    for role in options.get("exempt_roles", [])],
+                exempt_channels=[
+                    _unwrap(channel)
+                    for channel in options.get(
+                        "exempt_channels", [])],
+                reason=self._reason(options))
+            return _AutoModRuleView(created)
+
+        async def list_automod_rules(
+                self, guild: Any) -> list[Any]:
+            rules = await _unwrap(guild).fetch_automod_rules()
+            return [_AutoModRuleView(rule) for rule in rules]
+
+        async def edit_automod_rule(
+                self, rule: Any,
+                options: dict[str, Any]) -> None:
+            raw_rule = _unwrap(rule)
+            kwargs: dict[str, Any] = {
+                "reason": self._reason(options)}
+            if "name" in options:
+                kwargs["name"] = options["name"]
+            if "enabled" in options:
+                kwargs["enabled"] = bool(options["enabled"])
+            if "event_type" in options:
+                kwargs["event_type"] = getattr(
+                    discord.AutoModRuleEventType,
+                    options["event_type"])
+            trigger_keys = {
+                "keywords", "regex_patterns", "presets",
+                "allow_list", "mention_limit",
+                "mention_raid_protection"}
+            if trigger_keys & set(options):
+                kwargs["trigger"] = self._automod_trigger(
+                    options, getattr(raw_rule, "trigger", None))
+            if {"actions", "alert_channel", "timeout_minutes",
+                    "custom_message"} & set(options):
+                current_actions = getattr(raw_rule, "actions", [])
+                if "actions" not in options:
+                    # 💡 既存アクションの種別を引き継いで作り直す
+                    options = {
+                        **options,
+                        "actions": [
+                            str(getattr(
+                                getattr(action, "type", ""),
+                                "name", ""))
+                            for action in current_actions]}
+                    for action in current_actions:
+                        if getattr(action, "channel_id", None):
+                            options.setdefault(
+                                "alert_channel",
+                                SimpleNamespace(
+                                    id=action.channel_id))
+                        if getattr(action, "duration", None):
+                            options.setdefault(
+                                "timeout_minutes", int(
+                                    action.duration.total_seconds()
+                                    // 60))
+                kwargs["actions"] = self._automod_actions(options)
+            if "exempt_roles" in options:
+                kwargs["exempt_roles"] = [
+                    _unwrap(role) for role in options["exempt_roles"]]
+            if "exempt_channels" in options:
+                kwargs["exempt_channels"] = [
+                    _unwrap(channel)
+                    for channel in options["exempt_channels"]]
+            await raw_rule.edit(**kwargs)
+
+        async def delete_automod_rule(
+                self, rule: Any,
+                options: dict[str, Any]) -> None:
+            await _unwrap(rule).delete(
+                reason=self._reason(options))
+
+        # 📌 サーバー設定・絵文字・ステッカー・サウンドボード
+        async def edit_guild(self, guild: Any,
+                             options: dict[str, Any]) -> None:
+            kwargs: dict[str, Any] = {
+                "reason": self._reason(options)}
+            for key in ("name", "description", "preferred_locale",
+                        "afk_timeout"):
+                if key in options:
+                    kwargs[key] = options[key]
+            for key in ("afk_channel", "system_channel",
+                        "rules_channel", "public_updates_channel"):
+                if key in options:
+                    channel = options[key]
+                    kwargs[key] = (
+                        _unwrap(channel)
+                        if channel is not None else None)
+            if "verification_level" in options:
+                kwargs["verification_level"] = getattr(
+                    discord.VerificationLevel,
+                    options["verification_level"])
+            if "default_notifications" in options:
+                kwargs["default_notifications"] = getattr(
+                    discord.NotificationLevel,
+                    options["default_notifications"])
+            if "explicit_content_filter" in options:
+                kwargs["explicit_content_filter"] = getattr(
+                    discord.ContentFilter,
+                    options["explicit_content_filter"])
+            if "premium_progress_bar" in options:
+                kwargs["premium_progress_bar_enabled"] = bool(
+                    options["premium_progress_bar"])
+            if "icon" in options:
+                kwargs["icon"] = self._read_asset(
+                    options["icon"], 10_000_000)
+            if options.get("clear_icon"):
+                kwargs["icon"] = None
+            if "banner" in options:
+                kwargs["banner"] = self._read_asset(
+                    options["banner"], 10_000_000)
+            if options.get("clear_banner"):
+                kwargs["banner"] = None
+            await _unwrap(guild).edit(**kwargs)
+
+        async def create_emoji(self, guild: Any, name: str,
+                               path: str,
+                               options: dict[str, Any]) -> Any:
+            kwargs: dict[str, Any] = {
+                "name": name,
+                "image": self._read_asset(path, 256_000),
+                "reason": self._reason(options)}
+            if options.get("roles"):
+                kwargs["roles"] = [
+                    _unwrap(role) for role in options["roles"]]
+            created = await _unwrap(guild).create_custom_emoji(
+                **kwargs)
+            return _EmojiView(created)
+
+        async def list_emojis(self, guild: Any) -> list[Any]:
+            emojis = await _unwrap(guild).fetch_emojis()
+            return [_EmojiView(emoji) for emoji in emojis]
+
+        def find_emoji(self, guild: Any, wanted: str) -> Any:
+            found = self._find(_unwrap(guild).emojis, wanted)
+            return _EmojiView(found) if found is not None else None
+
+        async def edit_emoji(self, emoji: Any,
+                             options: dict[str, Any]) -> None:
+            kwargs: dict[str, Any] = {
+                "reason": self._reason(options)}
+            if "name" in options:
+                kwargs["name"] = options["name"]
+            if "roles" in options:
+                kwargs["roles"] = [
+                    _unwrap(role) for role in options["roles"]]
+            await _unwrap(emoji).edit(**kwargs)
+
+        async def delete_emoji(self, emoji: Any,
+                               options: dict[str, Any]) -> None:
+            await _unwrap(emoji).delete(
+                reason=self._reason(options))
+
+        async def create_sticker(self, guild: Any, name: str,
+                                 path: str,
+                                 options: dict[str, Any]) -> Any:
+            asset_path = (audio_base / path).resolve()
+            if not asset_path.is_relative_to(audio_base):
+                raise SabaError(
+                    "ファイルのパスはBotフォルダ内の相対パスに"
+                    "してください。")
+            if not asset_path.is_file():
+                raise SabaError(
+                    f"ファイル {path} が見つかりません。"
+                    "Botフォルダからの相対パスを確認してください。")
+            if asset_path.stat().st_size > 512_000:
+                raise SabaError(
+                    f"ファイル {path} が大きすぎます"
+                    "（512000バイトまで）。")
+            created = await _unwrap(guild).create_sticker(
+                name=name,
+                description=options.get("description") or None,
+                emoji=str(options.get("emoji", "")),
+                file=discord.File(asset_path),
+                reason=self._reason(options))
+            return _StickerView(created)
+
+        async def list_stickers(self, guild: Any) -> list[Any]:
+            stickers = await _unwrap(guild).fetch_stickers()
+            return [_StickerView(sticker) for sticker in stickers]
+
+        def find_sticker(self, guild: Any, wanted: str) -> Any:
+            found = self._find(_unwrap(guild).stickers, wanted)
+            return (_StickerView(found)
+                    if found is not None else None)
+
+        async def edit_sticker(self, sticker: Any,
+                               options: dict[str, Any]) -> None:
+            kwargs: dict[str, Any] = {
+                "reason": self._reason(options)}
+            for key in ("name", "description", "emoji"):
+                if key in options:
+                    kwargs[key] = options[key]
+            await _unwrap(sticker).edit(**kwargs)
+
+        async def delete_sticker(self, sticker: Any,
+                                 options: dict[str, Any]) -> None:
+            await _unwrap(sticker).delete(
+                reason=self._reason(options))
+
+        async def create_soundboard_sound(
+                self, guild: Any, name: str, path: str,
+                options: dict[str, Any]) -> Any:
+            emoji = options.get("emoji") or None
+            if isinstance(emoji, str) and emoji:
+                emoji = discord.PartialEmoji.from_str(emoji)
+            created = await _unwrap(guild).create_soundboard_sound(
+                name=name, sound=self._read_asset(path, 512_000),
+                volume=float(options.get("volume", 1)),
+                emoji=emoji, reason=self._reason(options))
+            return _SoundboardSoundView(created)
+
+        async def list_soundboard_sounds(
+                self, guild: Any) -> list[Any]:
+            sounds = await _unwrap(guild).fetch_soundboard_sounds()
+            return [_SoundboardSoundView(sound) for sound in sounds]
+
+        def find_soundboard_sound(self, guild: Any,
+                                  wanted: str) -> Any:
+            found = self._find(
+                _unwrap(guild).soundboard_sounds, wanted)
+            return (_SoundboardSoundView(found)
+                    if found is not None else None)
+
+        async def edit_soundboard_sound(
+                self, sound: Any,
+                options: dict[str, Any]) -> None:
+            kwargs: dict[str, Any] = {
+                "reason": self._reason(options)}
+            if "name" in options:
+                kwargs["name"] = options["name"]
+            if "volume" in options:
+                kwargs["volume"] = float(options["volume"])
+            if "emoji" in options:
+                emoji = options["emoji"]
+                kwargs["emoji"] = (
+                    discord.PartialEmoji.from_str(emoji)
+                    if isinstance(emoji, str) and emoji else None)
+            await _unwrap(sound).edit(**kwargs)
+
+        async def delete_soundboard_sound(
+                self, sound: Any,
+                options: dict[str, Any]) -> None:
+            await _unwrap(sound).delete(
+                reason=self._reason(options))
+
+        async def play_soundboard_sound(
+                self, channel: Any, sound: Any,
+                options: dict[str, Any]) -> None:
+            raw_sound = sound
+            if isinstance(sound, str):
+                guild = self._guild_raw()
+                found = None
+                if guild is not None:
+                    found = self._find(
+                        guild.soundboard_sounds, sound)
+                if found is None:
+                    raise SabaError(
+                        f"サウンドボード音声 {sound} が"
+                        "見つかりません。")
+                raw_sound = found
+            else:
+                raw_sound = _unwrap(sound)
+            await _unwrap(channel).send_sound(raw_sound)
 
         # 📌 音声操作（共有マネージャへ委ねる）
         def voice_status(self, guild: Any) -> dict[str, Any]:
