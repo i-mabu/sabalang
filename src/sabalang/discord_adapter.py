@@ -1146,8 +1146,9 @@ def run_bot(program: ast.Program, token: str,
         store_backend: Any = SqliteStore(resolved_store_path)
     else:
         store_backend = MemoryStore()
-    # 💡 共有storeは明示opt-in。shared の項目があるのに保存先が
-    # 無ければ、黙ってBot専用ファイルへ入れず起動エラーにする
+    # 💡 共有storeは明示opt-in。shared の項目・共有履歴・
+    # env override があるのに保存先が無ければ、黙ってBot専用
+    # ファイルへ入れず起動エラーにする
     resolved_shared_store_path = (
         shared_store_path or os.environ.get(SHARED_STORE_ENV) or "")
     shared_store_backend: Any = None
@@ -1156,15 +1157,17 @@ def run_bot(program: ast.Program, token: str,
         if not resolved_shared_store_path:
             store_backend.close()
             raise SabaError(
-                "共有store（shared と書いた項目）の保存先が"
-                "指定されていません。--shared-store か環境変数 "
+                "共有store（shared の項目・共有履歴・"
+                "env override）の保存先が指定されていません。"
+                "--shared-store か環境変数 "
                 f"{SHARED_STORE_ENV} で、共有するBot全員に同じ"
                 "SQLiteファイルを指定してください。")
         shared_store_backend = SqliteStore(resolved_shared_store_path)
         try:
-            # 💡 型と default の食い違いは起動時に分かる形にする
+            # 💡 型と default / limit の食い違いは起動時に分かる形にする
             shared_store_backend.register_shared_schema(
-                program.stores, program.filename)
+                program.stores, program.filename,
+                histories=program.histories)
         except BaseException:
             shared_store_backend.close()
             store_backend.close()
@@ -2313,6 +2316,22 @@ def run_bot(program: ast.Program, token: str,
         @staticmethod
         def _reason(options: dict[str, Any]) -> str | None:
             return str(options.get("reason") or "") or None
+
+        async def leave_guild(self, guild: Any,
+                              options: dict[str, Any]) -> None:
+            # 💡 Discord側に理由欄は無いため、理由はログにだけ残す。
+            # 対象は実行部で現在のサーバーに絞ってある
+            raw = _unwrap(guild)
+            if raw is None or not hasattr(raw, "leave"):
+                raise SabaError(
+                    "退出するサーバーが見つかりませんでした。")
+            await raw.leave()
+            log_message(
+                "warn",
+                "サーバーから退出しました: "
+                f"{getattr(raw, 'name', '')} "
+                f"({getattr(raw, 'id', '')}) 理由: "
+                f"{options.get('reason', '')}")
 
         async def kick(self, member: Any, options: dict[str, Any]) -> None:
             await _unwrap(member).kick(reason=self._reason(options))
@@ -4508,14 +4527,16 @@ def run_bot(program: ast.Program, token: str,
             if shared_store_backend is None:
                 if not resolved_shared_store_path:
                     raise SabaError(
-                        "共有store（shared と書いた項目）の保存先が"
-                        "指定されていません。--shared-store か"
+                        "共有store（shared の項目・共有履歴・"
+                        "env override）の保存先が指定されていません。"
+                        "--shared-store か"
                         f"環境変数 {SHARED_STORE_ENV} で指定して"
                         "ください。")
                 shared_store_backend = SqliteStore(
                     resolved_shared_store_path)
             shared_store_backend.register_shared_schema(
-                candidate.stores, candidate.filename)
+                candidate.stores, candidate.filename,
+                histories=candidate.histories)
         program = candidate
         bot_decl = candidate.bot
         resolve_commands(program)

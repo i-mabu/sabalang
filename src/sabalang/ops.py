@@ -27,6 +27,7 @@ from .fake import (
 )
 from .loader import load_program
 from .logbook import LOG_FORMATS, normalize_level
+from .store import needs_private_store, shared_store_items
 
 # 💡 特権intentは開発者ポータル側の有効化も必要になる
 PRIVILEGED_INTENTS = {"message_content", "guild_members", "guild_presences"}
@@ -769,14 +770,24 @@ def run_doctor(path_text: str = "bot.saba",
                 + "）"))
         # 💡 環境変数とBotオーナーは名前と設定有無だけ出す
         for env_name in program.bot.env_allow:
+            override_note = (
+                "。共有store側の上書きが有効です"
+                if env_name in program.bot.env_override else "")
             if environ.get(env_name):
                 checks.append(DoctorCheck(
                     f"env {env_name}", "ok",
-                    "設定されています（値は表示しません）"))
+                    "設定されています（値は表示しません）"
+                    + override_note))
             else:
                 checks.append(DoctorCheck(
                     f"env {env_name}", "warn",
-                    "未設定です。env() は未設定時の値を返します"))
+                    "未設定です。env() は未設定時の値を返します"
+                    + override_note))
+        if program.bot.guild_leave:
+            checks.append(DoctorCheck(
+                "guild_leave", "warn",
+                "guild_leave enabled です。leave_guild の明示文で"
+                "Bot自身がサーバーから退出できます"))
         if program.bot.owner_env or program.bot.owner_ids:
             owner_count = len(resolve_owner_ids(program, environ))
             if owner_count:
@@ -796,7 +807,7 @@ def run_doctor(path_text: str = "bot.saba",
                 f"{len(program.reminders)} 件。再起動時に期限切れ"
                 f"だった分は {program.bot.reminder_restart} "
                 "として扱います"))
-        if program.stores or program.reminders:
+        if needs_private_store(program):
             store_text = (environ.get("SABA_STORE_PATH")
                           or str(path.with_suffix(".store.db")))
             store_path = Path(store_text)
@@ -817,18 +828,14 @@ def run_doctor(path_text: str = "bot.saba",
                         "store権限", "warn",
                         f"{store_path} が所有者以外にも読める"
                         "権限です。chmod 600 を勧めます"))
-        shared_fields = [
-            f"{decl.scope}.{field_decl.name}"
-            for decl in program.stores
-            for field_decl in decl.fields
-            if decl.is_shared(field_decl)]
+        shared_fields = shared_store_items(program)
         if shared_fields:
             shared_text = environ.get(
                 "SABA_SHARED_STORE_PATH", "").strip()
             if not shared_text:
                 checks.append(DoctorCheck(
                     "共有store", "error",
-                    "共有項目（" + "、".join(shared_fields)
+                    "共有対象（" + "、".join(shared_fields)
                     + "）がありますが SABA_SHARED_STORE_PATH が"
                     "未設定です。実接続では --shared-store か"
                     "環境変数で、共有するBot全員に同じSQLite"
@@ -840,7 +847,7 @@ def run_doctor(path_text: str = "bot.saba",
                     checks.append(DoctorCheck(
                         "共有store", "ok",
                         f"{shared_path} へ書けます"
-                        f"（共有項目: {'、'.join(shared_fields)}）"))
+                        f"（共有対象: {'、'.join(shared_fields)}）"))
                 else:
                     checks.append(DoctorCheck(
                         "共有store", "error",

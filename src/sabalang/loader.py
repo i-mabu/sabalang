@@ -210,9 +210,11 @@ class ProgramReloader:
                     or old_bot.shard_count != new_bot.shard_count
                     or old_bot.shard_ids != new_bot.shard_ids
                     or old_bot.voice_recording
-                    != new_bot.voice_recording):
+                    != new_bot.voice_recording
+                    or old_bot.guild_leave != new_bot.guild_leave):
                 raise SabaError(
-                    "intents・sharding・voice_recording の変更は"
+                    "intents・sharding・voice_recording・"
+                    "guild_leave の変更は"
                     "ホットリロードできません。Botを再起動して"
                     "ください。前の版で動き続けます。")
         self.program = candidate

@@ -1239,6 +1239,8 @@ class Checker:
             "bot_permissions", "has_role", "has_any_role",
             "has_all_roles", "is_owner", "is_administrator",
             "is_bot_owner", "bot_owner_ids", "env", "env_list",
+            "env_set", "env_clear", "env_list_add",
+            "env_list_remove", "env_list_reset",
             "list_channel_overwrites", "channel_overwrite",
             "first_attachment",
             "trim", "strip", "lower", "upper", "title_case",
@@ -1767,6 +1769,30 @@ class Checker:
                 raise self.error(
                     f"env allow {name} が重なっています。", bot.line)
             seen_env.add(name)
+        if len(bot.env_override) > 50:
+            raise self.error(
+                "env override は50件までです。", bot.line)
+        seen_override: set[str] = set()
+        for name in bot.env_override:
+            problem = env_name_problem(name)
+            if problem is not None:
+                raise self.error(problem, bot.line)
+            if name in seen_override:
+                raise self.error(
+                    f"env override {name} が重なっています。", bot.line)
+            seen_override.add(name)
+            if name not in seen_env:
+                raise self.error(
+                    f"env override {name} は env allow にも"
+                    "書いてください（例: env { allow "
+                    f'"{name}" override "{name}" }}）。'
+                    "上書きできるのは、読むことを許可した"
+                    "非秘密の設定だけです。", bot.line)
+        if bot.owner_env and bot.owner_env in seen_override:
+            raise self.error(
+                "owner_env の環境変数は env override できません。"
+                "Botオーナーの判定は上書きの影響を受けないため、"
+                "紛らわしい宣言は弾きます。", bot.line)
         seen_owners: set[str] = set()
         for owner_id in bot.owner_ids:
             if not is_guild_id(owner_id):
@@ -2918,9 +2944,79 @@ class Checker:
                         "強すぎるため、必要な権限だけにしてください。",
                         line)
 
+    def _check_leave_guild(self, stmt: ast.ActionStmt,
+                           scope: dict[str, str], context: str,
+                           permissions: frozenset,
+                           guild_only: bool) -> None:
+        """Bot自身のギルド退出の安全条件を検査する。
+
+        誤退出は取り消しにくいため、bot宣言の明示opt-in
+        （guild_leave enabled）と、対象サーバー・理由を書いた
+        明示文の両方がそろった場合だけ許可する。判断の場所が
+        見えなくなる関数・リマインダーの中や、すでに退出済みの
+        on guild_leave の中には書けない。
+        """
+        bot = self.program.bot
+        if bot is None or not bot.guild_leave:
+            raise self.error(
+                "leave_guild には bot 宣言の guild_leave enabled "
+                "が必要です。誤退出を防ぐため、退出を使うBotだけ"
+                "明示してください（既定は無効です）。", stmt.line)
+        if context in {"function", "reminder"}:
+            raise self.error(
+                "leave_guild は関数や reminder の中には書けません。"
+                "退出の判断をしたハンドラやコマンドへ、"
+                "明示文として直接書いてください。", stmt.line)
+        if context in {"guild_leave", "disconnect", "reconnect",
+                       "ready", "schedule_global"}:
+            raise self.error(
+                f"on {context} の中では leave_guild は使えません。"
+                "サーバーが決まっている場所へ書いてください。",
+                stmt.line)
+        if context not in GUILD_CONTEXTS and not guild_only:
+            raise self.error(
+                "leave_guild はサーバー内だけの操作です。"
+                "guild_only を宣言してください。", stmt.line)
+        if len(stmt.args) != 1:
+            raise self.error(
+                "leave_guild の後ろには対象のサーバーが必要です"
+                "（例: leave_guild guild reason "
+                "\"許可サーバーではありません\"）。", stmt.line)
+        actual = self._check_expr(
+            stmt.args[0], scope, context, permissions, guild_only)
+        if actual not in {"guild", "unknown"}:
+            raise self.error(
+                "leave_guild の対象はサーバーにしてください"
+                "（例: leave_guild guild reason \"理由\"）。",
+                stmt.line)
+        for key in stmt.options:
+            if key != "reason":
+                raise self.error(
+                    f"leave_guild に {key} は書けません。", stmt.line)
+        if "reason" not in stmt.options:
+            raise self.error(
+                "leave_guild には reason が必要です"
+                "（例: leave_guild guild reason "
+                "\"許可サーバーではありません\"）。理由は"
+                "記録に残ります。", stmt.line)
+        self._check_text_expr(
+            stmt.options["reason"], scope, context, "reason",
+            permissions, guild_only)
+        reason = stmt.options["reason"]
+        if isinstance(reason, ast.Literal):
+            text = str(reason.value).strip()
+            if not 1 <= len(text) <= 512:
+                raise self.error(
+                    "leave_guild の reason は1〜512文字に"
+                    "してください。", stmt.line)
+
     def _check_action(self, stmt: ast.ActionStmt, scope: dict[str, str],
                       context: str, permissions: frozenset,
                       guild_only: bool) -> None:
+        if stmt.kind == "leave_guild":
+            self._check_leave_guild(
+                stmt, scope, context, permissions, guild_only)
+            return
         self._require_permission(stmt.kind, permissions, guild_only,
                                  context, stmt.line)
         if stmt.kind == "play_soundboard_sound":
@@ -5538,6 +5634,49 @@ class Checker:
             arg = expr.args[index]
             return arg.value if isinstance(arg, ast.Literal) else None
 
+        if name in {"env_set", "env_clear", "env_list_add",
+                    "env_list_remove", "env_list_reset"}:
+            require({2} if name in {
+                "env_set", "env_list_add", "env_list_remove"}
+                else {1})
+            name_arg = expr.args[0]
+            if not (isinstance(name_arg, ast.Literal)
+                    and isinstance(name_arg.value, str)):
+                raise self.error(
+                    f"{name} の1番目は環境変数名の固定文字列に"
+                    f'してください（例: {name}("ALLOWED_GUILD_IDS"'
+                    + (", guild.id" if len(expr.args) > 1 else "")
+                    + ")）。", expr.line)
+            env_name = name_arg.value
+            problem = env_name_problem(env_name)
+            if problem is not None:
+                raise self.error(problem, expr.line)
+            bot = self.program.bot
+            allowed = list(bot.env_allow) if bot else []
+            if env_name not in allowed:
+                raise self.error(
+                    f"環境変数 {env_name} は bot 宣言の env allow に"
+                    "ありません。bot 宣言へ "
+                    f'env {{ allow "{env_name}" }} のように'
+                    "許可してください。", expr.line)
+            override = list(bot.env_override) if bot else []
+            if env_name not in override:
+                raise self.error(
+                    f"環境変数 {env_name} は上書きが許可されて"
+                    "いません。bot 宣言へ env { allow "
+                    f'"{env_name}" override "{env_name}" }} の'
+                    "ように明示してください（既定では環境変数は"
+                    "読み取り専用です）。", expr.line)
+            if len(expr.args) > 1:
+                value_type = self._check_expr(
+                    expr.args[1], scope, context, permissions,
+                    guild_only)
+                if value_type not in {"string", "unknown"}:
+                    raise self.error(
+                        f"{name} の2番目は文字列にしてください。",
+                        expr.line)
+            return "string" if name in {
+                "env_set", "env_clear"} else "list"
         if name in {"env", "env_list"}:
             require({1, 2})
             name_arg = expr.args[0]

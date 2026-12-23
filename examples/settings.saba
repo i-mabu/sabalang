@@ -14,7 +14,9 @@ on ready {
   log "設定Botが起動しました"
 }
 
-# 💡 許可サーバーかどうかを環境変数のリストで判定する
+# 💡 許可サーバーかどうかを環境変数のリストで判定する。
+# 初期リストを実行中に変えたい場合は、env override と
+# 共有storeを使う examples/guild-access.saba を参照してください
 on guild_join {
   if env_list("ALLOWED_GUILD_IDS") contains guild.id {
     log "{guild.name} は許可サーバーです"

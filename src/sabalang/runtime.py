@@ -36,10 +36,15 @@ from .commands import (
     THREAD_AUTO_ARCHIVE_MINUTES,
 )
 from .env_config import (
+    ENV_OVERRIDE_ITEM_LIMIT,
+    ENV_OVERRIDE_LIST_LIMIT,
+    ENV_OVERRIDE_VALUE_LIMIT,
     allowed_env_names,
+    effective_env_list,
     env_name_problem,
     env_value,
     is_bot_owner_id,
+    override_env_names,
     parse_env_list,
     resolve_owner_ids,
 )
@@ -219,6 +224,15 @@ class ExecutionResult:
         return [a for a in self.actions if a.kind == "history_append"]
 
     @property
+    def guild_leaves(self) -> list[Action]:
+        return [a for a in self.actions if a.kind == "leave_guild"]
+
+    @property
+    def env_overrides(self) -> list[Action]:
+        # 💡 記録には名前と操作だけが入り、値は入らない
+        return [a for a in self.actions if a.kind == "env_override"]
+
+    @property
     def reminders(self) -> list[Action]:
         return [a for a in self.actions
                 if a.kind in {"reminder_scheduled",
@@ -267,6 +281,7 @@ class ExecutionResult:
             "remove_user_reaction", "clear_reaction",
             "edit_channel_overwrite", "sync_channel_permissions",
             "lock_channel", "unlock_channel", "send_sticker",
+            "leave_guild",
             "download_attachment", "make_image", "process_image",
             "overlay_image", "transcribe_file", "reaction_users",
         }
@@ -1782,7 +1797,65 @@ class Runtime:
                 + " ファイルです。", line)
         return text
 
+    async def _exec_leave_guild(self, stmt: Any) -> None:
+        """Bot自身が現在のサーバーから退出する。
+
+        検査を通っていないプログラムでも誤退出しないよう、
+        opt-in・対象・理由を実行時にも確かめる。退出できるのは
+        いま処理しているサーバーだけで、退出したらその
+        ハンドラの実行はそこで終わる（退出後の返信や二重退出を
+        防ぐため。確認の返信やログは退出前に書く）。
+        """
+        bot = self.program.bot
+        if bot is None or not bot.guild_leave:
+            raise self.error(
+                "leave_guild には bot 宣言の guild_leave enabled "
+                "が必要です。誤退出を防ぐため、退出を使うBotだけ"
+                "明示してください（既定は無効です）。", stmt.line)
+        if len(stmt.args) != 1:
+            raise self.error(
+                "leave_guild の後ろには対象のサーバーが必要です。",
+                stmt.line)
+        target = await self.eval_expr(stmt.args[0])
+        options: dict[str, Any] = {}
+        for key, expr in stmt.options.items():
+            if key != "reason":
+                raise self.error(
+                    f"leave_guild に {key} は書けません。", stmt.line)
+            options[key] = await self.eval_expr(expr)
+        reason = sanitize_mentions(
+            to_text(options.get("reason", "")).strip())
+        if not 1 <= len(reason) <= 512:
+            raise self.error(
+                "leave_guild には1〜512文字の reason が必要です"
+                "（例: leave_guild guild reason "
+                "\"許可サーバーではありません\"）。", stmt.line)
+        options["reason"] = reason
+        current = self.env.get("guild") or self.context.get("guild")
+        target_id = str(getattr(target, "id", "") or "")
+        current_id = str(getattr(current, "id", "") or "")
+        if not target_id or not current_id or target_id != current_id:
+            raise self.error(
+                "leave_guild で退出できるのは、いま処理している"
+                "サーバーだけです。対象を見直してください。",
+                stmt.line)
+        if getattr(self.adapter, "leave_guild", None) is None:
+            raise self.error(
+                "この実行環境では leave_guild を実行できません。",
+                stmt.line)
+        guild_name = str(getattr(target, "name", "") or "")
+        self.result.actions.append(Action(
+            kind="leave_guild", text=guild_name, target=target,
+            reason=reason,
+            details={"guild_id": target_id, "reason": reason}))
+        await self._call_adapter(
+            "leave_guild", target, options, line=stmt.line)
+        raise _StopSignal()
+
     async def _exec_action(self, stmt: Any) -> None:
+        if stmt.kind == "leave_guild":
+            await self._exec_leave_guild(stmt)
+            return
         if stmt.kind in VOICE_ACTIONS:
             await self._exec_voice_action(stmt)
             return
@@ -2621,6 +2694,18 @@ class Runtime:
                 "宣言してください。", line)
         return decl
 
+    def _history_backend(self, decl: Any, line: int) -> Any:
+        """履歴の保存先。shared の履歴だけ共有側へ振り分ける。"""
+        if not getattr(decl, "shared", False):
+            return self.store
+        if self.shared_store is None:
+            raise self.error(
+                f"共有履歴 {decl.name} の保存先が指定されて"
+                "いません。--shared-store か環境変数 "
+                f"{SHARED_STORE_ENV} で、共有するBot全員に同じ"
+                "SQLiteファイルを指定してください。", line)
+        return self.shared_store
+
     def _guild_id(self) -> str:
         guild = self.env.get("guild") or self.context.get("guild")
         return str(getattr(guild, "id", "") or "")
@@ -3317,10 +3402,10 @@ class Runtime:
         environ = getattr(self.adapter, "environ", None)
         return os.environ if environ is None else environ
 
-    def _env_builtin(self, name: str, args: list[Any],
-                     line: int) -> Any:
-        self._require_args(name, args, {1, 2}, line)
-        env_name = args[0]
+    def _env_name_arg(self, name: str, args: list[Any],
+                      line: int) -> str:
+        """環境変数名の引数を検査する（固定文字列・許可リスト）。"""
+        env_name = args[0] if args else None
         if not isinstance(env_name, str):
             raise self.error(
                 f"{name} の1番目は環境変数名の固定文字列に"
@@ -3335,6 +3420,58 @@ class Runtime:
                 "ありません。bot 宣言へ "
                 f'env {{ allow "{env_name}" }} のように'
                 "許可してください。", line)
+        return env_name
+
+    def _env_override_backend(self, name: str, env_name: str,
+                              line: int) -> Any:
+        """上書き用共有store。未宣言・未指定は日本語エラー。"""
+        if env_name not in override_env_names(self.program):
+            raise self.error(
+                f"環境変数 {env_name} は上書きが許可されていません。"
+                "bot 宣言へ env { allow "
+                f'"{env_name}" override "{env_name}" }} のように'
+                "明示してください（既定では環境変数は"
+                "読み取り専用です）。", line)
+        if self.shared_store is None:
+            raise self.error(
+                f"環境変数 {env_name} の上書き保存先が指定されて"
+                "いません。--shared-store か環境変数 "
+                f"{SHARED_STORE_ENV} で、共有するBot全員に同じ"
+                "SQLiteファイルを指定してください。", line)
+        if not hasattr(self.shared_store, "mutate_env_override"):
+            raise self.error(
+                "この保存先では環境変数の上書きを使えません。", line)
+        return self.shared_store
+
+    def _env_override_state(self, env_name: str,
+                            line: int) -> dict[str, Any] | None:
+        """上書き宣言がある名前の状態。無ければ None。"""
+        if env_name not in override_env_names(self.program):
+            return None
+        backend = self._env_override_backend(
+            "env", env_name, line)
+        try:
+            return backend.get_env_override(env_name)
+        except SabaError as exc:
+            raise self.error(exc.message, line) from exc
+
+    def _effective_env(self, env_name: str, default: str,
+                       line: int) -> tuple[str, dict[str, Any] | None]:
+        """初期値へ上書きを当てた実効値と上書き状態。
+
+        上書きの値（env_set）があればそれが初期値を差し替え、
+        空文字列への差し替えで初期値を無効化できる。
+        """
+        state = self._env_override_state(env_name, line)
+        if state is not None and state.get("has_set"):
+            return str(state.get("set", "")), state
+        value = env_value(self.program, env_name, self._environ())
+        return (default if value is None else value), state
+
+    def _env_builtin(self, name: str, args: list[Any],
+                     line: int) -> Any:
+        self._require_args(name, args, {1, 2}, line)
+        env_name = self._env_name_arg(name, args, line)
         default = ""
         if len(args) > 1:
             if not isinstance(args[1], str):
@@ -3342,16 +3479,122 @@ class Runtime:
                     f"{name} の2番目（未設定時の値）は文字列に"
                     "してください。", line)
             default = args[1]
-        value = env_value(self.program, env_name, self._environ())
-        if value is None:
-            value = default
-        return parse_env_list(value) if name == "env_list" else value
+        value, state = self._effective_env(env_name, default, line)
+        if name == "env":
+            return value
+        base = parse_env_list(value)
+        if state is None:
+            return base
+        return effective_env_list(base, state)
+
+    def _env_override_builtin(self, name: str, args: list[Any],
+                              line: int) -> Any:
+        """共有store側の上書きを書き換える組み込み。
+
+        環境変数そのものは書き換えない。env_set は値の差し替え、
+        env_list_add / env_list_remove はリストへの追加と
+        削除印で、初期リストの項目も削除印で無効化できる。
+        記録には名前と操作だけを残し、値は残さない。
+        """
+        self._require_args(
+            name, args,
+            {2} if name in {"env_set", "env_list_add",
+                            "env_list_remove"} else {1}, line)
+        env_name = self._env_name_arg(name, args, line)
+        backend = self._env_override_backend(name, env_name, line)
+        value = ""
+        if len(args) > 1:
+            if not isinstance(args[1], str):
+                raise self.error(
+                    f"{name} の2番目は文字列にしてください。", line)
+            value = args[1]
+            if name == "env_set":
+                if len(value) > ENV_OVERRIDE_VALUE_LIMIT:
+                    raise self.error(
+                        f"env_set の値は{ENV_OVERRIDE_VALUE_LIMIT}"
+                        "文字以内にしてください。", line)
+            else:
+                value = value.strip()
+                if (not value
+                        or len(value) > ENV_OVERRIDE_ITEM_LIMIT
+                        or any(ch.isspace() or ch == ","
+                               for ch in value)):
+                    raise self.error(
+                        f"{name} の項目は空白・カンマを含まない"
+                        f"1〜{ENV_OVERRIDE_ITEM_LIMIT}文字に"
+                        "してください（例: guild.id）。", line)
+
+        def change(state: dict[str, Any]) -> dict[str, Any]:
+            updated = {
+                "has_set": bool(state.get("has_set")),
+                "set": str(state.get("set", "")),
+                "add": list(state.get("add", [])),
+                "remove": list(state.get("remove", [])),
+            }
+            if name == "env_set":
+                updated["has_set"] = True
+                updated["set"] = value
+            elif name == "env_clear":
+                updated["has_set"] = False
+                updated["set"] = ""
+            elif name == "env_list_add":
+                if value in updated["remove"]:
+                    updated["remove"].remove(value)
+                if value not in updated["add"]:
+                    if len(updated["add"]) >= (
+                            ENV_OVERRIDE_LIST_LIMIT):
+                        raise self.error(
+                            "env_list_add の追加は"
+                            f"{ENV_OVERRIDE_LIST_LIMIT}件までです。",
+                            line)
+                    updated["add"].append(value)
+            elif name == "env_list_remove":
+                if value in updated["add"]:
+                    updated["add"].remove(value)
+                if value not in updated["remove"]:
+                    if len(updated["remove"]) >= (
+                            ENV_OVERRIDE_LIST_LIMIT):
+                        raise self.error(
+                            "env_list_remove の削除印は"
+                            f"{ENV_OVERRIDE_LIST_LIMIT}件までです。",
+                            line)
+                    updated["remove"].append(value)
+            elif name == "env_list_reset":
+                updated["add"] = []
+                updated["remove"] = []
+            return updated
+
+        try:
+            state = backend.mutate_env_override(env_name, change)
+        except SabaError as exc:
+            if exc.line is not None:
+                raise
+            raise self.error(exc.message, line) from exc
+        initial = env_value(
+            self.program, env_name, self._environ())
+        raw = (str(state.get("set", ""))
+               if state.get("has_set")
+               else ("" if initial is None else initial))
+        if name in {"env_set", "env_clear"}:
+            result: Any = raw
+            count = len(parse_env_list(raw))
+        else:
+            result = effective_env_list(parse_env_list(raw), state)
+            count = len(result)
+        self.result.actions.append(Action(
+            kind="env_override", text=env_name,
+            details={"name": env_name, "operation": name,
+                     "count": count}))
+        return result
 
     async def _builtin(self, name: str, args: list[Any],
                        line: int) -> Any:
         # 💡 環境変数（許可リスト制）
         if name in {"env", "env_list"}:
             return self._env_builtin(name, args, line)
+        if name in {"env_set", "env_clear", "env_list_add",
+                    "env_list_remove", "env_list_reset"}:
+            return self._env_override_builtin(name, args, line)
         # 💡 文字列操作
         if name in {
                 "trim", "strip", "lower", "upper", "title_case",
@@ -3508,12 +3751,13 @@ class Runtime:
                 raise self.error(
                     f"履歴レコードは{RECORD_TEXT_LIMIT}文字以内に"
                     "してください。", line)
-            record = self.store.append_history(
+            record = self._history_backend(decl, line).append_history(
                 decl.name, self._guild_id(), member_id, data,
                 decl.limit)
             self.result.actions.append(Action(
                 kind="history_append", text=decl.name,
-                details={"history": decl.name, "record": record}))
+                details={"history": decl.name, "record": record,
+                         "shared": bool(decl.shared)}))
             return record
         if name in {"recent_records", "count_records"}:
             self._require_args(
@@ -3537,10 +3781,11 @@ class Runtime:
                 if member is not None and not member_id:
                     raise self.error(
                         f"{name} の対象メンバーがありません。", line)
+            backend = self._history_backend(decl, line)
             if name == "count_records":
-                return self.store.count_history(
+                return backend.count_history(
                     decl.name, self._guild_id(), member_id)
-            return self.store.list_history(
+            return backend.list_history(
                 decl.name, self._guild_id(), member_id, limit)
         if name in {"fetch_message", "fetch_messages",
                     "search_messages", "purge_messages"}:

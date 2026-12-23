@@ -390,3 +390,30 @@ whisper実接続が無く `/transcribe` が未実装案内のみだった
   エラーは日本語で status のみ案内
 - サンプル `examples/local-ai.saba` を追加し CI 対象へ。
   検証はモックサーバーまでで、実whisper・実Discordは未実施
+
+## ✅ 第18段階: 許可サーバー管理（v0.18.0）
+
+nightcalm 試作の残件実装（#9）の第1段階。許可サーバー以外へ
+入ったBotが退出できず、履歴がBotごとに分かれ、環境変数の
+初期リストを実行中に変えられなかった問題への対応。
+
+- ギルド退出: bot宣言 `guild_leave enabled` の明示opt-in
+  （既定無効）と、対象・理由必須の `leave_guild` 明示文が
+  そろった場合だけ、いま処理しているサーバーから退出できる。
+  関数・reminder・`on guild_leave` の中には書けず、退出で
+  そのハンドラは終わる。偽Discordは `left` / `leave_reason`
+  と `guild_leaves` へ記録し、dry-run は実退出しない。
+  切替はホットリロード不可で再起動必須、doctor でも警告
+- 共有履歴: `history shared 名前 { limit 件数 }` で、その履歴
+  だけが共有storeへ入る。同じ名前は同じ履歴を指し、limit の
+  食い違いは登録済み定義と突き合わせて起動時に弾く。
+  追加・間引きは共有側の即時取引で原子的に行う
+- 環境変数上書き: `env { allow "名前" override "名前" }` と
+  明示した非秘密の設定だけ、`env_list_add` /
+  `env_list_remove`（削除印で初期項目を無効化）/
+  `env_list_reset` / `env_set` / `env_clear` で共有store側へ
+  上書きできる。環境変数そのものは書き換えず、`owner_env` は
+  上書き不可。値は記録・表示しない。共有先未指定の実接続は
+  起動エラー
+- サンプル `examples/guild-access.saba` を追加。
+  実Discordでの退出確認は未実施（偽Discordまでの検証）

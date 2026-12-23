@@ -435,6 +435,10 @@ class BotDecl:
     reminder_restart: str = "fire"
     # 💡 env() で読める環境変数名の許可リスト（空なら読めない）
     env_allow: list[str] = field(default_factory=list)
+    # 💡 共有store側の上書きを許す環境変数名（env_allow の部分集合）
+    env_override: list[str] = field(default_factory=list)
+    # 💡 Bot自身のギルド退出の明示opt-in（既定は無効）
+    guild_leave: bool = False
     # 💡 BotオーナーのユーザーID（直書き、複数可）
     owner_ids: list[str] = field(default_factory=list)
     # 💡 BotオーナーのユーザーIDを持つ環境変数名（空なら未指定）
@@ -666,6 +670,8 @@ class HistoryDecl:
     name: str
     line: int
     limit: int = 10000
+    # 💡 共有storeへ入れる履歴（複数Botで同じ履歴を指す）
+    shared: bool = False
 
 
 @dataclass

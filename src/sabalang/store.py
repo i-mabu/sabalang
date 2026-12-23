@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import ast_nodes as ast
+from .env_config import normalize_env_override
 from .errors import SabaError
 
 # 📌 上限
@@ -19,8 +20,9 @@ MAX_STRING_LENGTH = 4000
 
 # 📌 共有store
 # 💡 複数Bot（複数プロセス）で同じSQLiteを指すための環境変数名。
-# 共有は shared と書いた項目だけが対象で、指定が無ければ
-# 実接続では起動エラーにする（黙って別ファイルにしない）
+# 共有は shared と書いた項目・履歴と env override だけが対象で、
+# 指定が無ければ実接続では起動エラーにする
+# （黙って別ファイルにしない）
 SHARED_STORE_ENV = "SABA_SHARED_STORE_PATH"
 
 
@@ -34,17 +36,43 @@ def shared_store_fields(
             if decl.is_shared(field_decl)]
 
 
+def shared_histories(
+        program: ast.Program) -> list[ast.HistoryDecl]:
+    """共有storeへ入れる履歴宣言の並び。"""
+    return [decl for decl in program.histories if decl.shared]
+
+
+def shared_store_items(program: ast.Program) -> list[str]:
+    """共有storeを使うものの表示名（値は含めない）。"""
+    items = [f"{decl.scope}.{field_decl.name}"
+             for decl, field_decl in shared_store_fields(program)]
+    items.extend(f"history {decl.name}"
+                 for decl in shared_histories(program))
+    bot = program.bot
+    if bot is not None:
+        items.extend(f"env override {name}"
+                     for name in bot.env_override)
+    return items
+
+
 def has_shared_store(program: ast.Program) -> bool:
-    """共有storeの項目が1つでもあるかどうか。"""
-    return bool(shared_store_fields(program))
+    """共有storeを使う宣言が1つでもあるかどうか。
+
+    shared の項目・共有履歴・env override のどれかがあると、
+    実接続では共有先の指定が必須になる。
+    """
+    return bool(shared_store_items(program))
 
 
 def needs_private_store(program: ast.Program) -> bool:
     """Bot専用の保存先が要るかどうか。
 
     共有でない項目・履歴・リマインダーはBot専用側へ入る。
+    共有履歴と env override だけなら専用側は要らない。
     """
-    if program.reminders or program.histories:
+    if program.reminders:
+        return True
+    if any(not decl.shared for decl in program.histories):
         return True
     return any(not decl.is_shared(field_decl)
                for decl in program.stores
@@ -71,6 +99,25 @@ def _schema_mismatch(scope: str, field_decl: ast.StoreField,
         f"{_default_text(field_decl.default)}）。"
         "共有するBot同士で型と default をそろえてください。",
         field_decl.line, filename)
+
+
+def _history_schema_mismatch(
+        decl: ast.HistoryDecl, registered_limit: Any,
+        filename: str | None) -> SabaError:
+    """共有履歴の limit が登録済み定義と食い違うときのエラー。"""
+    return SabaError(
+        f"共有履歴 {decl.name} の limit が、共有先に登録済みの"
+        f"定義と合いません（登録済み: limit {registered_limit} / "
+        f"このBot: limit {decl.limit}）。"
+        "共有するBot同士で limit をそろえてください。",
+        decl.line, filename)
+
+
+def _env_override_corrupt(name: str) -> SabaError:
+    """上書き状態が壊れているときのエラー（値は出さない）。"""
+    return SabaError(
+        f"環境変数 {name} の上書き状態が壊れています。"
+        "共有storeの内容を確認してください（値は表示しません）。")
 
 
 def validate_store_value(field_decl: ast.StoreField, value: Any,
@@ -120,13 +167,28 @@ class MemoryStore:
     # 📌 共有storeの定義登録
     def register_shared_schema(
             self, decls: list[ast.StoreDecl],
-            filename: str | None = None) -> None:
-        """共有項目の型と default を登録し、食い違いを弾く。
+            filename: str | None = None,
+            histories: list[ast.HistoryDecl] | None = None) -> None:
+        """共有項目と共有履歴の定義を登録し、食い違いを弾く。
 
         同じ名前（範囲と項目名）の共有項目は、どのBotから見ても
         同じデータを指す。片方にしか無い項目はそのまま使える。
+        共有履歴は同じ名前で同じ履歴を指し、limit の食い違いは
+        間引きで他Botの記録を消しかねないため起動時に弾く。
         """
         with self._lock:
+            for history in histories or []:
+                if not history.shared:
+                    continue
+                key = ("history", history.name)
+                registered = self._shared_schema.get(key)
+                if registered is None:
+                    self._shared_schema[key] = (
+                        "history", history.limit)
+                elif (registered[0] != "history"
+                      or registered[1] != history.limit):
+                    raise _history_schema_mismatch(
+                        history, registered[1], filename)
             for decl in decls:
                 for field_decl in decl.fields:
                     if not decl.is_shared(field_decl):
@@ -188,6 +250,36 @@ class MemoryStore:
                     in self._data.items()
                     if saved_scope == scope
                     and saved_field == field_name]
+
+    # 📌 環境変数の上書き（共有store側）
+    def get_env_override(self, name: str) -> dict[str, Any]:
+        """上書き状態を返す。無ければ空の状態。値は表示しない。"""
+        with self._lock:
+            raw = self._data.get(("env_override", name, "state"))
+            state = normalize_env_override(raw)
+            if state is None:
+                raise _env_override_corrupt(name)
+            return state
+
+    def mutate_env_override(
+            self, name: str,
+            change: Callable[[dict[str, Any]], dict[str, Any]],
+            ) -> dict[str, Any]:
+        """上書き状態を原子的に書き換えて新しい状態を返す。
+
+        読み取り・変更・保存を同じロックの中で行うので、
+        複数Botが同時に足し引きしても上書きが消えない。
+        """
+        with self._lock:
+            raw = self._data.get(("env_override", name, "state"))
+            state = normalize_env_override(raw)
+            if state is None:
+                raise _env_override_corrupt(name)
+            updated = normalize_env_override(change(state))
+            if updated is None:
+                raise _env_override_corrupt(name)
+            self._data[("env_override", name, "state")] = updated
+            return normalize_env_override(updated) or updated
 
     def append_history(self, name: str, guild_id: str, member_id: str,
                        data: dict[str, Any],
@@ -458,15 +550,45 @@ class SqliteStore:
     # 📌 共有storeの定義登録
     def register_shared_schema(
             self, decls: list[ast.StoreDecl],
-            filename: str | None = None) -> None:
-        """共有項目の型と default を登録し、食い違いを弾く。
+            filename: str | None = None,
+            histories: list[ast.HistoryDecl] | None = None) -> None:
+        """共有項目と共有履歴の定義を登録し、食い違いを弾く。
 
         同じ名前（範囲と項目名）の共有項目は、どのBotから見ても
         同じデータを指す。片方にしか無い項目はそのまま使える。
+        共有履歴は同じ名前で同じ履歴を指し、limit の食い違いは
+        間引きで他Botの記録を消しかねないため起動時に弾く。
         登録と検査は同じ即時取引で行うので、複数Botが同時に
         起動しても食い違いを見逃さない。
         """
         def work(conn: sqlite3.Connection) -> None:
+            for history in histories or []:
+                if not history.shared:
+                    continue
+                row = conn.execute(
+                    "SELECT type_name, default_value "
+                    "FROM sabalang_shared_schema "
+                    "WHERE scope=? AND field=?",
+                    ("history", history.name)).fetchone()
+                if row is None:
+                    conn.execute(
+                        "INSERT INTO sabalang_shared_schema "
+                        "(scope, field, type_name, default_value) "
+                        "VALUES (?, ?, ?, ?)",
+                        ("history", history.name, "history",
+                         json.dumps(history.limit)))
+                    continue
+                try:
+                    registered_limit = json.loads(row[1])
+                except (ValueError, TypeError) as exc:
+                    raise SabaError(
+                        "共有履歴の登録済み定義が壊れています。"
+                        f"（{history.name}）",
+                        history.line, filename) from exc
+                if row[0] != "history" or (
+                        registered_limit != history.limit):
+                    raise _history_schema_mismatch(
+                        history, registered_limit, filename)
             for decl in decls:
                 for field_decl in decl.fields:
                     if not decl.is_shared(field_decl):
@@ -595,6 +717,65 @@ class SqliteStore:
                     "store の保存内容が壊れています。"
                     f"（{scope}.{field_name}）") from exc
         return result
+
+    # 📌 環境変数の上書き（共有store側）
+    def get_env_override(self, name: str) -> dict[str, Any]:
+        """上書き状態を返す。無ければ空の状態。値は表示しない。"""
+        row = self._read(lambda conn: conn.execute(
+            "SELECT value FROM sabalang_store "
+            "WHERE scope=? AND scope_id=? AND field=?",
+            ("env_override", name, "state")).fetchone())
+        if row is None:
+            state = normalize_env_override(None)
+            assert state is not None
+            return state
+        try:
+            raw = json.loads(row[0])
+        except (ValueError, TypeError) as exc:
+            raise _env_override_corrupt(name) from exc
+        state = normalize_env_override(raw)
+        if state is None:
+            raise _env_override_corrupt(name)
+        return state
+
+    def mutate_env_override(
+            self, name: str,
+            change: Callable[[dict[str, Any]], dict[str, Any]],
+            ) -> dict[str, Any]:
+        """上書き状態を原子的に書き換えて新しい状態を返す。
+
+        読み取り・変更・保存を BEGIN IMMEDIATE の取引内で
+        完結させるので、複数Botが同時に足し引きしても
+        上書きが消えない。値はエラー文へ含めない。
+        """
+        def work(conn: sqlite3.Connection) -> dict[str, Any]:
+            row = conn.execute(
+                "SELECT value FROM sabalang_store "
+                "WHERE scope=? AND scope_id=? AND field=?",
+                ("env_override", name, "state")).fetchone()
+            if row is None:
+                state = normalize_env_override(None)
+            else:
+                try:
+                    state = normalize_env_override(
+                        json.loads(row[0]))
+                except (ValueError, TypeError) as exc:
+                    raise _env_override_corrupt(name) from exc
+            if state is None:
+                raise _env_override_corrupt(name)
+            updated = normalize_env_override(change(state))
+            if updated is None:
+                raise _env_override_corrupt(name)
+            conn.execute(
+                "INSERT INTO sabalang_store "
+                "(scope, scope_id, field, value) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(scope, scope_id, field) "
+                "DO UPDATE SET value=excluded.value, "
+                "updated_at=CURRENT_TIMESTAMP",
+                ("env_override", name, "state",
+                 json.dumps(updated, ensure_ascii=False)))
+            return updated
+        return self._write(work)
 
     def append_history(self, name: str, guild_id: str, member_id: str,
                        data: dict[str, Any],

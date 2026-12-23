@@ -8,6 +8,8 @@
 # 保存先を指定しないまま実接続すると、起動エラーになります
 # （黙ってBot専用ファイルへ入れることはしません）。
 # dry-run / saba test では既定でメモリ内共有です。
+# 履歴も history shared 名前 { limit 件数 } で共有できます
+# （examples/guild-access.saba）。
 bot "sharedpointsbot" {
   intents guilds, guild_messages, message_content
 }

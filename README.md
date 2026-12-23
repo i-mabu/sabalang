@@ -4,8 +4,8 @@ Discordbot専用言語。拡張子は `.saba`、コマンドは `saba` です。
 
 | 項目 | 内容 |
 |---|---|
-| バージョン | v0.17.0 |
-| 状態 | 第17段階（localhost HTTP・文字起こし実接続） |
+| バージョン | v0.18.0 |
+| 状態 | 第18段階（ギルド退出・共有履歴・環境変数上書き） |
 | 実装 | Python 3.11+ |
 | ライセンス | MIT |
 
@@ -93,7 +93,9 @@ bot "名前" {
 メッセージ本文 `message.content` を読むには、
 `message_content` の明示が必要です（無いと検査エラー）。
 `owner_env` / `owner_id` と `env allow` は
-「設定とオーナー（第15段階）」を参照してください。
+「設定とオーナー（第15段階）」を、`guild_leave enabled` と
+`env override` は「許可サーバー管理（第18段階）」を
+参照してください。
 
 ### イベント
 
@@ -841,9 +843,10 @@ store shared guild {
 ```
 
 - 共有は明示opt-inです。`shared` と書いた項目だけが共有用の
-  SQLite ファイルへ入り、それ以外（履歴・リマインダーを含む）は
-  従来どおりBot専用の保存先へ入ります。既存の `.saba` の意味と
-  既定の保存先は変わりません。
+  SQLite ファイルへ入り、それ以外（リマインダーを含む）は
+  従来どおりBot専用の保存先へ入ります。履歴は
+  `history shared 名前` と書いた場合だけ共有側へ入ります
+  （後述）。既存の `.saba` の意味と既定の保存先は変わりません。
 - 共有するBot全員に、同じファイルを渡してください。
   `saba run --shared-store /var/lib/sabalang/shared.db bot.saba`
   か、環境変数 `SABA_SHARED_STORE_PATH` で指定します。
@@ -1218,6 +1221,14 @@ log "全{count_records(\"game_logs\", member)}件"
   （メンバー省略時はサーバー全体）。`count_records` は件数です
 - 履歴は store と同じ保存先（メモリ / SQLite）へ入ります。
   サーバーをまたいで漏れません
+- `history shared 名前 { limit 件数 }` と書くと、その履歴だけが
+  共有storeへ入り、複数Botで同じ履歴を指します（第18段階）。
+  `history 名前 shared { ... }` や中へ `shared` と書く形も
+  使えます。`limit` は共有するBot同士でそろえてください
+  （違うと起動時にエラーになります）。共有先の指定は
+  共有storeと同じ `--shared-store` /
+  `SABA_SHARED_STORE_PATH` で、未指定のまま実接続すると
+  起動エラーになります
 
 コマンド名にはハイフンも使えます（例: `command game-logs { ... }`）。
 
@@ -2488,6 +2499,9 @@ command settings {
   テスト用の値を注入できます。
 - `saba doctor` は許可リストの名前ごとに設定有無だけを
   表示し、値は表示しません。
+- 初期リストを実行中に変えたい場合は、第18段階の
+  `env override`（共有store側の上書き）を使ってください。
+  宣言していない名前は従来どおり読み取り専用です。
 
 ### Botオーナー確認（bot_owner_only / is_bot_owner）
 
@@ -2581,6 +2595,126 @@ OpenAI互換（`/v1/audio/transcriptions`）と whisper.cpp
 文字起こし」の節を参照してください。実whisper・実Discord
 での確認は未実施で、検証はモックサーバーまでです。
 
+## 許可サーバー管理（第18段階）
+
+サンプルは `examples/guild-access.saba` です。nightcalm 試作の
+残件実装（#9）の第1段階として、Bot自身のギルド退出、履歴の
+共有store対応、環境変数の初期リストの上書きを追加しました。
+どれも明示opt-inで、既存の `.saba` の意味と既定値は
+変わりません。
+
+### Bot自身のギルド退出（guild_leave / leave_guild）
+
+許可サーバー以外へ招待されたBotが、自分で退出できます。
+誤退出は取り消しにくいため、安全条件を重ねています。
+
+```saba
+bot "guildaccessbot" {
+  intents guilds
+  guild_leave enabled
+  env {
+    allow "ALLOWED_GUILD_IDS"
+    override "ALLOWED_GUILD_IDS"
+  }
+}
+
+on guild_join {
+  if env_list("ALLOWED_GUILD_IDS") contains guild.id {
+    log "許可サーバーです"
+  } else {
+    log "許可リストに無いため退出します"
+    leave_guild guild reason "許可サーバーではありません"
+  }
+}
+```
+
+- bot宣言の `guild_leave enabled` が無いと `leave_guild` は
+  検査エラーです（既定は無効）。`guild_leave disabled` と
+  明示しても使えません。切替はホットリロードではできず、
+  再起動が必要です。
+- 退出は `leave_guild サーバー reason "理由"` の明示文だけで
+  できます。理由（1〜512文字）は必須で、記録と実接続の
+  ログに残ります（Discord側に理由欄はありません）。
+- 退出できるのは、いま処理しているサーバーだけです。
+  別のサーバーを対象にすると実行時エラーになり、退出しません。
+- 関数・`reminder` の中、`on guild_leave` の中、サーバーが
+  決まっていない場所には書けません。コマンド等では
+  `guild_only` が必要です。手動退出コマンドには
+  `bot_owner_only` の併用を勧めます。
+- 退出したらそのハンドラの実行はそこで終わります。
+  確認の返信やログは退出前に書いてください。
+- dry-run / 偽Discordでは実退出せず、偽サーバーの
+  `left` / `leave_reason` と結果の `guild_leaves` に記録されます。
+
+### 共有履歴（history shared）
+
+```saba
+history shared access_logs {
+  limit 1000
+}
+```
+
+- `shared` と書いた履歴だけが共有storeへ入り、どのBotが
+  `append_record` しても同じ履歴へ記録されます。
+  `recent_records` / `count_records` も共有側を読みます。
+- サーバーごとの分離と保持上限の間引きは従来どおりです。
+  間引きは共有側の即時取引の中で行うため、複数Botが同時に
+  記録しても上限を超えて残ったり壊れたりしません。
+- 同じ名前の共有履歴は同じ履歴を指します。`limit` が
+  Bot同士で違うと、間引きで他Botの記録を消しかねないため
+  起動時にエラーになります。共有先が未指定のまま実接続すると
+  起動エラーです（黙ってBot専用側へ入れません）。
+
+### 環境変数の上書き（env override）
+
+環境変数は初期値として読み、実行中の変更は共有store側の
+上書きに保存します。環境変数そのものは書き換えません。
+
+```saba
+bot "guildaccessbot" {
+  intents guilds
+  owner_env "SABA_OWNER_ID"
+  env {
+    allow "ALLOWED_GUILD_IDS", "NOTIFY_CHANNEL_ID"
+    override "ALLOWED_GUILD_IDS", "NOTIFY_CHANNEL_ID"
+  }
+}
+
+command allow_current {
+  description "このサーバーを許可リストへ追加します"
+  bot_owner_only
+  guild_only
+  let updated = env_list_add("ALLOWED_GUILD_IDS", guild.id)
+  reply ephemeral "許可しました（現在 {count(updated)} 件）"
+}
+```
+
+- 上書きできるのは、`env allow` と `env override` の両方に
+  明示した非秘密の設定だけです。秘密情報らしい名前と
+  `owner_env` の名前は上書きできません。Botオーナーの判定や
+  外部HTTPの認証など、エンジン側の設定は上書きの影響を
+  受けません（効くのは `env()` / `env_list()` の読み取りだけ）。
+- `env_list_add("名前", 項目)` / `env_list_remove("名前", 項目)`
+  は実効リストを返します。追加は他Botの `env_list()` にも
+  即座に効きます。環境変数の初期リストにある項目も、
+  削除印で無効化できます（再度追加すると削除印が消えます）。
+  `env_list_reset("名前")` で追加と削除印を全部消し、
+  初期リストへ戻ります。
+- `env_set("名前", 値)` は値を差し替え、空文字列への
+  差し替えで初期値を無効化できます。`env_clear("名前")` で
+  初期値へ戻ります。リストの追加・削除印は、差し替え後の
+  値を初期リストとしてその上へ当たります。
+- 上書きは共有storeへ原子的に保存します。実接続では
+  `--shared-store` / `SABA_SHARED_STORE_PATH` が必須で、
+  未指定だと起動エラーです。dry-run / `saba test` /
+  偽Discordは既定でメモリ内共有です。
+- 上書きを変更するコマンドには `bot_owner_only` の併用を
+  勧めます（誰でも許可リストを変えられないようにするため）。
+- 項目は空白・カンマを含まない200文字まで、追加と削除印は
+  各1000件まで、差し替え値は4000文字までです。
+  実行結果の `env_overrides` には名前と操作と件数だけが入り、
+  値は記録・表示されません。
+
 ## 安全側の既定値
 
 - トークンは環境変数 `DISCORD_TOKEN` のみ。値は表示しません。
@@ -2661,6 +2795,16 @@ OpenAI互換（`/v1/audio/transcriptions`）と whisper.cpp
 - `import` は入口配下の `.saba` だけを読み、ホットリロードは
   検査を通った版だけを採用します。
 - ログはトークンらしき値を伏せます。`while` は10,000回までです。
+- Bot自身のギルド退出は既定で無効です。`guild_leave enabled`
+  の明示opt-inと、対象・理由を書いた `leave_guild` 明示文が
+  そろった場合だけ、いま処理しているサーバーから退出でき、
+  退出でそのハンドラは終わります。
+- 共有履歴は `history shared` と書いた履歴だけが共有storeへ
+  入り、`limit` の食い違いと共有先未指定は起動時に弾きます。
+- 環境変数の上書きは `env override` と明示した非秘密の設定
+  だけに限ります。初期値は削除印・空文字列への差し替えで
+  無効化でき、値は記録・表示されません。`owner_env` は
+  上書きできません。
 
 ## CLI
 
@@ -2684,6 +2828,7 @@ saba test examples/media.saba
 saba test examples/threads.saba
 saba run --dry-run examples/settings.saba --command settings
 saba run --dry-run examples/local-ai.saba --command ai --option text=こんにちは
+saba run --dry-run examples/guild-access.saba --command allowed
 saba run --dry-run examples/moderation.saba --command timeout --option member=bad --option minutes=10
 saba run --dry-run examples/points.saba --message "おはよう" --command points --schedule morning
 saba run --dry-run examples/points.saba --store /tmp/points.db --command points
@@ -2784,6 +2929,9 @@ Botの権限不足も再現できます。
 確認でき、`advance_time` でも発火します。外部HTTPは実通信せず、
 `fake.add_http_response(URL, json_data={...})` で応答を用意し、
 `fake.http_requests` で送信内容（認証情報は伏せ字）を確認できます。
+ギルド退出は偽サーバーの `left` / `leave_reason` と結果の
+`guild_leaves`、環境変数の上書きは結果の `env_overrides`
+（名前・操作・件数のみ）で確認できます。
 `FakeDiscord.from_file` は import を解決し、`fake.reload()` で
 ホットリロードを再現できます。シャード数は
 `fake.bot_info.shard_count`、サーバーの担当は
@@ -2808,8 +2956,9 @@ python -m unittest discover -s tests -v
 第1〜13段階、最終段階（v0.14.0）、第15段階（v0.15.0:
 Bot権限だけの宣言・環境変数・Botオーナー確認、#8）、
 第16段階（v0.16.0: Bot間DB共有・共有store、#8）、
-第17段階（v0.17.0: localhost HTTP・文字起こし実接続、#8）の
-範囲は実装済みです。
+第17段階（v0.17.0: localhost HTTP・文字起こし実接続、#8）、
+第18段階（v0.18.0: ギルド退出・共有履歴・環境変数上書き、
+#9）の範囲は実装済みです。
 対応範囲表140件のうち、意図的に対応しない7件を除く
 133件が対応済みです。
 任意ファイル読み書き、非同期の直接記述、クラスは

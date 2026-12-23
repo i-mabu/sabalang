@@ -1,0 +1,93 @@
+# 📌 許可サーバー管理（退出・共有履歴・環境変数上書き）のサンプル
+# 💡 環境変数 ALLOWED_GUILD_IDS が許可サーバーの初期リストです。
+# env override を明示した名前だけ、共有store側の追加・削除印で
+# 初期リストを変えられます（環境変数そのものは書き換えません）。
+# 共有するBot全員に同じ共有storeを渡してください:
+#   saba run --shared-store /var/lib/sabalang/shared.db bot-a.saba
+#   saba run --shared-store /var/lib/sabalang/shared.db bot-b.saba
+# dry-run / saba test では既定でメモリ内共有です。
+# 💡 guild_leave enabled はBot自身の退出の明示opt-inです。
+# 書いていないBotでは leave_guild は検査エラーになります。
+bot "guildaccessbot" {
+  intents guilds
+  guild_leave enabled
+  owner_env "SABA_OWNER_ID"
+  env {
+    allow "ALLOWED_GUILD_IDS"
+    override "ALLOWED_GUILD_IDS"
+  }
+}
+
+# 💡 共有履歴は、どのBotが記録しても同じ履歴へ入ります。
+# limit は共有するBot同士でそろえてください
+history shared access_logs {
+  limit 1000
+}
+
+on ready {
+  log "許可サーバー管理Botが起動しました"
+}
+
+# 💡 許可リストに無いサーバーへ入ったら、理由を記録して退出します。
+# 退出したらそのハンドラはそこで終わるため、ログは退出前に書きます
+on guild_join {
+  if env_list("ALLOWED_GUILD_IDS") contains guild.id {
+    append_record("access_logs", none, {event: "join_allowed"})
+    log "{guild.name} は許可サーバーです"
+  } else {
+    append_record("access_logs", none, {event: "join_denied"})
+    log "{guild.name} は許可リストに無いため退出します"
+    leave_guild guild reason "許可サーバーではありません"
+  }
+}
+
+command allowed {
+  description "許可サーバーの件数を確認します"
+  let allowed_count = count(env_list("ALLOWED_GUILD_IDS"))
+  reply ephemeral "許可サーバーは {allowed_count} 件です"
+}
+
+# 💡 追加は共有storeへ入り、他Botの env_list にも即座に効きます
+command allow_current {
+  description "このサーバーを許可リストへ追加します"
+  bot_owner_only
+  guild_only
+  let updated = env_list_add("ALLOWED_GUILD_IDS", guild.id)
+  append_record("access_logs", author, {event: "allow"})
+  reply ephemeral "許可しました（現在 {count(updated)} 件）"
+}
+
+# 💡 環境変数の初期リストにあるサーバーも、削除印で無効化できます。
+# 再度 allow_current すると削除印が消えて戻ります
+command deny_current {
+  description "このサーバーを許可リストから外します"
+  bot_owner_only
+  guild_only
+  let updated = env_list_remove("ALLOWED_GUILD_IDS", guild.id)
+  append_record("access_logs", author, {event: "deny"})
+  reply ephemeral "許可から外しました（現在 {count(updated)} 件）"
+}
+
+# 💡 追加と削除印を全部消して、環境変数の初期リストへ戻します
+command reset_allowed {
+  description "許可リストの上書きを初期状態へ戻します"
+  bot_owner_only
+  let updated = env_list_reset("ALLOWED_GUILD_IDS")
+  reply ephemeral "初期リストへ戻しました（現在 {count(updated)} 件）"
+}
+
+command access_logs {
+  description "共有履歴の件数を確認します"
+  guild_only
+  let log_count = count_records("access_logs")
+  reply ephemeral "アクセス記録は {log_count} 件です"
+}
+
+# 💡 手動退出も明示文だけです。確認の返信は退出前に出します
+command leave_current {
+  description "このサーバーからBotが退出します"
+  bot_owner_only
+  guild_only
+  reply ephemeral "このサーバーから退出します"
+  leave_guild guild reason "Botオーナーの指示で退出します"
+}

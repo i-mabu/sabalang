@@ -3,6 +3,8 @@
 
 環境変数は bot 宣言の env allow に書いた名前だけ読める。
 トークン・鍵らしい名前は許可リストへ書いても読めない。
+env override と明示した名前だけ、共有store側の上書き
+（値の差し替え・リストへの追加と削除印）で初期値を変えられる。
 値はここでは表示せず、判定と受け渡しだけを行う。
 """
 
@@ -129,3 +131,73 @@ def is_bot_owner_id(program: ast.Program, user_id: Any,
     if not text:
         return False
     return text in resolve_owner_ids(program, environ)
+
+
+# 📌 環境変数の上書き（共有store側）
+# 💡 上書き状態は {"has_set": bool, "set": str,
+# "add": [str], "remove": [str]} の形。remove は環境変数の
+# 初期リストにある項目を隠す削除印で、初期値を書き換えずに
+# 無効化できる。値はエラー文へ含めない
+ENV_OVERRIDE_VALUE_LIMIT = 4000
+ENV_OVERRIDE_ITEM_LIMIT = 200
+ENV_OVERRIDE_LIST_LIMIT = 1000
+
+
+def override_env_names(program: ast.Program) -> set[str]:
+    """共有store側の上書きを許可した環境変数名。"""
+    bot = program.bot
+    if bot is None:
+        return set()
+    return set(bot.env_override)
+
+
+def empty_env_override() -> dict[str, Any]:
+    """上書きが何も無い状態。"""
+    return {"has_set": False, "set": "", "add": [], "remove": []}
+
+
+def normalize_env_override(raw: Any) -> dict[str, Any] | None:
+    """保存済みの上書き状態を検査してそろえる。壊れていれば None。
+
+    値そのものは返り値以外へ出さない（呼び出し側は
+    エラー文へ値を入れないこと）。
+    """
+    if raw is None:
+        return empty_env_override()
+    if not isinstance(raw, dict):
+        return None
+    has_set = raw.get("has_set", False)
+    value = raw.get("set", "")
+    add = raw.get("add", [])
+    remove = raw.get("remove", [])
+    if not isinstance(has_set, bool) or not isinstance(value, str):
+        return None
+    if len(value) > ENV_OVERRIDE_VALUE_LIMIT:
+        return None
+    for items in (add, remove):
+        if not isinstance(items, list):
+            return None
+        if len(items) > ENV_OVERRIDE_LIST_LIMIT:
+            return None
+        if any(not isinstance(item, str) or not item
+               or len(item) > ENV_OVERRIDE_ITEM_LIMIT
+               for item in items):
+            return None
+    # 💡 重複と、追加・削除印の同時存在はそろえて落とす
+    add = list(dict.fromkeys(add))
+    remove = [item for item in dict.fromkeys(remove)
+              if item not in add]
+    return {"has_set": has_set, "set": value,
+            "add": add, "remove": remove}
+
+
+def effective_env_list(base: list[str],
+                       state: dict[str, Any]) -> list[str]:
+    """初期リストへ追加と削除印を当てた実効リスト。"""
+    removed = set(state.get("remove", []))
+    result = [item for item in dict.fromkeys(base)
+              if item not in removed]
+    for item in state.get("add", []):
+        if item not in result:
+            result.append(item)
+    return result

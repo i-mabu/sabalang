@@ -21,6 +21,7 @@ from .fake import (
 )
 from .loader import load_program
 from .ops import TEMPLATE_NAMES, create_project, run_doctor, run_tests
+from .store import has_shared_store
 
 
 def _load(path_text: str):
@@ -141,8 +142,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 + (" shared" if decl.is_shared(f) else "")
                 for f in decl.fields)
             print(f"store {decl.scope}: {fields}")
-        if any(decl.is_shared(f) for decl in program.stores
-               for f in decl.fields):
+        for decl in program.histories:
+            print(f"history {decl.name}: limit {decl.limit}"
+                  + (" shared" if decl.shared else ""))
+        if has_shared_store(program):
             # 💡 dry-run は既定でメモリ内共有。--shared-store で
             # 実際の共有ファイルへつなげる
             print("shared store: "
@@ -179,6 +182,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
         if program.bot.env_allow:
             # 💡 名前だけ出し、値は出さない。dry-run では未設定扱い
             print("env allow: " + ", ".join(program.bot.env_allow))
+        if program.bot.env_override:
+            print("env override: "
+                  + ", ".join(program.bot.env_override))
+        if program.bot.guild_leave:
+            print("guild_leave: enabled（退出は明示文だけ）")
         if program.bot.owner_env or program.bot.owner_ids:
             print("bot owner: 設定あり（値は表示しません）")
         if program.extensions:
@@ -605,7 +613,7 @@ def build_parser() -> argparse.ArgumentParser:
                      help="store の保存先ファイル（SQLite）。"
                           "dry-runでは指定時だけ永続化する")
     run.add_argument("--shared-store", default=None,
-                     help="共有store（shared と書いた項目）の保存先"
+                     help="共有store（shared の項目・共有履歴・env override）の保存先"
                           "ファイル（SQLite）。共有するBot全員に同じ"
                           "ファイルを指定する。環境変数 "
                           "SABA_SHARED_STORE_PATH でも指定できる。"

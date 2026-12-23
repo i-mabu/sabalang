@@ -589,6 +589,9 @@ class FakeGuild:
     preferred_locale: str = "ja"
     premium_progress_bar_enabled: bool = False
     features: list[str] = field(default_factory=list)
+    # 💡 Bot自身が退出したかどうか（leave_guild の反映先）
+    left: bool = False
+    leave_reason: str = ""
 
     def __post_init__(self) -> None:
         self.sync()
@@ -1181,6 +1184,14 @@ class _RecordingAdapter:
         self.actions.append(Action(
             kind=kind, text=text, target=target,
             reason=str(options.get("reason", "")), details=dict(options)))
+
+    def leave_guild(self, guild: Any,
+                    options: dict[str, Any]) -> None:
+        # 💡 実Discordへは接続せず、退出した状態だけを記録する
+        guild.left = True
+        guild.leave_reason = str(options.get("reason", ""))
+        self._record("leave_guild", guild, options,
+                     text=str(getattr(guild, "name", "") or ""))
 
     def kick(self, member: Any, options: dict[str, Any]) -> None:
         member.kicked = True
@@ -2901,7 +2912,8 @@ class FakeDiscord:
         if self.shared_store is not None:
             # 💡 型と default の食い違いは起動時に分かる形にする
             self.shared_store.register_shared_schema(
-                program.stores, program.filename)
+                program.stores, program.filename,
+                histories=program.histories)
         # 💡 定時実行用の偽の時計
         self.clock = (clock or datetime.now(timezone.utc)).astimezone(
             timezone.utc)
@@ -3031,7 +3043,8 @@ class FakeDiscord:
                 self.shared_store = MemoryStore()
                 self._owns_shared_store = True
             self.shared_store.register_shared_schema(
-                program.stores, program.filename)
+                program.stores, program.filename,
+                histories=program.histories)
         self.program = program
         if program.bot is not None:
             self.bot_info.name = program.bot.name
@@ -3463,12 +3476,16 @@ class FakeDiscord:
     def dispatch_guild_join(self, guild: FakeGuild | None = None
                             ) -> ExecutionResult:
         guild = guild or FakeGuild()
+        # 💡 再参加したら退出状態を戻す
+        guild.left = False
+        guild.leave_reason = ""
         return self.dispatch_event(
             "guild_join", {"guild": guild}, guild=guild)
 
     def dispatch_guild_leave(self, guild: FakeGuild | None = None
                              ) -> ExecutionResult:
         guild = guild or FakeGuild()
+        guild.left = True
         return self.dispatch_event(
             "guild_leave", {"guild": guild}, guild=guild)
 

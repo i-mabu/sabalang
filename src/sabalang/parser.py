@@ -220,6 +220,7 @@ class Parser:
         self.skip_separators()
         self.expect_symbol("{", "bot 宣言")
         decl = ast.BotDecl(name=name, intents=[], line=start.line)
+        seen_guild_leave = False
         self.skip_separators()
         while not self._is_symbol("}"):
             if self.peek().kind == "EOF":
@@ -294,6 +295,21 @@ class Parser:
                 self.advance()
                 decl.owner_ids.extend(
                     self._parse_string_list("owner_id"))
+            elif self._is_ident("guild_leave"):
+                self.advance()
+                if seen_guild_leave:
+                    raise self.error(
+                        "guild_leave は1つだけ書けます。", start)
+                seen_guild_leave = True
+                mode = str(self.expect_ident(
+                    "guild_leave の有効・無効").value)
+                if mode not in {"enabled", "disabled"}:
+                    raise self.error(
+                        "guild_leave は enabled か disabled です。"
+                        "誤退出を防ぐため、退出を使うBotだけ"
+                        "enabled と明示してください。",
+                        start)
+                decl.guild_leave = mode == "enabled"
             elif self._is_ident("owner_env"):
                 self.advance()
                 if decl.owner_env:
@@ -306,7 +322,8 @@ class Parser:
                     "bot 宣言の中には intents、prefix、presence、"
                     "voice_recording、command_sync、timezone、"
                     "sharding、logging、http、reminder_restart、"
-                    "env、owner_id、owner_env だけ書けます。")
+                    "env、owner_id、owner_env、guild_leave "
+                    "だけ書けます。")
             self.skip_separators()
         self.advance()  # 💡 }
         return decl
@@ -425,7 +442,7 @@ class Parser:
 
     def _parse_env_settings(self, decl: ast.BotDecl,
                             start: Token) -> None:
-        # 💡 env { allow "ALLOWED_GUILD_IDS", "NOTIFY_CHANNEL_ID" }
+        # 💡 env { allow "ALLOWED_GUILD_IDS" override "ALLOWED_GUILD_IDS" }
         self.advance()
         self.skip_separators()
         self.expect_symbol("{", "env 宣言")
@@ -437,9 +454,13 @@ class Parser:
                 self.advance()
                 decl.env_allow.extend(
                     self._parse_string_list("env allow"))
+            elif self._is_ident("override"):
+                self.advance()
+                decl.env_override.extend(
+                    self._parse_string_list("env override"))
             else:
                 raise self.error(
-                    "env の中には allow だけ書けます。")
+                    "env の中には allow と override だけ書けます。")
             self.skip_separators()
         self.advance()  # 💡 }
 
@@ -819,8 +840,20 @@ class Parser:
     # 📌 履歴宣言
     def parse_history(self) -> ast.HistoryDecl:
         start = self.advance()  # 💡 history
+        # 💡 history shared 名前 の形で共有storeへ入れる
+        shared = False
+        if self._is_ident("shared"):
+            self.advance()
+            shared = True
         name = self.expect_new_name("履歴名")
-        decl = ast.HistoryDecl(name=str(name.value), line=start.line)
+        # 💡 history 名前 shared の書き方も受け付ける
+        if self._is_ident("shared"):
+            if shared:
+                raise self.error("shared が重なっています。", start)
+            self.advance()
+            shared = True
+        decl = ast.HistoryDecl(
+            name=str(name.value), line=start.line, shared=shared)
         self.skip_separators()
         self.expect_symbol("{", "history 宣言")
         self.skip_separators()
@@ -828,8 +861,16 @@ class Parser:
         while not self._is_symbol("}"):
             if self.peek().kind == "EOF":
                 raise self.error("history 宣言が閉じていません。", start)
+            if self._is_ident("shared"):
+                if decl.shared:
+                    raise self.error("shared が重なっています。", start)
+                self.advance()
+                decl.shared = True
+                self.skip_separators()
+                continue
             if not self._is_ident("limit"):
-                raise self.error("history の中には limit だけ書けます。")
+                raise self.error(
+                    "history の中には limit と shared だけ書けます。")
             if seen_limit:
                 raise self.error("limit が重なっています。", start)
             seen_limit = True
@@ -1952,7 +1993,8 @@ class Parser:
                 "remove_user_reaction", "clear_reaction",
                 "edit_channel_overwrite", "sync_channel_permissions",
                 "lock_channel", "unlock_channel", "send_sticker",
-                "start_recording", "stop_recording"}:
+                "start_recording", "stop_recording",
+                "leave_guild"}:
             return self.parse_action_statement()
         if self._is_ident("return"):
             self.advance()
@@ -2188,6 +2230,7 @@ class Parser:
             "lock_channel": 1, "unlock_channel": 1,
             "send_sticker": 2,
             "start_recording": 0, "stop_recording": 0,
+            "leave_guild": 1,
         }[kind]
         # 💡 修飾語と衝突しないよう、対象は単独の式として読む操作
         unary_first = kind in {
