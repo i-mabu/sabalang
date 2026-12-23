@@ -141,7 +141,9 @@ DISCORD_TOKEN="..." saba run bot.saba
 任意で、エラー通知先チャンネルのIDを
 `SABA_ERROR_CHANNEL_ID` に設定できます。同じエラーの通知は
 60秒に1回までへ抑えます。store の保存先は
-`SABA_STORE_PATH` でも変えられます。ログは
+`SABA_STORE_PATH` でも変えられます。複数Botで共有する
+store（`shared` と書いた項目）は、共有するBot全員に同じ
+ファイルを `SABA_SHARED_STORE_PATH` で指定してください。ログは
 `SABA_LOG_LEVEL` / `SABA_LOG_FORMAT` / `SABA_LOG_FILE` で
 変えられます。実接続中にソースを読み直す場合は
 `saba run --watch bot.saba` を使います。
@@ -165,6 +167,8 @@ docker compose up -d --build
             "SABA_ERROR_CHANNEL_ID=\n"
             "# 💡 任意。store の保存先\n"
             "SABA_STORE_PATH=\n"
+            "# 💡 共有storeを使う場合。共有するBot全員に同じファイル\n"
+            "SABA_SHARED_STORE_PATH=\n"
             "# 💡 任意。ログのレベル（debug/info/warn/error）\n"
             "SABA_LOG_LEVEL=\n"
             "# 💡 任意。ログの形式（text/json）\n"
@@ -805,6 +809,42 @@ def run_doctor(path_text: str = "bot.saba",
                         "store権限", "warn",
                         f"{store_path} が所有者以外にも読める"
                         "権限です。chmod 600 を勧めます"))
+        shared_fields = [
+            f"{decl.scope}.{field_decl.name}"
+            for decl in program.stores
+            for field_decl in decl.fields
+            if decl.is_shared(field_decl)]
+        if shared_fields:
+            shared_text = environ.get(
+                "SABA_SHARED_STORE_PATH", "").strip()
+            if not shared_text:
+                checks.append(DoctorCheck(
+                    "共有store", "error",
+                    "共有項目（" + "、".join(shared_fields)
+                    + "）がありますが SABA_SHARED_STORE_PATH が"
+                    "未設定です。実接続では --shared-store か"
+                    "環境変数で、共有するBot全員に同じSQLite"
+                    "ファイルを指定してください"))
+            else:
+                shared_path = Path(shared_text)
+                parent = shared_path.parent
+                if parent.is_dir() and os.access(parent, os.W_OK):
+                    checks.append(DoctorCheck(
+                        "共有store", "ok",
+                        f"{shared_path} へ書けます"
+                        f"（共有項目: {'、'.join(shared_fields)}）"))
+                else:
+                    checks.append(DoctorCheck(
+                        "共有store", "error",
+                        f"{shared_path} の置き場所へ書けません。"
+                        "フォルダと権限を確認してください"))
+                if shared_path.is_file() and os.name == "posix":
+                    mode = stat.S_IMODE(shared_path.stat().st_mode)
+                    if mode & 0o077:
+                        checks.append(DoctorCheck(
+                            "共有store権限", "warn",
+                            f"{shared_path} が所有者以外にも読める"
+                            "権限です。chmod 600 を勧めます"))
 
     if program is not None:
         voice_kinds = _program_action_kinds(program)

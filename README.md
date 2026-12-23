@@ -4,8 +4,8 @@ Discordbot専用言語。拡張子は `.saba`、コマンドは `saba` です。
 
 | 項目 | 内容 |
 |---|---|
-| バージョン | v0.15.0 |
-| 状態 | 第15段階（Bot権限だけの宣言、環境変数の読み取り、Botオーナー確認） |
+| バージョン | v0.16.0 |
+| 状態 | 第16段階（Bot間DB共有・共有store） |
 | 実装 | Python 3.11+ |
 | ライセンス | MIT |
 
@@ -819,6 +819,55 @@ target.points += 5
   `--store パス` を付けたときだけ永続化します。
 - 文字列は4000文字までです。トークンなどの秘密情報は
   store へ保存しないでください。
+
+#### 共有store（複数Botで同じ値を指す）
+
+複数のBot（複数プロセス）でポイントなどを共有する場合は、
+項目に `shared` と書きます。宣言全体を共有する場合は
+`store shared member` のように書きます。サンプルは
+`examples/shared-points.saba` です。
+
+```saba
+# 💡 points だけ他Botと共有し、memo はこのBot専用のまま
+store member {
+  points: number default 0 shared
+  memo: string default ""
+}
+
+# 💡 宣言全体を共有する形
+store shared guild {
+  total_earned: number default 0
+}
+```
+
+- 共有は明示opt-inです。`shared` と書いた項目だけが共有用の
+  SQLite ファイルへ入り、それ以外（履歴・リマインダーを含む）は
+  従来どおりBot専用の保存先へ入ります。既存の `.saba` の意味と
+  既定の保存先は変わりません。
+- 共有するBot全員に、同じファイルを渡してください。
+  `saba run --shared-store /var/lib/sabalang/shared.db bot.saba`
+  か、環境変数 `SABA_SHARED_STORE_PATH` で指定します。
+  `shared` の項目があるのに保存先が未指定だと、黙ってBot専用
+  ファイルへ入れることはせず、起動エラーになります。
+  `saba doctor` でも指定漏れを確認できます。
+- 同じ名前（範囲と項目名）の共有項目は、どのBotから見ても
+  同じデータを指します。片方のBotにしか無い共有項目があっても
+  構いませんが、同じ項目の型と `default` がBot同士で違うと
+  起動時にエラーになります（定義をそろえてください）。
+- 競合対策として、共有ファイルは WAL モード＋
+  `busy_timeout` で開き、書き込みは `BEGIN IMMEDIATE` の
+  取引で行います。`+=` / `-=` は現在値の読み取りから保存までを
+  取引内で完結させるので、複数Botが同時にポイントを加減しても
+  値が消えたり壊れたりしません。競合が続く場合は少し待って
+  再試行し、それでも書けなければ日本語エラーになります。
+- 共有ファイルの権限は可能な範囲で `600` にします。共有する
+  Bot同士は同じOS利用者で動かす前提です。秘密情報は共有store
+  へも保存しないでください。
+- dry-run / `saba test` では既定でメモリ内共有です。
+  `--shared-store パス` を付けたときだけ実際のファイルへ
+  永続化します。偽Discordでは、同じ `shared_store=MemoryStore()`
+  か同じ `shared_store_path="..."` を複数の `FakeDiscord` へ
+  渡すと、Bot間連携を再現できます。
 
 ### schedule（定時実行）
 
@@ -2560,6 +2609,7 @@ saba run --dry-run examples/points.saba --message "おはよう" --command point
 saba run --dry-run examples/points.saba --store /tmp/points.db --command points
 saba run bot.saba
 saba run --store /var/lib/sabalang/bot.db bot.saba
+saba run --shared-store /var/lib/sabalang/shared.db bot.saba
 saba new mybot --template points
 saba test .
 saba doctor bot.saba
@@ -2593,6 +2643,10 @@ Botの権限不足も再現できます。
 第4段階では、store は既定でメモリ内に保存されます。
 `FakeDiscord.from_file(path, store_path="...")` で SQLite への
 永続化も再現でき、`fake.close()` で閉じます。
+共有storeも既定はメモリ内で、同じ
+`shared_store=MemoryStore()` か同じ `shared_store_path="..."` を
+複数の `FakeDiscord` へ渡すとBot間連携を再現できます
+（注入した共有側は `fake.close()` で閉じません）。
 音声は `fake.voice_status(guild)` で状態を確認でき、
 `fake.finish_playback(guild)` で再生終了を再現できます。
 乱数は `FakeDiscord.from_file(path, seed=42)` のように種を指定すると
@@ -2672,7 +2726,8 @@ python -m unittest discover -s tests -v
 ## 未実装範囲
 
 第1〜13段階、最終段階（v0.14.0）、第15段階（v0.15.0:
-Bot権限だけの宣言・環境変数・Botオーナー確認、#8）の
+Bot権限だけの宣言・環境変数・Botオーナー確認、#8）、
+第16段階（v0.16.0: Bot間DB共有・共有store、#8）の
 範囲は実装済みです。
 対応範囲表140件のうち、意図的に対応しない7件を除く
 133件が対応済みです。

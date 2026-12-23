@@ -7,14 +7,70 @@ from datetime import datetime, timezone
 import os
 import sqlite3
 import threading
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from . import ast_nodes as ast
 from .errors import SabaError
 
 # 📌 上限
 MAX_STRING_LENGTH = 4000
+
+# 📌 共有store
+# 💡 複数Bot（複数プロセス）で同じSQLiteを指すための環境変数名。
+# 共有は shared と書いた項目だけが対象で、指定が無ければ
+# 実接続では起動エラーにする（黙って別ファイルにしない）
+SHARED_STORE_ENV = "SABA_SHARED_STORE_PATH"
+
+
+def shared_store_fields(
+        program: ast.Program) -> list[tuple[ast.StoreDecl,
+                                              ast.StoreField]]:
+    """共有storeへ入れる (宣言, 項目) の並び。"""
+    return [(decl, field_decl)
+            for decl in program.stores
+            for field_decl in decl.fields
+            if decl.is_shared(field_decl)]
+
+
+def has_shared_store(program: ast.Program) -> bool:
+    """共有storeの項目が1つでもあるかどうか。"""
+    return bool(shared_store_fields(program))
+
+
+def needs_private_store(program: ast.Program) -> bool:
+    """Bot専用の保存先が要るかどうか。
+
+    共有でない項目・履歴・リマインダーはBot専用側へ入る。
+    """
+    if program.reminders or program.histories:
+        return True
+    return any(not decl.is_shared(field_decl)
+               for decl in program.stores
+               for field_decl in decl.fields)
+
+
+def _default_text(value: Any) -> str:
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
+def _schema_mismatch(scope: str, field_decl: ast.StoreField,
+                     registered_type: str, registered_default: Any,
+                     filename: str | None) -> SabaError:
+    """共有先の登録済み定義と食い違うときのエラー。"""
+    return SabaError(
+        f"共有store {scope}.{field_decl.name} の定義が、共有先に"
+        f"登録済みの定義と合いません（登録済み: {registered_type} "
+        f"default {_default_text(registered_default)} / このBot: "
+        f"{field_decl.type_name} default "
+        f"{_default_text(field_decl.default)}）。"
+        "共有するBot同士で型と default をそろえてください。",
+        field_decl.line, filename)
 
 
 def validate_store_value(field_decl: ast.StoreField, value: Any,
@@ -56,7 +112,55 @@ class MemoryStore:
         self._next_history_id = 1
         self._reminders: list[dict[str, Any]] = []
         self._next_reminder_id = 1
+        # 💡 共有storeの登録済み定義（範囲, 項目）→（型, default）
+        self._shared_schema: dict[tuple[str, str],
+                                  tuple[str, Any]] = {}
         self._lock = threading.Lock()
+
+    # 📌 共有storeの定義登録
+    def register_shared_schema(
+            self, decls: list[ast.StoreDecl],
+            filename: str | None = None) -> None:
+        """共有項目の型と default を登録し、食い違いを弾く。
+
+        同じ名前（範囲と項目名）の共有項目は、どのBotから見ても
+        同じデータを指す。片方にしか無い項目はそのまま使える。
+        """
+        with self._lock:
+            for decl in decls:
+                for field_decl in decl.fields:
+                    if not decl.is_shared(field_decl):
+                        continue
+                    key = (decl.scope, field_decl.name)
+                    registered = self._shared_schema.get(key)
+                    if registered is None:
+                        self._shared_schema[key] = (
+                            field_decl.type_name, field_decl.default)
+                    elif (registered[0] != field_decl.type_name
+                          or registered[1] != field_decl.default):
+                        raise _schema_mismatch(
+                            decl.scope, field_decl, registered[0],
+                            registered[1], filename)
+
+    # 📌 原子的な加減・追記
+    def add(self, scope: str, scope_id: str,
+            field_decl: ast.StoreField, delta: Any,
+            line: int | None = None,
+            filename: str | None = None) -> Any:
+        """現在値へ delta を足して保存し、新しい値を返す。
+
+        読み取りと書き込みを同じロックの中で行うので、
+        同時実行でも加減が消えない。
+        """
+        with self._lock:
+            key = (scope, scope_id, field_decl.name)
+            current = self._data.get(key, field_decl.default)
+            current = validate_store_value(
+                field_decl, current, line, filename)
+            value = validate_store_value(
+                field_decl, current + delta, line, filename)
+            self._data[key] = value
+            return value
 
     def get(self, scope: str, scope_id: str, field_name: str) -> Any:
         with self._lock:
@@ -220,63 +324,228 @@ class MemoryStore:
 class SqliteStore:
     """SQLite ファイルへ永続化する保存先。"""
 
+    # 💡 競合時の再試行回数（busy_timeout と合わせて待つ）
+    _RETRY_LIMIT = 12
+
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
+        self._lock = threading.Lock()
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
+            # 💡 取引は自前で制御する（BEGIN IMMEDIATE を使うため）
             self._conn = sqlite3.connect(
-                str(self.path), check_same_thread=False)
+                str(self.path), check_same_thread=False,
+                timeout=5.0, isolation_level=None)
+            # 💡 複数プロセスで同じファイルを使う前提の設定。
+            # WAL で読み書きを並行させ、競合時は最大5秒待つ
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA busy_timeout=5000")
+            self._write(self._create_tables)
+        except SabaError:
+            raise
         except (OSError, sqlite3.Error) as exc:
             raise SabaError(
                 f"store の保存先 {self.path} を開けませんでした。"
                 "書き込める場所を指定してください。") from exc
-        self._lock = threading.Lock()
-        with self._lock:
-            self._conn.execute("PRAGMA journal_mode=WAL")
-            self._conn.execute(
-                "CREATE TABLE IF NOT EXISTS sabalang_store ("
-                "scope TEXT NOT NULL, scope_id TEXT NOT NULL, "
-                "field TEXT NOT NULL, value TEXT NOT NULL, "
-                "updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, "
-                "PRIMARY KEY (scope, scope_id, field))")
-            self._conn.execute(
-                "CREATE TABLE IF NOT EXISTS sabalang_history ("
-                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
-                "name TEXT NOT NULL, guild_id TEXT NOT NULL, "
-                "member_id TEXT NOT NULL, data TEXT NOT NULL, "
-                "created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)")
-            self._conn.execute(
-                "CREATE INDEX IF NOT EXISTS sabalang_history_lookup "
-                "ON sabalang_history (name, guild_id, member_id, id)")
-            self._conn.execute(
-                "CREATE TABLE IF NOT EXISTS sabalang_reminders ("
-                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
-                "name TEXT NOT NULL, due_at REAL NOT NULL, "
-                "guild_id TEXT NOT NULL DEFAULT '', "
-                "channel_id TEXT NOT NULL DEFAULT '', "
-                "member_id TEXT NOT NULL DEFAULT '', "
-                "guild_name TEXT NOT NULL DEFAULT '', "
-                "channel_name TEXT NOT NULL DEFAULT '', "
-                "member_name TEXT NOT NULL DEFAULT '', "
-                "payload TEXT NOT NULL DEFAULT '{}', "
-                "status TEXT NOT NULL DEFAULT 'pending', "
-                "created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)")
-            self._conn.execute(
-                "CREATE INDEX IF NOT EXISTS sabalang_reminders_due "
-                "ON sabalang_reminders (status, due_at, id)")
-            self._conn.commit()
-        # 💡 保存内容を他人に読まれにくくする
-        try:
-            os.chmod(self.path, 0o600)
-        except OSError:
-            pass
+        # 💡 保存内容を他人に読まれにくくする（WAL側も含める）
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                os.chmod(str(self.path) + suffix, 0o600)
+            except OSError:
+                pass
 
-    def get(self, scope: str, scope_id: str, field_name: str) -> Any:
-        with self._lock:
-            row = self._conn.execute(
+    @staticmethod
+    def _create_tables(conn: sqlite3.Connection) -> None:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS sabalang_store ("
+            "scope TEXT NOT NULL, scope_id TEXT NOT NULL, "
+            "field TEXT NOT NULL, value TEXT NOT NULL, "
+            "updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+            "PRIMARY KEY (scope, scope_id, field))")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS sabalang_history ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "name TEXT NOT NULL, guild_id TEXT NOT NULL, "
+            "member_id TEXT NOT NULL, data TEXT NOT NULL, "
+            "created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS sabalang_history_lookup "
+            "ON sabalang_history (name, guild_id, member_id, id)")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS sabalang_reminders ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "name TEXT NOT NULL, due_at REAL NOT NULL, "
+            "guild_id TEXT NOT NULL DEFAULT '', "
+            "channel_id TEXT NOT NULL DEFAULT '', "
+            "member_id TEXT NOT NULL DEFAULT '', "
+            "guild_name TEXT NOT NULL DEFAULT '', "
+            "channel_name TEXT NOT NULL DEFAULT '', "
+            "member_name TEXT NOT NULL DEFAULT '', "
+            "payload TEXT NOT NULL DEFAULT '{}', "
+            "status TEXT NOT NULL DEFAULT 'pending', "
+            "created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS sabalang_reminders_due "
+            "ON sabalang_reminders (status, due_at, id)")
+        # 💡 共有storeの登録済み定義（型と default の食い違い検出用）
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS sabalang_shared_schema ("
+            "scope TEXT NOT NULL, field TEXT NOT NULL, "
+            "type_name TEXT NOT NULL, default_value TEXT NOT NULL, "
+            "PRIMARY KEY (scope, field))")
+
+    # 📌 競合対策（即時取引と再試行）
+    @staticmethod
+    def _is_locked(exc: sqlite3.OperationalError) -> bool:
+        text = str(exc).lower()
+        return "locked" in text or "busy" in text
+
+    def _write(self, work: Callable[[sqlite3.Connection], Any]) -> Any:
+        """BEGIN IMMEDIATE の取引で書き込み、競合時は再試行する。
+
+        取引の開始時点で書き込みロックを取るので、読み取りを
+        含む書き換え（加減・履歴の間引き等）が他プロセスと
+        競合しても値が壊れない。
+        """
+        delay = 0.02
+        for attempt in range(self._RETRY_LIMIT):
+            try:
+                with self._lock:
+                    self._conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        result = work(self._conn)
+                    except BaseException:
+                        if self._conn.in_transaction:
+                            self._conn.execute("ROLLBACK")
+                        raise
+                    self._conn.execute("COMMIT")
+                    return result
+            except sqlite3.OperationalError as exc:
+                if not self._is_locked(exc):
+                    raise SabaError(
+                        "store への書き込みに失敗しました。"
+                        f"（{self.path}）") from exc
+                if attempt + 1 >= self._RETRY_LIMIT:
+                    raise SabaError(
+                        "store が他のBotに使われていて書き込め"
+                        "ませんでした。少し待ってからもう一度"
+                        f"試してください。（{self.path}）") from exc
+            time.sleep(delay)
+            delay = min(delay * 2, 0.5)
+        raise AssertionError("到達しません")
+
+    def _read(self, work: Callable[[sqlite3.Connection], Any]) -> Any:
+        """読み取り。競合時は少し待って再試行する。"""
+        delay = 0.02
+        for attempt in range(self._RETRY_LIMIT):
+            try:
+                with self._lock:
+                    return work(self._conn)
+            except sqlite3.OperationalError as exc:
+                if not self._is_locked(exc):
+                    raise SabaError(
+                        "store の読み取りに失敗しました。"
+                        f"（{self.path}）") from exc
+                if attempt + 1 >= self._RETRY_LIMIT:
+                    raise SabaError(
+                        "store が他のBotに使われていて読み取れ"
+                        "ませんでした。少し待ってからもう一度"
+                        f"試してください。（{self.path}）") from exc
+            time.sleep(delay)
+            delay = min(delay * 2, 0.5)
+        raise AssertionError("到達しません")
+
+    # 📌 共有storeの定義登録
+    def register_shared_schema(
+            self, decls: list[ast.StoreDecl],
+            filename: str | None = None) -> None:
+        """共有項目の型と default を登録し、食い違いを弾く。
+
+        同じ名前（範囲と項目名）の共有項目は、どのBotから見ても
+        同じデータを指す。片方にしか無い項目はそのまま使える。
+        登録と検査は同じ即時取引で行うので、複数Botが同時に
+        起動しても食い違いを見逃さない。
+        """
+        def work(conn: sqlite3.Connection) -> None:
+            for decl in decls:
+                for field_decl in decl.fields:
+                    if not decl.is_shared(field_decl):
+                        continue
+                    row = conn.execute(
+                        "SELECT type_name, default_value "
+                        "FROM sabalang_shared_schema "
+                        "WHERE scope=? AND field=?",
+                        (decl.scope, field_decl.name)).fetchone()
+                    if row is None:
+                        conn.execute(
+                            "INSERT INTO sabalang_shared_schema "
+                            "(scope, field, type_name, default_value) "
+                            "VALUES (?, ?, ?, ?)",
+                            (decl.scope, field_decl.name,
+                             field_decl.type_name,
+                             json.dumps(field_decl.default,
+                                        ensure_ascii=False)))
+                        continue
+                    try:
+                        registered_default = json.loads(row[1])
+                    except (ValueError, TypeError) as exc:
+                        raise SabaError(
+                            "共有storeの登録済み定義が壊れています。"
+                            f"（{decl.scope}.{field_decl.name}）",
+                            field_decl.line, filename) from exc
+                    if (row[0] != field_decl.type_name
+                            or registered_default
+                            != field_decl.default):
+                        raise _schema_mismatch(
+                            decl.scope, field_decl, row[0],
+                            registered_default, filename)
+        self._write(work)
+
+    # 📌 原子的な加減・追記
+    def add(self, scope: str, scope_id: str,
+            field_decl: ast.StoreField, delta: Any,
+            line: int | None = None,
+            filename: str | None = None) -> Any:
+        """現在値へ delta を足して保存し、新しい値を返す。
+
+        読み取り・計算・書き込みを BEGIN IMMEDIATE の取引内で
+        完結させるので、複数Botが同時に加減しても消えない。
+        """
+        def work(conn: sqlite3.Connection) -> Any:
+            row = conn.execute(
                 "SELECT value FROM sabalang_store "
                 "WHERE scope=? AND scope_id=? AND field=?",
-                (scope, scope_id, field_name)).fetchone()
+                (scope, scope_id, field_decl.name)).fetchone()
+            if row is None:
+                current = field_decl.default
+            else:
+                try:
+                    current = json.loads(row[0])
+                except (ValueError, TypeError) as exc:
+                    raise SabaError(
+                        "store の保存内容が壊れています。"
+                        f"（{scope}.{field_decl.name}）",
+                        line, filename) from exc
+            current = validate_store_value(
+                field_decl, current, line, filename)
+            value = validate_store_value(
+                field_decl, current + delta, line, filename)
+            conn.execute(
+                "INSERT INTO sabalang_store "
+                "(scope, scope_id, field, value) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(scope, scope_id, field) "
+                "DO UPDATE SET value=excluded.value, "
+                "updated_at=CURRENT_TIMESTAMP",
+                (scope, scope_id, field_decl.name,
+                 json.dumps(value, ensure_ascii=False)))
+            return value
+        return self._write(work)
+
+    def get(self, scope: str, scope_id: str, field_name: str) -> Any:
+        row = self._read(lambda conn: conn.execute(
+            "SELECT value FROM sabalang_store "
+            "WHERE scope=? AND scope_id=? AND field=?",
+            (scope, scope_id, field_name)).fetchone())
         if row is None:
             return None
         try:
@@ -287,42 +556,36 @@ class SqliteStore:
                 f"（{scope}.{field_name}）") from exc
 
     def has(self, scope: str, scope_id: str, field_name: str) -> bool:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT 1 FROM sabalang_store "
-                "WHERE scope=? AND scope_id=? AND field=?",
-                (scope, scope_id, field_name)).fetchone()
+        row = self._read(lambda conn: conn.execute(
+            "SELECT 1 FROM sabalang_store "
+            "WHERE scope=? AND scope_id=? AND field=?",
+            (scope, scope_id, field_name)).fetchone())
         return row is not None
 
     def set(self, scope: str, scope_id: str, field_name: str,
             value: Any) -> None:
-        with self._lock:
-            self._conn.execute(
-                "INSERT INTO sabalang_store (scope, scope_id, field, value) "
-                "VALUES (?, ?, ?, ?) "
-                "ON CONFLICT(scope, scope_id, field) "
-                "DO UPDATE SET value=excluded.value, "
-                "updated_at=CURRENT_TIMESTAMP",
-                (scope, scope_id, field_name,
-                 json.dumps(value, ensure_ascii=False)))
-            self._conn.commit()
+        self._write(lambda conn: conn.execute(
+            "INSERT INTO sabalang_store (scope, scope_id, field, value) "
+            "VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(scope, scope_id, field) "
+            "DO UPDATE SET value=excluded.value, "
+            "updated_at=CURRENT_TIMESTAMP",
+            (scope, scope_id, field_name,
+             json.dumps(value, ensure_ascii=False))))
 
     def delete(self, scope: str, scope_id: str, field_name: str) -> None:
-        with self._lock:
-            self._conn.execute(
-                "DELETE FROM sabalang_store "
-                "WHERE scope=? AND scope_id=? AND field=?",
-                (scope, scope_id, field_name))
-            self._conn.commit()
+        self._write(lambda conn: conn.execute(
+            "DELETE FROM sabalang_store "
+            "WHERE scope=? AND scope_id=? AND field=?",
+            (scope, scope_id, field_name)))
 
     def entries(self, scope: str,
                 field_name: str) -> list[tuple[str, Any]]:
         """保存済みの (範囲ID, 値) を列挙する。"""
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT scope_id, value FROM sabalang_store "
-                "WHERE scope=? AND field=?",
-                (scope, field_name)).fetchall()
+        rows = self._read(lambda conn: conn.execute(
+            "SELECT scope_id, value FROM sabalang_store "
+            "WHERE scope=? AND field=?",
+            (scope, field_name)).fetchall())
         result: list[tuple[str, Any]] = []
         for scope_id, raw in rows:
             try:
@@ -337,8 +600,9 @@ class SqliteStore:
                        data: dict[str, Any],
                        limit: int) -> dict[str, Any]:
         created_at = datetime.now(timezone.utc).isoformat()
-        with self._lock:
-            cursor = self._conn.execute(
+
+        def work(conn: sqlite3.Connection) -> int:
+            cursor = conn.execute(
                 "INSERT INTO sabalang_history "
                 "(name, guild_id, member_id, data, created_at) "
                 "VALUES (?, ?, ?, ?, ?)",
@@ -346,13 +610,15 @@ class SqliteStore:
                  json.dumps(data, ensure_ascii=False), created_at))
             record_id = int(cursor.lastrowid or 0)
             # 💡 保持上限を超えた古い分を落とす
-            self._conn.execute(
+            conn.execute(
                 "DELETE FROM sabalang_history WHERE name=? "
                 "AND guild_id=? AND id NOT IN ("
                 "SELECT id FROM sabalang_history WHERE name=? "
                 "AND guild_id=? ORDER BY id DESC LIMIT ?)",
                 (name, guild_id, name, guild_id, limit))
-            self._conn.commit()
+            return record_id
+
+        record_id = self._write(work)
         return {**data, "id": record_id, "guild_id": guild_id,
                 "member_id": member_id, "created_at": created_at}
 
@@ -367,8 +633,8 @@ class SqliteStore:
             params.append(member_id)
         query += " ORDER BY id DESC LIMIT ?"
         params.append(limit)
-        with self._lock:
-            rows = self._conn.execute(query, params).fetchall()
+        rows = self._read(
+            lambda conn: conn.execute(query, params).fetchall())
         result: list[dict[str, Any]] = []
         for record_id, saved_guild, saved_member, raw, created_at in rows:
             try:
@@ -389,8 +655,8 @@ class SqliteStore:
         if member_id is not None:
             query += " AND member_id=?"
             params.append(member_id)
-        with self._lock:
-            row = self._conn.execute(query, params).fetchone()
+        row = self._read(
+            lambda conn: conn.execute(query, params).fetchone())
         return int(row[0]) if row else 0
 
     # 📌 リマインダー（遅延実行）
@@ -423,18 +689,16 @@ class SqliteStore:
                           channel_name: str = "",
                           member_name: str = "") -> dict[str, Any]:
         created_at = datetime.now(timezone.utc).isoformat()
-        with self._lock:
-            cursor = self._conn.execute(
-                "INSERT INTO sabalang_reminders (name, due_at, "
-                "guild_id, channel_id, member_id, guild_name, "
-                "channel_name, member_name, payload, status, "
-                "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, "
-                "'pending', ?)",
-                (name, float(due_at), guild_id, channel_id,
-                 member_id, guild_name, channel_name, member_name,
-                 json.dumps(payload, ensure_ascii=False), created_at))
-            reminder_id = int(cursor.lastrowid or 0)
-            self._conn.commit()
+        reminder_id = self._write(lambda conn: int(conn.execute(
+            "INSERT INTO sabalang_reminders (name, due_at, "
+            "guild_id, channel_id, member_id, guild_name, "
+            "channel_name, member_name, payload, status, "
+            "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, "
+            "'pending', ?)",
+            (name, float(due_at), guild_id, channel_id,
+             member_id, guild_name, channel_name, member_name,
+             json.dumps(payload, ensure_ascii=False),
+             created_at)).lastrowid or 0))
         return {
             "id": str(reminder_id), "name": name,
             "due_at": float(due_at), "guild_id": guild_id,
@@ -458,8 +722,8 @@ class SqliteStore:
             params.append(member_id)
         query += " ORDER BY due_at, id LIMIT ?"
         params.append(limit)
-        with self._lock:
-            rows = self._conn.execute(query, params).fetchall()
+        rows = self._read(
+            lambda conn: conn.execute(query, params).fetchall())
         return [self._reminder_record(row) for row in rows]
 
     def count_reminders(self, guild_id: str | None = None,
@@ -473,8 +737,8 @@ class SqliteStore:
         if member_id is not None:
             query += " AND member_id=?"
             params.append(member_id)
-        with self._lock:
-            row = self._conn.execute(query, params).fetchone()
+        row = self._read(
+            lambda conn: conn.execute(query, params).fetchone())
         return int(row[0]) if row else 0
 
     def cancel_reminder(self, reminder_id: str,
@@ -489,9 +753,8 @@ class SqliteStore:
         if member_id is not None:
             query += " AND member_id=?"
             params.append(member_id)
-        with self._lock:
-            cursor = self._conn.execute(query, params)
-            self._conn.commit()
+        cursor = self._write(
+            lambda conn: conn.execute(query, params))
         return bool(cursor.rowcount)
 
     def claim_due_reminders(self, now: float,
@@ -501,35 +764,34 @@ class SqliteStore:
         複数プロセス（シャード分割）で同じDBを共有しても、
         status の更新に成功したプロセスだけが実行する。
         """
-        claimed: list[dict[str, Any]] = []
-        with self._lock:
-            rows = self._conn.execute(
+        def work(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+            claimed: list[dict[str, Any]] = []
+            rows = conn.execute(
                 f"SELECT {self._REMINDER_COLUMNS} "
                 "FROM sabalang_reminders WHERE status='pending' "
                 "AND due_at<=? ORDER BY due_at, id LIMIT ?",
                 (now, limit)).fetchall()
             for row in rows:
-                cursor = self._conn.execute(
+                cursor = conn.execute(
                     "UPDATE sabalang_reminders SET status='done' "
                     "WHERE id=? AND status='pending'", (row[0],))
                 if cursor.rowcount:
                     record = self._reminder_record(row)
                     record["status"] = "done"
                     claimed.append(record)
-            self._conn.execute(
+            conn.execute(
                 "DELETE FROM sabalang_reminders "
                 "WHERE status!='pending' AND due_at<?",
                 (now - 7 * 86400,))
-            self._conn.commit()
-        return claimed
+            return claimed
+
+        return self._write(work)
 
     def drop_overdue_reminders(self, now: float) -> int:
         """期限を過ぎた分を実行せずに落とす（再起動時 skip 用）。"""
-        with self._lock:
-            cursor = self._conn.execute(
-                "UPDATE sabalang_reminders SET status='skipped' "
-                "WHERE status='pending' AND due_at<=?", (now,))
-            self._conn.commit()
+        cursor = self._write(lambda conn: conn.execute(
+            "UPDATE sabalang_reminders SET status='skipped' "
+            "WHERE status='pending' AND due_at<=?", (now,)))
         return int(cursor.rowcount or 0)
 
     def close(self) -> None:
@@ -542,8 +804,10 @@ class StoreScopeView:
     """guild_store / member_store / global_store の実体。"""
 
     def __init__(self, backend: Any, decl: ast.StoreDecl, scope_id: str,
-                 unavailable: str = "") -> None:
+                 unavailable: str = "",
+                 shared_backend: Any = None) -> None:
         self._backend = backend
+        self._shared_backend = shared_backend
         self._decl = decl
         self._scope_id = scope_id
         self._unavailable = unavailable
@@ -565,41 +829,62 @@ class StoreScopeView:
         if self._unavailable:
             raise SabaError(self._unavailable, line, filename)
 
-    def get_field(self, name: str, line: int | None = None,
-                  filename: str | None = None) -> Any:
+    def _backend_for(self, field_decl: ast.StoreField,
+                     line: int | None = None,
+                     filename: str | None = None) -> Any:
+        """項目の保存先。shared の項目だけ共有側へ振り分ける。"""
+        if not self._decl.is_shared(field_decl):
+            return self._backend
+        if self._shared_backend is None:
+            raise SabaError(
+                f"共有store {self._decl.scope}.{field_decl.name} の"
+                "保存先が指定されていません。--shared-store か"
+                f"環境変数 {SHARED_STORE_ENV} で、共有するBot全員に"
+                "同じSQLiteファイルを指定してください。",
+                line, filename)
+        return self._shared_backend
+
+    def _require_field(self, name: str, line: int | None,
+                       filename: str | None) -> ast.StoreField:
         self._require_available(line, filename)
         field_decl = self._fields.get(name)
         if field_decl is None:
             raise SabaError(
                 f"{self._decl.scope}_store に項目 {name} がありません。",
                 line, filename)
-        if self._backend.has(self._decl.scope, self._scope_id, name):
-            value = self._backend.get(
+        return field_decl
+
+    def get_field(self, name: str, line: int | None = None,
+                  filename: str | None = None) -> Any:
+        field_decl = self._require_field(name, line, filename)
+        backend = self._backend_for(field_decl, line, filename)
+        if backend.has(self._decl.scope, self._scope_id, name):
+            value = backend.get(
                 self._decl.scope, self._scope_id, name)
             return validate_store_value(field_decl, value, line, filename)
         return field_decl.default
 
     def set_field(self, name: str, value: Any, line: int | None = None,
                   filename: str | None = None) -> Any:
-        self._require_available(line, filename)
-        field_decl = self._fields.get(name)
-        if field_decl is None:
-            raise SabaError(
-                f"{self._decl.scope}_store に項目 {name} がありません。",
-                line, filename)
+        field_decl = self._require_field(name, line, filename)
         value = validate_store_value(field_decl, value, line, filename)
-        self._backend.set(self._decl.scope, self._scope_id, name, value)
+        backend = self._backend_for(field_decl, line, filename)
+        backend.set(self._decl.scope, self._scope_id, name, value)
         return value
+
+    def add_field(self, name: str, delta: Any, line: int | None = None,
+                  filename: str | None = None) -> Any:
+        """+= / -= を原子的に行い、新しい値を返す。"""
+        field_decl = self._require_field(name, line, filename)
+        backend = self._backend_for(field_decl, line, filename)
+        return backend.add(self._decl.scope, self._scope_id,
+                           field_decl, delta, line, filename)
 
     def reset_field(self, name: str, line: int | None = None,
                     filename: str | None = None) -> Any:
-        self._require_available(line, filename)
-        field_decl = self._fields.get(name)
-        if field_decl is None:
-            raise SabaError(
-                f"{self._decl.scope}_store に項目 {name} がありません。",
-                line, filename)
-        self._backend.delete(self._decl.scope, self._scope_id, name)
+        field_decl = self._require_field(name, line, filename)
+        backend = self._backend_for(field_decl, line, filename)
+        backend.delete(self._decl.scope, self._scope_id, name)
         return field_decl.default
 
     def __getattr__(self, name: str) -> Any:

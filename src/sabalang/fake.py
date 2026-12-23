@@ -46,7 +46,7 @@ from .stt import Recording, Transcript
 from .parser import parse_source
 from .runtime import Action, ExecutionResult, Runtime, sanitize_mentions
 from .scheduling import advance_due, next_run
-from .store import MemoryStore, SqliteStore
+from .store import MemoryStore, SqliteStore, has_shared_store
 
 
 # 📌 偽オブジェクト
@@ -2837,7 +2837,9 @@ class FakeDiscord:
                  store_path: str | Path | None = None,
                  clock: datetime | None = None,
                  seed: int | None = None,
-                 environ: dict[str, str] | None = None) -> None:
+                 environ: dict[str, str] | None = None,
+                 shared_store: Any = None,
+                 shared_store_path: str | Path | None = None) -> None:
         if program.imports:
             raise SabaError(
                 "import を使う場合は FakeDiscord.from_file で"
@@ -2881,6 +2883,25 @@ class FakeDiscord:
             self.store = SqliteStore(store_path)
         else:
             self.store = MemoryStore()
+        # 💡 共有storeも既定はメモリ内。複数Botの連携は、同じ
+        # shared_store（メモリ）か同じ shared_store_path（SQLite）を
+        # 複数の FakeDiscord へ渡して再現する。注入された共有側は
+        # close() で閉じない（他のBotが使い続けるため）
+        self._owns_shared_store = False
+        if shared_store is not None:
+            self.shared_store = shared_store
+        elif shared_store_path is not None:
+            self.shared_store = SqliteStore(shared_store_path)
+            self._owns_shared_store = True
+        elif has_shared_store(program):
+            self.shared_store = MemoryStore()
+            self._owns_shared_store = True
+        else:
+            self.shared_store = None
+        if self.shared_store is not None:
+            # 💡 型と default の食い違いは起動時に分かる形にする
+            self.shared_store.register_shared_schema(
+                program.stores, program.filename)
         # 💡 定時実行用の偽の時計
         self.clock = (clock or datetime.now(timezone.utc)).astimezone(
             timezone.utc)
@@ -2926,6 +2947,8 @@ class FakeDiscord:
 
     def close(self) -> None:
         self.store.close()
+        if self._owns_shared_store and self.shared_store is not None:
+            self.shared_store.close()
 
     def _register_guild(self, guild: FakeGuild | None) -> None:
         if guild is not None:
@@ -3003,6 +3026,12 @@ class FakeDiscord:
         self._adopt_program(program)
 
     def _adopt_program(self, program: ast.Program) -> None:
+        if has_shared_store(program):
+            if self.shared_store is None:
+                self.shared_store = MemoryStore()
+                self._owns_shared_store = True
+            self.shared_store.register_shared_schema(
+                program.stores, program.filename)
         self.program = program
         if program.bot is not None:
             self.bot_info.name = program.bot.name
@@ -3088,7 +3117,7 @@ class FakeDiscord:
                 continue
             runtime = Runtime(
                 self.program, self.adapter, {"bot": self.bot_info}, "ready",
-                store=self.store)
+                store=self.store, shared_store=self.shared_store)
             result = await runtime.run_body(handler.body)
             merged.actions.extend(result.actions)
             merged.stopped = merged.stopped or result.stopped
@@ -3174,7 +3203,7 @@ class FakeDiscord:
             full.update(context)
             full.setdefault("guild", guild)
             runtime = Runtime(self.program, self.adapter, full, event,
-                              store=self.store)
+                              store=self.store, shared_store=self.shared_store)
             result = await runtime.run_body(handler.body)
             merged.actions.extend(result.actions)
             merged.stopped = merged.stopped or result.stopped
@@ -3808,7 +3837,7 @@ class FakeDiscord:
                 continue
             runtime = Runtime(
                 self.program, self.adapter, context, event,
-                store=self.store)
+                store=self.store, shared_store=self.shared_store)
             result = await runtime.run_body(handler.body)
             merged.actions.extend(result.actions)
             merged.stopped = merged.stopped or result.stopped
@@ -3893,7 +3922,7 @@ class FakeDiscord:
                 "bot": self.bot_info,
             }
             runtime = Runtime(self.program, self.adapter, context, "message",
-                              store=self.store)
+                              store=self.store, shared_store=self.shared_store)
             result = await runtime.run_body(handler.body)
             merged.actions.extend(result.actions)
             merged.stopped = merged.stopped or result.stopped
@@ -4240,7 +4269,7 @@ class FakeDiscord:
             "bot": self.bot_info,
         }
         runtime = Runtime(self.program, self.adapter, context, "command",
-                          store=self.store)
+                          store=self.store, shared_store=self.shared_store)
         value = await runtime.call_function(
             option.autocomplete, [current], option.line)
         return normalize_autocomplete(value, option)
@@ -4337,7 +4366,7 @@ class FakeDiscord:
                 ephemeral=True)])
         runtime = Runtime(
             self.program, self.adapter, context_vars, context_kind,
-            store=self.store)
+            store=self.store, shared_store=self.shared_store)
         result = await runtime.run_body(command.body)
         self._register_sessions(result, member)
         return result
@@ -4403,7 +4432,7 @@ class FakeDiscord:
         runtime = Runtime(
             self.program, self.adapter, context,
             "schedule" if decl.per_guild else "schedule_global",
-            store=self.store)
+            store=self.store, shared_store=self.shared_store)
         result = await runtime.run_body(decl.body)
         self._register_sessions(result, None)
         return result
@@ -4531,7 +4560,7 @@ class FakeDiscord:
                 context[_key] = _value
         runtime = Runtime(
             self.program, self.adapter, context, "reminder",
-            store=self.store)
+            store=self.store, shared_store=self.shared_store)
         result = await runtime.run_body(decl.body)
         result.actions.insert(0, Action(
             kind="reminder_fired", text=decl.name,
@@ -4977,7 +5006,7 @@ class FakeDiscord:
         }
         context.update(extra)
         runtime = Runtime(self.program, self.adapter, context, event,
-                          store=self.store)
+                          store=self.store, shared_store=self.shared_store)
         result = await runtime.run_body(handler.body)
         self._register_sessions(result, member)
         return result

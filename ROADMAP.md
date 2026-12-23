@@ -343,3 +343,26 @@ nightcalm 試作で挙がったP0不足機能の第1段階（#8）。
   （出した人だけ操作可）は意味を変えない
 - サンプル `examples/settings.saba`（期待値JSON付き）と
   CI の check / dry-run 対象へ追加
+
+## ✅ 第16段階: Bot間DB共有（共有store）（v0.16.0）
+
+nightcalm 試作で挙がったP0不足機能の第2段階（#8）。
+現行版は5体で単一SQLiteを共有するのに、試作はBotごとに
+store が分かれてポイントが連動しなかった問題への対応。
+
+- `shared` 修飾: 項目単位（`points: number default 0 shared`）と
+  宣言全体（`store shared member`）の両方。明示opt-inで、
+  共有でない項目・履歴・リマインダーはBot専用の保存先のまま。
+  既存 `.saba` と既定の保存先は後方互換
+- 保存先は `--shared-store` / `SABA_SHARED_STORE_PATH`。
+  共有項目があるのに未指定なら起動エラー（doctor でも診断）
+- 同じ名前（範囲と項目名）の共有項目は同じデータを指す。
+  片方にしか無い項目は可。型・default の食い違いは
+  登録済み定義と突き合わせて起動時に行番号付きで弾く
+- WAL＋busy_timeout＋`BEGIN IMMEDIATE`＋再試行。
+  `+=` / `-=` は取引内で完結する原子的な加減になり、
+  複数Botの同時加減でも値が消えない。権限は `600`
+- dry-run / テスト / 偽Discordは既定でメモリ内共有。
+  偽Discordは同じ `shared_store=` / `shared_store_path=` の
+  注入で複数Bot連携を再現できる
+- サンプル `examples/shared-points.saba` を追加

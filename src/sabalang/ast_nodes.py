@@ -609,6 +609,8 @@ class StoreField:
     line: int
     default: Any = None
     has_default: bool = False
+    # 💡 共有storeへ入れる項目（複数Botで同じ値を指す）
+    shared: bool = False
 
 
 @dataclass
@@ -617,6 +619,12 @@ class StoreDecl:
     scope: str
     line: int
     fields: list[StoreField] = field(default_factory=list)
+    # 💡 宣言全体を共有storeへ入れる（項目単位の shared と併用可）
+    shared: bool = False
+
+    def is_shared(self, field_decl: StoreField) -> bool:
+        """項目が共有store行きかどうか。"""
+        return self.shared or field_decl.shared
 
 
 @dataclass

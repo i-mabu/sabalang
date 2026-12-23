@@ -53,7 +53,7 @@ from .media import (
 )
 from .http_client import perform_request, prepare_request
 from .scheduling import load_timezone
-from .store import MemoryStore, StoreScopeView
+from .store import SHARED_STORE_ENV, MemoryStore, StoreScopeView
 
 # 📌 メンション無効化
 _ROLE_MENTION = re.compile(r"<@&(\d+)>")
@@ -368,6 +368,7 @@ class Runtime:
         context_kind: str,
         store: Any = None,
         rng: Any = None,
+        shared_store: Any = None,
     ) -> None:
         self.program = program
         self.adapter = adapter
@@ -376,6 +377,9 @@ class Runtime:
         self.context_kind = context_kind
         self.result = ExecutionResult()
         self.store = store if store is not None else MemoryStore()
+        # 💡 共有store（shared の項目だけ）。未指定なら使うときに
+        # 日本語エラーになる（黙ってBot専用側へ入れない）
+        self.shared_store = shared_store
         # 💡 乱数はアダプタ側の rng を優先し、種で再現できるようにする
         self.rng = rng or getattr(adapter, "rng", None) or random.Random()
         self._call_depth = 0
@@ -397,15 +401,18 @@ class Runtime:
         guild_id = str(getattr(guild, "id", "") or "")
         if "global" in decls:
             self.env["global_store"] = StoreScopeView(
-                self.store, decls["global"], "global")
+                self.store, decls["global"], "global",
+                shared_backend=self.shared_store)
         if "guild" in decls and "guild" in context:
             if guild_id:
                 self.env["guild_store"] = StoreScopeView(
-                    self.store, decls["guild"], guild_id)
+                    self.store, decls["guild"], guild_id,
+                    shared_backend=self.shared_store)
             else:
                 self.env["guild_store"] = StoreScopeView(
                     self.store, decls["guild"], "",
-                    unavailable="guild_store はサーバー内だけで使えます。")
+                    unavailable="guild_store はサーバー内だけで使えます。",
+                    shared_backend=self.shared_store)
         if "member" in decls and (
                 "author" in context or "member" in context):
             # 💡 実行している人を対象にする（参加イベントでは参加者）
@@ -415,11 +422,13 @@ class Runtime:
                 scope_id = (f"{guild_id}:{person_id}" if guild_id
                             else f"dm:{person_id}")
                 self.env["member_store"] = StoreScopeView(
-                    self.store, decls["member"], scope_id)
+                    self.store, decls["member"], scope_id,
+                    shared_backend=self.shared_store)
             else:
                 self.env["member_store"] = StoreScopeView(
                     self.store, decls["member"], "",
-                    unavailable="member_store の対象がありません。")
+                    unavailable="member_store の対象がありません。",
+                    shared_backend=self.shared_store)
 
     def _store_view_for(self, scope: str, target: Any,
                         line: int) -> StoreScopeView:
@@ -440,7 +449,8 @@ class Runtime:
                         else f"dm:{target_id}")
         else:
             scope_id = target_id
-        return StoreScopeView(self.store, decl, scope_id)
+        return StoreScopeView(self.store, decl, scope_id,
+                              shared_backend=self.shared_store)
 
     def error(self, message: str, line: int) -> SabaError:
         return SabaError(
@@ -1527,14 +1537,31 @@ class Runtime:
                 raise self.error(
                     "代入できるのは変数・store の項目・辞書・"
                     "リストの要素だけです。", stmt.line)
-            if stmt.op != "=":
-                current = view.get_field(
-                    stmt.target.name, stmt.line, self.program.filename)
-                value = self._augmented(
-                    current, value, stmt.op, stmt.line)
-            saved = view.set_field(
-                stmt.target.name, value, stmt.line,
-                self.program.filename)
+            field_decl = view.field_decl(stmt.target.name)
+            if (stmt.op in {"+=", "-="} and field_decl is not None
+                    and field_decl.type_name == "number"
+                    and self._is_number(value)):
+                # 💡 ポイント加減のような競合で値が消えないよう、
+                # 現在値の読み取りから保存までを保存先側で完結させる
+                delta = value if stmt.op == "+=" else -value
+                saved = view.add_field(
+                    stmt.target.name, delta, stmt.line,
+                    self.program.filename)
+            elif (stmt.op == "+=" and field_decl is not None
+                    and field_decl.type_name == "string"):
+                saved = view.add_field(
+                    stmt.target.name, to_text(value), stmt.line,
+                    self.program.filename)
+            else:
+                if stmt.op != "=":
+                    current = view.get_field(
+                        stmt.target.name, stmt.line,
+                        self.program.filename)
+                    value = self._augmented(
+                        current, value, stmt.op, stmt.line)
+                saved = view.set_field(
+                    stmt.target.name, value, stmt.line,
+                    self.program.filename)
             self.result.actions.append(Action(
                 kind="store_set",
                 text=f"{view.scope}_store.{stmt.target.name}",
@@ -4009,7 +4036,16 @@ class Runtime:
                 "ありません。使えるのは "
                 + "、".join(f.name for f in decl.fields) + " です。",
                 line)
-        entries = self.store.entries(scope_name, str(field_name))
+        if decl.is_shared(field_decl):
+            if self.shared_store is None:
+                raise self.error(
+                    f"共有store {scope_name}.{field_name} の保存先が"
+                    "指定されていません。--shared-store か環境変数 "
+                    f"{SHARED_STORE_ENV} で指定してください。", line)
+            entries = self.shared_store.entries(
+                scope_name, str(field_name))
+        else:
+            entries = self.store.entries(scope_name, str(field_name))
         guild_id = self._guild_id()
         rows: list[dict[str, Any]] = []
         for scope_id, value in entries:

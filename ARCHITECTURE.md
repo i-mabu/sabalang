@@ -165,6 +165,21 @@ src/sabalang/
   組で分け、サーバーをまたいで漏れない。未保存の項目は default を
   返し、reset で default へ戻る。保存先は SQLite
   （dry-run とテストはメモリ内）で、値は文字列・数値・真偽値だけ。
+- **共有store（Bot間DB共有）**: `shared` と書いた項目（項目単位
+  または `store shared member` の宣言全体）だけが、複数Botで
+  共有するSQLiteへ入る明示opt-in。保存先は `--shared-store` /
+  `SABA_SHARED_STORE_PATH` で全Botに同じファイルを指定し、
+  未指定のまま実接続すると起動エラーにする。同じ名前（範囲と
+  項目名）の共有項目は同じデータを指し、型と default は共有先の
+  登録済み定義（`sabalang_shared_schema`）と突き合わせて
+  食い違いを起動時に弾く。片方にしか無い項目はそのまま使える。
+  履歴とリマインダーはBot専用側のまま。SQLite は WAL＋
+  busy_timeout で開き、書き込みは `BEGIN IMMEDIATE` の即時取引＋
+  競合時再試行で行う。`+=` / `-=` は読み取りから保存までを
+  取引内で完結させる原子的な加減で、複数プロセスの同時加減でも
+  値が消えない。ファイル権限は可能な範囲で `600`。偽Discordは
+  同じ `shared_store=` / `shared_store_path=` の注入で複数Bot
+  連携を再現でき、既定はメモリ内共有。
 - **運用コマンド**: `saba new` はテンプレートと Docker / systemd
   例を生成し、トークンは生成しない。`saba test` は偽Discordで
   ready・message・全コマンド・全scheduleを流し、`.test.json` の

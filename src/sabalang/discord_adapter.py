@@ -59,7 +59,13 @@ from .runtime import VOICE_QUEUE_LIMIT, Runtime
 from .stt import Recording, SpeechToText, Transcript
 from .scheduling import next_run
 from .tts import TextToSpeech
-from .store import MemoryStore, SqliteStore
+from .store import (
+    SHARED_STORE_ENV,
+    MemoryStore,
+    SqliteStore,
+    has_shared_store,
+    needs_private_store,
+)
 
 
 # 📌 値の包み直し
@@ -1110,20 +1116,14 @@ def _unwrap(value: Any) -> Any:
 
 def run_bot(program: ast.Program, token: str,
             store_path: str | None = None,
+            shared_store_path: str | None = None,
             sync_only: bool = False,
             watch: bool = False,
             log_level: str | None = None,
             log_format: str | None = None) -> None:
     """実Discordへ接続して Bot を動かす。"""
-    try:
-        import discord
-        from discord import app_commands
-    except ImportError as exc:
-        raise SabaError(
-            "discord.py が入っていません。"
-            "pip install 'sabalang[discord]' で入れてください。"
-        ) from exc
-
+    # 💡 設定の不備（共有storeの保存先未指定など）は、接続用
+    # ライブラリの読み込みより先に分かる形にする
     assert program.bot is not None
     bot_decl = program.bot
     resolve_commands(program)
@@ -1142,10 +1142,33 @@ def run_bot(program: ast.Program, token: str,
     resolved_store_path = (
         store_path or os.environ.get("SABA_STORE_PATH")
         or "sabalang-store.db")
-    if program.stores or program.reminders:
+    if needs_private_store(program):
         store_backend: Any = SqliteStore(resolved_store_path)
     else:
         store_backend = MemoryStore()
+    # 💡 共有storeは明示opt-in。shared の項目があるのに保存先が
+    # 無ければ、黙ってBot専用ファイルへ入れず起動エラーにする
+    resolved_shared_store_path = (
+        shared_store_path or os.environ.get(SHARED_STORE_ENV) or "")
+    shared_store_backend: Any = None
+    if has_shared_store(program) and (
+            resolved_shared_store_path or not sync_only):
+        if not resolved_shared_store_path:
+            store_backend.close()
+            raise SabaError(
+                "共有store（shared と書いた項目）の保存先が"
+                "指定されていません。--shared-store か環境変数 "
+                f"{SHARED_STORE_ENV} で、共有するBot全員に同じ"
+                "SQLiteファイルを指定してください。")
+        shared_store_backend = SqliteStore(resolved_shared_store_path)
+        try:
+            # 💡 型と default の食い違いは起動時に分かる形にする
+            shared_store_backend.register_shared_schema(
+                program.stores, program.filename)
+        except BaseException:
+            shared_store_backend.close()
+            store_backend.close()
+            raise
     if bot_decl.reminder_restart == "skip":
         dropped = store_backend.drop_overdue_reminders(
             datetime.now(timezone.utc).timestamp())
@@ -1154,6 +1177,18 @@ def run_bot(program: ast.Program, token: str,
                 "warn",
                 f"期限切れリマインダー {dropped} 件を"
                 "reminder_restart skip のため実行しませんでした。")
+
+    try:
+        import discord
+        from discord import app_commands
+    except ImportError as exc:
+        store_backend.close()
+        if shared_store_backend is not None:
+            shared_store_backend.close()
+        raise SabaError(
+            "discord.py が入っていません。"
+            "pip install 'sabalang[discord]' で入れてください。"
+        ) from exc
 
     intents = discord.Intents.none()
     for name in bot_decl.intents:
@@ -1449,7 +1484,8 @@ def run_bot(program: ast.Program, token: str,
         context.update(extra or {})
         runtime = Runtime(
             program, InteractionAdapter(interaction, view), context, event,
-            store=store_backend)
+            store=store_backend,
+            shared_store=shared_store_backend)
         try:
             await runtime.run_body(handler.body)
         except Exception as exc:  # 💡 利用者には詳細を出さない
@@ -4316,7 +4352,8 @@ def run_bot(program: ast.Program, token: str,
                 runtime = Runtime(
                     program, LogAdapter(guild=guild),
                     {"guild": _GuildView(guild), "bot": bot_info},
-                    "schedule", store=store_backend)
+                    "schedule", store=store_backend,
+                    shared_store=shared_store_backend)
                 try:
                     await runtime.run_body(decl.body)
                 except SabaError as exc:
@@ -4324,7 +4361,8 @@ def run_bot(program: ast.Program, token: str,
         else:
             runtime = Runtime(
                 program, LogAdapter(), {"bot": bot_info},
-                "schedule_global", store=store_backend)
+                "schedule_global", store=store_backend,
+                shared_store=shared_store_backend)
             try:
                 await runtime.run_body(decl.body)
             except SabaError as exc:
@@ -4418,7 +4456,8 @@ def run_bot(program: ast.Program, token: str,
                 context[_key] = _value
         runtime = Runtime(
             program, LogAdapter(guild=guild), context, "reminder",
-            store=store_backend)
+            store=store_backend,
+            shared_store=shared_store_backend)
         try:
             await runtime.run_body(decl.body)
         except SabaError as exc:
@@ -4456,17 +4495,31 @@ def run_bot(program: ast.Program, token: str,
     # 📌 ホットリロード（--watch）
     async def adopt_reloaded(candidate: ast.Program) -> None:
         nonlocal program, bot_decl, store_backend, cooldowns
+        nonlocal shared_store_backend
         nonlocal _persistent_registered
-        program = candidate
         assert candidate.bot is not None
+        # 💡 保存先の用意と定義検査が通るまでは旧版で動き続ける
+        if needs_private_store(candidate) and isinstance(
+                store_backend, MemoryStore):
+            store_backend = SqliteStore(resolved_store_path)
+        if has_shared_store(candidate):
+            if shared_store_backend is None:
+                if not resolved_shared_store_path:
+                    raise SabaError(
+                        "共有store（shared と書いた項目）の保存先が"
+                        "指定されていません。--shared-store か"
+                        f"環境変数 {SHARED_STORE_ENV} で指定して"
+                        "ください。")
+                shared_store_backend = SqliteStore(
+                    resolved_shared_store_path)
+            shared_store_backend.register_shared_schema(
+                candidate.stores, candidate.filename)
+        program = candidate
         bot_decl = candidate.bot
         resolve_commands(program)
         cooldowns = CooldownTracker()
         bot_info.name = bot_decl.name
         bot_info.timezone = bot_decl.timezone_name
-        if (candidate.stores or candidate.reminders) and isinstance(
-                store_backend, MemoryStore):
-            store_backend = SqliteStore(resolved_store_path)
         # 💡 コマンドを登録し直して同期する
         client.tree.clear_commands(guild=None)
         for guild_id in sync_plan(program)["guilds"]:
@@ -4586,7 +4639,8 @@ def run_bot(program: ast.Program, token: str,
                 continue
             runtime = Runtime(
                 program, LogAdapter(), {"bot": bot_info}, "ready",
-                store=store_backend)
+                store=store_backend,
+            shared_store=shared_store_backend)
             try:
                 await runtime.run_body(handler.body)
             except SabaError as exc:
@@ -4727,7 +4781,8 @@ def run_bot(program: ast.Program, token: str,
         }
         context.update(values)
         runtime = Runtime(program, adapter, context, "prefix_command",
-                          store=store_backend)
+                          store=store_backend,
+            shared_store=shared_store_backend)
         try:
             await runtime.run_body(command.body)
         except Exception as exc:  # 💡 利用者には詳細を出さない
@@ -4879,7 +4934,8 @@ def run_bot(program: ast.Program, token: str,
                     "on message: Botに必要な権限がありません。")
                 continue
             runtime = Runtime(program, MessageAdapter(message), context,
-                              "message", store=store_backend)
+                              "message", store=store_backend,
+            shared_store=shared_store_backend)
             try:
                 await runtime.run_body(handler.body)
             except SabaError as exc:
@@ -4919,7 +4975,8 @@ def run_bot(program: ast.Program, token: str,
                     "Botの権限とロール順位を確認してください。")
                 continue
             runtime = Runtime(program, adapter, context, event,
-                              store=store_backend)
+                              store=store_backend,
+            shared_store=shared_store_backend)
             try:
                 await runtime.run_body(handler.body)
             except SabaError as exc:
@@ -5503,7 +5560,8 @@ def run_bot(program: ast.Program, token: str,
             await notice(cooldown_notice(remaining))
             return
         runtime = Runtime(
-            program, adapter, context, "command", store=store_backend)
+            program, adapter, context, "command", store=store_backend,
+            shared_store=shared_store_backend)
         try:
             await runtime.run_body(command.body)
         except Exception as exc:  # 💡 利用者には詳細を出さない
@@ -5592,7 +5650,8 @@ def run_bot(program: ast.Program, token: str,
             }
             runtime = Runtime(
                 program, InteractionAdapter(interaction), context,
-                "command", store=store_backend)
+                "command", store=store_backend,
+            shared_store=shared_store_backend)
             try:
                 value = await runtime.call_function(
                     option.autocomplete or "", [current], option.line)
@@ -5737,3 +5796,5 @@ def run_bot(program: ast.Program, token: str,
         ) from exc
     finally:
         store_backend.close()
+        if shared_store_backend is not None:
+            shared_store_backend.close()

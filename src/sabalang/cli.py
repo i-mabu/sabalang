@@ -137,8 +137,16 @@ def _cmd_run(args: argparse.Namespace) -> int:
             print(f"modal {modal.id}: {modal.title}")
         for decl in program.stores:
             fields = ", ".join(
-                f"{f.name}: {f.type_name}" for f in decl.fields)
+                f"{f.name}: {f.type_name}"
+                + (" shared" if decl.is_shared(f) else "")
+                for f in decl.fields)
             print(f"store {decl.scope}: {fields}")
+        if any(decl.is_shared(f) for decl in program.stores
+               for f in decl.fields):
+            # 💡 dry-run は既定でメモリ内共有。--shared-store で
+            # 実際の共有ファイルへつなげる
+            print("shared store: "
+                  + (args.shared_store or "メモリ内（dry-run）"))
         for decl in program.schedules:
             if decl.kind == "daily":
                 timing = f"daily at {decl.time_text} {decl.timezone_name}"
@@ -173,8 +181,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
             print("extensions: " + ", ".join(program.extensions))
         if len(program.source_files) > 1:
             print("files: " + ", ".join(program.source_files))
-        # 💡 dry-run は既定でメモリ内。--store 指定時だけ永続化する
-        fake = FakeDiscord(program, store_path=args.store)
+        # 💡 dry-run は既定でメモリ内。--store / --shared-store
+        # 指定時だけ永続化する
+        fake = FakeDiscord(program, store_path=args.store,
+                           shared_store_path=args.shared_store)
         result = fake.dispatch_ready()
         _print_actions("ready", result)
         if args.message is not None:
@@ -425,6 +435,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     store_path = args.store or str(
         Path(args.file).with_suffix(".store.db"))
     run_bot(program, token, store_path=store_path,
+            shared_store_path=args.shared_store,
             watch=args.watch, log_level=args.log_level,
             log_format=args.log_format)
     return 0
@@ -450,7 +461,8 @@ def _cmd_sync(args: argparse.Namespace) -> int:
     from .discord_adapter import run_bot
 
     store_path = str(Path(args.file).with_suffix(".store.db"))
-    run_bot(program, token, store_path=store_path, sync_only=True)
+    run_bot(program, token, store_path=store_path,
+            shared_store_path=args.shared_store, sync_only=True)
     print("コマンド同期が終わりました。")
     return 0
 
@@ -526,6 +538,9 @@ def build_parser() -> argparse.ArgumentParser:
     sync.add_argument(
         "--dry-run", action="store_true",
         help="Discordへ接続せず、同期計画だけを表示する")
+    sync.add_argument("--shared-store", default=None,
+                      help="共有storeの保存先ファイル（SQLite）。"
+                           "同期だけの場合は任意")
 
     run = sub.add_parser("run", help="Botを実行する")
     run.add_argument("file", help=".saba ファイル")
@@ -584,6 +599,12 @@ def build_parser() -> argparse.ArgumentParser:
                      help="dry-runで手動実行する schedule 名")
     run.add_argument("--store", default=None,
                      help="store の保存先ファイル（SQLite）。"
+                          "dry-runでは指定時だけ永続化する")
+    run.add_argument("--shared-store", default=None,
+                     help="共有store（shared と書いた項目）の保存先"
+                          "ファイル（SQLite）。共有するBot全員に同じ"
+                          "ファイルを指定する。環境変数 "
+                          "SABA_SHARED_STORE_PATH でも指定できる。"
                           "dry-runでは指定時だけ永続化する")
     run.add_argument(
         "--watch", action="store_true",

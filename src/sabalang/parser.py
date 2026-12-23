@@ -623,11 +623,23 @@ class Parser:
     # 📌 store 宣言
     def parse_store(self) -> ast.StoreDecl:
         start = self.advance()  # 💡 store
+        # 💡 store shared member の形で宣言全体を共有storeへ入れる
+        shared = False
+        if self._is_ident("shared"):
+            self.advance()
+            shared = True
         scope = self.expect_ident("store の範囲")
         if str(scope.value) not in {"guild", "member", "global"}:
             raise self.error(
-                "store の範囲は guild、member、global のどれかです。", scope)
-        decl = ast.StoreDecl(scope=str(scope.value), line=start.line)
+                "store の範囲は guild、member、global のどれかです。"
+                "共有する場合は store shared member のように"
+                "書いてください。", scope)
+        # 💡 store member shared の書き方も受け付ける
+        if self._is_ident("shared"):
+            self.advance()
+            shared = True
+        decl = ast.StoreDecl(scope=str(scope.value), line=start.line,
+                             shared=shared)
         self.skip_separators()
         self.expect_symbol("{", "store 宣言")
         self.skip_separators()
@@ -640,18 +652,27 @@ class Parser:
             field_decl = ast.StoreField(
                 name=str(name.value), type_name=str(type_token.value),
                 line=name.line)
-            if self._is_ident("default"):
-                self.advance()
-                sign = 1
-                if self._is_symbol("-"):
+            # 💡 default と shared はどちらの順でも書ける
+            # （例: points: number default 0 shared）
+            for _ in range(2):
+                if self._is_ident("shared"):
                     self.advance()
-                    sign = -1
-                value = self.parse_expression()
-                if not isinstance(value, ast.Literal):
-                    raise self.error("default には固定の値が必要です。")
-                field_decl.default = (
-                    sign * value.value if sign < 0 else value.value)
-                field_decl.has_default = True
+                    field_decl.shared = True
+                elif self._is_ident("default"):
+                    self.advance()
+                    sign = 1
+                    if self._is_symbol("-"):
+                        self.advance()
+                        sign = -1
+                    value = self.parse_expression()
+                    if not isinstance(value, ast.Literal):
+                        raise self.error(
+                            "default には固定の値が必要です。")
+                    field_decl.default = (
+                        sign * value.value if sign < 0 else value.value)
+                    field_decl.has_default = True
+                else:
+                    break
             decl.fields.append(field_decl)
             self.skip_separators()
         self.advance()

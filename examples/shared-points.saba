@@ -1,0 +1,57 @@
+# 📌 共有store（Bot間DB共有）のサンプル
+# 💡 shared と書いた項目だけが、複数Botで共有するSQLiteへ入ります。
+# 共有するBot全員に、同じ名前・型・default で宣言し、起動時に
+# 同じファイルを渡してください:
+#   saba run --shared-store /var/lib/sabalang/shared.db bot-a.saba
+#   saba run --shared-store /var/lib/sabalang/shared.db bot-b.saba
+# 環境変数 SABA_SHARED_STORE_PATH でも指定できます。
+# 保存先を指定しないまま実接続すると、起動エラーになります
+# （黙ってBot専用ファイルへ入れることはしません）。
+# dry-run / saba test では既定でメモリ内共有です。
+bot "sharedpointsbot" {
+  intents guilds, guild_messages, message_content
+}
+
+# 💡 points は他Botと共有、memo はこのBot専用のまま
+store member {
+  points: number default 0 shared
+  memo: string default ""
+}
+
+# 💡 宣言全体を共有する場合は store shared guild のように書きます。
+# 同じ名前の項目は、どのBotから見ても同じ値を指します。
+# 片方のBotにしか無い共有項目があっても構いませんが、
+# 同じ項目の型と default が違うと起動時にエラーになります。
+store shared guild {
+  total_earned: number default 0
+}
+
+on ready {
+  log "共有ポイントBotが起動しました"
+}
+
+# 💡 += / -= は読み取りから保存まで原子的に行われるので、
+# 複数Botが同時に加減してもポイントが消えません
+command earn {
+  description "共有ポイントを10獲得します"
+  guild_only
+  member_store.points += 10
+  guild_store.total_earned += 10
+  reply ephemeral "10ポイント獲得しました（合計 {member_store.points}）"
+}
+
+command balance {
+  description "共有ポイントを確認します"
+  reply ephemeral "現在のポイント: {member_store.points}"
+}
+
+command spend {
+  description "共有ポイントを10使います"
+  guild_only
+  if member_store.points < 10 {
+    reply ephemeral "ポイントが足りません（現在 {member_store.points}）"
+  } else {
+    member_store.points -= 10
+    reply ephemeral "10ポイント使いました（残り {member_store.points}）"
+  }
+}

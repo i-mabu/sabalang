@@ -1,0 +1,1 @@
+{"expect":{"command:balance":["現在のポイント: 10"],"command:earn":["10ポイント獲得しました（合計 10）"],"command:spend":["10ポイント使いました（残り 0）"]}}
