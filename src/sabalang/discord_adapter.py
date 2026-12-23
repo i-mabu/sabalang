@@ -4,11 +4,18 @@
 import asyncio
 import inspect
 import os
+import sys
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from . import ast_nodes as ast
 from .errors import SabaError
+from .ops import (
+    ErrorNotifier,
+    disconnect_guidance,
+    format_error_notice,
+    reconnect_guidance,
+)
 from .runtime import Runtime
 from .scheduling import next_run
 from .store import MemoryStore, SqliteStore
@@ -173,6 +180,37 @@ def run_bot(program: ast.Program, token: str,
 
     client = SabaClient()
     bot_info = _BotInfo(bot_decl.name)
+    # 💡 エラー通知先は環境変数だけ。同じ通知は60秒に1回まで
+    notifier = ErrorNotifier.from_env()
+    _ready_count = 0
+
+    async def notify_text(key: str, text: str) -> None:
+        if not notifier.should_notify(key):
+            return
+        channel = client.get_channel(int(notifier.channel_id))
+        if channel is None:
+            try:
+                channel = await client.fetch_channel(
+                    int(notifier.channel_id))
+            except Exception:
+                print("エラー通知先チャンネルへ送れませんでした。"
+                      "SABA_ERROR_CHANNEL_ID と、Botの閲覧・送信"
+                      "権限を確認してください。", file=sys.stderr)
+                return
+        try:
+            await channel.send(
+                text[:1900],
+                allowed_mentions=discord.AllowedMentions.none())
+        except Exception:
+            print("エラー通知先チャンネルへ送れませんでした。"
+                  "Botの送信権限を確認してください。", file=sys.stderr)
+
+    async def report_error(label: str, exc: BaseException) -> None:
+        text = (exc.format() if isinstance(exc, SabaError)
+                else f"{type(exc).__name__}: {exc}")
+        print(f"エラー（{label}）: {text}", file=sys.stderr)
+        await notify_text(f"{label}:{text}",
+                          format_error_notice(label, text))
 
     # 📌 画面部品の変換
     def build_embed(data: dict[str, Any]) -> Any:
@@ -234,8 +272,8 @@ def run_bot(program: ast.Program, token: str,
             store=store_backend)
         try:
             await runtime.run_body(handler.body)
-        except SabaError as exc:
-            print(exc.format())
+        except Exception as exc:  # 💡 利用者には詳細を出さない
+            await report_error(f"on {event} {target_id}", exc)
             adapter = InteractionAdapter(interaction, view)
             await adapter.reply(
                 {"content": "エラーが発生しました。", "embeds": [],
@@ -724,7 +762,7 @@ def run_bot(program: ast.Program, token: str,
                 try:
                     await runtime.run_body(decl.body)
                 except SabaError as exc:
-                    print(exc.format())
+                    await report_error(f"schedule {decl.name}", exc)
         else:
             runtime = Runtime(
                 program, LogAdapter(), {"bot": bot_info},
@@ -732,7 +770,7 @@ def run_bot(program: ast.Program, token: str,
             try:
                 await runtime.run_body(decl.body)
             except SabaError as exc:
-                print(exc.format())
+                await report_error(f"schedule {decl.name}", exc)
 
     async def schedule_loop(decl: ast.ScheduleDecl) -> None:
         # 💡 取りこぼした分は再実行せず、次回から数える
@@ -743,8 +781,7 @@ def run_bot(program: ast.Program, token: str,
             try:
                 await run_schedule_once(decl)
             except Exception as exc:  # 💡 落ちても次回は続ける
-                print(f"schedule {decl.name}: エラーが発生しました"
-                      f"（{type(exc).__name__}）。")
+                await report_error(f"schedule {decl.name}", exc)
 
     def start_schedules() -> None:
         nonlocal _schedules_started
@@ -756,6 +793,13 @@ def run_bot(program: ast.Program, token: str,
 
     @client.event
     async def on_ready() -> None:
+        nonlocal _ready_count
+        _ready_count += 1
+        if _ready_count > 1:
+            guidance = reconnect_guidance(_ready_count - 1)
+            print(guidance, file=sys.stderr)
+            await notify_text(f"reconnect:{_ready_count}",
+                              f"ℹ️ {guidance}")
         await register_persistent()
         start_schedules()
         for handler in program.handlers:
@@ -767,7 +811,15 @@ def run_bot(program: ast.Program, token: str,
             try:
                 await runtime.run_body(handler.body)
             except SabaError as exc:
-                print(exc.format())
+                await report_error(f"on ready", exc)
+
+    @client.event
+    async def on_disconnect() -> None:
+        print(disconnect_guidance(), file=sys.stderr)
+
+    @client.event
+    async def on_resumed() -> None:
+        print("Discordとの接続が再開しました。", file=sys.stderr)
 
     @client.event
     async def on_message(message: Any) -> None:
@@ -791,7 +843,7 @@ def run_bot(program: ast.Program, token: str,
             try:
                 await runtime.run_body(handler.body)
             except SabaError as exc:
-                print(exc.format())
+                await report_error(f"on message", exc)
 
     # 📌 追加イベント
     def _bot_has_permissions(guild: Any, permissions: list[str]) -> bool:
@@ -822,7 +874,7 @@ def run_bot(program: ast.Program, token: str,
             try:
                 await runtime.run_body(handler.body)
             except SabaError as exc:
-                print(exc.format())
+                await report_error(f"on {event}", exc)
 
     @client.event
     async def on_member_join(member: Any) -> None:
@@ -1026,8 +1078,8 @@ def run_bot(program: ast.Program, token: str,
                 store=store_backend)
             try:
                 await runtime.run_body(command.body)
-            except SabaError as exc:
-                print(exc.format())
+            except Exception as exc:  # 💡 利用者には詳細を出さない
+                await report_error(f"command {command.name}", exc)
                 adapter = InteractionAdapter(interaction)
                 await adapter.reply({"content": "エラーが発生しました。", "embeds": [], "components": []}, ephemeral=True)
 
@@ -1084,5 +1136,18 @@ def run_bot(program: ast.Program, token: str,
 
     try:
         client.run(token)
+    except discord.LoginFailure as exc:
+        raise SabaError(
+            "Discordへログインできませんでした。DISCORD_TOKEN が"
+            "正しいか、開発者ポータルでトークンを再発行して"
+            "いないか確認してください。トークンの値は表示しません。"
+        ) from exc
+    except discord.PrivilegedIntentsRequired as exc:
+        raise SabaError(
+            "特権intentが開発者ポータルで有効になっていません。"
+            "message_content / guild_members など、bot宣言で"
+            "使っているintentをポータル側でも有効化してください。"
+            "saba doctor でも確認できます。"
+        ) from exc
     finally:
         store_backend.close()

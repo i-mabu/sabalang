@@ -1,0 +1,6 @@
+{
+  "expect": {
+    "command:ping": ["pong"],
+    "command:echo": ["テスト"]
+  }
+}

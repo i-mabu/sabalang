@@ -14,10 +14,19 @@ from .fake import (
     FakeUser,
     FakeVoiceState,
 )
+from .ops import (
+    DoctorCheck,
+    ErrorNotifier,
+    TestCaseResult,
+    TestReport,
+    create_project,
+    run_doctor,
+    run_tests,
+)
 from .parser import parse_source
 from .store import MemoryStore, SqliteStore
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 __all__ = [
     "CheckResult",
@@ -34,6 +43,13 @@ __all__ = [
     "SabaError",
     "SqliteStore",
     "__version__",
+    "DoctorCheck",
     "check_program",
     "parse_source",
+    "ErrorNotifier",
+    "TestCaseResult",
+    "TestReport",
+    "create_project",
+    "run_doctor",
+    "run_tests",
 ]

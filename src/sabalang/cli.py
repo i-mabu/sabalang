@@ -10,6 +10,7 @@ from . import __version__
 from .checker import check_program
 from .errors import SabaError
 from .fake import FakeChannel, FakeDiscord, FakeGuild, FakeMember, FakeRole
+from .ops import TEMPLATE_NAMES, create_project, run_doctor, run_tests
 from .parser import parse_source
 
 
@@ -240,6 +241,42 @@ def _cmd_run(args: argparse.Namespace) -> int:
     return 0
 
 
+
+def _cmd_new(args: argparse.Namespace) -> int:
+    created = create_project(args.name, args.template, force=args.force)
+    print(f"{args.name} を作りました（テンプレート: {args.template}）。")
+    for path in created:
+        print(f"  {path}")
+    print("次に:")
+    print(f"  cd {args.name}")
+    print("  saba test .")
+    print("  saba doctor bot.saba")
+    return 0
+
+
+def _cmd_test(args: argparse.Namespace) -> int:
+    report = run_tests(args.path)
+    for case in report.cases:
+        if case.ok:
+            print(f"OK   {case.name}")
+        else:
+            print(f"失敗 {case.name}: {case.detail}")
+    print(f"{report.passed} 件成功、{report.failed} 件失敗"
+          f"（全 {len(report.cases)} 件）")
+    return 0 if report.failed == 0 else 1
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    checks = run_doctor(args.file)
+    marks = {"ok": "OK  ", "warn": "警告", "error": "失敗"}
+    for check in checks:
+        print(f"[{marks[check.status]}] {check.name}: {check.message}")
+    errors = sum(1 for check in checks if check.status == "error")
+    warnings = sum(1 for check in checks if check.status == "warn")
+    print(f"エラー {errors} 件、警告 {warnings} 件")
+    return 1 if errors else 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="saba",
@@ -252,6 +289,23 @@ def build_parser() -> argparse.ArgumentParser:
 
     check = sub.add_parser("check", help="接続せずに構文と定義を検査する")
     check.add_argument("file", help=".saba ファイル")
+
+    new = sub.add_parser("new", help="新しいBotプロジェクトを作る")
+    new.add_argument("name", help="プロジェクト名（小文字・数字・-・_）")
+    new.add_argument("--template", choices=TEMPLATE_NAMES,
+                     default="minimal", help="テンプレート")
+    new.add_argument("--force", action="store_true",
+                     help="空でないフォルダへも生成ファイルを上書きする")
+
+    test = sub.add_parser(
+        "test", help="偽Discordで動作確認する（接続しません）")
+    test.add_argument("path", nargs="?", default=".",
+                      help=".saba ファイルかフォルダ（既定: .）")
+
+    doctor = sub.add_parser(
+        "doctor", help="接続せずに環境と設定を診断する")
+    doctor.add_argument("file", nargs="?", default="bot.saba",
+                        help=".saba ファイル（既定: bot.saba）")
 
     run = sub.add_parser("run", help="Botを実行する")
     run.add_argument("file", help=".saba ファイル")
@@ -305,6 +359,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.subcommand == "check":
             return _cmd_check(args)
+        if args.subcommand == "new":
+            return _cmd_new(args)
+        if args.subcommand == "test":
+            return _cmd_test(args)
+        if args.subcommand == "doctor":
+            return _cmd_doctor(args)
         if args.subcommand == "run":
             return _cmd_run(args)
     except SabaError as exc:

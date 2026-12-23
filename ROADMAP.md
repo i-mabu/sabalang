@@ -49,12 +49,18 @@
   サーバーごと / global、取りこぼしは再実行しない）
 - 代入の拡張（store 項目への代入、`+=` / `-=`）
 
-## 📌 第5段階: 運用
+## ✅ 第5段階: 運用（v0.5.0）
 
-- 複数サーバー対応の拡充
-- Docker / systemd 例
-- エラー通知
-- `saba new` / `saba test` / `saba doctor`
+- `saba new`（minimal / greeting / points テンプレート、
+  Docker / docker compose / systemd 例、.env.example）
+- `saba test`（偽Discordで ready・message・全コマンド・
+  全scheduleを流し、`.test.json` の期待文字列も確認）
+- `saba doctor`（接続せずに環境・トークン有無・特権intent・
+  store保存先を診断。トークンの値は表示しない）
+- エラー通知（標準エラー＋任意の通知先チャンネル、
+  同じ通知は60秒に1回まで、メンション無効）
+- 再接続の案内（切断・再開・再接続回数、ログイン失敗と
+  特権intent未有効化の対処案内）
 
 ## 📌 第6段階: 音声
 

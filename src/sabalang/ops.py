@@ -1,0 +1,579 @@
+# 📌 運用まわり
+"""プロジェクト作成、動作確認、環境診断、エラー通知の補助。"""
+
+import json
+import os
+import re
+import stat
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Mapping
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from .checker import check_program
+from .errors import SabaError
+from .fake import FakeChannel, FakeDiscord, FakeGuild, FakeMember, FakeRole
+from .parser import parse_source
+
+# 💡 特権intentは開発者ポータル側の有効化も必要になる
+PRIVILEGED_INTENTS = {"message_content", "guild_members", "guild_presences"}
+
+_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+
+
+# 📌 プロジェクト作成（saba new）
+_TEMPLATES: dict[str, str] = {
+    "minimal": '''# 📌 {name} のBot
+bot "{name}" {{
+  intents guilds
+}}
+
+on ready {{
+  log "ログインしました"
+}}
+
+command ping {{
+  description "応答速度を確認します"
+  reply "pong"
+}}
+''',
+    "greeting": '''# 📌 {name} のBot
+bot "{name}" {{
+  intents guilds, guild_messages, message_content
+}}
+
+on ready {{
+  log "挨拶Botが起動しました"
+}}
+
+on message {{
+  if message.author.bot {{
+    stop
+  }}
+  if message.content contains "おはよう" {{
+    reply "おはようございます、{{member.mention}} さん"
+  }}
+}}
+
+command hello {{
+  description "挨拶します"
+  reply "こんにちは、{{member.mention}} さん"
+}}
+''',
+    "points": '''# 📌 {name} のBot
+bot "{name}" {{
+  intents guilds, guild_messages, message_content
+}}
+
+store member {{
+  points: number default 0
+}}
+
+on ready {{
+  log "ポイントBotが起動しました"
+}}
+
+on message {{
+  if message.content contains "おはよう" {{
+    member_store.points += 1
+    reply "おはようございます。ポイントは {{member_store.points}} です"
+  }}
+}}
+
+command points {{
+  description "自分のポイントを確認します"
+  reply ephemeral "ポイント: {{member_store.points}}"
+}}
+''',
+}
+
+_TEMPLATE_EXPECTATIONS: dict[str, dict[str, list[str]]] = {
+    "minimal": {"command:ping": ["pong"]},
+    "greeting": {"message": ["おはようございます"],
+                 "command:hello": ["こんにちは"]},
+    "points": {"message": ["ポイントは 1"], "command:points": ["ポイント:"]},
+}
+
+TEMPLATE_NAMES = tuple(_TEMPLATES)
+
+
+def _project_files(name: str, template: str) -> dict[str, str]:
+    return {
+        "bot.saba": _TEMPLATES[template].format(name=name),
+        "bot.test.json": json.dumps(
+            {"expect": _TEMPLATE_EXPECTATIONS[template]},
+            ensure_ascii=False, indent=2) + "\n",
+        "README.md": f"""# {name}
+
+SabaLang で書いた Discordbot です。
+
+## 動作確認（Discordへ接続しません）
+
+```bash
+saba check bot.saba
+saba test .
+saba doctor bot.saba
+saba run --dry-run bot.saba --command ping
+```
+
+## 実接続
+
+トークンは環境変数 `DISCORD_TOKEN` で渡します。コードや
+Gitへ書かないでください。
+
+```bash
+DISCORD_TOKEN="..." saba run bot.saba
+```
+
+任意で、エラー通知先チャンネルのIDを
+`SABA_ERROR_CHANNEL_ID` に設定できます。同じエラーの通知は
+60秒に1回までへ抑えます。store の保存先は
+`SABA_STORE_PATH` でも変えられます。
+
+## Docker
+
+```bash
+cp .env.example .env  # DISCORD_TOKEN を入れる
+docker compose up -d --build
+```
+
+## systemd
+
+`deploy/sabalang.service` は配置例です。パスと利用者を
+環境に合わせて直してから使ってください。
+""",
+        ".env.example": (
+            "# 💡 実接続に必要。値はGitへ入れない\n"
+            "DISCORD_TOKEN=\n"
+            "# 💡 任意。エラー通知先チャンネルのID（数字だけ）\n"
+            "SABA_ERROR_CHANNEL_ID=\n"
+            "# 💡 任意。store の保存先\n"
+            "SABA_STORE_PATH=\n"
+        ),
+        ".gitignore": ".env\n*.store.db\n__pycache__/\n",
+        "Dockerfile": """FROM python:3.12-slim
+WORKDIR /app
+RUN pip install --no-cache-dir \\
+    "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git"
+COPY bot.saba ./bot.saba
+RUN mkdir -p /app/data
+VOLUME ["/app/data"]
+CMD ["saba", "run", "--store", "/app/data/bot.store.db", "bot.saba"]
+""",
+        "docker-compose.yml": f"""services:
+  bot:
+    build: .
+    container_name: {name}
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data
+""",
+        "deploy/sabalang.service": f"""[Unit]
+Description={name} (SabaLang Discordbot)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=sabalang
+WorkingDirectory=/opt/{name}
+EnvironmentFile=/etc/{name}.env
+ExecStart=/usr/local/bin/saba run --store /var/lib/{name}/bot.store.db /opt/{name}/bot.saba
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/{name}
+
+[Install]
+WantedBy=multi-user.target
+""",
+    }
+
+
+def create_project(name: str, template: str = "minimal",
+                   parent: str | Path = ".",
+                   force: bool = False) -> list[Path]:
+    """新しいBotプロジェクトを作り、作ったファイルの一覧を返す。"""
+    if not _NAME_RE.match(name):
+        raise SabaError(
+            "プロジェクト名は小文字の英字で始まる、"
+            "小文字・数字・-・_ の32文字以内にしてください。")
+    if template not in _TEMPLATES:
+        raise SabaError(
+            "テンプレートは " + "、".join(TEMPLATE_NAMES)
+            + " のどれかです。")
+    root = Path(parent) / name
+    if root.exists() and any(root.iterdir()) and not force:
+        raise SabaError(
+            f"{root} は空ではありません。"
+            "上書きする場合は --force を付けてください。")
+    created: list[Path] = []
+    for relative, content in _project_files(name, template).items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        created.append(path)
+    return created
+
+
+# 📌 動作確認（saba test）
+@dataclass
+class TestCaseResult:
+    name: str
+    ok: bool
+    detail: str = ""
+
+
+@dataclass
+class TestReport:
+    cases: list[TestCaseResult] = field(default_factory=list)
+
+    @property
+    def passed(self) -> int:
+        return sum(1 for case in self.cases if case.ok)
+
+    @property
+    def failed(self) -> int:
+        return len(self.cases) - self.passed
+
+
+def _discover_saba_files(path: Path) -> list[Path]:
+    if path.is_file():
+        return [path]
+    if path.is_dir():
+        return sorted(
+            p for p in path.rglob("*.saba")
+            if not any(part.startswith(".") or part == "build"
+                       for part in p.relative_to(path).parts))
+    raise SabaError(f"{path} が見つかりません。")
+
+
+def _load_expectations(saba_path: Path) -> dict[str, list[str]]:
+    sidecar = saba_path.with_suffix(".test.json")
+    if not sidecar.is_file():
+        return {}
+    try:
+        data = json.loads(sidecar.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise SabaError(
+            f"{sidecar.name} を読めません: {exc}") from exc
+    expect = data.get("expect", {}) if isinstance(data, dict) else {}
+    if not isinstance(expect, dict):
+        raise SabaError(f"{sidecar.name} の expect はオブジェクトです。")
+    result: dict[str, list[str]] = {}
+    for key, value in expect.items():
+        if isinstance(value, str):
+            result[str(key)] = [value]
+        elif isinstance(value, list):
+            result[str(key)] = [str(item) for item in value]
+        else:
+            raise SabaError(
+                f"{sidecar.name} の expect.{key} は文字列か配列です。")
+    return result
+
+
+def _dummy_options(command: Any) -> dict[str, Any]:
+    options: dict[str, Any] = {}
+    for option in command.options:
+        if option.type_name == "string":
+            options[option.name] = "テスト"
+        elif option.type_name == "number":
+            value = option.minimum if option.minimum is not None else 1
+            if option.maximum is not None:
+                value = min(value, option.maximum)
+            options[option.name] = value
+        elif option.type_name == "boolean":
+            options[option.name] = False
+        elif option.type_name == "channel":
+            options[option.name] = FakeChannel(name="general")
+        elif option.type_name == "role":
+            options[option.name] = FakeRole(name="member")
+        else:  # 💡 member / user
+            options[option.name] = FakeMember(name="target")
+    return options
+
+
+def _result_text(result: Any) -> str:
+    parts: list[str] = []
+    for action in result.actions:
+        if action.text:
+            parts.append(action.text)
+        for embed in action.embeds:
+            parts.append(str(embed.get("title", "")))
+            parts.append(str(embed.get("description", "")))
+    return "\n".join(parts)
+
+
+def run_tests(path_text: str = ".") -> TestReport:
+    """偽Discordで ready・message・全コマンド・全scheduleを流す。
+
+    隣に `<名前>.test.json` があれば、ケース名ごとの期待文字列
+    （部分一致）も確認する。実Discordへは接続しない。
+    """
+    path = Path(path_text)
+    files = _discover_saba_files(path)
+    if not files:
+        raise SabaError(f"{path} の中に .saba ファイルがありません。")
+    report = TestReport()
+    for saba_path in files:
+        label = str(saba_path)
+        try:
+            expectations = _load_expectations(saba_path)
+            program = parse_source(
+                saba_path.read_text(encoding="utf-8"), label)
+            check_program(program)
+        except SabaError as exc:
+            report.cases.append(
+                TestCaseResult(f"{label}:check", False, exc.format()))
+            continue
+        report.cases.append(TestCaseResult(f"{label}:check", True))
+
+        fake = FakeDiscord(program)
+        member = FakeMember(permissions={
+            "kick_members", "ban_members", "moderate_members",
+            "manage_roles", "manage_channels", "manage_messages",
+            "manage_guild"})
+        guild = FakeGuild(
+            channels=[FakeChannel(name="ようこそ"),
+                      FakeChannel(id="200000000000000002", name="general")],
+            roles=[FakeRole(name="member"),
+                   FakeRole(id="600000000000000002", name="運営")])
+
+        cases: list[tuple[str, Any]] = [
+            ("ready", lambda: fake.dispatch_ready()),
+            ("message", lambda: fake.dispatch_message(
+                "おはよう", author=member, guild=guild)),
+        ]
+        for command in program.commands:
+            cases.append((
+                f"command:{command.name}",
+                lambda c=command: fake.run_command(
+                    c.name, _dummy_options(c), member=member, guild=guild)))
+        for decl in program.schedules:
+            cases.append((
+                f"schedule:{decl.name}",
+                lambda d=decl: fake.dispatch_schedule(d.name, guild=guild)))
+
+        try:
+            for case_name, run in cases:
+                name = f"{label}:{case_name}"
+                try:
+                    result = run()
+                except SabaError as exc:
+                    report.cases.append(
+                        TestCaseResult(name, False, exc.format()))
+                    continue
+                except Exception as exc:  # 💡 1件の失敗で全体を止めない
+                    report.cases.append(TestCaseResult(
+                        name, False,
+                        f"{type(exc).__name__}: {exc}"))
+                    continue
+                missing = [text for text in expectations.get(case_name, [])
+                           if text not in _result_text(result)]
+                if missing:
+                    report.cases.append(TestCaseResult(
+                        name, False,
+                        "期待した文字列がありません: "
+                        + "、".join(missing)))
+                else:
+                    report.cases.append(TestCaseResult(name, True))
+        finally:
+            fake.close()
+    return report
+
+
+# 📌 環境診断（saba doctor）
+@dataclass
+class DoctorCheck:
+    name: str
+    status: str  # 💡 ok / warn / error
+    message: str
+
+
+def run_doctor(path_text: str = "bot.saba",
+               env: Mapping[str, str] | None = None) -> list[DoctorCheck]:
+    """接続せずに、実接続で詰まりやすい点を確認する。
+
+    トークンの値は表示しない。
+    """
+    environ = os.environ if env is None else env
+    checks: list[DoctorCheck] = []
+
+    version = sys.version_info
+    checks.append(DoctorCheck(
+        "Python",
+        "ok" if version >= (3, 11) else "error",
+        f"{version.major}.{version.minor}.{version.micro}"
+        + ("" if version >= (3, 11) else "（3.11以上が必要です）")))
+
+    try:
+        import discord  # noqa: F401
+        checks.append(DoctorCheck(
+            "discord.py", "ok", "入っています"))
+    except ImportError:
+        checks.append(DoctorCheck(
+            "discord.py", "warn",
+            "入っていません。実接続には "
+            "pip install 'sabalang[discord]' が必要です"
+            "（check / test / dry-run には不要です）"))
+
+    path = Path(path_text)
+    program = None
+    if not path.is_file():
+        checks.append(DoctorCheck(
+            "Botファイル", "error",
+            f"{path} がありません。saba new で作るか、"
+            "パスを指定してください"))
+    else:
+        try:
+            program = parse_source(path.read_text(encoding="utf-8"),
+                                   str(path))
+            result = check_program(program)
+            checks.append(DoctorCheck(
+                "Botファイル", "ok",
+                f"{path} は検査を通りました"
+                f"（コマンド {len(program.commands)} 件、"
+                f"ハンドラ {len(program.handlers)} 件）"))
+            for warning in result.warnings:
+                checks.append(DoctorCheck("検査の警告", "warn", warning))
+        except SabaError as exc:
+            checks.append(DoctorCheck(
+                "Botファイル", "error", exc.format()))
+
+    if environ.get("DISCORD_TOKEN"):
+        checks.append(DoctorCheck(
+            "DISCORD_TOKEN", "ok",
+            "設定されています（値は表示しません）"))
+    else:
+        checks.append(DoctorCheck(
+            "DISCORD_TOKEN", "warn",
+            "未設定です。実接続のときだけ環境変数で渡してください。"
+            "コードやGitへ書かないでください"))
+
+    error_channel = environ.get("SABA_ERROR_CHANNEL_ID", "")
+    if not error_channel:
+        checks.append(DoctorCheck(
+            "エラー通知", "warn",
+            "SABA_ERROR_CHANNEL_ID が未設定です。設定すると、"
+            "実行時エラーをそのチャンネルへ通知します"))
+    elif error_channel.isdigit():
+        checks.append(DoctorCheck(
+            "エラー通知", "ok",
+            "通知先チャンネルが設定されています"))
+    else:
+        checks.append(DoctorCheck(
+            "エラー通知", "error",
+            "SABA_ERROR_CHANNEL_ID は数字だけのチャンネルIDに"
+            "してください"))
+
+    if program is not None and program.bot is not None:
+        privileged = [name for name in program.bot.intents
+                      if name in PRIVILEGED_INTENTS]
+        if privileged:
+            checks.append(DoctorCheck(
+                "特権intent", "warn",
+                "、".join(privileged)
+                + " を使います。Discord開発者ポータル側でも"
+                  "有効化してください。無効だと接続時に弾かれます"))
+        for decl in program.schedules:
+            if decl.kind == "daily":
+                try:
+                    ZoneInfo(decl.timezone_name)
+                except (ZoneInfoNotFoundError, ValueError):
+                    checks.append(DoctorCheck(
+                        "タイムゾーン", "error",
+                        f"schedule {decl.name} の "
+                        f"{decl.timezone_name} を読み込めません"))
+        if program.stores:
+            store_text = (environ.get("SABA_STORE_PATH")
+                          or str(path.with_suffix(".store.db")))
+            store_path = Path(store_text)
+            parent = store_path.parent
+            if parent.is_dir() and os.access(parent, os.W_OK):
+                checks.append(DoctorCheck(
+                    "store保存先", "ok",
+                    f"{store_path} へ書けます"))
+            else:
+                checks.append(DoctorCheck(
+                    "store保存先", "error",
+                    f"{store_path} の置き場所へ書けません。"
+                    "フォルダと権限を確認してください"))
+            if store_path.is_file() and os.name == "posix":
+                mode = stat.S_IMODE(store_path.stat().st_mode)
+                if mode & 0o077:
+                    checks.append(DoctorCheck(
+                        "store権限", "warn",
+                        f"{store_path} が所有者以外にも読める"
+                        "権限です。chmod 600 を勧めます"))
+
+    env_file = path.parent / ".env"
+    if env_file.is_file():
+        message = (".env があります。Gitへ入れないでください"
+                   "（.gitignore へ入れてください）")
+        if os.name == "posix" and stat.S_IMODE(
+                env_file.stat().st_mode) & 0o077:
+            message += "。所有者以外にも読める権限なので chmod 600 を勧めます"
+        checks.append(DoctorCheck(".env", "warn", message))
+    return checks
+
+
+# 📌 エラー通知の抑制
+class ErrorNotifier:
+    """同じエラー通知を短時間に繰り返さないための判定。"""
+
+    def __init__(self, channel_id: str = "",
+                 interval_seconds: float = 60.0) -> None:
+        self.channel_id = channel_id.strip()
+        self.interval_seconds = interval_seconds
+        self._last_sent: dict[str, float] = {}
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None,
+                 interval_seconds: float = 60.0) -> "ErrorNotifier":
+        environ = os.environ if env is None else env
+        return cls(environ.get("SABA_ERROR_CHANNEL_ID", ""),
+                   interval_seconds)
+
+    @property
+    def enabled(self) -> bool:
+        return self.channel_id.isdigit()
+
+    def should_notify(self, key: str,
+                      now: float | None = None) -> bool:
+        if not self.enabled:
+            return False
+        moment = time.monotonic() if now is None else now
+        last = self._last_sent.get(key)
+        if last is not None and moment - last < self.interval_seconds:
+            return False
+        self._last_sent[key] = moment
+        return True
+
+
+def format_error_notice(label: str, error_text: str,
+                        limit: int = 1900) -> str:
+    """通知文を作る。長すぎる場合は切り詰める。"""
+    text = f"⚠️ SabaLang エラー（{label}）\n{error_text}"
+    if len(text) > limit:
+        text = text[:limit - 1] + "…"
+    return text
+
+
+# 📌 再接続の案内
+def disconnect_guidance() -> str:
+    return ("Discordとの接続が切れました。discord.py が自動で"
+            "再接続を試みます。しばらく戻らない場合は、"
+            "ネットワーク、トークンの有効性、開発者ポータルの"
+            "intent 設定を確認してください。")
+
+
+def reconnect_guidance(count: int) -> str:
+    return (f"Discordへ再接続しました（{count}回目）。"
+            "定時実行の取りこぼしは再実行せず、次回から数えます。"
+            "永続部品はそのまま使えます。")

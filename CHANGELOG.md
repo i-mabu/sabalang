@@ -1,5 +1,27 @@
 # 📝 更新履歴
 
+## v0.5.0 - 2026-12-23
+
+第5段階（運用まわり）。
+
+- `saba new` でプロジェクト作成（minimal / greeting / points
+  テンプレート）。`bot.saba`、`bot.test.json`、README、
+  `.env.example`、`.gitignore`、`Dockerfile`、
+  `docker-compose.yml`、`deploy/sabalang.service` を生成。
+  空でないフォルダへは既定で書かず、トークンは生成しない
+- `saba test` で偽Discordによる動作確認。検査、ready、message、
+  全コマンド、全scheduleを流し、隣の `<名前>.test.json` の
+  期待文字列（部分一致）も確認する
+- `saba doctor` で接続なしの環境診断。Python、discord.py、
+  Botファイル、`DISCORD_TOKEN` の有無（値は表示しない）、
+  特権intent、store保存先、`.env` を確認する
+- エラー通知。実行時エラーは標準エラーへ出し、利用者には詳細を
+  出さない。`SABA_ERROR_CHANNEL_ID` 設定時はそのチャンネルへも
+  通知し、同じ通知は60秒に1回まで、メンション無効
+- 再接続の案内。切断・再開・再接続回数を知らせ、ログイン失敗と
+  特権intent未有効化は日本語の対処案内で終了する
+- サンプル `examples/ping.test.json`
+
 ## v0.4.0 - 2026-12-23
 
 第4段階（保存と定時実行）。

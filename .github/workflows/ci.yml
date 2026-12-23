@@ -31,3 +31,5 @@ jobs:
           saba run --dry-run examples/panel.saba --command panel --button yes
           saba run --dry-run examples/panel.saba --command guide --button page_next
           saba run --dry-run examples/points.saba --message "おはよう" --command points --schedule morning
+          saba test examples
+          saba doctor examples/ping.saba

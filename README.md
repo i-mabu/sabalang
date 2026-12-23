@@ -4,8 +4,8 @@ Discordbot専用言語。拡張子は `.saba`、コマンドは `saba` です。
 
 | 項目 | 内容 |
 |---|---|
-| バージョン | v0.4.0 |
-| 状態 | 第4段階（保存と定時実行） |
+| バージョン | v0.5.0 |
+| 状態 | 第5段階（運用まわり） |
 | 実装 | Python 3.11+ |
 | ライセンス | MIT |
 
@@ -521,6 +521,82 @@ schedule heartbeat {
 - Botが止まっていた間に過ぎた分は、再実行しません。
   起動後の次回から数えます。
 
+## 運用まわり（第5段階）
+
+### saba new（プロジェクト作成）
+
+```bash
+saba new mybot
+saba new mybot --template greeting
+saba new mybot --template points
+```
+
+`mybot/` の中に `bot.saba`、`bot.test.json`、README、
+`.env.example`、`.gitignore`、`Dockerfile`、
+`docker-compose.yml`、`deploy/sabalang.service`（systemd例）を
+作ります。テンプレートは `minimal`（既定）/ `greeting` /
+`points` です。空でないフォルダへは、既定では書きません。
+生成ファイルを上書きする場合だけ `--force` を付けます。
+トークンの値は生成しません。
+
+Docker では `.env.example` を `.env` へコピーして
+`DISCORD_TOKEN` を入れ、`docker compose up -d --build` で
+起動します（`restart: unless-stopped`、store は `./data` へ
+保存）。systemd 例は `Restart=on-failure` で、パスと利用者を
+環境に合わせて直してから使ってください。
+
+### saba test（動作確認）
+
+```bash
+saba test .
+saba test examples/ping.saba
+saba test examples
+```
+
+実Discordへ接続せず、偽Discordで各 `.saba` の検査、
+`ready`、`message`（「おはよう」）、全コマンド（型に合った
+仮のオプション付き）、全 schedule を流します。1件でも失敗
+すると終了コードは1です。隣に `<名前>.test.json` があると、
+ケース名ごとの期待文字列（部分一致）も確認します。
+
+```json
+{
+  "expect": {
+    "command:ping": ["pong"],
+    "message": ["おはようございます"]
+  }
+}
+```
+
+### saba doctor（環境診断）
+
+```bash
+saba doctor bot.saba
+```
+
+接続せずに、Python と discord.py の有無、Botファイルの検査、
+`DISCORD_TOKEN` の有無（値は表示しません）、特権intentの
+ポータル有効化、store 保存先の書き込み可否と権限、`.env` の
+取り扱いを確認します。エラーがあると終了コードは1、警告だけ
+なら0です。
+
+### エラー通知と再接続
+
+実接続で実行時エラーが起きると、標準エラーへ
+`エラー（場所）: 内容` の形で出し、コマンドや部品の利用者には
+詳細を出さず「エラーが発生しました。」だけを返します。
+環境変数 `SABA_ERROR_CHANNEL_ID` にチャンネルID（数字だけ）を
+設定すると、そのチャンネルへも通知します。メンションは無効で、
+同じエラーの通知は60秒に1回までへ抑えます。通知先へ送れない
+場合は、その旨と権限の確認方法を標準エラーへ出します。
+
+接続が切れたときは、discord.py が自動で再接続を試みることと、
+長時間戻らない場合の確認先（ネットワーク、トークン、
+ポータルのintent設定）を案内します。再接続できたら回数を
+知らせ、定時実行の取りこぼしは再実行せず次回から数えます。
+ログイン失敗や特権intent未有効化で起動できない場合も、
+日本語で対処方法を出して終了します。
+
 ## 安全側の既定値
 
 - トークンは環境変数 `DISCORD_TOKEN` のみ。値は表示しません。
@@ -539,6 +615,8 @@ schedule heartbeat {
 - 定時実行は最短1分間隔で、止まっていた間の取りこぼしは
   再実行しません。
 - エラーは行番号付き日本語で表示します。
+- エラー通知はメンション無効で、同じ通知は60秒に1回までです。
+- `saba new` はトークンを生成せず、`.env` を `.gitignore` へ入れます。
 
 ## CLI
 
@@ -559,6 +637,9 @@ saba run --dry-run examples/points.saba --message "おはよう" --command point
 saba run --dry-run examples/points.saba --store /tmp/points.db --command points
 saba run bot.saba
 saba run --store /var/lib/sabalang/bot.db bot.saba
+saba new mybot --template points
+saba test .
+saba doctor bot.saba
 ```
 
 ## テスト用API（偽Discord環境）
@@ -612,7 +693,6 @@ python -m unittest discover -s tests -v
 次は未実装です。
 
 - 音声（VC）
-- `saba new` / `saba test` / `saba doctor` などの補助コマンド
 
 今後の計画は [ROADMAP.md](ROADMAP.md)、構成は
 [ARCHITECTURE.md](ARCHITECTURE.md) を参照してください。

@@ -15,6 +15,7 @@ src/sabalang/
   fake.py             偽Discord環境（テスト・dry-run）
   discord_adapter.py  discord.py による実接続（任意依存）
   cli.py              saba コマンド
+  ops.py              運用（new / test / doctor、エラー通知）
   errors.py           行番号付き日本語エラー
 ```
 
@@ -83,6 +84,16 @@ src/sabalang/
   組で分け、サーバーをまたいで漏れない。未保存の項目は default を
   返し、reset で default へ戻る。保存先は SQLite
   （dry-run とテストはメモリ内）で、値は文字列・数値・真偽値だけ。
+- **運用コマンド**: `saba new` はテンプレートと Docker / systemd
+  例を生成し、トークンは生成しない。`saba test` は偽Discordで
+  ready・message・全コマンド・全scheduleを流し、`.test.json` の
+  期待文字列も確認する。`saba doctor` は接続せずに環境を診断し、
+  トークンの値は表示しない。
+- **エラー通知と再接続**: 実行時エラーは標準エラーへ出し、
+  `SABA_ERROR_CHANNEL_ID` 設定時はそのチャンネルへも通知する
+  （メンション無効、同じ通知は60秒に1回まで）。利用者には詳細を
+  出さない。切断・再開・再接続は案内を出し、取りこぼした
+  定時実行は再実行しない。
 - **定時実行**: daily はタイムゾーン付きの壁時計、every は間隔で
   次回を計算する。既定はサーバーごとに実行し、global は全体で
   1回だけ。止まっていた間の取りこぼしは再実行せず、再起動後の
