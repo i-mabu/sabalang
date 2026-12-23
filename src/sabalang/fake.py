@@ -22,6 +22,7 @@ from .commands import (
     usage_text,
 )
 from .commands import PERMISSION_NAMES
+from .env_config import BOT_OWNER_NOTICE, is_bot_owner_id
 from .errors import SabaError
 from .media import (
     AUDIO_FILE_EXTENSIONS,
@@ -873,6 +874,8 @@ class _RecordingAdapter:
         self.presence: dict[str, Any] = {
             "status": "online", "activity": "", "text": "", "url": ""}
         self.bot_info: Any = None
+        # 💡 環境変数の偽の読み取り元（既定は空。実環境は読まない）
+        self.environ: dict[str, str] = {}
         self.dm_channels: dict[str, FakeChannel] = {}
         self._next_invite = 0
         self._next_webhook_id = 850000000000000100
@@ -2833,7 +2836,8 @@ class FakeDiscord:
     def __init__(self, program: ast.Program, store: Any = None,
                  store_path: str | Path | None = None,
                  clock: datetime | None = None,
-                 seed: int | None = None) -> None:
+                 seed: int | None = None,
+                 environ: dict[str, str] | None = None) -> None:
         if program.imports:
             raise SabaError(
                 "import を使う場合は FakeDiscord.from_file で"
@@ -2842,6 +2846,10 @@ class FakeDiscord:
         self.warnings = check_program(program).warnings
         self.program = program
         self.adapter = _RecordingAdapter()
+        # 💡 env() / owner_env の読み取り元。既定は空で実環境は
+        # 読まない（テストの再現性と秘密情報の混入防止のため）
+        self._environ: dict[str, str] = dict(environ or {})
+        self.adapter.environ = self._environ
         self._reloader: ProgramReloader | None = None
         # 💡 種を指定すると乱数の結果を再現できる
         self.adapter.rng = random.Random(seed)
@@ -2886,6 +2894,16 @@ class FakeDiscord:
         if (program.bot is not None
                 and program.bot.reminder_restart == "skip"):
             self.store.drop_overdue_reminders(self.clock.timestamp())
+
+    @property
+    def environ(self) -> dict[str, str]:
+        """env() / owner_env が読む偽の環境変数。"""
+        return self._environ
+
+    @environ.setter
+    def environ(self, value: dict[str, str]) -> None:
+        self._environ = dict(value)
+        self.adapter.environ = self._environ
 
     @property
     def bot_permissions(self) -> set[str] | None:
@@ -3082,19 +3100,36 @@ class FakeDiscord:
         return merged
 
     # 📌 権限ゲート
-    def _permission_notice(self, permissions: list[str],
-                           actor: FakeMember | None = None,
-                           check_actor: bool = False
-                           ) -> ExecutionResult | None:
+    def _permission_notice(
+            self, permissions: list[str],
+            bot_permissions: list[str] | None = None,
+            actor: FakeMember | None = None,
+            check_actor: bool = False,
+            check_bot: bool = True,
+            bot_owner_only: bool = False
+    ) -> ExecutionResult | None:
+        """実行者・Botオーナー・Botの順に宣言を判定する。
+
+        permission は実行者（check_actor のとき）とBotの両方、
+        bot_permission はBotだけに要求する。ハンドラでは
+        従来どおり実行者権限は判定しない。
+        """
         if check_actor and actor is not None and permissions:
             if "administrator" not in actor.permissions and not set(
                     permissions) <= actor.permissions:
                 return ExecutionResult(actions=[Action(
                     kind="notice",
                     text="このコマンドを使う権限がありません。")])
-        if self.bot_permissions is not None and permissions:
-            if "administrator" not in self.bot_permissions and not set(
-                    permissions) <= self.bot_permissions:
+        if bot_owner_only:
+            actor_id = actor.id if actor is not None else ""
+            if not is_bot_owner_id(
+                    self.program, actor_id, self._environ):
+                return ExecutionResult(actions=[Action(
+                    kind="notice", text=BOT_OWNER_NOTICE)])
+        required = set(permissions) | set(bot_permissions or [])
+        if check_bot and self.bot_permissions is not None and required:
+            if "administrator" not in self.bot_permissions and not (
+                    required <= self.bot_permissions):
                 return ExecutionResult(actions=[Action(
                     kind="notice",
                     text="Botに必要な権限がありません。"
@@ -3125,7 +3160,10 @@ class FakeDiscord:
         for handler in self.program.handlers:
             if handler.event != event:
                 continue
-            notice = self._permission_notice(handler.permissions)
+            notice = self._permission_notice(
+                handler.permissions, handler.bot_permissions,
+                actor=member,
+                bot_owner_only=handler.bot_owner_only)
             if notice is not None:
                 merged.actions.extend(notice.actions)
                 continue
@@ -3839,6 +3877,13 @@ class FakeDiscord:
         for handler in self.program.handlers:
             if handler.event != "message":
                 continue
+            notice = self._permission_notice(
+                handler.permissions, handler.bot_permissions,
+                actor=author, check_bot=not dm,
+                bot_owner_only=handler.bot_owner_only)
+            if notice is not None:
+                merged.actions.extend(notice.actions)
+                continue
             context = {
                 "message": message,
                 "author": author,
@@ -4175,6 +4220,9 @@ class FakeDiscord:
         member = member or FakeMember()
         channel = channel or FakeChannel()
         guild = guild or FakeGuild()
+        if command.bot_owner_only and not is_bot_owner_id(
+                self.program, member.id, self._environ):
+            return []
         self._register_guild(guild)
         if guild.id:
             if member.guild is None:
@@ -4242,7 +4290,10 @@ class FakeDiscord:
                 text="このコマンドを使う権限がありません。",
                 ephemeral=True)])
         notice = self._permission_notice(
-            command.permissions, actor=member, check_actor=True)
+            command.permissions, command.bot_permissions,
+            actor=member, check_actor=True,
+            check_bot=context == "guild",
+            bot_owner_only=command.bot_owner_only)
         if notice is not None:
             return notice
         interaction = FakeInteraction(
@@ -4342,7 +4393,8 @@ class FakeDiscord:
 
     async def _run_schedule(self, decl: ast.ScheduleDecl,
                             guild: FakeGuild | None) -> ExecutionResult:
-        notice = self._permission_notice(decl.permissions)
+        notice = self._permission_notice(
+            decl.permissions, decl.bot_permissions)
         if notice is not None:
             return notice
         context: dict[str, Any] = {"bot": self.bot_info}
@@ -4437,7 +4489,8 @@ class FakeDiscord:
                 kind="notice",
                 text=f"reminder {record['name']} が宣言されて"
                      "いないため実行しませんでした。")])
-        notice = self._permission_notice(decl.permissions)
+        notice = self._permission_notice(
+            decl.permissions, decl.bot_permissions)
         if notice is not None:
             return notice
         guild = next(
@@ -4908,6 +4961,12 @@ class FakeDiscord:
         if handler is None:
             raise SabaError(f"on {event} {target_id} がありません。",
                             None, self.program.filename)
+        notice = self._permission_notice(
+            handler.permissions, handler.bot_permissions,
+            actor=member, check_bot=bool(guild.id),
+            bot_owner_only=handler.bot_owner_only)
+        if notice is not None:
+            return notice
         interaction = FakeInteraction(member=member, channel=channel,
                                       guild=guild)
         message = FakeMessage(author=member, channel=channel, guild=guild)

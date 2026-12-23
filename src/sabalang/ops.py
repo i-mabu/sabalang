@@ -14,6 +14,7 @@ from typing import Any, Mapping
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .checker import check_program
+from .env_config import resolve_owner_ids
 from .errors import SabaError
 from .fake import (
     FakeAttachment,
@@ -754,6 +755,29 @@ def run_doctor(path_text: str = "bot.saba",
                 + f"応答上限 {program.bot.http_max_bytes}バイト、"
                 + ("http可" if program.bot.http_allow_http
                    else "httpsのみ") + "）"))
+        # 💡 環境変数とBotオーナーは名前と設定有無だけ出す
+        for env_name in program.bot.env_allow:
+            if environ.get(env_name):
+                checks.append(DoctorCheck(
+                    f"env {env_name}", "ok",
+                    "設定されています（値は表示しません）"))
+            else:
+                checks.append(DoctorCheck(
+                    f"env {env_name}", "warn",
+                    "未設定です。env() は未設定時の値を返します"))
+        if program.bot.owner_env or program.bot.owner_ids:
+            owner_count = len(resolve_owner_ids(program, environ))
+            if owner_count:
+                checks.append(DoctorCheck(
+                    "Botオーナー", "ok",
+                    f"{owner_count} 件のユーザーIDが有効です"
+                    "（値は表示しません）"))
+            else:
+                checks.append(DoctorCheck(
+                    "Botオーナー", "warn",
+                    "有効なユーザーIDがありません。"
+                    "owner_env の環境変数を確認してください"
+                    "（未設定の間は誰もオーナーになれません）"))
         if program.reminders:
             checks.append(DoctorCheck(
                 "リマインダー", "ok",

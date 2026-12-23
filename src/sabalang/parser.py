@@ -38,7 +38,8 @@ RESERVED = {
     "disabled", "placeholder", "label", "paragraph", "short",
     "min_length", "max_length", "footer", "color", "thumbnail",
     "image", "inline", "min_values", "max_values",
-    "permission", "guild_only", "none", "exists", "components",
+    "permission", "bot_permission", "bot_owner_only",
+    "guild_only", "none", "exists", "components",
     "store", "schedule", "reset", "fn", "return", "for", "in",
     "break", "continue", "history", "limit",
     "guild_store", "member_store", "global_store",
@@ -287,12 +288,25 @@ class Parser:
                         "reminder_restart は fire か skip です。",
                         start)
                 decl.reminder_restart = mode
+            elif self._is_ident("env"):
+                self._parse_env_settings(decl, start)
+            elif self._is_ident("owner_id"):
+                self.advance()
+                decl.owner_ids.extend(
+                    self._parse_string_list("owner_id"))
+            elif self._is_ident("owner_env"):
+                self.advance()
+                if decl.owner_env:
+                    raise self.error(
+                        "owner_env は1つだけ書けます。", start)
+                decl.owner_env = self._plain_string(
+                    self._expect_string("owner_env"))
             else:
                 raise self.error(
                     "bot 宣言の中には intents、prefix、presence、"
                     "voice_recording、command_sync、timezone、"
-                    "sharding、logging、http、reminder_restart "
-                    "だけ書けます。")
+                    "sharding、logging、http、reminder_restart、"
+                    "env、owner_id、owner_env だけ書けます。")
             self.skip_separators()
         self.advance()  # 💡 }
         return decl
@@ -405,6 +419,26 @@ class Parser:
             self.skip_separators()
         self.advance()  # 💡 }
 
+    def _parse_env_settings(self, decl: ast.BotDecl,
+                            start: Token) -> None:
+        # 💡 env { allow "ALLOWED_GUILD_IDS", "NOTIFY_CHANNEL_ID" }
+        self.advance()
+        self.skip_separators()
+        self.expect_symbol("{", "env 宣言")
+        self.skip_separators()
+        while not self._is_symbol("}"):
+            if self.peek().kind == "EOF":
+                raise self.error("env 宣言が閉じていません。", start)
+            if self._is_ident("allow"):
+                self.advance()
+                decl.env_allow.extend(
+                    self._parse_string_list("env allow"))
+            else:
+                raise self.error(
+                    "env の中には allow だけ書けます。")
+            self.skip_separators()
+        self.advance()  # 💡 }
+
     def _parse_string_list(self, what: str) -> list[str]:
         values = [self._plain_string(self._expect_string(what))]
         while self._is_symbol(","):
@@ -445,19 +479,25 @@ class Parser:
         if str(event.value) in {"button", "select", "modal"}:
             target = self.expect_new_name("部品ID")
             target_id = str(target.value)
-        permissions, guild_only, body = self.parse_declared_block()
+        declared = self.parse_declared_block()
         return ast.Handler(
-            event=str(event.value), body=body, line=start.line,
-            target_id=target_id, permissions=permissions,
-            guild_only=guild_only,
+            event=str(event.value), body=declared[4], line=start.line,
+            target_id=target_id, permissions=declared[0],
+            bot_permissions=declared[1], guild_only=declared[2],
+            bot_owner_only=declared[3],
         )
 
     # 📌 権限宣言つきブロック
-    def parse_declared_block(self) -> tuple[list[str], bool, list[object]]:
+    def parse_declared_block(
+            self) -> tuple[list[str], list[str], bool, bool, list[object]]:
+        # 💡 戻り値は permission、bot_permission、guild_only、
+        # bot_owner_only、本文の順
         self.skip_separators()
         self.expect_symbol("{", "ブロック")
         permissions: list[str] = []
+        bot_permissions: list[str] = []
         guild_only = False
+        bot_owner_only = False
         body: list[object] = []
         self.skip_separators()
         while not self._is_symbol("}"):
@@ -465,21 +505,22 @@ class Parser:
                 raise self.error("ブロックが閉じていません。")
             if not body and self._is_ident("permission"):
                 self.advance()
-                while True:
-                    permissions.append(
-                        str(self.expect_ident("権限名").value))
-                    if self._is_symbol(","):
-                        self.advance()
-                        continue
-                    break
+                permissions.extend(self._parse_ident_list("権限名"))
+            elif not body and self._is_ident("bot_permission"):
+                self.advance()
+                bot_permissions.extend(self._parse_ident_list("権限名"))
             elif not body and self._is_ident("guild_only"):
                 self.advance()
                 guild_only = True
+            elif not body and self._is_ident("bot_owner_only"):
+                self.advance()
+                bot_owner_only = True
             else:
                 body.append(self.parse_statement())
             self.skip_separators()
         self.advance()
-        return permissions, guild_only, body
+        return (permissions, bot_permissions, guild_only,
+                bot_owner_only, body)
 
     # 📌 モーダル宣言
     def parse_modal(self) -> ast.ModalDecl:
@@ -631,13 +672,15 @@ class Parser:
                 raise self.error("schedule 宣言が閉じていません。", start)
             if not decl.body and self._is_ident("permission"):
                 self.advance()
-                while True:
-                    decl.permissions.append(
-                        str(self.expect_ident("権限名").value))
-                    if self._is_symbol(","):
-                        self.advance()
-                        continue
-                    break
+                decl.permissions.extend(
+                    self._parse_ident_list("権限名"))
+            elif not decl.body and self._is_ident("bot_permission"):
+                self.advance()
+                decl.bot_permissions.extend(
+                    self._parse_ident_list("権限名"))
+            elif not decl.body and self._is_ident("bot_owner_only"):
+                self.advance()
+                decl.bot_owner_only = True
             elif not decl.body and self._is_ident("daily"):
                 if seen_timing:
                     raise self.error(
@@ -727,11 +770,12 @@ class Parser:
         start = self.advance()  # 💡 fn
         name = self.expect_new_name("関数名")
         params = self._parse_params("関数宣言")
-        permissions, guild_only, body = self.parse_declared_block()
+        declared = self.parse_declared_block()
         return ast.FunctionDecl(
-            name=str(name.value), params=params, body=body,
-            line=start.line, permissions=permissions,
-            guild_only=guild_only)
+            name=str(name.value), params=params, body=declared[4],
+            line=start.line, permissions=declared[0],
+            bot_permissions=declared[1], guild_only=declared[2],
+            bot_owner_only=declared[3])
 
     # 📌 リマインダー宣言
     def parse_reminder(self) -> ast.ReminderDecl:
@@ -740,11 +784,12 @@ class Parser:
         params: list[tuple[str, str]] = []
         if self._is_symbol("("):
             params = self._parse_params("reminder 宣言")
-        permissions, guild_only, body = self.parse_declared_block()
+        declared = self.parse_declared_block()
         return ast.ReminderDecl(
-            name=str(name.value), params=params, body=body,
-            line=start.line, permissions=permissions,
-            guild_only=guild_only)
+            name=str(name.value), params=params, body=declared[4],
+            line=start.line, permissions=declared[0],
+            bot_permissions=declared[1], guild_only=declared[2],
+            bot_owner_only=declared[3])
 
     # 📌 履歴宣言
     def parse_history(self) -> ast.HistoryDecl:
@@ -861,6 +906,15 @@ class Parser:
             self.advance()
             target.permissions.extend(  # type: ignore[attr-defined]
                 self._parse_ident_list("権限名"))
+            return True
+        if self._is_ident("bot_permission"):
+            self.advance()
+            target.bot_permissions.extend(  # type: ignore[attr-defined]
+                self._parse_ident_list("権限名"))
+            return True
+        if self._is_ident("bot_owner_only"):
+            self.advance()
+            target.bot_owner_only = True  # type: ignore[attr-defined]
             return True
         if self._is_ident("guild_only"):
             self.advance()
@@ -1001,7 +1055,8 @@ class Parser:
                     group, in_group=depth > 1):
                 raise self.error(
                     "command_group の中には description、permission、"
-                    "guild_only、contexts、installs、guilds、"
+                    "bot_permission、bot_owner_only、guild_only、"
+                    "contexts、installs、guilds、"
                     "cooldown、command、command_group だけ書けます。")
             self.skip_separators()
         self.advance()  # 💡 }

@@ -31,6 +31,7 @@ from .commands import (
     is_guild_id,
     resolve_commands,
 )
+from .env_config import env_name_problem, owner_configured
 from .errors import SabaError
 from .http_client import host_allowed, valid_allow_host
 from .logbook import LOG_FORMATS, normalize_level
@@ -997,6 +998,12 @@ class Checker:
         self.reminder_decls: dict[str, ast.ReminderDecl] = {}
         self._loop_depth = 0
         self._in_function = False
+        # 💡 検査中の宣言の実行者権限（permission だけ）。
+        # 本体検査へ渡す権限集合は bot_permission との合併で、
+        # administrator 付与と関数伝播だけ実行者側で判定する
+        self._actor_permissions: frozenset = frozenset()
+        self._actor_bot_owner_only = False
+        self._uses_bot_owner = False
         self._current_filename = program.filename
 
     def error(self, message: str, line: int) -> SabaError:
@@ -1048,8 +1055,15 @@ class Checker:
                     + " です。",
                     handler.line,
                 )
-            self._check_permissions(
-                handler.permissions, handler.line)
+            self._check_declared_permissions(handler)
+            if handler.bot_owner_only:
+                self._uses_bot_owner = True
+                if not ({"member", "author"}
+                        & set(CONTEXTS[handler.event])):
+                    raise self.error(
+                        f"on {handler.event} には bot_owner_only を"
+                        "書けません（実行者がいないイベントです）。",
+                        handler.line)
             required_intent = EVENT_INTENTS.get(handler.event)
             if required_intent and required_intent not in bot.intents:
                 raise self.error(
@@ -1083,9 +1097,9 @@ class Checker:
                     scope[field_decl.name] = _modal_value_type(field_decl)
                     if field_decl.kind != "text":
                         scope[f"{field_decl.name}_values"] = "list"
-            self._check_body(handler.body, scope, handler.event,
-                             frozenset(handler.permissions),
-                             handler.guild_only)
+            self._check_declared_body(
+                handler, handler.body, scope, handler.event,
+                handler.guild_only)
 
         self._check_all_commands()
 
@@ -1093,7 +1107,37 @@ class Checker:
         self._check_reminders()
 
         self._check_component_handlers(seen_handlers)
+        if self._uses_bot_owner and not owner_configured(program):
+            self.warnings.append(
+                "bot_owner_only / is_bot_owner を使っていますが、"
+                "bot 宣言に owner_id も owner_env もありません。"
+                "このままでは誰もBotオーナーになれません。")
         return CheckResult(warnings=self.warnings)
+
+    # 📌 宣言つき本体の検査
+    def _check_declared_body(self, decl: object, body: list,
+                             scope: dict[str, str], context: str,
+                             guild_only: bool) -> None:
+        """permission と bot_permission の合併で本体を検査する。
+
+        危険な操作はどちらかの宣言で守られる。実行者側の
+        判定が要る箇所のため、permission だけを別に保持する。
+        """
+        previous_permissions = self._actor_permissions
+        previous_owner_only = self._actor_bot_owner_only
+        self._actor_permissions = frozenset(decl.permissions)  # type: ignore[attr-defined]
+        self._actor_bot_owner_only = bool(decl.bot_owner_only)  # type: ignore[attr-defined]
+        if decl.bot_owner_only:  # type: ignore[attr-defined]
+            self._uses_bot_owner = True
+        try:
+            self._check_body(
+                body, scope, context,
+                frozenset(decl.permissions)  # type: ignore[attr-defined]
+                | frozenset(decl.bot_permissions),  # type: ignore[attr-defined]
+                guild_only)
+        finally:
+            self._actor_permissions = previous_permissions
+            self._actor_bot_owner_only = previous_owner_only
 
     # 📌 store 検査
     def _check_stores(self) -> None:
@@ -1190,6 +1234,7 @@ class Checker:
             "has_all_permissions", "member_permissions",
             "bot_permissions", "has_role", "has_any_role",
             "has_all_roles", "is_owner", "is_administrator",
+            "is_bot_owner", "bot_owner_ids", "env", "env_list",
             "list_channel_overwrites", "channel_overwrite",
             "first_attachment",
             "trim", "strip", "lower", "upper", "title_case",
@@ -1228,7 +1273,7 @@ class Checker:
                     decl.line)
             self.function_decls[decl.name] = decl
         for decl in self.program.functions:
-            self._check_permissions(decl.permissions, decl.line)
+            self._check_declared_permissions(decl)
             if len(decl.params) > 10:
                 raise self.error(
                     "関数の引数は10個までです。", decl.line)
@@ -1272,9 +1317,9 @@ class Checker:
             self._inject_store_scope(scope)
             self._in_function = True
             try:
-                self._check_body(
-                    decl.body, scope, "function",
-                    frozenset(decl.permissions), decl.guild_only)
+                self._check_declared_body(
+                    decl, decl.body, scope, "function",
+                    decl.guild_only)
             finally:
                 self._in_function = False
 
@@ -1296,7 +1341,11 @@ class Checker:
                 raise self.error(
                     f"schedule {decl.name} が重なっています。", decl.line)
             seen.add(decl.name)
-            self._check_permissions(decl.permissions, decl.line)
+            self._check_declared_permissions(decl)
+            if decl.bot_owner_only:
+                raise self.error(
+                    "schedule には bot_owner_only を書けません"
+                    "（実行者がいないためです）。", decl.line)
             if decl.kind == "daily":
                 if parse_daily_time(decl.time_text) is None:
                     raise self.error(
@@ -1318,9 +1367,8 @@ class Checker:
                 scope = {"bot": "bot"}
                 context = "schedule_global"
             self._inject_store_scope(scope)
-            self._check_body(
-                decl.body, scope, context,
-                frozenset(decl.permissions), decl.per_guild)
+            self._check_declared_body(
+                decl, decl.body, scope, context, decl.per_guild)
 
     # 📌 reminder 検査
     def _check_reminders(self) -> None:
@@ -1341,7 +1389,11 @@ class Checker:
             filename = getattr(decl, "filename", None)
             if filename:
                 self._current_filename = filename
-            self._check_permissions(decl.permissions, decl.line)
+            self._check_declared_permissions(decl)
+            if decl.bot_owner_only:
+                raise self.error(
+                    "reminder には bot_owner_only を書けません"
+                    "（実行者がいないためです）。", decl.line)
             if len(decl.params) > 10:
                 raise self.error(
                     "reminder の引数は10個までです。", decl.line)
@@ -1369,9 +1421,8 @@ class Checker:
                     "record" if type_name in {"dict", "datetime"}
                     else type_name)
             self._inject_store_scope(scope)
-            self._check_body(
-                decl.body, scope, "reminder",
-                frozenset(decl.permissions), decl.guild_only)
+            self._check_declared_body(
+                decl, decl.body, scope, "reminder", decl.guild_only)
 
     # 📌 モーダル検査
     def _check_modals(self) -> None:
@@ -1681,6 +1732,32 @@ class Checker:
         if bot.reminder_restart not in {"fire", "skip"}:
             raise self.error(
                 "reminder_restart は fire か skip です。", bot.line)
+        if len(bot.env_allow) > 50:
+            raise self.error(
+                "env allow は50件までです。", bot.line)
+        seen_env: set[str] = set()
+        for name in bot.env_allow:
+            problem = env_name_problem(name)
+            if problem is not None:
+                raise self.error(problem, bot.line)
+            if name in seen_env:
+                raise self.error(
+                    f"env allow {name} が重なっています。", bot.line)
+            seen_env.add(name)
+        seen_owners: set[str] = set()
+        for owner_id in bot.owner_ids:
+            if not is_guild_id(owner_id):
+                raise self.error(
+                    "owner_id にはユーザーID（17〜20桁の数字）を"
+                    "書いてください。", bot.line)
+            if owner_id in seen_owners:
+                raise self.error(
+                    "owner_id が重なっています。", bot.line)
+            seen_owners.add(owner_id)
+        if bot.owner_env:
+            problem = env_name_problem(bot.owner_env)
+            if problem is not None:
+                raise self.error(problem, bot.line)
 
     def _check_presence_values(self, status: str, activity: str,
                                text: str, url: str, line: int) -> None:
@@ -1788,7 +1865,7 @@ class Checker:
             raise self.error(
                 "description は100文字以内にしてください。", group.line)
         self._warn_token_like(group.description, group.line)
-        self._check_permissions(group.permissions, group.line)
+        self._check_declared_permissions(group)
         self._check_command_settings(group)
         self._check_localizations(group, name_is_command=True)
         children = len(group.commands) + len(group.groups)
@@ -1984,7 +2061,7 @@ class Checker:
                     "コマンドの description は100文字以内に"
                     "してください。", command.line)
         self._warn_token_like(command.description, command.line)
-        self._check_permissions(command.permissions, command.line)
+        self._check_declared_permissions(command)
         self._check_command_settings(command)
         self._check_localizations(
             command,
@@ -2056,9 +2133,9 @@ class Checker:
             scope[option.name] = OPTION_TYPE_MAP[option.type_name]
 
         self._inject_store_scope(scope)
-        self._check_body(command.body, scope, context_kind,
-                         frozenset(command.permissions),
-                         command.guild_guaranteed)
+        self._check_declared_body(
+            command, command.body, scope, context_kind,
+            command.guild_guaranteed)
 
     def _check_option(self, command: ast.Command,
                       option: ast.Option) -> None:
@@ -2187,9 +2264,11 @@ class Checker:
                 raise self.error(
                     "autocomplete の関数は引数を1つだけ受け取ります"
                     "（入力中の文字列）。", option.line)
-            if decl.permissions:
+            if (decl.permissions or decl.bot_permissions
+                    or decl.bot_owner_only):
                 raise self.error(
-                    "autocomplete の関数に permission は書けません。",
+                    "autocomplete の関数に permission、"
+                    "bot_permission、bot_owner_only は書けません。",
                     option.line)
         if option.max_size is not None or option.extensions:
             if option.type_name != "attachment":
@@ -2256,7 +2335,23 @@ class Checker:
 
 
     # 📌 権限宣言の検査
-    def _check_permissions(self, permissions: list[str], line: int) -> None:
+    def _check_declared_permissions(self, decl: object) -> None:
+        """permission と bot_permission の両宣言を検査する。"""
+        self._check_permissions(
+            decl.permissions, decl.line, "permission")  # type: ignore[attr-defined]
+        self._check_permissions(
+            decl.bot_permissions, decl.line, "bot_permission")  # type: ignore[attr-defined]
+        overlap = (set(decl.permissions)  # type: ignore[attr-defined]
+                   & set(decl.bot_permissions))  # type: ignore[attr-defined]
+        if overlap:
+            self.warnings.append(
+                "権限 " + "、".join(sorted(overlap))
+                + " は permission と bot_permission の両方に"
+                "書かれています。permission はBot側の確認も"
+                "含むため、bot_permission 側は不要です。")
+
+    def _check_permissions(self, permissions: list[str], line: int,
+                           kind: str = "permission") -> None:
         seen: set[str] = set()
         for permission in permissions:
             if permission not in PERMISSIONS:
@@ -2273,7 +2368,7 @@ class Checker:
                 "他の権限宣言は不要です。")
         elif "administrator" in seen:
             self.warnings.append(
-                "administrator は強すぎる権限です。"
+                f"{kind} administrator は強すぎる権限です。"
                 "必要な権限だけを宣言してください。")
 
     def _require_permission(self, action: str, permissions: frozenset,
@@ -2285,7 +2380,8 @@ class Checker:
         if required not in permissions and "administrator" not in permissions:
             raise self.error(
                 f"{action} には permission {required}"
-                f"（{PERMISSIONS[required]}）の宣言が必要です。", line)
+                f"（{PERMISSIONS[required]}）か "
+                f"bot_permission {required} の宣言が必要です。", line)
         if context not in GUILD_CONTEXTS and not guild_only:
             raise self.error(
                 f"{action} はサーバー内だけの操作です。"
@@ -2791,7 +2887,8 @@ class Checker:
                         f"権限 {name} が重なっています。", line)
                 seen.add(name)
                 if (name == "administrator"
-                        and "administrator" not in permissions):
+                        and "administrator"
+                        not in self._actor_permissions):
                     raise self.error(
                         "administrator 権限を与えるには "
                         "permission administrator の宣言が必要です。"
@@ -2808,8 +2905,9 @@ class Checker:
                     and "administrator" not in permissions):
                 raise self.error(
                     "play_soundboard_sound には permission speak"
-                    "（ボイスチャンネルでの発言）の宣言も"
-                    "必要です。", stmt.line)
+                    "（ボイスチャンネルでの発言）か "
+                    "bot_permission speak の宣言も必要です。",
+                    stmt.line)
         if stmt.kind in {
                 "mute_member", "unmute_member", "deafen_member",
                 "undeafen_member", "move_member", "disconnect_member"}:
@@ -3539,7 +3637,8 @@ class Checker:
                 and "administrator" not in permissions):
             raise self.error(
                 f"{what} には permission {permission}"
-                f"（{PERMISSIONS[permission]}）の宣言が必要です。",
+                f"（{PERMISSIONS[permission]}）か "
+                f"bot_permission {permission} の宣言が必要です。",
                 line)
 
     def _check_media_send(self, attachments: list, stickers: list,
@@ -4025,8 +4124,9 @@ class Checker:
         if "send_polls" not in permissions and (
                 "administrator" not in permissions):
             raise self.error(
-                "poll には permission send_polls（投票の作成）の"
-                "宣言が必要です。", poll.line)
+                "poll には permission send_polls（投票の作成）か "
+                "bot_permission send_polls の宣言が必要です。",
+                poll.line)
         if poll.question is None:
             raise self.error("poll には question が必要です。", poll.line)
         self._check_text_expr(
@@ -4537,13 +4637,30 @@ class Checker:
                             f"関数 {name} の引数は"
                             f"{_TYPE_NAMES_JA.get(expected, expected)}に"
                             "してください。", expr.line)
-                # 💡 関数内の危険な操作は呼び出し側の権限も要る
-                missing = set(decl.permissions) - set(permissions)
-                if missing and "administrator" not in permissions:
+                # 💡 関数内の危険な操作は呼び出し側の権限も要る。
+                # permission は実行者側の宣言が根拠になり、
+                # bot_permission は permission でも代替できる
+                missing = (set(decl.permissions)
+                           - set(self._actor_permissions))
+                if (missing and "administrator"
+                        not in self._actor_permissions):
                     raise self.error(
                         f"関数 {name} には permission "
                         + "、".join(sorted(missing))
                         + " の宣言が必要です。", expr.line)
+                missing_bot = set(decl.bot_permissions) - set(permissions)
+                if missing_bot and "administrator" not in permissions:
+                    raise self.error(
+                        f"関数 {name} には bot_permission "
+                        + "、".join(sorted(missing_bot))
+                        + "（または permission）の宣言が必要です。",
+                        expr.line)
+                if decl.bot_owner_only:
+                    self._uses_bot_owner = True
+                    if not self._actor_bot_owner_only:
+                        raise self.error(
+                            f"関数 {name} には bot_owner_only の"
+                            "宣言が必要です。", expr.line)
                 if (decl.guild_only and context not in GUILD_CONTEXTS
                         and not guild_only):
                     raise self.error(
@@ -5398,6 +5515,36 @@ class Checker:
             arg = expr.args[index]
             return arg.value if isinstance(arg, ast.Literal) else None
 
+        if name in {"env", "env_list"}:
+            require({1, 2})
+            name_arg = expr.args[0]
+            if not (isinstance(name_arg, ast.Literal)
+                    and isinstance(name_arg.value, str)):
+                raise self.error(
+                    f"{name} の1番目は環境変数名の固定文字列に"
+                    f'してください（例: {name}("ALLOWED_GUILD_IDS")）。',
+                    expr.line)
+            env_name = name_arg.value
+            problem = env_name_problem(env_name)
+            if problem is not None:
+                raise self.error(problem, expr.line)
+            bot = self.program.bot
+            allowed = list(bot.env_allow) if bot else []
+            if env_name not in allowed:
+                raise self.error(
+                    f"環境変数 {env_name} は bot 宣言の env allow に"
+                    "ありません。bot 宣言へ "
+                    f'env {{ allow "{env_name}" }} のように'
+                    "許可してください。", expr.line)
+            if len(expr.args) > 1:
+                default_type = self._check_expr(
+                    expr.args[1], scope, context, permissions,
+                    guild_only)
+                if default_type not in {"string", "unknown"}:
+                    raise self.error(
+                        f"{name} の2番目（未設定時の値）は文字列に"
+                        "してください。", expr.line)
+            return "string" if name == "env" else "list"
         if name == "random_int":
             require({2})
             if any(t not in {"number", "unknown"} for t in types()):
@@ -5796,6 +5943,7 @@ class Checker:
                 "has_all_permissions", "member_permissions",
                 "bot_permissions", "has_role", "has_any_role",
                 "has_all_roles", "is_owner", "is_administrator",
+                "is_bot_owner", "bot_owner_ids",
                 "list_channel_overwrites", "channel_overwrite",
                 "first_attachment"}:
             return self._check_media_builtin(
@@ -6125,6 +6273,20 @@ class Checker:
                     f"{name} の引数はメンバーにしてください。",
                     expr.line)
             return "boolean"
+        if name == "is_bot_owner":
+            require({1}, "is_bot_owner(member)")
+            self._uses_bot_owner = True
+            found = types()
+            if found[0] not in {"member", "user", "string",
+                                "unknown"}:
+                raise self.error(
+                    "is_bot_owner の引数はメンバーかユーザーIDの"
+                    "文字列にしてください。", expr.line)
+            return "boolean"
+        if name == "bot_owner_ids":
+            require({0}, "bot_owner_ids()")
+            self._uses_bot_owner = True
+            return "list"
         if name == "list_channel_overwrites":
             require({1}, "list_channel_overwrites(channel)")
             found = types()
@@ -6222,7 +6384,9 @@ class Checker:
                 and "administrator" not in permissions):
             raise self.error(
                 f"{name} には permission read_message_history"
-                "（メッセージ履歴の閲覧）の宣言が必要です。", expr.line)
+                "（メッセージ履歴の閲覧）か "
+                "bot_permission read_message_history の宣言が"
+                "必要です。", expr.line)
         if name == "fetch_message":
             if len(expr.args) != 2:
                 raise self.error(

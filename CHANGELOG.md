@@ -1,5 +1,48 @@
 # 📝 更新履歴
 
+## v0.15.0 - 2026-12-23
+
+第15段階（Bot権限だけの宣言・環境変数の読み取り・
+Botオーナー確認）。nightcalm 試作で挙がったP0不足機能の
+第1段階を実装した（#8）。既存の `.saba` はそのまま動く。
+
+- `bot_permission`: 実行者には要求せずBot側の権限だけを
+  必須にする宣言を追加。コマンドは全員に見え
+  （default_permissions に入れない）、Botに権限が無ければ
+  案内を返して実行しない。コマンド／グループ（配下へ
+  継承）／プレフィックス／コンテキスト／イベント／
+  ボタン・選択・モーダルのハンドラ／`schedule` /
+  `reminder` / 関数に対応。危険な操作は `permission` /
+  `bot_permission` のどちらかの宣言で守られ、無宣言は
+  従来どおり検査エラー。関数の `bot_permission` は
+  呼び出し側のどちらかで満たせ、関数の `permission` は
+  呼び出し側の `permission` が必要。`administrator` 付与は
+  権限昇格防止のため実行者側の `permission administrator`
+  が引き続き必要
+- 環境変数: bot 宣言の `env { allow "名前", ... }` に
+  明示した名前だけ、`env("名前"[, "既定値"])` /
+  `env_list("名前"[, "既定値"])` で読める。名前は固定
+  文字列のみ（最大50件）。トークン・鍵・パスワード・
+  接続文字列らしい名前（`DISCORD_TOKEN`、`MY_API_KEY`、
+  `DATABASE_URL` など）は許可リストへ書いても検査・実行の
+  両方で弾く。未設定時は `""` / 既定値 / 空リスト。
+  dry-run / `saba test` / 偽Discordは実環境を読まず、
+  偽Discordは `environ=` でテスト用値を注入できる。
+  `saba doctor` と dry-run 概要は名前と設定有無だけ表示し、
+  値は表示しない
+- Botオーナー: bot 宣言の `owner_env "SABA_OWNER_ID"`
+  （カンマ区切りで複数可）と `owner_id "..."`（複数可）で
+  指定し、`bot_owner_only` 宣言、`is_bot_owner(member)`、
+  `bot_owner_ids()` で判定できる。未設定・形式不正時は
+  誰もオーナーでない（安全側）。実行者のいない
+  `schedule` / `reminder` / `on ready` へは書けず、
+  オートコンプリートは非オーナーへ候補を返さない。
+  既存 `is_owner`（サーバーオーナー）と部品 `owner_only`
+  の意味は変えていない
+- サンプル `examples/settings.saba`（期待値JSON付き）を
+  追加し、CI の check / dry-run 対象へ入れた。
+  バージョン表記を v0.15.0 へ追随した
+
 ## v0.14.0 - 2026-12-23
 
 最終段階（対応範囲表の棚卸し・残件対応・CI修正）。

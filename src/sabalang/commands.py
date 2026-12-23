@@ -191,6 +191,11 @@ def _resolve_group(group: ast.CommandGroup, path: tuple[str, ...],
     for permission in inherited.get("permissions", []):
         if permission not in group.permissions:
             group.permissions.append(permission)
+    for permission in inherited.get("bot_permissions", []):
+        if permission not in group.bot_permissions:
+            group.bot_permissions.append(permission)
+    if inherited.get("bot_owner_only"):
+        group.bot_owner_only = True
     if (group.cooldown_seconds is None
             and inherited.get("cooldown_seconds") is not None):
         group.cooldown_seconds = inherited["cooldown_seconds"]
@@ -203,6 +208,8 @@ def _resolve_group(group: ast.CommandGroup, path: tuple[str, ...],
         "guild_ids": group.guild_ids,
         "guild_only": group.guild_only,
         "permissions": list(group.permissions),
+        "bot_permissions": list(group.bot_permissions),
+        "bot_owner_only": group.bot_owner_only,
         "cooldown_seconds": group.cooldown_seconds,
         "cooldown_scope": group.cooldown_scope,
         "cooldown_rate": group.cooldown_rate,
@@ -220,6 +227,11 @@ def _resolve_group(group: ast.CommandGroup, path: tuple[str, ...],
         for permission in effective["permissions"]:
             if permission not in command.permissions:
                 command.permissions.append(permission)
+        for permission in effective["bot_permissions"]:
+            if permission not in command.bot_permissions:
+                command.bot_permissions.append(permission)
+        if effective["bot_owner_only"]:
+            command.bot_owner_only = True
         if (command.cooldown_seconds is None
                 and effective["cooldown_seconds"] is not None):
             command.cooldown_seconds = effective["cooldown_seconds"]

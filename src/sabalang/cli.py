@@ -164,6 +164,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 + ", ".join(program.bot.http_allow_hosts)
                 + f" timeout={program.bot.http_timeout}"
                 + f" max_bytes={program.bot.http_max_bytes}")
+        if program.bot.env_allow:
+            # 💡 名前だけ出し、値は出さない。dry-run では未設定扱い
+            print("env allow: " + ", ".join(program.bot.env_allow))
+        if program.bot.owner_env or program.bot.owner_ids:
+            print("bot owner: 設定あり（値は表示しません）")
         if program.extensions:
             print("extensions: " + ", ".join(program.extensions))
         if len(program.source_files) > 1:

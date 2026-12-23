@@ -316,3 +316,30 @@
   `media_permissions` の必須 `role` オプション未指定で
   失敗していたため、CI の dry-run 実行へ
   `--option role=運営` を追加した
+
+## ✅ 第15段階: Bot権限だけの宣言・環境変数・オーナー確認（v0.15.0）
+
+nightcalm 試作で挙がったP0不足機能の第1段階（#8）。
+
+- `bot_permission`: 実行者には要求せずBot側の権限だけを
+  必須にする宣言。コマンド／グループ（継承）／
+  プレフィックス／コンテキスト／イベント／部品ハンドラ／
+  `schedule` / `reminder` / 関数に対応し、checker・
+  偽Discord・実接続の全経路で判定する。既存 `permission`
+  （実行者＋Bot、default_permissions 反映）は後方互換。
+  危険な操作はどちらかの宣言で守られ、無宣言は検査エラー。
+  `administrator` 付与は実行者側宣言が引き続き必要
+- 環境変数: bot 宣言の `env allow` に明示した名前だけ
+  `env("名前"[, "既定値"])` / `env_list("名前")` で読める。
+  名前は固定文字列のみ、トークン・鍵・接続文字列らしい
+  名前は許可しても読めない。dry-run / テスト / 偽Discordは
+  実環境を読まず、偽Discordは `environ=` で注入できる。
+  doctor は設定有無だけ表示し、値は出さない
+- Botオーナー: `owner_env "SABA_OWNER_ID"` /
+  `owner_id "..."` で指定し、`bot_owner_only` 宣言と
+  `is_bot_owner(member)` / `bot_owner_ids()` で判定する。
+  未設定・形式不正時は誰もオーナーでない（安全側）。
+  既存 `is_owner`（サーバーオーナー）と部品 `owner_only`
+  （出した人だけ操作可）は意味を変えない
+- サンプル `examples/settings.saba`（期待値JSON付き）と
+  CI の check / dry-run 対象へ追加

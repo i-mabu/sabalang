@@ -4,8 +4,8 @@ Discordbot専用言語。拡張子は `.saba`、コマンドは `saba` です。
 
 | 項目 | 内容 |
 |---|---|
-| バージョン | v0.14.0 |
-| 状態 | 最終段階（対応範囲表の残件: カバー画像、サーバー設定、フォーラム細部、音声受信の任意依存、CI修正） |
+| バージョン | v0.15.0 |
+| 状態 | 第15段階（Bot権限だけの宣言、環境変数の読み取り、Botオーナー確認） |
 | 実装 | Python 3.11+ |
 | ライセンス | MIT |
 
@@ -82,12 +82,18 @@ DISCORD_TOKEN="..." saba run examples/ping.saba
 ```saba
 bot "名前" {
   intents guilds, guild_messages, message_content
+  owner_env "SABA_OWNER_ID"
+  env {
+    allow "ALLOWED_GUILD_IDS", "NOTIFY_CHANNEL_ID"
+  }
 }
 ```
 
 `intents` は discord.py の intent 名をそのまま書きます。
 メッセージ本文 `message.content` を読むには、
 `message_content` の明示が必要です（無いと検査エラー）。
+`owner_env` / `owner_id` と `env allow` は
+「設定とオーナー（第15段階）」を参照してください。
 
 ### イベント
 
@@ -689,6 +695,11 @@ command timeout {
   実接続では Discord の default_permissions に反映され、
   権限の無い人にはコマンドが見えません。Bot自身の権限も
   実行時に確認し、足りなければ案内を返します。
+- 実行者には要求せずBot側の権限だけを必須にしたい場合は
+  `bot_permission` を使います（第15段階）。コマンドは全員に
+  見え、Botに権限が無ければ案内を返して実行しません。
+  危険な操作は `permission` / `bot_permission` のどちらかの
+  宣言が無いと従来どおり検査エラーです。
 - `permission administrator` は全部入りですが、強すぎるため
   警告します。必要な権限だけを宣言してください。
 - `guild_only` のコマンドは DM では使えません。
@@ -2303,6 +2314,150 @@ command demo {
 任意ファイル読み書き、非同期の直接記述、クラスは
 意図的に対象外です。
 
+## 設定とオーナー（第15段階）
+
+サンプルは `examples/settings.saba` です。Bot権限だけの宣言、
+環境変数の読み取り、Botオーナー確認をまとめて追加しました（#8）。
+
+### bot_permission（Bot権限だけの宣言）
+
+役職購入パネルやチケット開設のように「一般メンバーにも見えて
+押せるが、操作自体はBotの権限で判定したい」場合に使います。
+
+```saba
+command buy_role {
+  description "ロールを買います"
+  bot_permission manage_roles
+  guild_only
+  option role: role {
+    description "買うロール"
+    required
+  }
+  add_role author role
+  reply ephemeral "付けました"
+}
+```
+
+- `permission` は従来どおり実行者＋Bot双方の必須権限です。
+  コマンドでは Discord の default_permissions に反映され、
+  権限の無い人には見えません。
+- `bot_permission` はBot側だけの必須権限です。実行者には
+  要求せず、default_permissions にも入れないため、コマンドは
+  全員に見えます。Botに権限が無いサーバーでは案内を返して
+  実行しません。
+- コマンド／グループ（配下へ継承）／プレフィックス／
+  コンテキスト／イベント／ボタン・選択・モーダルの
+  ハンドラ／`schedule`／`reminder`／関数に書けます。
+- 危険な操作は `permission` / `bot_permission` のどちらかの
+  宣言で守られます。無宣言は従来どおり検査エラーです。
+- 関数が `bot_permission X` を宣言した場合、呼び出し側は
+  `permission X` か `bot_permission X` のどちらかで満たせます。
+  関数が `permission X` の場合は呼び出し側にも
+  `permission X` が必要です（`bot_permission` では代替不可）。
+- ロールや権限上書きで `administrator` を与える操作は、
+  権限昇格を防ぐため `bot_permission administrator` では
+  代替できず、実行者側の `permission administrator` が
+  引き続き必要です。
+- 同じ権限を `permission` と `bot_permission` の両方へ書くと
+  重複として警告します。`bot_permission administrator` も
+  強すぎるため警告します。
+
+### 環境変数の読み取り（env / env_list）
+
+許可サーバー一覧、通知先チャンネルID、接続先URLのような
+非秘密の設定を、コードへ直書きせず環境変数から読めます。
+読める名前は bot 宣言の `env allow` に明示したものだけです。
+
+```saba
+bot "settingsbot" {
+  intents guilds, guild_members
+  owner_env "SABA_OWNER_ID"
+  env {
+    allow "ALLOWED_GUILD_IDS", "NOTIFY_CHANNEL_ID", "SITE_API_URL"
+  }
+}
+
+on guild_join {
+  if env_list("ALLOWED_GUILD_IDS") contains guild.id {
+    log "許可サーバーです"
+  }
+}
+
+command settings {
+  description "設定の有無を確認します"
+  let notify = env("NOTIFY_CHANNEL_ID", "未設定")
+  reply ephemeral "通知先チャンネル: {notify}"
+}
+```
+
+- `env("名前")` は文字列を返し、未設定時は `""` です。
+  `env("名前", "既定値")` は未設定時に既定値を返します。
+- `env_list("名前")` はカンマ・空白区切りの値をリストに
+  します（未設定時は空リスト）。2番目に既定値の文字列も
+  書けます。
+- 名前は固定文字列だけ書けます（変数で名前を組み立てる
+  ことはできません）。許可リストに無い名前は検査エラーです。
+- トークン・鍵・パスワード・接続文字列らしい名前
+  （`DISCORD_TOKEN`、`MY_API_KEY`、`DATABASE_URL` など）は、
+  許可リストへ書いても検査エラーになり、読めません。
+  秘密情報は従来どおり `DISCORD_TOKEN` や外部HTTPの認証
+  ヘッダーなど、値をコードへ渡さない経路だけを使ってください。
+- 値は自動ではログ・返信へ出ませんが、コードで返信・ログ・
+  store へ書けばそのまま残ります。非秘密の設定だけを
+  許可リストへ入れ、値の表示は有無の確認程度に留めてください。
+- 文字列補間の中では文字列リテラルを書けないため、
+  `let` に受けてから補間してください（上の例）。
+- dry-run / `saba test` / 偽Discordは実環境を読まず、
+  未設定として動きます。偽Discordでは
+  `FakeDiscord.from_source(source, environ={...})` で
+  テスト用の値を注入できます。
+- `saba doctor` は許可リストの名前ごとに設定有無だけを
+  表示し、値は表示しません。
+
+### Botオーナー確認（bot_owner_only / is_bot_owner）
+
+Botの所有者本人だけが使えるコマンドを書けます。オーナーは
+bot 宣言の `owner_env`（環境変数名）か `owner_id`（直書き）で
+指定します。両方書いた場合は合算します。
+
+```saba
+bot "settingsbot" {
+  intents guilds
+  owner_env "SABA_OWNER_ID"
+  # owner_id "123456789012345678"  # 直書きも可（複数可）
+}
+
+command owner {
+  description "オーナー専用コマンド"
+  bot_owner_only
+  reply ephemeral "オーナーです"
+}
+
+command whoami {
+  description "自分の立場を確認します"
+  reply ephemeral "Botオーナー: {is_bot_owner(author)}"
+}
+```
+
+- `owner_env` の値はユーザーID（17〜20桁）で、カンマ・空白
+  区切りで複数指定できます。`env allow` へ書く必要は
+  ありません（内部で照合だけに使います）。
+- 未設定・形式不正の場合は誰もオーナーになりません
+  （安全側）。`bot_owner_only` のコマンドは全員に案内を
+  返して実行しません。オーナー未指定のまま使うと警告します。
+- `bot_owner_only` はコマンド／グループ（配下へ継承）／
+  プレフィックス／コンテキスト／実行者のいるイベント・
+  部品ハンドラ／関数に書けます。`schedule` / `reminder` /
+  `on ready` のような実行者のいない場所には書けません。
+  関数が宣言した場合は呼び出し側にも宣言が必要です。
+  オートコンプリートは非オーナーへ候補を返しません。
+- `is_bot_owner(member)` はメンバーまたはユーザーID文字列を
+  受け取り、真偽を返します。`bot_owner_ids()` は設定済みの
+  オーナーID一覧を返します。
+- 既存の `is_owner(member)` はサーバーオーナーの判定、
+  部品の `owner_only` は「その部品を出した人だけ操作可」の
+  意味で、どちらも従来どおりです。Botオーナーとは別物です。
+
 ## 安全側の既定値
 
 - トークンは環境変数 `DISCORD_TOKEN` のみ。値は表示しません。
@@ -2321,8 +2476,13 @@ command demo {
 - トークンらしき文字列は検査時に警告します。
 - `owner_only` の部品は実行した人だけが操作でき、一時部品には
   期限があります。期限切れはエラーではなく案内表示になります。
-- 危険な操作は権限宣言が必須で、実行者とBot双方の権限を
-  確認します。権限不足は日本語の案内・エラーを返します。
+- 危険な操作は権限宣言が必須です。`permission` は実行者と
+  Bot双方、`bot_permission` はBot側だけの権限を確認します。
+  権限不足は日本語の案内・エラーを返します。
+- 環境変数は `env allow` に明示した非秘密の設定だけ読めます。
+  トークン・鍵・接続文字列らしい名前は許可しても読めず、
+  dry-run / テストは実環境を読みません。Botオーナーは
+  未設定・形式不正なら誰も該当しません（安全側）。
 - store の保存先ファイルは、可能な範囲で所有者だけが
   読める権限にします。dry-run は既定でファイルへ書きません。
 - 定時実行は最短1分間隔で、止まっていた間の取りこぼしは
@@ -2394,6 +2554,7 @@ saba run --dry-run examples/threads.saba --command thread_demo
 saba run --dry-run examples/media.saba --command media_card
 saba test examples/media.saba
 saba test examples/threads.saba
+saba run --dry-run examples/settings.saba --command settings
 saba run --dry-run examples/moderation.saba --command timeout --option member=bad --option minutes=10
 saba run --dry-run examples/points.saba --message "おはよう" --command points --schedule morning
 saba run --dry-run examples/points.saba --store /tmp/points.db --command points
@@ -2510,9 +2671,11 @@ python -m unittest discover -s tests -v
 
 ## 未実装範囲
 
-第1〜13段階と最終段階（v0.14.0）の範囲は実装済みです。
+第1〜13段階、最終段階（v0.14.0）、第15段階（v0.15.0:
+Bot権限だけの宣言・環境変数・Botオーナー確認、#8）の
+範囲は実装済みです。
 対応範囲表140件のうち、意図的に対応しない7件を除く
-133件が対応済みです。次の段階は未定です。
+133件が対応済みです。
 任意ファイル読み書き、非同期の直接記述、クラスは
 意図的に対象外です。
 URL再生と Go Live（画面共有）は意図的に対象外です。

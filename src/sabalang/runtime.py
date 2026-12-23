@@ -6,6 +6,7 @@ import fnmatch
 import inspect
 import json
 import math
+import os
 import random
 import re
 from dataclasses import dataclass, field
@@ -33,6 +34,14 @@ from .commands import (
     STAGE_PRIVACY_LEVELS,
     SYSTEM_CHANNEL_FLAGS,
     THREAD_AUTO_ARCHIVE_MINUTES,
+)
+from .env_config import (
+    allowed_env_names,
+    env_name_problem,
+    env_value,
+    is_bot_owner_id,
+    parse_env_list,
+    resolve_owner_ids,
 )
 from .errors import SabaError
 from .media import (
@@ -3270,8 +3279,51 @@ class Runtime:
             return self.store.count_reminders(guild_id, member_id)
         raise self.error(f"{name} は呼び出せません。", line)
 
+    # 📌 環境変数とBotオーナー
+    def _environ(self) -> Any:
+        """環境変数の読み取り元。
+
+        偽Discordは渡された辞書だけを見る（既定は空で、
+        実環境は読まない）。実接続はプロセスの環境変数。
+        """
+        environ = getattr(self.adapter, "environ", None)
+        return os.environ if environ is None else environ
+
+    def _env_builtin(self, name: str, args: list[Any],
+                     line: int) -> Any:
+        self._require_args(name, args, {1, 2}, line)
+        env_name = args[0]
+        if not isinstance(env_name, str):
+            raise self.error(
+                f"{name} の1番目は環境変数名の固定文字列に"
+                f'してください（例: {name}("ALLOWED_GUILD_IDS")）。',
+                line)
+        problem = env_name_problem(env_name)
+        if problem is not None:
+            raise self.error(problem, line)
+        if env_name not in allowed_env_names(self.program):
+            raise self.error(
+                f"環境変数 {env_name} は bot 宣言の env allow に"
+                "ありません。bot 宣言へ "
+                f'env {{ allow "{env_name}" }} のように'
+                "許可してください。", line)
+        default = ""
+        if len(args) > 1:
+            if not isinstance(args[1], str):
+                raise self.error(
+                    f"{name} の2番目（未設定時の値）は文字列に"
+                    "してください。", line)
+            default = args[1]
+        value = env_value(self.program, env_name, self._environ())
+        if value is None:
+            value = default
+        return parse_env_list(value) if name == "env_list" else value
+
     async def _builtin(self, name: str, args: list[Any],
                        line: int) -> Any:
+        # 💡 環境変数（許可リスト制）
+        if name in {"env", "env_list"}:
+            return self._env_builtin(name, args, line)
         # 💡 文字列操作
         if name in {
                 "trim", "strip", "lower", "upper", "title_case",
@@ -3474,6 +3526,7 @@ class Runtime:
                 "has_all_permissions", "member_permissions",
                 "bot_permissions", "has_role", "has_any_role",
                 "has_all_roles", "is_owner", "is_administrator",
+                "is_bot_owner", "bot_owner_ids",
                 "list_channel_overwrites", "channel_overwrite",
                 "first_attachment"}:
             return await self._media_builtin(name, args, line)
@@ -3788,6 +3841,17 @@ class Runtime:
             return bool(owner is not None and args[0] is not None
                         and str(getattr(owner, "id", ""))
                         == str(getattr(args[0], "id", "")))
+        if name == "is_bot_owner":
+            self._require_args(name, args, {1}, line)
+            target = args[0]
+            user_id = (target if isinstance(target, str)
+                       else getattr(target, "id", ""))
+            return is_bot_owner_id(
+                self.program, user_id, self._environ())
+        if name == "bot_owner_ids":
+            self._require_args(name, args, {0}, line)
+            return sorted(resolve_owner_ids(
+                self.program, self._environ()))
         if name == "is_administrator":
             self._require_args(name, args, {1}, line)
             owned = await self._permission_names_for(args[0], None, line)

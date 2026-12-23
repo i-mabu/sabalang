@@ -1,0 +1,82 @@
+# 📌 Bot権限だけの宣言・環境変数・オーナー確認のサンプル
+# 💡 環境変数は bot 宣言の env allow に書いた名前だけ読めます。
+# トークンや鍵らしい名前は読めません。値は非秘密の設定だけに
+# してください（許可サーバー、通知先チャンネルID、接続先URL等）。
+bot "settingsbot" {
+  intents guilds, guild_members
+  owner_env "SABA_OWNER_ID"
+  env {
+    allow "ALLOWED_GUILD_IDS", "NOTIFY_CHANNEL_ID", "SITE_API_URL"
+  }
+}
+
+on ready {
+  log "設定Botが起動しました"
+}
+
+# 💡 許可サーバーかどうかを環境変数のリストで判定する
+on guild_join {
+  if env_list("ALLOWED_GUILD_IDS") contains guild.id {
+    log "{guild.name} は許可サーバーです"
+  } else {
+    log "{guild.name} は許可リストにありません"
+  }
+}
+
+# 💡 bot_permission は実行者に権限を要求せず、Bot側の権限だけを
+# 必須にします。コマンドは全員に見えます（役職購入など）。
+command buy_role {
+  description "ロールを買います"
+  bot_permission manage_roles
+  guild_only
+
+  option role: role {
+    description "買うロール"
+    required
+  }
+
+  add_role author role
+  reply ephemeral "{role.name} を付けました"
+}
+
+# 💡 チケット開設ボタンも同じ形で書けます
+command ticket_panel {
+  description "チケットパネルを出します"
+  reply {
+    content "チケットを開く場合はボタンを押してください"
+    buttons {
+      button open_ticket "チケットを開く" style primary persistent
+    }
+  }
+}
+
+on button open_ticket {
+  bot_permission manage_channels
+  guild_only
+  let ticket_channel = create_channel("ticket-{author.name}")
+  reply ephemeral "{ticket_channel.mention} を作りました"
+}
+
+# 💡 bot_owner_only はBotオーナー（owner_env の本人）だけが
+# 実行できます。未設定の間は誰も実行できません。
+command owner {
+  description "オーナー専用コマンド"
+  bot_owner_only
+  reply ephemeral "オーナーです（{count(bot_owner_ids())} 件設定）"
+}
+
+# 💡 is_bot_owner でも判定できます（is_owner はサーバー
+# オーナーの判定で、別物です）
+command whoami {
+  description "自分の立場を確認します"
+  reply ephemeral "Botオーナー: {is_bot_owner(author)}"
+}
+
+# 💡 env は未設定時の値を2番目に書けます。値は返信やログへ
+# そのまま出さないよう注意してください（ここでは有無だけ）。
+command settings {
+  description "設定の有無を確認します"
+  let notify = env("NOTIFY_CHANNEL_ID", "未設定")
+  let allowed_count = count(env_list("ALLOWED_GUILD_IDS"))
+  reply ephemeral "通知先チャンネル: {notify} / 許可サーバー {allowed_count} 件"
+}

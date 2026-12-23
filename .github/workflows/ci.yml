@@ -34,6 +34,7 @@ jobs:
           saba check examples/threads.saba
           saba check examples/media.saba
           saba check examples/operations.saba
+          saba check examples/settings.saba
           saba run --dry-run examples/ping.saba --command ping
           saba run --dry-run examples/greeting.saba --message "おはよう"
           saba run --dry-run examples/panel.saba --command panel --button yes
@@ -58,5 +59,7 @@ jobs:
           saba run --dry-run examples/media.saba --command media_permissions --option role=運営
           saba run --dry-run examples/operations.saba --command text_demo --option text=hello
           saba run --dry-run examples/operations.saba --command extra_demo
+          saba run --dry-run examples/settings.saba --command settings
+          saba run --dry-run examples/settings.saba --command owner
           saba test examples
           saba doctor examples/ping.saba

@@ -431,6 +431,12 @@ class BotDecl:
     http_max_bytes: int = 262144
     # 💡 再起動時に期限を過ぎていたリマインダーの扱い（fire / skip）
     reminder_restart: str = "fire"
+    # 💡 env() で読める環境変数名の許可リスト（空なら読めない）
+    env_allow: list[str] = field(default_factory=list)
+    # 💡 BotオーナーのユーザーID（直書き、複数可）
+    owner_ids: list[str] = field(default_factory=list)
+    # 💡 BotオーナーのユーザーIDを持つ環境変数名（空なら未指定）
+    owner_env: str = ""
 
 
 @dataclass
@@ -440,6 +446,10 @@ class Handler:
     line: int
     target_id: str | None = None
     permissions: list[str] = field(default_factory=list)
+    # 💡 Bot側の権限だけを必須にする宣言（実行者には要求しない）
+    bot_permissions: list[str] = field(default_factory=list)
+    # 💡 Botオーナーだけが実行できる宣言
+    bot_owner_only: bool = False
     guild_only: bool = False
 
 
@@ -519,6 +529,10 @@ class Command:
     options: list[Option] = field(default_factory=list)
     body: list[Any] = field(default_factory=list)
     permissions: list[str] = field(default_factory=list)
+    # 💡 Bot側の権限だけを必須にする宣言（実行者には要求しない）
+    bot_permissions: list[str] = field(default_factory=list)
+    # 💡 Botオーナーだけが実行できる宣言
+    bot_owner_only: bool = False
     guild_only: bool = False
     # 💡 kind は slash / context_user / context_message / prefix
     kind: str = "slash"
@@ -565,6 +579,10 @@ class CommandGroup:
     commands: list[Command] = field(default_factory=list)
     groups: list["CommandGroup"] = field(default_factory=list)
     permissions: list[str] = field(default_factory=list)
+    # 💡 Bot側の権限だけを必須にする宣言（実行者には要求しない）
+    bot_permissions: list[str] = field(default_factory=list)
+    # 💡 Botオーナーだけが実行できる宣言
+    bot_owner_only: bool = False
     guild_only: bool = False
     contexts: list[str] | None = None
     installs: list[str] | None = None
@@ -612,6 +630,10 @@ class ScheduleDecl:
     interval_seconds: int = 0
     per_guild: bool = True
     permissions: list[str] = field(default_factory=list)
+    # 💡 Bot側の権限だけを必須にする宣言（実行者には要求しない）
+    bot_permissions: list[str] = field(default_factory=list)
+    # 💡 Botオーナーだけが実行できる宣言
+    bot_owner_only: bool = False
     body: list[Any] = field(default_factory=list)
 
 
@@ -622,6 +644,10 @@ class FunctionDecl:
     body: list[Any]
     line: int
     permissions: list[str] = field(default_factory=list)
+    # 💡 Bot側の権限だけを必須にする宣言（実行者には要求しない）
+    bot_permissions: list[str] = field(default_factory=list)
+    # 💡 Botオーナーだけが実行できる宣言
+    bot_owner_only: bool = False
     guild_only: bool = False
 
 
@@ -640,6 +666,10 @@ class ReminderDecl:
     body: list[Any]
     line: int
     permissions: list[str] = field(default_factory=list)
+    # 💡 Bot側の権限だけを必須にする宣言（実行者には要求しない）
+    bot_permissions: list[str] = field(default_factory=list)
+    # 💡 Botオーナーだけが実行できる宣言
+    bot_owner_only: bool = False
     guild_only: bool = False
 
 

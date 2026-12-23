@@ -25,6 +25,11 @@ from .commands import (
     sync_plan,
     usage_text,
 )
+from .env_config import (
+    BOT_OWNER_NOTICE,
+    BOT_PERMISSION_NOTICE,
+    is_bot_owner_id,
+)
 from .errors import SabaError
 from .ops import (
     ErrorNotifier,
@@ -1414,6 +1419,22 @@ def run_bot(program: ast.Program, token: str,
                 await interaction.response.send_message(
                     "この部品は期限切れか、もう使えません。",
                     ephemeral=True,
+                    allowed_mentions=discord.AllowedMentions.none())
+            return
+        # 💡 bot_owner_only とBot側の権限だけをここで判定する
+        if handler.bot_owner_only and not is_bot_owner_id(
+                program, interaction.user.id, os.environ):
+            if not interaction.response.is_done():
+                await interaction.response.send_message(
+                    BOT_OWNER_NOTICE, ephemeral=True,
+                    allowed_mentions=discord.AllowedMentions.none())
+            return
+        if not _bot_has_permissions(
+                getattr(interaction, "guild", None),
+                handler.permissions + handler.bot_permissions):
+            if not interaction.response.is_done():
+                await interaction.response.send_message(
+                    BOT_PERMISSION_NOTICE, ephemeral=True,
                     allowed_mentions=discord.AllowedMentions.none())
             return
         view_info = _InteractionView(interaction)
@@ -4284,7 +4305,9 @@ def run_bot(program: ast.Program, token: str,
                     "ありません。")
                 return
             for guild in guilds:
-                if not _bot_has_permissions(guild, decl.permissions):
+                if not _bot_has_permissions(
+                        guild,
+                        decl.permissions + decl.bot_permissions):
                     log_message(
                         "warn",
                         f"schedule {decl.name}: Botに必要な権限が"
@@ -4374,7 +4397,7 @@ def run_bot(program: ast.Program, token: str,
                 except Exception:
                     member = None
         if guild is not None and not _bot_has_permissions(
-                guild, decl.permissions):
+                guild, decl.permissions + decl.bot_permissions):
             log_message(
                 "warn",
                 f"reminder {decl.name}: Botに必要な権限が"
@@ -4638,10 +4661,12 @@ def run_bot(program: ast.Program, token: str,
                     or all(bool(getattr(actor_perms, name, False))
                            for name in command.permissions)):
                 return await notice("このコマンドを使う権限がありません。")
-            if not _bot_has_permissions(guild, command.permissions):
-                return await notice(
-                    "Botに必要な権限がありません。"
-                    "Botの権限とロール順位を確認してください。")
+        if command.bot_owner_only and not is_bot_owner_id(
+                program, message.author.id, os.environ):
+            return await notice(BOT_OWNER_NOTICE)
+        if guild is not None and not _bot_has_permissions(
+                guild, command.permissions + command.bot_permissions):
+            return await notice(BOT_PERMISSION_NOTICE)
         tokens = split_prefix_args(arg_text) if arg_text else []
         if tokens is None:
             return await notice("引数の引用符が閉じていません。")
@@ -4843,6 +4868,16 @@ def run_bot(program: ast.Program, token: str,
         for handler in program.handlers:
             if handler.event != "message":
                 continue
+            if handler.bot_owner_only and not is_bot_owner_id(
+                    program, message.author.id, os.environ):
+                continue
+            if not _bot_has_permissions(
+                    getattr(message, "guild", None),
+                    handler.permissions + handler.bot_permissions):
+                log_message(
+                    "warn",
+                    "on message: Botに必要な権限がありません。")
+                continue
             runtime = Runtime(program, MessageAdapter(message), context,
                               "message", store=store_backend)
             try:
@@ -4869,7 +4904,16 @@ def run_bot(program: ast.Program, token: str,
         for handler in program.handlers:
             if handler.event != event:
                 continue
-            if not _bot_has_permissions(guild, handler.permissions):
+            if handler.bot_owner_only:
+                actor = (context.get("member")
+                         or context.get("author"))
+                if not is_bot_owner_id(
+                        program, getattr(actor, "id", ""),
+                        os.environ):
+                    continue
+            if not _bot_has_permissions(
+                    guild,
+                    handler.permissions + handler.bot_permissions):
                 print(
                     f"on {event}: Botに必要な権限がありません。"
                     "Botの権限とロール順位を確認してください。")
@@ -5406,11 +5450,16 @@ def run_bot(program: ast.Program, token: str,
                            for name in command.permissions)):
                 await notice("このコマンドを使う権限がありません。")
                 return
-            if not _bot_has_permissions(guild, command.permissions):
-                await notice(
-                    "Botに必要な権限がありません。"
-                    "Botの権限とロール順位を確認してください。")
-                return
+        if command.bot_owner_only and not is_bot_owner_id(
+                program, interaction.user.id, os.environ):
+            await notice(BOT_OWNER_NOTICE)
+            return
+        # 💡 bot_permission は default_permissions へ出さず、
+        # Bot側の権限だけを実行時に確認する
+        if guild is not None and not _bot_has_permissions(
+                guild, command.permissions + command.bot_permissions):
+            await notice(BOT_PERMISSION_NOTICE)
+            return
         view = _InteractionView(interaction)
         context: dict[str, Any] = {
             "interaction": view,
@@ -5532,6 +5581,9 @@ def run_bot(program: ast.Program, token: str,
                               option: ast.Option) -> None:
         async def autocomplete_callback(
                 interaction: Any, current: Any) -> list[Any]:
+            if command.bot_owner_only and not is_bot_owner_id(
+                    program, interaction.user.id, os.environ):
+                return []
             view = _InteractionView(interaction)
             context = {
                 "interaction": view, "member": view.member,

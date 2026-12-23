@@ -10,6 +10,7 @@ src/sabalang/
   ast_nodes.py        構文木
   checker.py          型・権限・intent の検査
   commands.py         コマンド共通処理（継承・クールダウン・同期計画）
+  env_config.py       環境変数許可リストとBotオーナー判定（値の露出防止）
   runtime.py          式と文の評価、メンション無効化
   store.py            保存領域・履歴・リマインダー（メモリ / SQLite）
   loader.py           import 解決・合流とホットリロード判定
@@ -39,7 +40,12 @@ src/sabalang/
      クールダウン、プレフィックスコマンドの intent
    - 変数とプロパティの存在、型の整合
    - イベントごとの必須 intent
-   - 危険な操作に対する `permission` 宣言と `guild_only`
+   - 危険な操作に対する `permission` / `bot_permission`
+     宣言と `guild_only`（`administrator` 付与は実行者側
+     宣言のみ、関数の宣言伝播は種類ごとに判定）
+   - `env allow` の名前（固定文字列・秘密情報らしい名前の
+     拒否）と `owner_env` / `owner_id` / `bot_owner_only`
+     の置ける場所
    - defer / followup の文脈、返信参照の可否、メンション許可の
      種別、一括削除の上限、履歴・投票の権限、Embed のURL、
      対象選択とレイアウトの上限、モーダル欄の種類と制限
@@ -295,3 +301,27 @@ src/sabalang/
 - **ホットリロードの採用条件**: 読み直しと検査を通った
   版だけを採用し、失敗時は前の版で動き続ける。
   intents・シャーディング・録音設定は再起動必須とする。
+
+## 設定とオーナー（第15段階）
+
+- 権限宣言は2種類に分ける。`permission` は実行者＋Bot、
+  `bot_permission` はBot側だけ。checker は危険な操作の
+  要件を両者の合算で見て、実行者側の集合は別に保持する
+  （`administrator` 付与と関数の `permission` 伝播は
+  実行者側で判定し、権限昇格を防ぐ）。実接続の
+  default_permissions には `permission` だけを反映する。
+  Bot側ゲートとオーナーゲートは偽Discord・実接続の
+  コマンド／イベント／部品／schedule／reminder の
+  全経路で同じ案内文（`env_config.py` の定数）を返す。
+- 環境変数は bot 宣言の `env allow` が唯一の読み取り許可。
+  名前は固定文字列のみで、トークン・鍵・接続文字列らしい
+  名前は checker と runtime の両方で弾く（検査を迂回しても
+  読めない）。実接続だけが実環境を読み、dry-run / テスト /
+  偽Discordは空（偽Discordは `environ=` 注入のみ）。
+  doctor と dry-run 概要は名前と設定有無だけを出し、
+  値やオーナーIDは出さない。
+- Botオーナーは `owner_id`（直書き）と `owner_env`
+  （環境変数のID一覧）の合算。未設定・形式不正は空集合で、
+  誰もオーナーにならない。`is_owner`（サーバーオーナー）と
+  部品 `owner_only`（出した人だけ操作可）とは別概念として
+  名前を分け、既存の意味は変えない。
