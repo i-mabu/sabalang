@@ -464,3 +464,34 @@ src/sabalang/
   既存名だけ復元し、新規名の漏れは従来どおり残す。
 - サンプル `examples/phase20.saba` を追加し、
   CI の check / dry-run 対象へ入れた。
+
+## 実接続の堅牢化（第21段階）
+
+- 永続部品の登録はプログラム全体の再帰走査（dataclassの
+  フィールドを辿る）で `PayloadDecl` を集めるため、文の
+  入れ子構造に依存しない。容量分割は
+  `discord_adapter.split_persistent_components`（ボタンは
+  1行5個・選択は1行占有・1Viewは5行まで）の純関数で、
+  discord.py無しで単体テストできる
+- 部品の連打ロックは `discord_adapter.ComponentLock`
+  （部品ID・メッセージID・ユーザーIDの組）で、実接続の
+  dispatch入口だけに置く。偽Discordの同期実行には入れない
+- Bot権限ゲートは対象チャンネルが分かれば
+  `channel.permissions_for(me)` の実効権限（上書き反映）で
+  判定し、分からなければ従来どおりサーバー権限で判定する
+- チャンネル種別の事前判定は runtime 側
+  （`Runtime._check_channel_kind`）に置き、偽Discordと
+  実接続で同じ日本語エラーになる。種別が不明な場合は
+  従来どおりAPI側の結果に委ねる
+- 画像生成・加工は実接続アダプタで `asyncio.to_thread` へ
+  寄せ、展開爆弾対策は media 側（PNGは期待サイズ+1で
+  展開打ち切り、Pillowは `MAX_IMAGE_PIXELS` と展開前の
+  ヘッダ寸法検査）に置く
+- 音声は VoiceManager 内のサーバー単位 `asyncio.Lock` で
+  参加・退出・キュー投入を直列化する。再生終了コールバック
+  は従来どおり「現在のトラックと同一か」で競合を吸収する
+- コマンド同期は全体用・サーバー単位とも失敗をログへ出して
+  続け、`saba sync`（sync_only）のときだけ例外を伝える
+- `delete_recording` は他のメディア組み込みと同じ経路
+  （checker → runtime → fake / 実接続アダプタ）で、
+  `recordings/` 配下の音声だけを消せる

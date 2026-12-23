@@ -1832,6 +1832,23 @@ class _RecordingAdapter:
             language=str(options.get("language", "") or ""),
             channel=self.current_channel, guild=self.current_guild)
 
+    def delete_recording(self, source: Any,
+                         options: dict[str, Any]) -> bool:
+        # 💡 偽環境では削除済み印だけ付ける
+        path = (source if isinstance(source, str)
+                else str(getattr(source, "path", "") or ""))
+        path = validate_relative_path(
+            path, "delete_recording", AUDIO_FILE_EXTENSIONS)
+        if not path.startswith("recordings/"):
+            raise SabaError(
+                "delete_recording できるのは recordings/ 配下の"
+                "録音だけです。")
+        if not isinstance(source, str):
+            source.deleted = True
+            source.size = 0
+        self._record("delete_recording", None, {}, text=path)
+        return True
+
     def _dm_channel(self, member: Any) -> FakeChannel:
         member_id = str(getattr(member, "id", "") or "")
         channel = self.dm_channels.get(member_id)

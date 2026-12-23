@@ -293,6 +293,7 @@ class ExecutionResult:
             "leave_guild",
             "download_attachment", "make_image", "process_image",
             "overlay_image", "frame_image", "transcribe_file",
+            "delete_recording",
             "reaction_users",
         }
         return [a for a in self.actions if a.kind in kinds]
@@ -656,11 +657,19 @@ class Runtime:
             if channel is None:
                 raise self.error(
                     "タイピング表示のチャンネルがありません。", stmt.line)
+            self._check_channel_kind(
+                channel,
+                {"voice", "stage_voice", "category", "forum", "media"},
+                "typing", stmt.line)
             self.result.actions.append(Action(
                 kind="typing", channel=channel, target=channel))
             await self._call_adapter("typing", channel, line=stmt.line)
         elif isinstance(stmt, ast.PurgeMessages):
             channel = await self.eval_expr(stmt.channel)
+            self._check_channel_kind(
+                channel,
+                {"voice", "stage_voice", "category", "forum", "media"},
+                "purge_messages", stmt.line)
             options = await self._purge_options(stmt.options, stmt.line)
             action = Action(kind="purge_messages", channel=channel,
                             target=channel, details=dict(options))
@@ -846,11 +855,27 @@ class Runtime:
         else:  # pragma: no cover - 内部エラー
             raise self.error("知らない文です。", getattr(stmt, "line", 1))
 
+    # 📌 チャンネル種別の事前判定
+    def _check_channel_kind(self, channel: Any, forbidden: set[str],
+                            what: str, line: int) -> None:
+        # 💡 種別が分かる場合だけ、APIを叩く前に日本語で弾く
+        raw_type = str(getattr(channel, "type", "") or "")
+        kind = raw_type.rsplit(".", 1)[-1].strip().lower()
+        if kind in forbidden:
+            raise self.error(
+                f"{what} はこのチャンネル種別（{kind}）では"
+                "使えません。対象のチャンネルを確認してください。",
+                line)
+
     # 📌 送信（戻り値は送信したメッセージ）
     async def _exec_send(self, stmt: Any) -> Any:
         channel = await self.eval_expr(stmt.channel)
         if channel is None:
             raise self.error("送信先のチャンネルがありません。", stmt.line)
+        self._check_channel_kind(
+            channel,
+            {"voice", "stage_voice", "category", "forum", "media"},
+            "send", stmt.line)
         payload = await self._payload(
             stmt.payload, stmt.value, stmt.line, stmt.options)
         action = self._action("send", payload, channel=channel)
@@ -2040,6 +2065,27 @@ class Runtime:
         if target is None:
             raise self.error(
                 f"{stmt.kind} の対象がありません。", stmt.line)
+        # 💡 チャンネル対象の操作は種別不一致を事前に弾く
+        _channel_forbidden = {
+            "set_topic": {"voice", "stage_voice", "category",
+                          "private", "group"},
+            "create_thread": {"voice", "stage_voice", "category",
+                              "private", "group"},
+            "create_forum_post": {"voice", "stage_voice", "category",
+                                  "text", "news", "private", "group",
+                                  "public_thread", "private_thread"},
+            "start_stage": {"voice", "category", "text", "news",
+                            "forum", "media", "private", "group"},
+            "create_webhook": {"voice", "stage_voice", "category",
+                               "private", "group"},
+            "lock_channel": {"private", "group"},
+            "unlock_channel": {"private", "group"},
+            "sync_channel_permissions": {"private", "group"},
+            "edit_channel_overwrite": {"private", "group"},
+        }.get(stmt.kind)
+        if _channel_forbidden:
+            self._check_channel_kind(
+                target, _channel_forbidden, stmt.kind, stmt.line)
         if stmt.kind in {"send_dm", "send_webhook"}:
             if stmt.payload is not None:
                 payload = await self._payload(stmt.payload, None, stmt.line)
@@ -4358,6 +4404,7 @@ class Runtime:
                 "local_file", "spoiler_file", "download_attachment",
                 "make_image", "process_image", "overlay_image",
                 "frame_image", "image_info", "transcribe_file",
+                "delete_recording",
                 "reaction_users",
                 "list_reaction_users", "guild_emoji", "emoji_mention",
                 "has_permission", "has_any_permission",
@@ -4521,7 +4568,8 @@ class Runtime:
             return result
         if name in {"download_attachment", "make_image",
                     "process_image", "overlay_image", "frame_image",
-                    "image_info", "transcribe_file"}:
+                    "image_info", "transcribe_file",
+                    "delete_recording"}:
             allowed = {
                 "download_attachment": {"max_size", "extensions",
                                         "overwrite"},
@@ -4541,12 +4589,14 @@ class Runtime:
                                 "spoiler", "overwrite", "max_size"},
                 "image_info": set(),
                 "transcribe_file": {"language", "prompt"},
+                "delete_recording": set(),
             }[name]
             counts = {
                 "download_attachment": {2, 3}, "make_image": {1, 2},
                 "process_image": {2, 3}, "overlay_image": {3, 4},
                 "frame_image": {2, 3},
                 "image_info": {1}, "transcribe_file": {1, 2},
+                "delete_recording": {1},
             }[name]
             self._require_args(name, args, counts, line)
             option_index = {
@@ -4554,6 +4604,7 @@ class Runtime:
                 "process_image": 2, "overlay_image": 3,
                 "frame_image": 2,
                 "image_info": 1, "transcribe_file": 1,
+                "delete_recording": 1,
             }[name]
             options = self._options_record(
                 name, args, option_index, allowed, line)

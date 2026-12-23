@@ -95,6 +95,53 @@ def _permission_names(raw: Any) -> list[str]:
         return []
 
 
+# 📌 部品の実行中ロック（連打対策）
+class ComponentLock:
+    """同じ部品・同じメッセージ・同じ人の同時実行を1つに絞る。"""
+
+    def __init__(self) -> None:
+        self._active: set[tuple[str, str, str, str]] = set()
+
+    def acquire(self, event: str, target_id: str, message_id: str,
+                user_id: str) -> bool:
+        key = (event, target_id, message_id, user_id)
+        if key in self._active:
+            return False
+        self._active.add(key)
+        return True
+
+    def release(self, event: str, target_id: str, message_id: str,
+                user_id: str) -> None:
+        self._active.discard((event, target_id, message_id, user_id))
+
+
+# 📌 永続部品の容量分割
+def split_persistent_components(
+        components: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """1つのViewは5行まで。ボタンは1行5個、選択は1行占有で分割する。"""
+    groups: list[list[dict[str, Any]]] = []
+    current: list[dict[str, Any]] = []
+    rows = 0
+    button_run = 0
+    for component in components:
+        if component.get("kind") == "select":
+            need, button_run = 1, 0
+        else:
+            need = 1 if button_run % 5 == 0 else 0
+            button_run += 1
+        if rows + need > 5 and current:
+            groups.append(current)
+            current, rows = [], 0
+            if component.get("kind") != "select":
+                button_run = 1
+                need = 1
+        rows += need
+        current.append(component)
+    if current:
+        groups.append(current)
+    return groups
+
+
 # 📌 intent名の対応表
 # 💡 SabaLangのintent名はDiscord APIの名称で、discord.pyの属性名と
 # 💡 食い違うものがある。対応表なしだと黙って無効になる
@@ -1334,11 +1381,22 @@ def run_bot(program: ast.Program, token: str,
             self.tree = app_commands.CommandTree(self)
 
         async def setup_hook(self) -> None:
-            await sync_commands()
+            try:
+                await sync_commands()
+            except Exception as exc:
+                if sync_only:
+                    raise
+                # 💡 同期に失敗してもBot自体は起動を続ける
+                log_message(
+                    "error",
+                    "コマンド同期に失敗しましたが起動を続けます"
+                    f"（{type(exc).__name__}）。権限と招待URLの"
+                    "scopeを確認し、saba sync で再同期してください。")
             if sync_only:
                 await self.close()
 
     client = SabaClient()
+    component_lock = ComponentLock()
     bot_info = _BotInfo(bot_decl.name)
     bot_info.client = client
     bot_info.timezone = bot_decl.timezone_name
@@ -1540,6 +1598,30 @@ def run_bot(program: ast.Program, token: str,
                                  interaction: Any,
                                  extra: dict[str, Any] | None = None,
                                  view: Any = None) -> None:
+        # 💡 連打で同じ処理が二重に走らないよう実行中は弾く
+        _lock_message = str(getattr(
+            getattr(interaction, "message", None), "id", "") or "")
+        _lock_user = str(getattr(
+            getattr(interaction, "user", None), "id", "") or "")
+        if not component_lock.acquire(
+                event, target_id, _lock_message, _lock_user):
+            if not interaction.response.is_done():
+                await interaction.response.send_message(
+                    "処理中です。少し待ってからもう一度押してください。",
+                    ephemeral=True,
+                    allowed_mentions=discord.AllowedMentions.none())
+            return
+        try:
+            await _dispatch_component_locked(
+                event, target_id, interaction, extra, view)
+        finally:
+            component_lock.release(
+                event, target_id, _lock_message, _lock_user)
+
+    async def _dispatch_component_locked(
+            event: str, target_id: str, interaction: Any,
+            extra: dict[str, Any] | None = None,
+            view: Any = None) -> None:
         handler = next((h for h in program.handlers
                         if h.event == event and h.target_id == target_id), None)
         if handler is None:
@@ -1559,7 +1641,8 @@ def run_bot(program: ast.Program, token: str,
             return
         if not _bot_has_permissions(
                 getattr(interaction, "guild", None),
-                handler.permissions + handler.bot_permissions):
+                handler.permissions + handler.bot_permissions,
+                getattr(interaction, "channel", None)):
             if not interaction.response.is_done():
                 await interaction.response.send_message(
                     BOT_PERMISSION_NOTICE, ephemeral=True,
@@ -2008,6 +2091,7 @@ def run_bot(program: ast.Program, token: str,
 
         def __init__(self) -> None:
             self.states: dict[int, dict[str, Any]] = {}
+            self._locks: dict[int, asyncio.Lock] = {}
             self.on_track_end: Any = None
             self.on_recording_end: Any = None
             self.loop: Any = None
@@ -2020,6 +2104,13 @@ def run_bot(program: ast.Program, token: str,
                          "transcribing": False}
                 self.states[guild_id] = state
             return state
+
+        def _lock(self, guild_id: int) -> asyncio.Lock:
+            # 💡 参加・退出・再生開始の競合をギルド単位で直列化する
+            lock = self._locks.get(guild_id)
+            if lock is None:
+                lock = self._locks[guild_id] = asyncio.Lock()
+            return lock
 
         def _voice_client(self, guild_id: int) -> Any:
             for voice_client in client.voice_clients:
@@ -2061,6 +2152,11 @@ def run_bot(program: ast.Program, token: str,
 
         async def join_voice(self, channel: Any, guild: Any,
                              options: dict[str, Any]) -> None:
+            async with self._lock(self._guild_id(guild)):
+                await self._join_voice(channel, guild, options)
+
+        async def _join_voice(self, channel: Any, guild: Any,
+                              options: dict[str, Any]) -> None:
             # 💡 再生スレッドから戻るため、ループを保持しておく
             self.loop = asyncio.get_running_loop()
             raw_channel = _unwrap(channel)
@@ -2105,10 +2201,18 @@ def run_bot(program: ast.Program, token: str,
 
         async def leave_voice(self, guild: Any,
                               options: dict[str, Any]) -> None:
+            async with self._lock(self._guild_id(guild)):
+                await self._leave_voice(guild, options)
+
+        async def _leave_voice(self, guild: Any,
+                               options: dict[str, Any]) -> None:
             guild_id = self._guild_id(guild)
             state = self._state(guild_id)
             current = state["current"]
             state["current"] = None
+            # 💡 待機中の読み上げ一時ファイルも残さない
+            for queued in state["queue"]:
+                self._cleanup(queued)
             state["queue"].clear()
             state["listening"] = False
             state["recording"] = None
@@ -2169,7 +2273,18 @@ def run_bot(program: ast.Program, token: str,
                            track: dict[str, Any]) -> None:
             self.loop = asyncio.get_running_loop()
             guild_id = self._guild_id(guild)
+            async with self._lock(guild_id):
+                await self._enqueue_locked(guild_id, track)
+
+        async def _enqueue_locked(self, guild_id: int,
+                                  track: dict[str, Any]) -> None:
             state = self._state(guild_id)
+            voice_client = self._voice_client(guild_id)
+            if (voice_client is None
+                    or not voice_client.is_connected()):
+                raise SabaError(
+                    "まだVCに参加していません。"
+                    "先に join_voice で参加してください。")
             if len(state["queue"]) >= VOICE_QUEUE_LIMIT:
                 raise SabaError(
                     f"再生キューがいっぱいです"
@@ -3859,11 +3974,13 @@ def run_bot(program: ast.Program, token: str,
             return self._write_bot_file(
                 relative, path, data, options, "download_attachment")
 
-        def make_image(self, dest: str,
-                       options: dict[str, Any]) -> LocalFile:
+        async def make_image(self, dest: str,
+                             options: dict[str, Any]) -> LocalFile:
             relative, path = self._resolve_bot_path(
                 dest, "make_image", {".png"})
-            data = make_image_bytes(
+            # 💡 画像生成は重いので別スレッドで回す
+            data = await asyncio.to_thread(
+                make_image_bytes,
                 int(options.get("width", 800)),
                 int(options.get("height", 450)),
                 color=str(options.get("color", "#5865F2") or "#5865F2"),
@@ -3885,8 +4002,8 @@ def run_bot(program: ast.Program, token: str,
             if max_size is not None and len(data) > int(max_size):
                 raise SabaError(
                     f"画像が大きすぎます（{int(max_size)}バイトまで）。")
-            output, width, height = process_image_bytes(
-                data, filename, path.name, options)
+            output, width, height = await asyncio.to_thread(
+                process_image_bytes, data, filename, path.name, options)
             result = self._write_bot_file(
                 relative, path, output, options, "process_image")
             result.width = width
@@ -3907,8 +4024,9 @@ def run_bot(program: ast.Program, token: str,
                     len(data), len(over)) > int(max_size):
                 raise SabaError(
                     f"画像が大きすぎます（{int(max_size)}バイトまで）。")
-            output, width, height = overlay_image_bytes(
-                data, filename, over, over_name, path.name, options)
+            output, width, height = await asyncio.to_thread(
+                overlay_image_bytes, data, filename, over, over_name,
+                path.name, options)
             result = self._write_bot_file(
                 relative, path, output, options, "overlay_image")
             result.width = width
@@ -3977,6 +4095,28 @@ def run_bot(program: ast.Program, token: str,
                 SpeechToText.from_env().transcribe, path,
                 str(options.get("language", "") or ""),
                 str(options.get("prompt", "") or ""))
+
+        async def delete_recording(self, source: Any,
+                                   options: dict[str, Any]) -> bool:
+            # 💡 recordings/ 配下の音声だけを消せる（保持した録音の後始末用）
+            raw = (source if isinstance(source, str)
+                   else str(getattr(source, "path", "") or ""))
+            relative, path = self._resolve_bot_path(
+                raw, "delete_recording", AUDIO_FILE_EXTENSIONS)
+            if not relative.startswith("recordings/"):
+                raise SabaError(
+                    "delete_recording できるのは recordings/ 配下の"
+                    "録音だけです。")
+            try:
+                existed = path.is_file()
+                path.unlink(missing_ok=True)
+            except OSError:
+                raise SabaError(
+                    "録音ファイルを削除できませんでした。") from None
+            if not isinstance(source, str):
+                source.deleted = True
+                source.size = 0
+            return existed
 
         def resolve_emoji(self, guild: Any, text: str) -> str:
             if text.startswith("<"):
@@ -4557,63 +4697,84 @@ def run_bot(program: ast.Program, token: str,
         if _persistent_registered:
             return
         _persistent_registered = True
-        bodies = [h.body for h in program.handlers]
-        bodies.extend(c.body for c in program.all_commands())
-        bodies.extend(f.body for f in program.functions)
-        bodies.extend(d.body for d in program.schedules)
-        bodies.extend(d.body for d in program.reminders)
-        stack: list[Any] = [stmt for body in bodies for stmt in body]
+        # 💡 try/catch・for/while・ページ内など、どこに書かれた
+        # 💡 永続部品も漏らさないようプログラム全体を再帰的に走査する
         components: list[dict[str, Any]] = []
         layout_payloads: list[dict[str, Any]] = []
         seen: set[str] = set()
-        # 💡 永続部品は固定ラベルだけなので、文脈なしで組み立てられる
-        helper = Runtime(program, LogAdapter(), {}, "ready")
+        visited: set[int] = set()
+        payload_decls: list[Any] = []
+        stack: list[Any] = [program]
         while stack:
             node = stack.pop()
-            payload_decl = getattr(node, "payload", None)
-            if payload_decl is not None:
-                if getattr(payload_decl, "layout", None) is not None:
-                    layout = payload_decl.layout
-                    layout_stack = list(layout.items)
-                    has_persistent = False
-                    while layout_stack:
-                        item = layout_stack.pop()
-                        layout_stack.extend(item.children)
-                        accessory = getattr(item, "accessory", None)
-                        if accessory is not None and hasattr(
-                                accessory, "persistent"):
-                            has_persistent = has_persistent or bool(
-                                accessory.persistent)
-                        elif accessory is not None:
-                            layout_stack.append(accessory)
-                        has_persistent = has_persistent or any(
-                            b.persistent for b in item.buttons) or any(
-                            sel.persistent for sel in item.selects)
-                    if has_persistent:
-                        payload = await helper._payload(
-                            payload_decl, None, payload_decl.line)
-                        key = ",".join(sorted(
-                            c["id"] for c in payload["components"]))
-                        if key not in seen:
-                            seen.add(key)
-                            layout_payloads.append(payload)
-                else:
-                    for button in payload_decl.buttons:
-                        if button.persistent and button.id not in seen:
-                            seen.add(button.id)
-                            components.append(await helper._button(button))
-                    for select in payload_decl.selects:
-                        if select.persistent and select.id not in seen:
-                            seen.add(select.id)
-                            components.append(await helper._select(select))
-            for attr in ("then_body", "else_body", "body"):
-                stack.extend(getattr(node, attr, []) or [])
-        if components:
-            client.add_view(SabaView({
-                "content": "", "embeds": [], "components": components,
-                "timeout": None, "owner_only": False, "pages": []}))
+            if isinstance(node, (list, tuple)):
+                stack.extend(node)
+                continue
+            if isinstance(node, dict):
+                stack.extend(node.values())
+                continue
+            if not hasattr(node, "__dict__") or id(node) in visited:
+                continue
+            visited.add(id(node))
+            if isinstance(node, ast.PayloadDecl):
+                payload_decls.append(node)
+            stack.extend(vars(node).values())
+        # 💡 永続部品は固定ラベルだけなので、文脈なしで組み立てられる
+        helper = Runtime(program, LogAdapter(), {}, "ready")
+        for payload_decl in payload_decls:
+            if getattr(payload_decl, "layout", None) is not None:
+                layout = payload_decl.layout
+                layout_stack = list(layout.items)
+                has_persistent = False
+                while layout_stack:
+                    item = layout_stack.pop()
+                    layout_stack.extend(item.children)
+                    accessory = getattr(item, "accessory", None)
+                    if accessory is not None and hasattr(
+                            accessory, "persistent"):
+                        has_persistent = has_persistent or bool(
+                            accessory.persistent)
+                    elif accessory is not None:
+                        layout_stack.append(accessory)
+                    has_persistent = has_persistent or any(
+                        b.persistent for b in item.buttons) or any(
+                        sel.persistent for sel in item.selects)
+                if has_persistent:
+                    payload = await helper._payload(
+                        payload_decl, None, payload_decl.line)
+                    key = ",".join(sorted(
+                        c["id"] for c in payload["components"]))
+                    if key not in seen:
+                        seen.add(key)
+                        layout_payloads.append(payload)
+            else:
+                for button in payload_decl.buttons:
+                    if button.persistent and button.id not in seen:
+                        seen.add(button.id)
+                        components.append(await helper._button(button))
+                for select in payload_decl.selects:
+                    if select.persistent and select.id not in seen:
+                        seen.add(select.id)
+                        components.append(await helper._select(select))
+        # 💡 容量（5行）を超える分は複数のViewへ分けて登録する
+        for group in split_persistent_components(components):
+            try:
+                client.add_view(SabaView({
+                    "content": "", "embeds": [], "components": group,
+                    "timeout": None, "owner_only": False, "pages": []}))
+            except Exception as exc:
+                log_message(
+                    "error",
+                    "永続部品の一部を登録できませんでした"
+                    f"（{type(exc).__name__}）。")
         for payload in layout_payloads:
-            client.add_view(SabaLayoutView(payload))
+            try:
+                client.add_view(SabaLayoutView(payload))
+            except Exception as exc:
+                log_message(
+                    "error",
+                    "永続レイアウトの一部を登録できませんでした"
+                    f"（{type(exc).__name__}）。")
 
     # 📌 定時実行
     _schedules_started = False
@@ -5249,11 +5410,21 @@ def run_bot(program: ast.Program, token: str,
                 await report_error("on message", exc)
 
     # 📌 追加イベント
-    def _bot_has_permissions(guild: Any, permissions: list[str]) -> bool:
+    def _bot_has_permissions(guild: Any, permissions: list[str],
+                             channel: Any = None) -> bool:
         if not permissions or guild is None:
             return True
         me = getattr(guild, "me", None)
-        perms = getattr(me, "guild_permissions", None)
+        # 💡 チャンネルが分かれば権限上書きを反映した実効権限で判定する
+        raw_channel = _unwrap(channel) if channel is not None else None
+        permissions_for = getattr(raw_channel, "permissions_for", None)
+        if me is not None and callable(permissions_for):
+            try:
+                perms = permissions_for(me)
+            except Exception:
+                perms = getattr(me, "guild_permissions", None)
+        else:
+            perms = getattr(me, "guild_permissions", None)
         if perms is None:
             return True
         if getattr(perms, "administrator", False):
@@ -5731,17 +5902,35 @@ def run_bot(program: ast.Program, token: str,
                 "saba sync で同期してください。")
             return
         if plan["global"]:
-            synced = await client.tree.sync()
-            log_message(
-                "info",
-                f"全体用コマンドを同期しました（{len(synced)}件）。")
+            try:
+                synced = await client.tree.sync()
+            except Exception:
+                if sync_only:
+                    raise
+                log_message(
+                    "error",
+                    "全体用コマンドの同期に失敗しました。"
+                    "サーバー単位の同期は続けます。")
+            else:
+                log_message(
+                    "info",
+                    f"全体用コマンドを同期しました（{len(synced)}件）。")
         for guild_id in plan["guilds"]:
             guild_obj = discord.Object(id=int(guild_id))
             if (plan["mode"] == "guilds"
                     and guild_id in bot_decl.sync_guild_ids):
                 # 💡 全体用コマンドを指定サーバーへ写して即時反映する
                 client.tree.copy_global_to(guild=guild_obj)
-            synced = await client.tree.sync(guild=guild_obj)
+            try:
+                synced = await client.tree.sync(guild=guild_obj)
+            except Exception:
+                if sync_only:
+                    raise
+                log_message(
+                    "error",
+                    f"サーバー {guild_id} へのコマンド同期に"
+                    "失敗しました。他のサーバーは続けます。")
+                continue
             log_message(
                 "info",
                 f"サーバー {guild_id} へコマンドを同期しました"
@@ -5832,7 +6021,8 @@ def run_bot(program: ast.Program, token: str,
         # 💡 bot_permission は default_permissions へ出さず、
         # Bot側の権限だけを実行時に確認する
         if guild is not None and not _bot_has_permissions(
-                guild, command.permissions + command.bot_permissions):
+                guild, command.permissions + command.bot_permissions,
+                getattr(interaction, "channel", None)):
             await notice(BOT_PERMISSION_NOTICE)
             return
         view = _InteractionView(interaction)

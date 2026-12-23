@@ -16,7 +16,9 @@ on message {
 }
 
 on recording_end {
-  log "録音が終わりました: {recording.filename}"
+  # 💡 keep_recording で保持した録音は、使い終わったら明示的に消す
+  let deleted = delete_recording(recording)
+  log "録音が終わりました: {recording.filename}（削除: {deleted}）"
 }
 
 on transcription {
@@ -93,7 +95,7 @@ command media_voice {
   }
 
   join_voice author.voice_channel listen
-  start_recording consent_notice "録音を開始します。発言は文字起こしに使われます。" max_seconds 60 language "ja" transcribe
+  start_recording consent_notice "録音を開始します。発言は文字起こしに使われます。" max_seconds 60 language "ja" transcribe keep_recording
   stop_recording
   mute_member member reason "サンプル"
   unmute_member member

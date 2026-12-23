@@ -1255,7 +1255,8 @@ class Checker:
             "local_file", "spoiler_file", "download_attachment",
             "make_image", "process_image", "overlay_image",
             "frame_image",
-            "image_info", "transcribe_file", "reaction_users",
+            "image_info", "transcribe_file", "delete_recording",
+            "reaction_users",
             "list_reaction_users", "guild_emoji", "emoji_mention",
             "has_permission", "has_any_permission",
             "has_all_permissions", "member_permissions",
@@ -6387,7 +6388,8 @@ class Checker:
                 "local_file", "spoiler_file", "download_attachment",
                 "make_image", "process_image", "overlay_image",
                 "frame_image",
-                "image_info", "transcribe_file", "reaction_users",
+                "image_info", "transcribe_file", "delete_recording",
+            "reaction_users",
                 "list_reaction_users", "guild_emoji", "emoji_mention",
                 "has_permission", "has_any_permission",
                 "has_all_permissions", "member_permissions",
@@ -6651,6 +6653,18 @@ class Checker:
                     "してください。", expr.line)
             check_record(1, {"language", "prompt"})
             return "transcript"
+        if name == "delete_recording":
+            require({1}, 'delete_recording(recording)')
+            if not self.program.bot.voice_recording:
+                raise self.error(
+                    "delete_recording には bot 宣言の "
+                    "voice_recording enabled が必要です。", expr.line)
+            found = types()
+            if found[0] not in {"recording", "string", "unknown"}:
+                raise self.error(
+                    "delete_recording の引数は録音か "
+                    "recordings/ 配下のパスにしてください。", expr.line)
+            return "boolean"
         if name in {"reaction_users", "list_reaction_users"}:
             require({1, 2, 3},
                     'reaction_users(message, "👍", 100)')

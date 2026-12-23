@@ -473,3 +473,25 @@ nightcalm 試作の残件と水無瀬組試作の言語側不足（#9）の
   CSV から store へ取り込む移行支援 CLI
 - サンプル `examples/phase20.saba` を追加。
   実Discord・実エンジンでの確認は未実施
+
+## ✅ 第21段階: 実接続の堅牢化（v0.22.0）
+
+実Discord接続（水無瀬組試作）で見つかった不具合の修正
+（v0.20.1〜v0.21.0）に続く残件対応。
+
+- 永続部品の登録漏れ（try/catch・for/while・ページ内）と
+  容量分割（5行単位で複数Viewへ）、登録失敗時の起動継続
+- チャンネル種別不一致の事前判定、Bot権限ゲートの
+  チャンネル上書き対応
+- ボタン・選択の連打に対する実行中ロック
+- 画像処理のスレッド化（make/process/overlay/frame）と
+  展開爆弾対策（PNG展開の打ち切り・Pillowの事前寸法検査）
+- 音声まわりの競合対策（サーバー単位ロック、退出時の
+  待機キュー後始末、未参加時のキュー投入拒否）
+- コマンド同期失敗時の起動継続（`saba sync` は失敗を返す）
+- 録音ファイル削除 `delete_recording`（recordings/ 配下のみ）
+- examples 全件を最新版で check / test し、`media.saba` へ
+  `delete_recording` の使い方を反映
+- 実接続確認済み: 水無瀬組試作の omikuji / game / profile /
+  ranking / quiz / frame 等。未確認: nightcalm試作の実接続、
+  VC再生・録音の実接続、永続部品の再起動後動作

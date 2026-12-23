@@ -214,10 +214,15 @@ def decode_png(data: bytes) -> tuple[int, int,
         raise SabaError("このPNGは加工できません（色形式）。")
     step = 2 if bit_depth == 16 else 1
     stride = width * channels * step
+    # 💡 展開爆弾対策: 期待サイズ+1で打ち切って読む
+    expected = height * (1 + stride)
     try:
-        raw = zlib.decompress(bytes(compressed))
+        inflater = zlib.decompressobj()
+        raw = inflater.decompress(bytes(compressed), expected + 1)
     except zlib.error:
         raise SabaError("PNG ファイルが壊れています。") from None
+    if len(raw) > expected:
+        raise SabaError("画像の大きさが上限を超えています。")
     rows: list[bytearray] = []
     offset = 0
     previous = bytearray(stride)
@@ -409,12 +414,18 @@ def process_image_bytes(data: bytes, source_name: str,
         Image = None  # type: ignore[assignment]
     if Image is not None:
         import io
+        Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
         try:
-            image = Image.open(io.BytesIO(data)).convert("RGBA")
+            with Image.open(io.BytesIO(data)) as opened:
+                # 💡 展開前にヘッダの寸法で弾く（展開爆弾対策）
+                if opened.width * opened.height > MAX_IMAGE_PIXELS:
+                    raise SabaError(
+                        "画像の大きさが上限を超えています。")
+                image = opened.convert("RGBA")
+        except SabaError:
+            raise
         except Exception:
             raise SabaError("画像ファイルが読めませんでした。") from None
-        if image.width * image.height > MAX_IMAGE_PIXELS:
-            raise SabaError("画像の大きさが上限を超えています。")
         width, height, pixels = _transform_pixels(
             image.width, image.height, list(image.getdata()), options)
         result = Image.new("RGBA", (width, height))
@@ -454,9 +465,20 @@ def overlay_image_bytes(base_data: bytes, base_name: str,
     pos_y = int(options.get("y", 0) or 0)
     if Image is not None:
         import io
+        Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
         try:
-            base = Image.open(io.BytesIO(base_data)).convert("RGBA")
-            over = Image.open(io.BytesIO(overlay_data)).convert("RGBA")
+            with Image.open(io.BytesIO(base_data)) as opened_base, \
+                    Image.open(io.BytesIO(overlay_data)) as opened_over:
+                if (opened_base.width * opened_base.height
+                        > MAX_IMAGE_PIXELS
+                        or opened_over.width * opened_over.height
+                        > MAX_IMAGE_PIXELS):
+                    raise SabaError(
+                        "画像の大きさが上限を超えています。")
+                base = opened_base.convert("RGBA")
+                over = opened_over.convert("RGBA")
+        except SabaError:
+            raise
         except Exception:
             raise SabaError("画像ファイルが読めませんでした。") from None
         target_w = int(options.get("width", 0) or 0)
@@ -464,6 +486,8 @@ def overlay_image_bytes(base_data: bytes, base_name: str,
         if target_w or target_h:
             target_w = target_w or base.width
             target_h = target_h or base.height
+            if target_w * target_h > MAX_IMAGE_PIXELS:
+                raise SabaError("画像の大きさが上限を超えています。")
             over = over.resize((target_w, target_h))
         base.alpha_composite(over, (pos_x, pos_y))
         buffer = io.BytesIO()
@@ -607,10 +631,16 @@ def frame_image_bytes(data: bytes, source_name: str, output_name: str,
     if Image is not None:
         import io
         try:
+            Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
             with Image.open(io.BytesIO(data)) as opened:
+                if opened.width * opened.height > MAX_IMAGE_PIXELS:
+                    raise SabaError(
+                        "画像の大きさが上限を超えています。")
                 # 💡 EXIFの向きを反映してから使う（スマホ写真対策）
                 from PIL import ImageOps
                 picture = ImageOps.exif_transpose(opened).convert("RGBA")
+        except SabaError:
+            raise
         except Exception:
             raise SabaError("画像ファイルが読めませんでした。") from None
         if picture.width * picture.height > MAX_IMAGE_PIXELS:
