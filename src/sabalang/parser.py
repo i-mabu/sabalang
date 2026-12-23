@@ -177,6 +177,16 @@ class Parser:
                     raise self.error("prefix は1つだけ書けます。", start)
                 decl.prefix = self._plain_string(
                     self._expect_string("prefix"))
+            elif self._is_ident("presence"):
+                self.advance()
+                if decl.presence_status:
+                    raise self.error("presence は1つだけ書けます。", start)
+                status, activity, text, url = self._parse_presence_tail(
+                    start)
+                decl.presence_status = status
+                decl.presence_activity = activity
+                decl.presence_text = text
+                decl.presence_url = url
             elif self._is_ident("command_sync"):
                 self.advance()
                 mode = str(self.expect_ident("command_sync の方式").value)
@@ -190,8 +200,8 @@ class Parser:
                         "command_sync guilds")
             else:
                 raise self.error(
-                    "bot 宣言の中には intents、prefix、command_sync "
-                    "だけ書けます。")
+                    "bot 宣言の中には intents、prefix、presence、"
+                    "command_sync だけ書けます。")
             self.skip_separators()
         self.advance()  # 💡 }
         return decl
@@ -209,6 +219,25 @@ class Parser:
             self.advance()
             values.append(str(self.expect_ident(what).value))
         return values
+
+    def _parse_presence_tail(
+            self, start: Token) -> tuple[str, str, str, str]:
+        # 💡 online playing "ゲーム" / idle / dnd listening "曲" の形
+        status = str(self.expect_ident("プレゼンスの状態").value)
+        activity = ""
+        text = ""
+        url = ""
+        token = self.peek()
+        if token.kind == "IDENT" and token.value in {
+                "playing", "streaming", "listening", "watching",
+                "competing", "custom"}:
+            activity = str(self.advance().value)
+            text = self._plain_string(
+                self._expect_string("アクティビティの文章"))
+            if self._is_ident("url"):
+                self.advance()
+                url = self._plain_string(self._expect_string("url"))
+        return status, activity, text, url
 
     def parse_handler(self) -> ast.Handler:
         start = self.advance()  # 💡 on
@@ -1569,7 +1598,14 @@ class Parser:
                 "delete_message", "end_poll", "add_reaction", "remove_reaction",
                 "clear_reactions", "send_dm",
                 "join_voice", "leave_voice", "play", "speak",
-                "pause_playback", "resume_playback", "stop_playback"}:
+                "pause_playback", "resume_playback", "stop_playback",
+                "set_nickname", "clear_nickname", "edit_role",
+                "rename_role", "set_role_color", "set_role_position",
+                "edit_channel", "set_slowmode", "set_nsfw",
+                "set_channel_category", "set_channel_position",
+                "set_channel_overwrite", "clear_channel_overwrite",
+                "delete_invite", "delete_webhook", "edit_webhook",
+                "send_webhook", "set_presence"}:
             return self.parse_action_statement()
         if self._is_ident("return"):
             self.advance()
@@ -1624,28 +1660,67 @@ class Parser:
         args: list[object] = []
         options: dict[str, object] = {}
         payload = None
+        if kind == "set_presence":
+            # 💡 set_presence online playing "ゲーム" の形。
+            # 文章は式でも書けるよう、ここだけ式として読む
+            status = str(self.expect_ident("プレゼンスの状態").value)
+            args.append(ast.Literal(value=status, line=start.line))
+            token = self.peek()
+            if token.kind == "IDENT" and token.value in {
+                    "playing", "streaming", "listening", "watching",
+                    "competing", "custom", "none"}:
+                activity = str(self.advance().value)
+                args.append(ast.Literal(value=activity, line=start.line))
+                if activity != "none":
+                    args.append(self.parse_additive())
+                    if self._is_ident("url"):
+                        self.advance()
+                        options["url"] = self.parse_additive()
+            return ast.ActionStmt(kind=kind, args=args, line=start.line,
+                                  options=options)
         # 💡 操作ごとの必須引数
         arity = {
             "kick": 1, "ban": 1, "unban": 1, "timeout": 1,
             "remove_timeout": 1, "add_role": 2, "remove_role": 2,
             "delete_role": 1, "delete_channel": 1, "rename_channel": 2,
-            "set_topic": 2, "pin": 1, "unpin": 1, "delete_message": 1, "end_poll": 1,
+            "set_topic": 2, "pin": 1, "unpin": 1, "delete_message": 1,
+            "end_poll": 1,
             "add_reaction": 2, "remove_reaction": 2,
             "clear_reactions": 1, "send_dm": 1,
             "join_voice": 1, "leave_voice": 0, "play": 1, "speak": 1,
             "pause_playback": 0, "resume_playback": 0,
             "stop_playback": 0,
+            "set_nickname": 2, "clear_nickname": 1,
+            "edit_role": 1, "rename_role": 2, "set_role_color": 2,
+            "set_role_position": 2,
+            "edit_channel": 1, "set_slowmode": 2, "set_nsfw": 2,
+            "set_channel_category": 2, "set_channel_position": 2,
+            "set_channel_overwrite": 2, "clear_channel_overwrite": 2,
+            "delete_invite": 1, "delete_webhook": 1, "edit_webhook": 1,
+            "send_webhook": 1,
         }[kind]
-        for _ in range(arity):
-            args.append(self.parse_expression())
-        if kind == "send_dm" and self._is_symbol("{"):
+        # 💡 修飾語と衝突しないよう、対象は単独の式として読む操作
+        unary_first = kind in {
+            "edit_role", "edit_channel", "edit_webhook",
+            "set_channel_overwrite", "clear_channel_overwrite"}
+        for index in range(arity):
+            if unary_first and index < 2:
+                args.append(self.parse_unary())
+            else:
+                args.append(self.parse_expression())
+        if kind in {"send_dm", "send_webhook"} and self._is_symbol("{"):
             payload = self.parse_payload()
-        elif kind == "send_dm":
+        elif kind in {"send_dm", "send_webhook"}:
             args.append(self.parse_expression())
             options.update(self._parse_trailing_options())
         # 💡 同じ文の修飾（reason / delete_days / minutes など）
-        modifiers = {"reason", "delete_days", "minutes", "hours", "days",
-                     "volume", "rate", "speaker", "loop", "delay"}
+        modifiers = {
+            "reason", "delete_days", "minutes", "hours", "days",
+            "volume", "rate", "speaker", "loop", "delay",
+            "name", "color", "position", "hoist", "mentionable",
+            "permissions", "category", "topic", "slowmode", "nsfw",
+            "allow", "deny", "username", "avatar_url",
+        }
         while self.peek().kind == "IDENT" and self.peek().value in modifiers:
             key_token = self.advance()
             key = str(key_token.value)
@@ -1654,10 +1729,47 @@ class Parser:
             if key == "loop":
                 # 💡 loop は値なしの旗
                 options[key] = ast.Literal(value=True, line=key_token.line)
+            elif key in {"permissions", "allow", "deny"}:
+                options[key] = self._parse_permission_list(key_token)
+            elif key in {"category", "position", "slowmode", "hoist",
+                         "mentionable", "nsfw"}:
+                options[key] = self.parse_unary()
             else:
-                options[key] = self.parse_expression()
+                options[key] = self.parse_additive()
+        # 💡 別名の操作は edit 系へそろえる
+        aliases = {
+            "clear_nickname": ("set_nickname", None),
+            "rename_role": ("edit_role", "name"),
+            "set_role_color": ("edit_role", "color"),
+            "set_role_position": ("edit_role", "position"),
+            "set_slowmode": ("edit_channel", "slowmode"),
+            "set_nsfw": ("edit_channel", "nsfw"),
+            "set_channel_category": ("edit_channel", "category"),
+            "set_channel_position": ("edit_channel", "position"),
+        }
+        if kind in aliases:
+            target_kind, option_key = aliases[kind]
+            if option_key is None:
+                args.append(ast.Literal(value="", line=start.line))
+            else:
+                if option_key in options:
+                    raise self.error(
+                        f"{option_key} が重なっています。", start)
+                options[option_key] = args.pop()
+            kind = target_kind
         return ast.ActionStmt(kind=kind, args=args, line=start.line,
                               options=options, payload=payload)
+
+    def _parse_permission_list(self, start: Token) -> object:
+        # 💡 permissions manage_messages, kick_members の形。
+        # リスト式（変数など）も受け付ける
+        if self._is_symbol("["):
+            return self.parse_unary()
+        names = self._parse_ident_list("権限名")
+        return ast.ListLiteral(
+            items=[ast.Literal(value=name, line=start.line)
+                   for name in names],
+            line=start.line)
 
     # 📌 式
     def parse_expression(self) -> object:
@@ -1836,7 +1948,8 @@ class Parser:
                 self.advance()
                 return ast.Literal(value=None, line=token.line)
             if token.value in RESERVED and token.value not in {
-                    "guild_store", "member_store", "global_store"}:
+                    "guild_store", "member_store", "global_store",
+                    "bot"}:
                 raise self.error(f"{token.value} はここでは使えません。", token)
             self.advance()
             return ast.Var(name=str(token.value), line=token.line)

@@ -4,8 +4,8 @@ Discordbot専用言語。拡張子は `.saba`、コマンドは `saba` です。
 
 | 項目 | 内容 |
 |---|---|
-| バージョン | v0.9.0 |
-| 状態 | 第9段階（メッセージ・Embed・部品・モーダル） |
+| バージョン | v0.10.0 |
+| 状態 | 第10段階（イベント・メンバー・ロール・チャンネル） |
 | 実装 | Python 3.11+ |
 | ライセンス | MIT |
 
@@ -108,7 +108,11 @@ on message {
 `voice_state`、`playback_end`、`channel_create`、`channel_delete`、
 `channel_update`、
 `role_create`、`role_delete`、`role_update`、`guild_join`、
-`guild_leave` が使えます。イベントごとに必須の intent があり、
+`guild_leave` が使えます。第10段階で一括削除・スレッド・招待・
+絵文字・ステッカー・プレゼンス・タイピング・Webhook・
+スケジュールイベント・AutoMod・監査ログ・切断・再接続の
+イベントも追加しました（後述）。生Gatewayイベントは
+意図的に対応しません。イベントごとに必須の intent があり、
 足りないと検査エラーになります（例: `member_join` には
 `guild_members`、`reaction_add` には `guild_reactions`、
 `voice_state` には `guild_voice_states`）。
@@ -131,6 +135,18 @@ Bot自身のメッセージは、既定で `on message` の対象になりませ
 | `on role_create` など | `role`, `guild`, `bot`（更新系は `before`, `after` も） |
 | `on guild_join` など | `guild`, `bot` |
 | `on playback_end` | `guild`, `bot`, `voice`, `track` |
+| `on message_bulk_delete` | `messages`, `message_count`, `channel`, `guild`, `bot` |
+| `on thread_create` など | `thread`, `channel`, `guild`, `bot`（更新系は `before`, `after`、メンバー系は `member` も） |
+| `on invite_create` など | `invite`, `channel`, `guild`, `bot` |
+| `on emoji_update` / `sticker_update` | `guild`, `before`, `after`, `emojis` / `stickers`, `bot` |
+| `on presence_update` | `member`, `before`, `after`, `presence`, `guild`, `bot` |
+| `on typing_start` | `member`, `author`, `channel`, `guild`, `bot`, `started_at` |
+| `on webhook_update` | `channel`, `guild`, `bot` |
+| `on scheduled_event_create` など | `event`, `scheduled_event`, `channel`, `guild`, `bot`（更新は `before`, `after` も） |
+| `on automod_rule_create` など | `rule`, `guild`, `bot`（更新は `before`, `after` も） |
+| `on automod_execution` | `execution`, `rule`, `member`, `channel`, `guild`, `bot` |
+| `on audit_log_create` | `entry`, `member`, `guild`, `bot` |
+| `on disconnect` / `reconnect` | `bot`, `disconnect_count` / `reconnect_count` |
 
 主なプロパティ:
 
@@ -146,7 +162,10 @@ Bot自身のメッセージは、既定で `on message` の対象になりませ
 - `voice.connected` / `voice.playing` / `voice.paused` /
   `voice.channel` / `voice.queue_count` / `voice.current`
 - `track.title` / `track.kind`（`on playback_end` の中）
-- `bot.name`
+- `bot.name` / `bot.id` / `bot.mention` / `bot.avatar_url` /
+  `bot.status` / `bot.activity`
+- メンバー・ロール・チャンネルの拡充プロパティは
+  第10段階の節を参照してください
 
 存在しないプロパティは、実行前に日本語エラーになります。
 
@@ -653,6 +672,13 @@ command timeout {
 | `add_role` / `remove_role` / `delete_role` / `create_role` | `permission manage_roles` |
 | `delete_channel` / `create_channel` / `rename_channel` / `set_topic` | `permission manage_channels` |
 | `pin` / `unpin` / `delete_message` / `clear_reactions` | `permission manage_messages` |
+| `set_nickname` / `clear_nickname` | `permission manage_nicknames` |
+| `edit_role` | `permission manage_roles` |
+| `edit_channel` | `permission manage_channels` |
+| `set_channel_overwrite` / `clear_channel_overwrite` | `permission manage_roles` |
+| `create_invite` | `permission create_instant_invite` |
+| `delete_invite` | `permission manage_guild` |
+| `create_webhook` / `list_webhooks` / `edit_webhook` / `delete_webhook` | `permission manage_webhooks` |
 
 - コマンドの `permission` は、実行者の必須権限にもなります。
   実接続では Discord の default_permissions に反映され、
@@ -1409,6 +1435,217 @@ command apply {
   受け取りだけを行い、ダウンロードや実行はしません。
   初期値は付けられません。
 
+## イベント・メンバー・ロール・チャンネル（第10段階）
+
+対応範囲表の「6. イベント」「7. メンバー・ユーザー」
+「8. ロール」「9. チャンネル」への対応です。
+サンプルは `examples/community.saba` です。
+生Gatewayイベントは抽象化を壊すため意図的に対応しません。
+
+### 追加イベントと必須intent
+
+| イベント | 必須intent |
+|---|---|
+| `message_bulk_delete` | `guild_messages` |
+| `thread_create` / `thread_delete` / `thread_update` | `guilds` |
+| `thread_member_join` / `thread_member_leave` | `guild_members` |
+| `invite_create` / `invite_delete` | `guild_invites` |
+| `emoji_update` / `sticker_update` | `guild_emojis_and_stickers` |
+| `presence_update` | `guild_presences`（特権） |
+| `typing_start` | `guild_typing` |
+| `webhook_update` | `guild_webhooks` |
+| `scheduled_event_create` / `update` / `delete` / `start` / `end` | `guild_scheduled_events` |
+| `automod_rule_create` / `update` / `delete` | `auto_moderation_configuration` |
+| `automod_execution` | `auto_moderation_execution` |
+| `audit_log_create` | `guild_moderation` |
+| `disconnect` / `reconnect` | なし |
+
+```saba
+on message_bulk_delete {
+  log "{channel.name} で {message_count} 件が一括削除されました"
+}
+
+on presence_update {
+  log "{member.display_name} さん: {before.status} → {after.status}"
+}
+
+on scheduled_event_start {
+  log "イベント {event.name} が始まりました"
+}
+
+on disconnect {
+  log "切断されました（{disconnect_count}回目）"
+}
+```
+
+- スケジュールイベントの `start` / `end` は、更新で状態が
+  `active` / `completed`・`canceled` へ変わったときに
+  `update` とあわせて流れます。
+- `on disconnect` の中では送信できません（接続が切れているため）。
+  `log` と store への記録だけにしてください。検査で止めます。
+- 対象のプロパティ: `thread.parent` / `thread.archived` /
+  `thread.locked` / `thread.member_count`、`invite.code` /
+  `invite.url` / `invite.inviter` / `invite.uses`、
+  `emoji.mention` / `emoji.url`、`sticker.format` / `sticker.url`、
+  `event.start_at` / `event.status` / `event.user_count`、
+  `rule.trigger_type` / `rule.actions`、
+  `execution.matched_keyword` / `execution.action_type`、
+  `entry.action` / `entry.target_id` / `entry.reason` など。
+
+### メンバー
+
+```saba
+command profile {
+  description "プロフィールを表示します"
+  guild_only
+  reply ephemeral "{member.display_name} / 参加日 {member.joined_at} / ロール {join(member.role_names, \", \")} / {member.avatar_url}"
+}
+
+command nickname {
+  description "ニックネームを変更します"
+  permission manage_nicknames
+  guild_only
+  set_nickname member "新しい名前" reason "変更"
+  reply ephemeral "変更しました"
+}
+```
+
+- プロパティ拡充: `avatar_url`、`created_at`、`joined_at`、
+  `nickname` / `nick`、`global_name`、`roles` / `role_count` /
+  `role_names`、`color`、`guild`、`pending`、`premium_since`、
+  `timed_out_until`。プレゼンス参照 `status` / `activity` /
+  `activities` / `presence` / `is_on_mobile` には特権intent
+  `guild_presences` が必要です（無いと検査エラー）。
+- ニックネームは32文字以内、空文字（`clear_nickname`）で
+  元に戻ります。`permission manage_nicknames` が必須です。
+- 検索・一覧: `find_member(guild, 名前かID)`（キャッシュ内）、
+  `fetch_member(guild, ID)`、`search_members(guild, キーワード, 件数)`
+  （1〜100）、`list_members(guild, 件数)`（1〜1000）。
+  fetch / search / list には特権intent `guild_members` が必要です。
+  件数は必須で、上限を超えると検査エラーになります。
+- DMチャンネル: `let dm = create_dm(member)` の後、
+  `send dm "..."` で送れます（`open_dm` も同じ）。
+  既存の `send_dm` もそのまま使えます。
+
+### Bot自身のプレゼンス
+
+bot宣言で初期値を書くか、`set_presence` 文で変更します。
+
+```saba
+bot "mybot" {
+  intents guilds
+  presence online playing "SabaLang"
+}
+
+command status {
+  description "プレゼンスを変更します"
+  set_presence idle watching "サーバー"
+  reply ephemeral "{bot.status} / {bot.activity}"
+}
+```
+
+- 状態は `online` / `idle` / `dnd` / `invisible` / `offline`。
+- アクティビティは `playing` / `streaming` / `listening` /
+  `watching` / `competing` / `custom` / `none`。
+  文章は128文字以内、`streaming` には https の
+  `url "..."` が必要です。
+- 定時実行（schedule）と組み合わせれば、定期的な切り替えも
+  できます。現在の値は `bot.status` / `bot.activity` で読めます。
+
+### ロール
+
+```saba
+edit_role role name "メンバー" color "#5865F2" position 5 hoist true mentionable true permissions view_channel, send_messages reason "整理"
+rename_role role "新しい名前"
+set_role_color role "#57F287"
+set_role_position role 3
+let holders = role_members(role)
+```
+
+- `edit_role` は名前・色・位置・hoist・mentionable・権限を
+  まとめて変更します。変更項目が1つ以上必要です。
+  `permission manage_roles` と `guild_only` が必須です。
+- 権限名は Discord の権限名をそのまま書きます
+  （リスト式でも可）。`administrator` を与えるには
+  `permission administrator` の宣言も必要です。
+- プロパティ拡充: `hoist`、`mentionable`、`created_at`、
+  `member_count`、`members`、`permissions`（権限名のリスト）、
+  `icon_url`、`unicode_emoji`、`is_default`。
+  `role.has_member(member)` も使えます。
+- 作成時のオプション: `create_role("名前", "#5865F2", {permissions: ["view_channel"], hoist: true, mentionable: true, position: 3, reason: "理由"})`。
+- 検索・一覧: `find_role(guild, 名前かID)`、
+  `search_roles(guild, キーワード, 件数)`、`list_roles(guild)`。
+
+### チャンネル
+
+```saba
+let category = create_channel("お知らせカテゴリ", "category")
+let created = create_channel("お知らせ", "text", {category: category, topic: "話題", slowmode: 5, nsfw: false})
+edit_channel created category category position 1 slowmode 10 nsfw true reason "調整"
+set_slowmode created 30
+set_channel_overwrite created role allow view_channel, send_messages deny mention_everyone reason "権限調整"
+clear_channel_overwrite created role
+```
+
+- `create_channel` の種類は `text` / `voice` / `category` /
+  `news` / `stage_voice` / `forum`。オプションでカテゴリ
+  （対象・名前・ID）、トピック、位置、スローモード、NSFW、
+  理由を指定できます。
+- `edit_channel` は名前・トピック・カテゴリ（`none` で解除）・
+  位置・スローモード（0〜21600秒）・NSFWを変更します。
+  別名として `set_slowmode` / `set_nsfw` /
+  `set_channel_category` / `set_channel_position` も使えます。
+- 権限上書きは対象（ロール・メンバー）ごとに
+  `allow` / `deny` の権限名を書きます。同じ権限を両方に
+  書くとエラーです。現在の上書きは `channel.overwrites`
+  （レコードのリスト）で読めます。
+- プロパティ拡充: `position`、`category` / `category_id` /
+  `parent`、`slowmode_delay`、`nsfw`、`created_at`、`jump_url`、
+  `member_count`、`members`、`overwrites`。
+  サーバー側も `guild.members` / `roles` / `channels` /
+  `categories` / `text_channels` / `voice_channels` / `threads` /
+  `emojis` / `stickers` と各種カウントが使えます。
+- 検索・一覧: `find_channel(guild, 名前かID)`、
+  `guild.category("名前")`、`search_channels(guild, キーワード, 件数)`、
+  `list_channels(guild)` / `list_channels(guild, "text")`、
+  `list_categories(guild)`。
+
+### 招待リンクとWebhook
+
+```saba
+command invite {
+  description "招待リンクを作ります"
+  permission create_instant_invite
+  guild_only
+  let invite = create_invite(channel, {max_age: 86400, max_uses: 10, reason: "招待作成"})
+  reply ephemeral "招待リンクです: {invite.url}"
+}
+
+command notify {
+  description "Webhookで通知します"
+  permission manage_webhooks
+  guild_only
+  let webhook = create_webhook(channel, "お知らせ", {reason: "通知用"})
+  send_webhook webhook "お知らせです" username "運営"
+  reply ephemeral "送信しました"
+}
+```
+
+- 招待の既定は有効期限1日（`max_age` 86400秒）です。
+  `max_age` は0〜604800秒（0は無期限）、`max_uses` は
+  0〜100（0は無制限）、`temporary` / `unique` も指定できます。
+  `list_invites(guild)` / `list_invites(channel)` と
+  `delete_invite invite`（コード文字列でも可）も使えます。
+- Webhookは `create_webhook` / `list_webhooks` /
+  `edit_webhook webhook name "..."` / `delete_webhook` と、
+  `send_webhook`（単文・ブロック形式、`username` /
+  `avatar_url` の上書き可）です。メンションは既定で無効です。
+- **WebhookのURLとトークンは秘密情報のため、プロパティでも
+  ログでも公開しません。** `webhook.name` / `webhook.channel` /
+  `webhook.guild` / `webhook.avatar_url` だけ読めます。
+  名前に `discord` / `clyde` は含められません。
+
+
 ## 安全側の既定値
 
 - トークンは環境変数 `DISCORD_TOKEN` のみ。値は表示しません。
@@ -1444,6 +1681,14 @@ command apply {
   絞れ、ダウンロードや実行はしません。
 - `permission` 宣言のあるコマンドは、サーバー外では実行できません。
   クールダウンは権限・文脈の確認を通った実行だけを数えます。
+- メンバー検索・一覧は件数必須で上限があり、特権intent
+  `guild_members` が必要です。プレゼンス参照には特権intent
+  `guild_presences` が必要です。
+- ロールや権限上書きで `administrator` を与えるには
+  `permission administrator` の宣言も必要です。
+- 招待リンクの既定の有効期限は1日です。WebhookのURLと
+  トークンは表示・記録しません。
+- `on disconnect` の中では送信できません。
 
 ## CLI
 
@@ -1459,6 +1704,8 @@ saba run --dry-run examples/panel.saba --command panel --select fruit=apple
 saba run --dry-run examples/panel.saba --command panel --modal feedback --field message=よい
 saba run --dry-run examples/moderation.saba --event member_join
 saba run --dry-run examples/moderation.saba --event reaction_add --emoji 📌
+saba run --dry-run examples/community.saba --event presence_update
+saba run --dry-run examples/community.saba --command webhook_demo
 saba run --dry-run examples/moderation.saba --command timeout --option member=bad --option minutes=10
 saba run --dry-run examples/points.saba --message "おはよう" --command points --schedule morning
 saba run --dry-run examples/points.saba --store /tmp/points.db --command points
@@ -1509,6 +1756,21 @@ Botの権限不足も再現できます。
 流れ、クールダウンは `advance_time(秒数)` で進められます。
 実行文脈は `run_command(..., context="private_channel", install="user")`
 のように指定できます。
+イベント・メンバーまわりでは、`dispatch_message_bulk_delete(...)`、
+`dispatch_thread_create(...)`、`dispatch_invite_create(...)`、
+`dispatch_emoji_update(...)`、`dispatch_presence_update(...)`、
+`dispatch_typing_start(...)`、`dispatch_webhook_update(...)`、
+`dispatch_scheduled_event_start(...)`、
+`dispatch_automod_execution(...)`、
+`dispatch_audit_log_create(...)`、`dispatch_disconnect()` /
+`dispatch_reconnect()` などで新イベントを流せます。
+偽オブジェクトは `FakeThread` / `FakeInvite` / `FakeEmoji` /
+`FakeSticker` / `FakePresence` / `FakeScheduledEvent` /
+`FakeAutoModRule` / `FakeAutoModExecution` /
+`FakeAuditLogEntry` / `FakeWebhook` も公開しています。
+ニックネーム・ロール・チャンネル・上書き・招待・Webhook・
+プレゼンスの変更は偽オブジェクトと `fake.bot_info` /
+`fake.adapter.presence` へ反映されます。
 メッセージまわりでは、`fake.add_message("本文", channel=...)` で
 履歴へ種まきし、`fake.messages(channel)` で履歴（古い順）を
 確認できます。投票は `fake.vote_poll(message, "A案")` で
@@ -1538,7 +1800,7 @@ python -m unittest discover -s tests -v
 
 ## 未実装範囲
 
-第1〜9段階の範囲は実装済みです。次の段階は未定です。
+第1〜10段階の範囲は実装済みです。次の段階は未定です。
 添付ファイルの送信・画像処理は後段階で扱います。
 Components V2 とモーダル内ファイルアップロードは
 discord.py 2.7 以上で可能な範囲を実装済みです。

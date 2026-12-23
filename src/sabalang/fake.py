@@ -37,10 +37,34 @@ class FakeRole:
     managed: bool = False
     guild: Any = None
     deleted: bool = False
+    hoist: bool = False
+    mentionable: bool = False
+    created_at: str = "2026-01-01T00:00:00+00:00"
+    permissions: list[str] = field(default_factory=list)
+    icon_url: str = ""
+    unicode_emoji: str = ""
+    is_default: bool = False
+    members: list[Any] = field(default_factory=list)
 
     @property
     def mention(self) -> str:
         return f"<@&{self.id}>"
+
+    @property
+    def member_count(self) -> int:
+        return len(self.members)
+
+
+@dataclass
+class FakePresence:
+    status: str = "online"
+    activity: str = ""
+    activities: list[Any] = field(default_factory=list)
+    member: Any = None
+    guild: Any = None
+    mobile_status: str = "offline"
+    desktop_status: str = "online"
+    web_status: str = "offline"
 
 
 @dataclass
@@ -56,6 +80,42 @@ class FakeMember:
     banned: bool = False
     timeout_minutes: float | None = None
     voice_channel: Any = None
+    global_name: str = ""
+    nickname: str = ""
+    avatar_url: str = ""
+    created_at: str = "2025-01-01T00:00:00+00:00"
+    status: str = "online"
+    activity: str = ""
+    activities: list[Any] = field(default_factory=list)
+    pending: bool = False
+    premium_since: str = ""
+    timed_out_until: str = ""
+    is_on_mobile: bool = False
+    guild: Any = None
+    dm_channel: Any = None
+
+    def __post_init__(self) -> None:
+        if not self.global_name:
+            self.global_name = self.display_name
+        if self.nickname:
+            self.display_name = self.nickname
+        if not self.avatar_url:
+            self.avatar_url = (
+                "https://cdn.discordapp.com/embed/avatars/0.png")
+        if self.activity and not self.activities:
+            self.activities = [self.activity]
+
+    @property
+    def username(self) -> str:
+        return self.name
+
+    @property
+    def nick(self) -> str:
+        return self.nickname
+
+    @nick.setter
+    def nick(self, value: str) -> None:
+        self.nickname = value
 
     @property
     def mention(self) -> str:
@@ -66,6 +126,27 @@ class FakeMember:
         if not self.roles:
             return None
         return max(self.roles, key=lambda role: role.position)
+
+    @property
+    def role_count(self) -> int:
+        return len(self.roles)
+
+    @property
+    def role_names(self) -> list[str]:
+        return [role.name for role in self.roles]
+
+    @property
+    def color(self) -> str:
+        top = self.top_role
+        return top.color if top is not None else "#000000"
+
+    @property
+    def presence(self) -> FakePresence:
+        return FakePresence(
+            status=self.status, activity=self.activity,
+            activities=list(self.activities), member=self,
+            guild=self.guild,
+            mobile_status="online" if self.is_on_mobile else "offline")
 
 
 # 💡 user オプション用。メンバーとほぼ同じ形にする
@@ -123,6 +204,22 @@ class FakeChannel:
     guild: Any = None
     deleted: bool = False
     messages: list[Any] = field(default_factory=list)
+    position: int = 0
+    category: Any = None
+    parent: Any = None
+    slowmode_delay: int = 0
+    nsfw: bool = False
+    created_at: str = "2026-01-01T00:00:00+00:00"
+    members: list[Any] = field(default_factory=list)
+    overwrites: list[dict[str, Any]] = field(default_factory=list)
+    invites: list[Any] = field(default_factory=list)
+    webhooks: list[Any] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if self.parent is not None and self.category is None:
+            self.category = self.parent
+        if self.category is not None and self.parent is None:
+            self.parent = self.category
 
     @property
     def mention(self) -> str:
@@ -132,11 +229,183 @@ class FakeChannel:
     def voice(self) -> bool:
         return self.type in {"voice", "stage_voice"}
 
+    @property
+    def category_id(self) -> str:
+        return str(getattr(self.category, "id", "") or "")
+
+    @property
+    def member_count(self) -> int:
+        return len(self.members)
+
+    @property
+    def jump_url(self) -> str:
+        guild_id = str(getattr(self.guild, "id", "") or "@me")
+        return f"https://discord.com/channels/{guild_id}/{self.id}"
+
+
+@dataclass
+class FakeThread(FakeChannel):
+    type: str = "public_thread"
+    owner: Any = None
+    archived: bool = False
+    locked: bool = False
+    private: bool = False
+    auto_archive_duration: int = 1440
+    message_count: int = 0
+    archived_at: str = ""
+    members_count: int = 0
+
+    @property
+    def member_count(self) -> int:  # type: ignore[override]
+        return max(len(self.members), self.members_count)
+
 
 @dataclass
 class FakeTrack:
     title: str = ""
     kind: str = ""  # 💡 play / speak
+
+
+@dataclass
+class FakeInvite:
+    code: str = "saba0001"
+    channel: Any = None
+    guild: Any = None
+    inviter: Any = None
+    uses: int = 0
+    max_uses: int = 0
+    max_age: int = 86400
+    temporary: bool = False
+    created_at: str = "2026-01-01T00:00:00+00:00"
+    expires_at: str = ""
+    deleted: bool = False
+
+    @property
+    def url(self) -> str:
+        return f"https://discord.gg/{self.code}"
+
+    def __str__(self) -> str:
+        return self.url
+
+
+@dataclass
+class FakeEmoji:
+    id: str = "800000000000000001"
+    name: str = "saba"
+    url: str = "https://cdn.discordapp.com/emojis/800000000000000001.png"
+    animated: bool = False
+    available: bool = True
+    managed: bool = False
+    require_colons: bool = True
+    created_at: str = "2026-01-01T00:00:00+00:00"
+    guild: Any = None
+
+    @property
+    def mention(self) -> str:
+        prefix = "a" if self.animated else ""
+        return f"<{prefix}:{self.name}:{self.id}>"
+
+
+@dataclass
+class FakeSticker:
+    id: str = "810000000000000001"
+    name: str = "saba"
+    description: str = ""
+    format: str = "png"
+    url: str = "https://cdn.discordapp.com/stickers/810000000000000001.png"
+    available: bool = True
+    tags: str = ""
+    emoji: str = ""
+    guild: Any = None
+
+
+@dataclass
+class FakeScheduledEvent:
+    id: str = "820000000000000001"
+    name: str = "イベント"
+    description: str = ""
+    location: str = ""
+    channel: Any = None
+    guild: Any = None
+    creator: Any = None
+    start_at: str = "2026-01-02T00:00:00+00:00"
+    end_at: str = ""
+    status: str = "scheduled"
+    entity_type: str = "external"
+    user_count: int = 0
+    cover_url: str = ""
+    created_at: str = "2026-01-01T00:00:00+00:00"
+
+    @property
+    def url(self) -> str:
+        guild_id = str(getattr(self.guild, "id", "") or "")
+        return (f"https://discord.com/events/{guild_id}/{self.id}"
+                if guild_id else "")
+
+
+@dataclass
+class FakeAutoModRule:
+    id: str = "830000000000000001"
+    name: str = "AutoMod"
+    guild: Any = None
+    enabled: bool = True
+    event_type: str = "message_send"
+    trigger_type: str = "keyword"
+    actions: list[Any] = field(default_factory=list)
+    exempt_role_ids: list[str] = field(default_factory=list)
+    exempt_channel_ids: list[str] = field(default_factory=list)
+
+
+@dataclass
+class FakeAutoModExecution:
+    rule_id: str = "830000000000000001"
+    rule_name: str = "AutoMod"
+    action_type: str = "block_message"
+    member: Any = None
+    channel: Any = None
+    guild: Any = None
+    message_id: str = ""
+    content: str = ""
+    matched_keyword: str = ""
+    matched_content: str = ""
+    alert_message_id: str = ""
+
+    @property
+    def user(self) -> Any:
+        return self.member
+
+
+@dataclass
+class FakeAuditLogEntry:
+    id: str = "840000000000000001"
+    action: str = "channel_update"
+    category: str = "update"
+    user: Any = None
+    target_id: str = ""
+    target_type: str = ""
+    reason: str = ""
+    created_at: str = "2026-01-01T00:00:00+00:00"
+    guild: Any = None
+
+    @property
+    def member(self) -> Any:
+        return self.user
+
+
+@dataclass
+class FakeWebhook:
+    # 💡 URLとトークンは秘密情報のため保持しない
+    id: str = "850000000000000001"
+    name: str = "webhook"
+    channel: Any = None
+    guild: Any = None
+    avatar_url: str = ""
+    created_at: str = "2026-01-01T00:00:00+00:00"
+    type: str = "incoming"
+    deleted: bool = False
+
+    def __str__(self) -> str:
+        return self.name
 
 
 @dataclass
@@ -151,6 +420,42 @@ class FakeGuild:
     members: list[FakeMember] = field(default_factory=list)
     owner: FakeMember = field(default_factory=lambda: FakeMember(
         id="100000000000000099", name="owner", display_name="オーナー"))
+    description: str = ""
+    icon_url: str = ""
+    banner_url: str = ""
+    created_at: str = "2025-01-01T00:00:00+00:00"
+    premium_tier: int = 0
+    boost_count: int = 0
+    emojis: list[FakeEmoji] = field(default_factory=list)
+    stickers: list[FakeSticker] = field(default_factory=list)
+    threads: list[FakeThread] = field(default_factory=list)
+    invites: list[FakeInvite] = field(default_factory=list)
+    webhooks: list[FakeWebhook] = field(default_factory=list)
+    scheduled_events: list[FakeScheduledEvent] = field(
+        default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.sync()
+
+    def sync(self) -> None:
+        """配下オブジェクトへサーバー参照とロール所属をそろえる。"""
+        for channel in self.channels:
+            if channel.guild is None:
+                channel.guild = self
+        for role in self.roles:
+            if role.guild is None:
+                role.guild = self
+        for member in self.members:
+            if member.guild is None:
+                member.guild = self
+            for role in member.roles:
+                if role.guild is None:
+                    role.guild = self
+                if member not in role.members:
+                    role.members.append(member)
+        for thread in self.threads:
+            if thread.guild is None:
+                thread.guild = self
 
     @property
     def role_count(self) -> int:
@@ -159,6 +464,29 @@ class FakeGuild:
     @property
     def channel_count(self) -> int:
         return len([c for c in self.channels if not c.deleted])
+
+    @property
+    def emoji_count(self) -> int:
+        return len(self.emojis)
+
+    @property
+    def sticker_count(self) -> int:
+        return len(self.stickers)
+
+    @property
+    def categories(self) -> list[FakeChannel]:
+        return [c for c in self.channels
+                if c.type == "category" and not c.deleted]
+
+    @property
+    def text_channels(self) -> list[FakeChannel]:
+        return [c for c in self.channels
+                if c.type in {"text", "news"} and not c.deleted]
+
+    @property
+    def voice_channels(self) -> list[FakeChannel]:
+        return [c for c in self.channels
+                if c.type in {"voice", "stage_voice"} and not c.deleted]
 
 
 @dataclass
@@ -300,6 +628,14 @@ _PREFIX_INVALID = object()
 @dataclass
 class FakeBotInfo:
     name: str = ""
+    id: str = "100000000000000000"
+    avatar_url: str = ""
+    status: str = "online"
+    activity: str = ""
+
+    @property
+    def mention(self) -> str:
+        return f"<@{self.id}>"
 
 
 class _RecordingAdapter:
@@ -321,6 +657,15 @@ class _RecordingAdapter:
         # 💡 インタラクションの応答状態（defer / followup の確認用）
         self.deferred = False
         self.responded = False
+        # 💡 Bot自身のプレゼンスとDM・招待・Webhookの採番
+        self.presence: dict[str, Any] = {
+            "status": "online", "activity": "", "text": "", "url": ""}
+        self.bot_info: Any = None
+        self.dm_channels: dict[str, FakeChannel] = {}
+        self._next_invite = 0
+        self._next_webhook_id = 850000000000000100
+        self._next_channel_id = 200000000000000100
+        self._next_role_id = 600000000000000100
 
     def set_context(self, context: dict[str, Any]) -> None:
         self.current_channel = context.get("channel")
@@ -547,12 +892,16 @@ class _RecordingAdapter:
                  options: dict[str, Any]) -> None:
         if role not in member.roles:
             member.roles.append(role)
+        if member not in role.members:
+            role.members.append(member)
         self._record("add_role", member, options, text=role.name)
 
     def remove_role(self, member: Any, role: Any,
                     options: dict[str, Any]) -> None:
         if role in member.roles:
             member.roles.remove(role)
+        if member in role.members:
+            role.members.remove(member)
         self._record("remove_role", member, options, text=role.name)
 
     def delete_role(self, role: Any, options: dict[str, Any]) -> None:
@@ -609,7 +958,247 @@ class _RecordingAdapter:
             channel=member, target=member,
             embeds=payload.get("embeds", []),
             components=payload.get("components", []), payload=payload))
-        self._sent_message(payload, member)
+        self._sent_message(payload, self._dm_channel(member))
+
+    # 📌 メンバー・ロール・チャンネル操作（偽の状態へ反映する）
+    def apply_presence(self, status: str, activity: str, text: str,
+                       url: str = "") -> None:
+        self.presence = {"status": status, "activity": activity,
+                         "text": text, "url": url}
+        shown = text if activity and activity != "none" else ""
+        self.bot_member.status = status
+        self.bot_member.activity = shown
+        self.bot_member.activities = [shown] if shown else []
+        if self.bot_info is not None:
+            self.bot_info.status = status
+            self.bot_info.activity = shown
+
+    def set_presence(self, status: str, activity: str, text: str,
+                     url: str = "") -> None:
+        self.apply_presence(status, activity, text, url)
+        self._record("set_presence", self.bot_member,
+                     {"status": status, "activity": activity,
+                      "text": text, "url": url}, text=text)
+
+    def set_nickname(self, member: Any, nickname: str,
+                     options: dict[str, Any]) -> None:
+        member.nickname = nickname
+        member.display_name = nickname or (
+            getattr(member, "global_name", "") or member.name)
+        self._record("set_nickname", member, options, text=nickname)
+
+    def edit_role(self, role: Any, options: dict[str, Any]) -> None:
+        for key in ("name", "color", "position", "hoist",
+                    "mentionable", "permissions"):
+            if key in options:
+                setattr(role, key, options[key])
+        self._record("edit_role", role, options,
+                     text=str(options.get("name", "")))
+
+    def edit_channel(self, channel: Any,
+                     options: dict[str, Any]) -> None:
+        for key in ("name", "topic", "position", "slowmode_delay",
+                    "nsfw"):
+            if key in options:
+                setattr(channel, key, options[key])
+        if "category" in options:
+            channel.category = options["category"]
+            channel.parent = options["category"]
+        recorded = {k: v for k, v in options.items() if k != "category"}
+        recorded["category_id"] = str(getattr(
+            options.get("category"), "id", "") or "")
+        self._record("edit_channel", channel, recorded,
+                     text=str(options.get("name", "")))
+
+    def set_channel_overwrite(self, channel: Any, target: Any,
+                              options: dict[str, Any]) -> None:
+        target_id = str(getattr(target, "id", "") or "")
+        kind = str(getattr(target, "kind", "") or "")
+        if not kind:
+            mention = str(getattr(target, "mention", "") or "")
+            kind = "role" if mention.startswith("<@&") else "member"
+        entry = {
+            "target_id": target_id, "target_type": kind,
+            "target_name": str(getattr(target, "name", "") or ""),
+            "allow": list(options.get("allow", [])),
+            "deny": list(options.get("deny", [])),
+        }
+        channel.overwrites = [
+            item for item in channel.overwrites
+            if item.get("target_id") != target_id]
+        channel.overwrites.append(entry)
+        self._record("set_channel_overwrite", channel, options,
+                     text=entry["target_name"])
+
+    def clear_channel_overwrite(self, channel: Any, target: Any,
+                                options: dict[str, Any]) -> None:
+        target_id = str(getattr(target, "id", "") or "")
+        channel.overwrites = [
+            item for item in channel.overwrites
+            if item.get("target_id") != target_id]
+        self._record("clear_channel_overwrite", channel, options)
+
+    def _dm_channel(self, member: Any) -> FakeChannel:
+        member_id = str(getattr(member, "id", "") or "")
+        channel = self.dm_channels.get(member_id)
+        if channel is None:
+            channel = FakeChannel(
+                id=f"210000000000000{member_id[-3:] or '001'}",
+                name=str(getattr(member, "name", "dm") or "dm"),
+                type="private", members=[member])
+            self.dm_channels[member_id] = channel
+            try:
+                member.dm_channel = channel
+            except Exception:
+                pass
+        return channel
+
+    def create_dm(self, member: Any) -> FakeChannel:
+        channel = self._dm_channel(member)
+        self._record("create_dm", member, {},
+                     text=str(getattr(member, "name", "") or ""))
+        return channel
+
+    def _find(self, guild: Any, attr: str, wanted: str) -> Any:
+        for item in getattr(guild, attr, []) or []:
+            if getattr(item, "deleted", False):
+                continue
+            names = {
+                str(getattr(item, "id", "") or ""),
+                str(getattr(item, "name", "") or ""),
+                str(getattr(item, "display_name", "") or ""),
+                str(getattr(item, "nickname", "") or ""),
+            }
+            if wanted in names:
+                return item
+        return None
+
+    def find_channel(self, guild: Any, wanted: str) -> Any:
+        return self._find(guild, "channels", wanted)
+
+    def find_role(self, guild: Any, wanted: str) -> Any:
+        return self._find(guild, "roles", wanted)
+
+    def find_member(self, guild: Any, wanted: str) -> Any:
+        return self._find(guild, "members", wanted)
+
+    def fetch_member(self, guild: Any, member_id: str) -> Any:
+        return self._find(guild, "members", member_id)
+
+    def search_members(self, guild: Any, query: str,
+                       limit: int) -> list[Any]:
+        found = []
+        for member in getattr(guild, "members", []) or []:
+            names = " ".join([
+                member.name, member.display_name, member.nickname,
+                member.id]).lower()
+            if query.lower() in names:
+                found.append(member)
+            if len(found) >= limit:
+                break
+        return found
+
+    def list_members(self, guild: Any, limit: int) -> list[Any]:
+        return list(getattr(guild, "members", []) or [])[:limit]
+
+    def create_invite(self, channel: Any,
+                      options: dict[str, Any]) -> FakeInvite:
+        self._next_invite += 1
+        guild = getattr(channel, "guild", None) or self.current_guild
+        invite = FakeInvite(
+            code=f"saba{self._next_invite:04d}", channel=channel,
+            guild=guild, inviter=self.current_author,
+            max_uses=int(options.get("max_uses", 0)),
+            max_age=int(options.get("max_age", 86400)),
+            temporary=bool(options.get("temporary", False)))
+        if guild is not None and invite not in guild.invites:
+            guild.invites.append(invite)
+        if invite not in channel.invites:
+            channel.invites.append(invite)
+        self._record("create_invite", invite, options, text=invite.code)
+        return invite
+
+    def list_invites(self, target: Any) -> list[Any]:
+        invites = getattr(target, "invites", []) or []
+        return [invite for invite in invites if not invite.deleted]
+
+    def delete_invite(self, invite: Any,
+                      options: dict[str, Any]) -> None:
+        if isinstance(invite, str):
+            code = invite.rstrip("/").rsplit("/", 1)[-1]
+            found = None
+            guild = self.current_guild
+            for candidate in getattr(guild, "invites", []) or []:
+                if candidate.code == code:
+                    found = candidate
+                    break
+            if found is None:
+                raise SabaError(
+                    "招待が見つかりませんでした。")
+            invite = found
+        invite.deleted = True
+        self._record("delete_invite", invite, options,
+                     text=str(getattr(invite, "code", "") or ""))
+
+    def create_webhook(self, channel: Any, name: str,
+                       options: dict[str, Any]) -> FakeWebhook:
+        self._next_webhook_id += 1
+        guild = getattr(channel, "guild", None) or self.current_guild
+        webhook = FakeWebhook(
+            id=str(self._next_webhook_id), name=name, channel=channel,
+            guild=guild)
+        if guild is not None and webhook not in guild.webhooks:
+            guild.webhooks.append(webhook)
+        if webhook not in channel.webhooks:
+            channel.webhooks.append(webhook)
+        # 💡 URL・トークンは保持も記録もしない
+        self._record("create_webhook", webhook, options, text=name)
+        return webhook
+
+    def list_webhooks(self, target: Any) -> list[Any]:
+        webhooks = getattr(target, "webhooks", []) or []
+        return [hook for hook in webhooks if not hook.deleted]
+
+    def delete_webhook(self, webhook: Any,
+                       options: dict[str, Any]) -> None:
+        webhook.deleted = True
+        self._record("delete_webhook", webhook, options,
+                     text=str(getattr(webhook, "name", "") or ""))
+
+    def edit_webhook(self, webhook: Any,
+                     options: dict[str, Any]) -> None:
+        if "name" in options:
+            webhook.name = options["name"]
+        self._record("edit_webhook", webhook, options,
+                     text=str(options.get("name", "")))
+
+    def send_webhook(self, webhook: Any, payload: Any) -> None:
+        if getattr(webhook, "deleted", False):
+            raise SabaError("このWebhookは削除されています。")
+        if isinstance(payload, str):
+            payload = {"content": payload, "embeds": [],
+                       "components": []}
+        username = str(payload.get("username", "") or webhook.name)
+        self.actions.append(Action(
+            kind="send_webhook", text=payload.get("content", ""),
+            channel=webhook.channel, target=webhook,
+            embeds=payload.get("embeds", []),
+            components=payload.get("components", []), payload=payload,
+            details={"username": username,
+                     "webhook_name": webhook.name}))
+        author = FakeMember(
+            id=str(getattr(webhook, "id", "") or ""),
+            name=username, display_name=username, bot=True)
+        self._next_message_id += 1
+        message = FakeMessage(
+            content=payload.get("content", ""), author=author,
+            channel=webhook.channel,
+            guild=getattr(webhook, "guild", None) or FakeGuild(),
+            id=str(self._next_message_id),
+            webhook_id=str(getattr(webhook, "id", "") or ""),
+            embeds=list(payload.get("embeds", [])))
+        payload["message"] = message
+        self.register_message(message)
 
     # 📌 音声操作（偽の状態へ反映する）
     def _voice_state(self, guild: Any) -> dict[str, Any]:
@@ -719,22 +1308,43 @@ class _RecordingAdapter:
             state["current"] = state["queue"].pop(0)
         return finished, state["guild"]
 
-    def create_role(self, guild: Any, name: str, color: str) -> FakeRole:
+    def create_role(self, guild: Any, name: str, color: str,
+                    options: dict[str, Any] | None = None) -> FakeRole:
+        options = options or {}
+        self._next_role_id += 1
         role = FakeRole(
-            id=str(600000000000000000 + len(guild.roles) + 1),
+            id=str(self._next_role_id),
             name=name, color=color or "#99AAB5",
-            position=len(guild.roles) + 1, guild=guild)
+            position=int(options.get(
+                "position", len(guild.roles) + 1)),
+            guild=guild,
+            hoist=bool(options.get("hoist", False)),
+            mentionable=bool(options.get("mentionable", False)),
+            permissions=list(options.get("permissions", [])))
         guild.roles.append(role)
-        self._record("create_role", role, {}, text=name)
+        self._record("create_role", role, options, text=name)
         return role
 
     def create_channel(self, guild: Any, name: str,
-                       channel_type: str) -> FakeChannel:
+                       channel_type: str,
+                       options: dict[str, Any] | None = None
+                       ) -> FakeChannel:
+        options = options or {}
+        self._next_channel_id += 1
+        category = options.get("category")
         channel = FakeChannel(
-            id=str(200000000000000000 + len(guild.channels) + 1),
-            name=name, type=channel_type or "text", guild=guild)
+            id=str(self._next_channel_id),
+            name=name, type=channel_type or "text", guild=guild,
+            topic=str(options.get("topic", "") or ""),
+            position=int(options.get(
+                "position", len(guild.channels))),
+            category=category, parent=category,
+            slowmode_delay=int(options.get("slowmode_delay", 0)),
+            nsfw=bool(options.get("nsfw", False)))
         guild.channels.append(channel)
-        self._record("create_channel", channel, {}, text=name)
+        recorded = {k: v for k, v in options.items() if k != "category"}
+        recorded["category_id"] = str(getattr(category, "id", "") or "")
+        self._record("create_channel", channel, recorded, text=name)
         return channel
 
 
@@ -757,6 +1367,15 @@ class FakeDiscord:
         self.adapter.rng = random.Random(seed)
         bot_name = program.bot.name if program.bot else ""
         self.bot_info = FakeBotInfo(name=bot_name)
+        self.adapter.bot_info = self.bot_info
+        self.disconnect_count = 0
+        self.reconnect_count = 0
+        if program.bot is not None and program.bot.presence_status:
+            self.adapter.apply_presence(
+                program.bot.presence_status,
+                program.bot.presence_activity,
+                program.bot.presence_text,
+                program.bot.presence_url)
         self.sessions: dict[str, dict[str, Any]] = {}
         self.now = 0.0
         self.cooldowns = CooldownTracker()
@@ -782,9 +1401,11 @@ class FakeDiscord:
         self.store.close()
 
     def _register_guild(self, guild: FakeGuild | None) -> None:
-        if guild is not None and guild.id and all(
-                known.id != guild.id for known in self.guilds):
-            self.guilds.append(guild)
+        if guild is not None:
+            guild.sync()
+            if guild.id and all(
+                    known.id != guild.id for known in self.guilds):
+                self.guilds.append(guild)
 
     # 📌 読み込み
     @classmethod
@@ -851,6 +1472,13 @@ class FakeDiscord:
         return asyncio.run(self._dispatch_ready())
 
     async def _dispatch_ready(self) -> ExecutionResult:
+        if (self.program.bot is not None
+                and self.program.bot.presence_status):
+            self.adapter.apply_presence(
+                self.program.bot.presence_status,
+                self.program.bot.presence_activity,
+                self.program.bot.presence_text,
+                self.program.bot.presence_url)
         merged = ExecutionResult()
         for handler in self.program.handlers:
             if handler.event != "ready":
@@ -898,6 +1526,12 @@ class FakeDiscord:
         guild = guild or context.get("guild") or FakeGuild()
         self._register_guild(guild)
         member = member or context.get("member") or FakeMember()
+        if guild.id:
+            if member.guild is None:
+                member.guild = guild
+            if all(known.id != member.id for known in guild.members):
+                guild.members.append(member)
+            guild.sync()
         merged = ExecutionResult()
         for handler in self.program.handlers:
             if handler.event != event:
@@ -1120,6 +1754,377 @@ class FakeDiscord:
         guild = guild or FakeGuild()
         return self.dispatch_event(
             "guild_leave", {"guild": guild}, guild=guild)
+
+    def dispatch_channel_update(self, before: FakeChannel,
+                                after: FakeChannel,
+                                guild: FakeGuild | None = None
+                                ) -> ExecutionResult:
+        guild = guild or after.guild or FakeGuild()
+        return self.dispatch_event(
+            "channel_update",
+            {"channel": after, "before": before, "after": after,
+             "guild": guild}, guild=guild)
+
+    def dispatch_role_update(self, before: FakeRole, after: FakeRole,
+                             guild: FakeGuild | None = None
+                             ) -> ExecutionResult:
+        guild = guild or after.guild or FakeGuild()
+        return self.dispatch_event(
+            "role_update",
+            {"role": after, "before": before, "after": after,
+             "guild": guild}, guild=guild)
+
+    def dispatch_message_bulk_delete(
+            self, messages: list[FakeMessage] | int = 3, *,
+            channel: FakeChannel | None = None,
+            guild: FakeGuild | None = None) -> ExecutionResult:
+        guild = guild or FakeGuild()
+        channel = channel or FakeChannel(guild=guild)
+        if isinstance(messages, int):
+            items = [
+                self.add_message(f"削除対象{i + 1}", channel=channel,
+                                 guild=guild)
+                for i in range(messages)]
+        else:
+            items = list(messages)
+            for message in items:
+                self.adapter.register_message(message)
+        for message in items:
+            message.deleted = True
+        return self.dispatch_event(
+            "message_bulk_delete",
+            {"messages": items, "message_count": len(items),
+             "channel": channel, "guild": guild}, guild=guild)
+
+    def dispatch_thread_create(self, thread: FakeThread | None = None,
+                               guild: FakeGuild | None = None
+                               ) -> ExecutionResult:
+        guild = guild or FakeGuild()
+        thread = thread or FakeThread(name="new-thread", guild=guild)
+        thread.guild = guild
+        if thread not in guild.threads:
+            guild.threads.append(thread)
+        return self.dispatch_event(
+            "thread_create",
+            {"thread": thread, "channel": thread, "guild": guild},
+            guild=guild)
+
+    def dispatch_thread_delete(self, thread: FakeThread | None = None,
+                               guild: FakeGuild | None = None
+                               ) -> ExecutionResult:
+        guild = guild or FakeGuild()
+        thread = thread or FakeThread(name="old-thread", guild=guild)
+        thread.deleted = True
+        if thread in guild.threads:
+            guild.threads.remove(thread)
+        return self.dispatch_event(
+            "thread_delete",
+            {"thread": thread, "channel": thread, "guild": guild},
+            guild=guild)
+
+    def dispatch_thread_update(self, before: FakeThread,
+                               after: FakeThread,
+                               guild: FakeGuild | None = None
+                               ) -> ExecutionResult:
+        guild = guild or after.guild or FakeGuild()
+        return self.dispatch_event(
+            "thread_update",
+            {"thread": after, "channel": after, "before": before,
+             "after": after, "guild": guild}, guild=guild)
+
+    def dispatch_thread_member_join(
+            self, member: FakeMember | None = None, *,
+            thread: FakeThread | None = None,
+            guild: FakeGuild | None = None) -> ExecutionResult:
+        guild = guild or FakeGuild()
+        member = member or FakeMember(guild=guild)
+        thread = thread or FakeThread(name="thread", guild=guild)
+        if member not in thread.members:
+            thread.members.append(member)
+        return self.dispatch_event(
+            "thread_member_join",
+            {"thread": thread, "channel": thread, "member": member,
+             "guild": guild}, member=member, guild=guild)
+
+    def dispatch_thread_member_leave(
+            self, member: FakeMember | None = None, *,
+            thread: FakeThread | None = None,
+            guild: FakeGuild | None = None) -> ExecutionResult:
+        guild = guild or FakeGuild()
+        member = member or FakeMember(guild=guild)
+        thread = thread or FakeThread(name="thread", guild=guild)
+        if member in thread.members:
+            thread.members.remove(member)
+        return self.dispatch_event(
+            "thread_member_leave",
+            {"thread": thread, "channel": thread, "member": member,
+             "guild": guild}, member=member, guild=guild)
+
+    def dispatch_invite_create(self, invite: FakeInvite | None = None,
+                               guild: FakeGuild | None = None
+                               ) -> ExecutionResult:
+        guild = guild or FakeGuild()
+        channel = FakeChannel(guild=guild)
+        invite = invite or FakeInvite(channel=channel, guild=guild)
+        invite.guild = guild
+        if invite.channel is None:
+            invite.channel = channel
+        if invite not in guild.invites:
+            guild.invites.append(invite)
+        return self.dispatch_event(
+            "invite_create",
+            {"invite": invite, "channel": invite.channel,
+             "guild": guild}, guild=guild)
+
+    def dispatch_invite_delete(self, invite: FakeInvite | None = None,
+                               guild: FakeGuild | None = None
+                               ) -> ExecutionResult:
+        guild = guild or FakeGuild()
+        channel = FakeChannel(guild=guild)
+        invite = invite or FakeInvite(channel=channel, guild=guild)
+        invite.deleted = True
+        if invite in guild.invites:
+            guild.invites.remove(invite)
+        return self.dispatch_event(
+            "invite_delete",
+            {"invite": invite, "channel": invite.channel or channel,
+             "guild": guild}, guild=guild)
+
+    def dispatch_emoji_update(
+            self, before: list[FakeEmoji] | None = None,
+            after: list[FakeEmoji] | None = None, *,
+            guild: FakeGuild | None = None) -> ExecutionResult:
+        guild = guild or FakeGuild()
+        before = list(before or [])
+        after = list(after if after is not None
+                     else [FakeEmoji(guild=guild)])
+        for emoji in after:
+            emoji.guild = guild
+        guild.emojis = after
+        return self.dispatch_event(
+            "emoji_update",
+            {"guild": guild, "before": before, "after": after,
+             "emojis": after}, guild=guild)
+
+    def dispatch_sticker_update(
+            self, before: list[FakeSticker] | None = None,
+            after: list[FakeSticker] | None = None, *,
+            guild: FakeGuild | None = None) -> ExecutionResult:
+        guild = guild or FakeGuild()
+        before = list(before or [])
+        after = list(after if after is not None
+                     else [FakeSticker(guild=guild)])
+        for sticker in after:
+            sticker.guild = guild
+        guild.stickers = after
+        return self.dispatch_event(
+            "sticker_update",
+            {"guild": guild, "before": before, "after": after,
+             "stickers": after}, guild=guild)
+
+    def dispatch_presence_update(
+            self, member: FakeMember | None = None, *,
+            before_status: str = "offline",
+            after_status: str = "online", activity: str = "",
+            guild: FakeGuild | None = None) -> ExecutionResult:
+        guild = guild or FakeGuild()
+        member = member or FakeMember(guild=guild)
+        member.guild = guild
+        before = FakePresence(
+            status=before_status, member=member, guild=guild)
+        member.status = after_status
+        member.activity = activity
+        member.activities = [activity] if activity else []
+        after = member.presence
+        return self.dispatch_event(
+            "presence_update",
+            {"member": member, "before": before, "after": after,
+             "presence": after, "guild": guild},
+            member=member, guild=guild)
+
+    def dispatch_typing_start(
+            self, member: FakeMember | None = None, *,
+            channel: FakeChannel | None = None,
+            guild: FakeGuild | None = None,
+            dm: bool = False) -> ExecutionResult:
+        member = member or FakeMember()
+        if dm:
+            channel = channel or FakeChannel(
+                name="dm", type="private")
+            guild = guild or FakeGuild(id="", name="")
+        else:
+            guild = guild or FakeGuild()
+            channel = channel or FakeChannel(guild=guild)
+            member.guild = guild
+        return self.dispatch_event(
+            "typing_start",
+            {"member": member, "author": member, "channel": channel,
+             "guild": guild,
+             "started_at": "2026-01-01T00:00:00+00:00"},
+            member=member, guild=guild)
+
+    def dispatch_webhook_update(
+            self, channel: FakeChannel | None = None,
+            guild: FakeGuild | None = None) -> ExecutionResult:
+        guild = guild or FakeGuild()
+        channel = channel or FakeChannel(guild=guild)
+        return self.dispatch_event(
+            "webhook_update", {"channel": channel, "guild": guild},
+            guild=guild)
+
+    def _dispatch_scheduled_event(
+            self, event: str,
+            scheduled: FakeScheduledEvent | None,
+            guild: FakeGuild | None) -> ExecutionResult:
+        guild = guild or FakeGuild()
+        scheduled = scheduled or FakeScheduledEvent(guild=guild)
+        scheduled.guild = guild
+        if event == "scheduled_event_start":
+            scheduled.status = "active"
+        elif event == "scheduled_event_end":
+            scheduled.status = "completed"
+        elif event == "scheduled_event_delete":
+            if scheduled in guild.scheduled_events:
+                guild.scheduled_events.remove(scheduled)
+        elif scheduled not in guild.scheduled_events:
+            guild.scheduled_events.append(scheduled)
+        return self.dispatch_event(
+            event,
+            {"event": scheduled, "scheduled_event": scheduled,
+             "channel": scheduled.channel, "guild": guild},
+            guild=guild)
+
+    def dispatch_scheduled_event_create(
+            self, event: FakeScheduledEvent | None = None,
+            guild: FakeGuild | None = None) -> ExecutionResult:
+        return self._dispatch_scheduled_event(
+            "scheduled_event_create", event, guild)
+
+    def dispatch_scheduled_event_update(
+            self, before: FakeScheduledEvent,
+            after: FakeScheduledEvent,
+            guild: FakeGuild | None = None) -> ExecutionResult:
+        guild = guild or after.guild or FakeGuild()
+        after.guild = guild
+        return self.dispatch_event(
+            "scheduled_event_update",
+            {"event": after, "scheduled_event": after,
+             "before": before, "after": after,
+             "channel": after.channel, "guild": guild}, guild=guild)
+
+    def dispatch_scheduled_event_delete(
+            self, event: FakeScheduledEvent | None = None,
+            guild: FakeGuild | None = None) -> ExecutionResult:
+        return self._dispatch_scheduled_event(
+            "scheduled_event_delete", event, guild)
+
+    def dispatch_scheduled_event_start(
+            self, event: FakeScheduledEvent | None = None,
+            guild: FakeGuild | None = None) -> ExecutionResult:
+        return self._dispatch_scheduled_event(
+            "scheduled_event_start", event, guild)
+
+    def dispatch_scheduled_event_end(
+            self, event: FakeScheduledEvent | None = None,
+            guild: FakeGuild | None = None) -> ExecutionResult:
+        return self._dispatch_scheduled_event(
+            "scheduled_event_end", event, guild)
+
+    def dispatch_automod_rule_create(
+            self, rule: FakeAutoModRule | None = None,
+            guild: FakeGuild | None = None) -> ExecutionResult:
+        guild = guild or FakeGuild()
+        rule = rule or FakeAutoModRule(guild=guild)
+        rule.guild = guild
+        return self.dispatch_event(
+            "automod_rule_create", {"rule": rule, "guild": guild},
+            guild=guild)
+
+    def dispatch_automod_rule_update(
+            self, before: FakeAutoModRule, after: FakeAutoModRule,
+            guild: FakeGuild | None = None) -> ExecutionResult:
+        guild = guild or after.guild or FakeGuild()
+        return self.dispatch_event(
+            "automod_rule_update",
+            {"rule": after, "before": before, "after": after,
+             "guild": guild}, guild=guild)
+
+    def dispatch_automod_rule_delete(
+            self, rule: FakeAutoModRule | None = None,
+            guild: FakeGuild | None = None) -> ExecutionResult:
+        guild = guild or FakeGuild()
+        rule = rule or FakeAutoModRule(guild=guild)
+        return self.dispatch_event(
+            "automod_rule_delete", {"rule": rule, "guild": guild},
+            guild=guild)
+
+    def dispatch_automod_execution(
+            self, execution: FakeAutoModExecution | None = None, *,
+            member: FakeMember | None = None,
+            channel: FakeChannel | None = None,
+            guild: FakeGuild | None = None) -> ExecutionResult:
+        guild = guild or FakeGuild()
+        member = member or FakeMember(guild=guild)
+        channel = channel or FakeChannel(guild=guild)
+        execution = execution or FakeAutoModExecution(
+            member=member, channel=channel, guild=guild)
+        execution.member = execution.member or member
+        execution.channel = execution.channel or channel
+        execution.guild = guild
+        rule = FakeAutoModRule(
+            id=execution.rule_id, name=execution.rule_name,
+            guild=guild)
+        return self.dispatch_event(
+            "automod_execution",
+            {"execution": execution, "rule": rule,
+             "member": execution.member,
+             "author": execution.member,
+             "channel": execution.channel, "guild": guild},
+            member=execution.member, guild=guild)
+
+    def dispatch_audit_log_create(
+            self, entry: FakeAuditLogEntry | None = None, *,
+            member: FakeMember | None = None,
+            guild: FakeGuild | None = None) -> ExecutionResult:
+        guild = guild or FakeGuild()
+        member = member or FakeMember(guild=guild)
+        entry = entry or FakeAuditLogEntry(user=member, guild=guild)
+        entry.user = entry.user or member
+        entry.guild = guild
+        return self.dispatch_event(
+            "audit_log_create",
+            {"entry": entry, "member": entry.user,
+             "author": entry.user, "guild": guild},
+            member=entry.user, guild=guild)
+
+    def dispatch_disconnect(self) -> ExecutionResult:
+        self.disconnect_count += 1
+        return asyncio.run(self._dispatch_connection(
+            "disconnect",
+            {"bot": self.bot_info,
+             "disconnect_count": self.disconnect_count}))
+
+    def dispatch_reconnect(self) -> ExecutionResult:
+        self.reconnect_count += 1
+        return asyncio.run(self._dispatch_connection(
+            "reconnect",
+            {"bot": self.bot_info,
+             "reconnect_count": self.reconnect_count}))
+
+    async def _dispatch_connection(
+            self, event: str, context: dict[str, Any]
+            ) -> ExecutionResult:
+        merged = ExecutionResult()
+        for handler in self.program.handlers:
+            if handler.event != event:
+                continue
+            runtime = Runtime(
+                self.program, self.adapter, context, event,
+                store=self.store)
+            result = await runtime.run_body(handler.body)
+            merged.actions.extend(result.actions)
+            merged.stopped = merged.stopped or result.stopped
+        return merged
 
     def dispatch_message(
         self,
@@ -1521,6 +2526,14 @@ class FakeDiscord:
         channel = channel or FakeChannel()
         guild = guild or FakeGuild()
         self._register_guild(guild)
+        if guild.id:
+            if member.guild is None:
+                member.guild = guild
+            if channel.guild is None:
+                channel.guild = guild
+            if all(known.id != member.id for known in guild.members):
+                guild.members.append(member)
+            guild.sync()
         interaction = FakeInteraction(
             member=member, channel=channel, guild=guild)
         context = {

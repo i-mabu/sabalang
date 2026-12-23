@@ -362,6 +362,11 @@ class BotDecl:
     # 💡 command_sync は global / guilds / manual
     sync_mode: str = "global"
     sync_guild_ids: list[str] = field(default_factory=list)
+    # 💡 Bot自身の初期プレゼンス（presence 宣言）
+    presence_status: str = ""
+    presence_activity: str = ""
+    presence_text: str = ""
+    presence_url: str = ""
 
 
 @dataclass

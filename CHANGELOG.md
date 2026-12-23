@@ -1,5 +1,70 @@
 # 📝 更新履歴
 
+## v0.10.0 - 2026-12-23
+
+第10段階（イベント・メンバー・ロール・チャンネル）。
+対応範囲表「6. イベント」「7. メンバー・ユーザー」
+「8. ロール」「9. チャンネル」の未対応・一部対応を
+まとめて実装した（#7）。
+生Gatewayイベントは意図的に対応しない。
+
+- イベント: `message_bulk_delete`、スレッド
+  （`thread_create` / `delete` / `update` /
+  `thread_member_join` / `leave`）、招待
+  （`invite_create` / `delete`）、`emoji_update` /
+  `sticker_update`、`presence_update`、`typing_start`、
+  `webhook_update`、スケジュールイベント
+  （`scheduled_event_create` / `update` / `delete` /
+  `start` / `end`）、AutoMod（`automod_rule_create` /
+  `update` / `delete`、`automod_execution`）、
+  `audit_log_create`、`disconnect` / `reconnect`。
+  イベントごとに必須intentを検査し、`on disconnect` では
+  送信を禁止する
+- メンバー: プロパティ拡充（`avatar_url`、`joined_at`、
+  `roles` / `role_names`、`nickname`、`color`、`guild` など）、
+  `set_nickname` / `clear_nickname`
+  （`permission manage_nicknames` 必須）、
+  `find_member` / `fetch_member` / `search_members` /
+  `list_members`（件数上限、fetch・search・list は
+  特権intent `guild_members` 必須）、`create_dm`、
+  プレゼンス参照（`status` / `activity` / `presence`、
+  特権intent `guild_presences` 必須）
+- Bot自身のプレゼンス: bot宣言の `presence online playing "..."`
+  と `set_presence` 文。状態・アクティビティ・文章長・
+  streaming の https URL を検査し、`bot.status` /
+  `bot.activity` で読める
+- ロール: `edit_role`（名前・色・位置・hoist・mentionable・
+  権限）と別名 `rename_role` / `set_role_color` /
+  `set_role_position`、プロパティ拡充（`members` /
+  `member_count` / `permissions` など）、`role_members`、
+  `search_roles` / `list_roles`、`create_role` の
+  オプション（権限・hoist・mentionable・位置）
+- チャンネル: `create_channel` のカテゴリ指定と
+  オプション（トピック・位置・スローモード・NSFW）、
+  種類に news / stage_voice / forum を追加。`edit_channel`
+  と別名 `set_slowmode` / `set_nsfw` /
+  `set_channel_category` / `set_channel_position`、
+  `set_channel_overwrite` / `clear_channel_overwrite`、
+  プロパティ拡充（`category`、`slowmode_delay`、`nsfw`、
+  `overwrites` など）、`search_channels` / `list_channels` /
+  `list_categories`、`guild.category`
+- 招待: `create_invite`（既定の有効期限1日、上限検査つき）、
+  `list_invites`、`delete_invite`
+- Webhook: `create_webhook` / `list_webhooks` /
+  `edit_webhook` / `delete_webhook` / `send_webhook`
+  （username・avatar_url 上書き、メンション既定無効）。
+  URLとトークンは秘密情報のため保持・表示しない
+- 権限名を Discord の権限一式へ拡充し、ロール・上書きで
+  `administrator` を与える場合は
+  `permission administrator` の宣言も必須にした
+- 偽Discord: 新イベントの `dispatch_*`、偽オブジェクト
+  （FakeThread / FakeInvite / FakeEmoji / FakeSticker /
+  FakePresence / FakeScheduledEvent / FakeAutoModRule /
+  FakeAutoModExecution / FakeAuditLogEntry / FakeWebhook）
+  の公開、状態反映。CLI dry-run の `--event` にも追加し、
+  `saba test` の仮メンバー権限へ新権限を追加
+- サンプル `examples/community.saba`
+
 ## v0.9.0 - 2026-12-23
 
 第9段階（メッセージ・Embed・部品・モーダル）。対応範囲表

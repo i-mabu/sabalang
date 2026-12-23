@@ -1,0 +1,187 @@
+# 📌 イベント・メンバー・ロール・チャンネルのサンプル
+bot "communitybot" {
+  intents guilds, guild_members, guild_messages, message_content, guild_invites, guild_emojis_and_stickers, guild_presences, guild_typing, guild_webhooks, guild_scheduled_events, auto_moderation_configuration, auto_moderation_execution, guild_moderation
+  presence online playing "SabaLang"
+}
+
+on ready {
+  log "コミュニティBotが起動しました（{bot.status} / {bot.activity}）"
+}
+
+on message_bulk_delete {
+  log "{channel.name} で {message_count} 件が一括削除されました"
+}
+
+on thread_create {
+  log "スレッド {thread.name} が作られました"
+}
+
+on thread_update {
+  log "スレッド {before.name} が {after.name} になりました"
+}
+
+on thread_member_join {
+  log "{member.display_name} さんが {thread.name} に参加しました"
+}
+
+on invite_create {
+  log "招待 {invite.code} が作られました"
+}
+
+on invite_delete {
+  log "招待 {invite.code} が削除されました"
+}
+
+on emoji_update {
+  log "絵文字が {count(after)} 件になりました"
+}
+
+on sticker_update {
+  log "ステッカーが {count(after)} 件になりました"
+}
+
+on presence_update {
+  log "{member.display_name} さん: {before.status} → {after.status}"
+}
+
+on typing_start {
+  log "{member.display_name} さんが {channel.name} で入力中です"
+}
+
+on webhook_update {
+  log "{channel.name} のWebhookが更新されました"
+}
+
+on scheduled_event_create {
+  log "イベント {event.name} が作られました"
+}
+
+on scheduled_event_start {
+  log "イベント {event.name} が始まりました"
+}
+
+on scheduled_event_end {
+  log "イベント {event.name} が終わりました"
+}
+
+on automod_rule_create {
+  log "AutoModルール {rule.name} が作られました"
+}
+
+on automod_execution {
+  log "AutoMod {execution.rule_name} が {member.display_name} さんに反応しました"
+}
+
+on audit_log_create {
+  log "監査ログ {entry.action}（{member.display_name} さん）"
+}
+
+on disconnect {
+  log "切断されました（{disconnect_count}回目）"
+}
+
+on reconnect {
+  log "再接続しました（{reconnect_count}回目）"
+}
+
+command profile {
+  description "メンバーのプロフィールを表示します"
+  guild_only
+
+  option target: member {
+    description "対象メンバー"
+    required
+  }
+
+  reply ephemeral "{target.display_name} さん / 参加日 {target.joined_at} / 状態 {target.status} / ロール {join(target.role_names, \", \")} / {target.avatar_url}"
+}
+
+command members {
+  description "メンバー・ロール・チャンネルの一覧を表示します"
+  guild_only
+  let found = search_members(guild, "test", 10)
+  let everyone = list_members(guild, 100)
+  let roles = list_roles(guild)
+  let channels = list_channels(guild, "text")
+  reply ephemeral "検索 {count(found)} 件 / メンバー {count(everyone)} 件 / ロール {count(roles)} 件 / テキストチャンネル {count(channels)} 件"
+}
+
+command nickname {
+  description "ニックネームを変更します"
+  permission manage_nicknames
+  guild_only
+
+  option target: member {
+    description "対象メンバー"
+    required
+  }
+
+  option name: string {
+    description "新しいニックネーム（空で元に戻ります）"
+    required
+    max_length 32
+  }
+
+  set_nickname target name reason "ニックネーム変更"
+  reply ephemeral "ニックネームを変更しました: {target.display_name}"
+}
+
+command role_demo {
+  description "ロールの名前・色・権限を変更します"
+  permission manage_roles
+  guild_only
+
+  option target: role {
+    description "対象ロール"
+    required
+  }
+
+  edit_role target name "メンバー" color "#5865F2" hoist true mentionable true permissions view_channel, send_messages reason "ロール整理"
+  let holders = role_members(target)
+  reply ephemeral "ロール {target.name} を更新しました（{count(holders)} 人）"
+}
+
+command channel_demo {
+  description "カテゴリ付きチャンネルを作って設定します"
+  permission manage_channels, manage_roles
+  guild_only
+  let category = create_channel("お知らせカテゴリ", "category")
+  let created = create_channel("お知らせ", "text", {category: category, topic: "お知らせです", slowmode: 5})
+  edit_channel created position 1 nsfw false reason "配置調整"
+  let role = guild.role("member")
+  if role exists {
+    set_channel_overwrite created role allow view_channel, send_messages deny mention_everyone reason "権限調整"
+  }
+  reply ephemeral "チャンネル {created.mention} を作りました（カテゴリ {created.category.name} / スローモード {created.slowmode_delay} 秒）"
+}
+
+command invite_demo {
+  description "招待リンクを作ります"
+  permission create_instant_invite
+  guild_only
+  let invite = create_invite(channel, {max_age: 86400, max_uses: 10, reason: "招待作成"})
+  reply ephemeral "招待リンクです: {invite.url}"
+}
+
+command webhook_demo {
+  description "Webhookを作って送信します"
+  permission manage_webhooks
+  guild_only
+  let webhook = create_webhook(channel, "お知らせWebhook", {reason: "通知用"})
+  send_webhook webhook "Webhookからのお知らせです" username "お知らせ"
+  let hooks = list_webhooks(channel)
+  reply ephemeral "Webhook {webhook.name} から送信しました（{count(hooks)} 件）"
+}
+
+command presence_demo {
+  description "Botのプレゼンスを変更します"
+  set_presence idle watching "サーバー"
+  reply ephemeral "プレゼンスを変更しました: {bot.status} / {bot.activity}"
+}
+
+command dm_demo {
+  description "自分へDMを送ります"
+  let dm = create_dm(member)
+  send dm "こんにちは、{member.display_name} さん"
+  reply ephemeral "DMを送りました"
+}

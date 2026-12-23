@@ -39,19 +39,56 @@ from .store import MemoryStore, SqliteStore
 
 
 # 📌 値の包み直し
+def _iso(value: Any) -> str:
+    return value.isoformat() if value is not None else ""
+
+
+def _asset_url(value: Any) -> str:
+    return str(getattr(value, "url", "") or "") if value else ""
+
+
+def _activity_text(raw: Any) -> str:
+    activity = getattr(raw, "activity", None)
+    return str(getattr(activity, "name", "") or "") if activity else ""
+
+
+def _permission_names(raw: Any) -> list[str]:
+    permissions = getattr(raw, "permissions", None)
+    if permissions is None:
+        return []
+    try:
+        return [name for name, enabled in permissions if enabled]
+    except TypeError:
+        return []
+
+
 class _MemberView:
     """discord.Member / User を SabaLang のプロパティ形へそろえる。"""
 
     def __init__(self, raw: Any) -> None:
         self.raw = raw
-        self.id = str(raw.id)
+        self.id = str(getattr(raw, "id", ""))
         self.name = str(getattr(raw, "name", ""))
+        self.username = self.name
+        self.global_name = str(
+            getattr(raw, "global_name", "") or
+            getattr(raw, "display_name", self.name))
         self.display_name = str(getattr(raw, "display_name", self.name))
+        self.nickname = str(getattr(raw, "nick", "") or "")
+        self.nick = self.nickname
         self.mention = str(getattr(raw, "mention", f"<@{self.id}>"))
         self.bot = bool(getattr(raw, "bot", False))
+        self.avatar_url = _asset_url(
+            getattr(raw, "display_avatar", None)
+            or getattr(raw, "avatar", None))
+        self.created_at = _iso(getattr(raw, "created_at", None))
         self.roles = [_RoleView(role) for role in getattr(raw, "roles", [])]
+        self.role_count = len(self.roles)
+        self.role_names = [role.name for role in self.roles]
         top = getattr(raw, "top_role", None)
         self.top_role = _RoleView(top) if top is not None else None
+        color = getattr(raw, "color", None)
+        self.color = f"#{int(color):06X}" if color is not None else "#000000"
         joined = getattr(raw, "joined_at", None)
         self.joined_at = joined.isoformat() if joined is not None else ""
         voice = getattr(raw, "voice", None)
@@ -59,6 +96,27 @@ class _MemberView:
         self.voice_channel = (
             _ChannelView(voice_channel) if voice_channel is not None
             else None)
+        self.status = str(getattr(raw, "status", "offline"))
+        self.activity = _activity_text(raw)
+        self.activities = [
+            str(getattr(item, "name", "") or "")
+            for item in getattr(raw, "activities", []) or []]
+        self.pending = bool(getattr(raw, "pending", False))
+        self.premium_since = _iso(getattr(raw, "premium_since", None))
+        self.timed_out_until = _iso(
+            getattr(raw, "timed_out_until", None))
+        is_mobile = getattr(raw, "is_on_mobile", None)
+        self.is_on_mobile = bool(is_mobile()) if callable(
+            is_mobile) else False
+
+    @property
+    def guild(self) -> Any:
+        raw_guild = getattr(self.raw, "guild", None)
+        return _GuildView(raw_guild) if raw_guild is not None else None
+
+    @property
+    def presence(self) -> Any:
+        return _PresenceView(self.raw)
 
 
 class _RoleView:
@@ -71,8 +129,30 @@ class _RoleView:
         self.color = f"#{int(color):06X}" if color is not None else "#000000"
         self.position = int(getattr(raw, "position", 0) or 0)
         self.managed = bool(getattr(raw, "managed", False))
-        guild = getattr(raw, "guild", None)
-        self.guild = _GuildView(guild) if guild is not None else None
+        self.hoist = bool(getattr(raw, "hoist", False))
+        self.mentionable = bool(getattr(raw, "mentionable", False))
+        self.created_at = _iso(getattr(raw, "created_at", None))
+        self.permissions = _permission_names(raw)
+        self.icon_url = _asset_url(getattr(raw, "icon", None))
+        self.unicode_emoji = str(
+            getattr(raw, "unicode_emoji", "") or "")
+        self.is_default = bool(
+            getattr(raw, "is_default", lambda: False)()
+            if callable(getattr(raw, "is_default", None)) else False)
+
+    @property
+    def guild(self) -> Any:
+        raw_guild = getattr(self.raw, "guild", None)
+        return _GuildView(raw_guild) if raw_guild is not None else None
+
+    @property
+    def members(self) -> list[Any]:
+        return [_MemberView(member)
+                for member in getattr(self.raw, "members", []) or []]
+
+    @property
+    def member_count(self) -> int:
+        return len(getattr(self.raw, "members", []) or [])
 
 
 class _ChannelView:
@@ -84,8 +164,84 @@ class _ChannelView:
         self.type = str(getattr(raw, "type", "text"))
         self.topic = str(getattr(raw, "topic", "") or "")
         self.voice = self.type in {"voice", "stage_voice"}
-        guild = getattr(raw, "guild", None)
-        self.guild = _GuildView(guild) if guild is not None else None
+        self.position = int(getattr(raw, "position", 0) or 0)
+        self.slowmode_delay = int(
+            getattr(raw, "slowmode_delay", 0) or 0)
+        self.nsfw = bool(
+            getattr(raw, "nsfw", False)
+            or (callable(getattr(raw, "is_nsfw", None))
+                and raw.is_nsfw()))
+        self.created_at = _iso(getattr(raw, "created_at", None))
+        self.jump_url = str(getattr(raw, "jump_url", "") or "")
+        self.overwrites = []
+        for target, overwrite in (
+                getattr(raw, "overwrites", {}) or {}).items():
+            allow, deny = [], []
+            try:
+                pairs = overwrite.pair()
+                allow = [name for name, enabled in pairs[0] if enabled]
+                deny = [name for name, enabled in pairs[1] if enabled]
+            except Exception:
+                pass
+            mention = str(getattr(target, "mention", "") or "")
+            self.overwrites.append({
+                "target_id": str(getattr(target, "id", "") or ""),
+                "target_type": ("role" if mention.startswith("<@&")
+                                else "member"),
+                "target_name": str(getattr(target, "name", "") or ""),
+                "allow": allow, "deny": deny,
+            })
+
+    @property
+    def guild(self) -> Any:
+        raw_guild = getattr(self.raw, "guild", None)
+        return _GuildView(raw_guild) if raw_guild is not None else None
+
+    @property
+    def category(self) -> Any:
+        raw_category = getattr(self.raw, "category", None)
+        return (_ChannelView(raw_category)
+                if raw_category is not None else None)
+
+    @property
+    def category_id(self) -> str:
+        return str(getattr(self.raw, "category_id", "") or "")
+
+    @property
+    def parent(self) -> Any:
+        raw_parent = (getattr(self.raw, "parent", None)
+                      or getattr(self.raw, "category", None))
+        return _ChannelView(raw_parent) if raw_parent is not None else None
+
+    @property
+    def members(self) -> list[Any]:
+        return [_MemberView(member)
+                for member in getattr(self.raw, "members", []) or []]
+
+    @property
+    def member_count(self) -> int:
+        count = getattr(self.raw, "member_count", None)
+        if isinstance(count, int):
+            return count
+        return len(getattr(self.raw, "members", []) or [])
+
+
+class _ThreadView(_ChannelView):
+    def __init__(self, raw: Any) -> None:
+        super().__init__(raw)
+        self.archived = bool(getattr(raw, "archived", False))
+        self.locked = bool(getattr(raw, "locked", False))
+        self.private = self.type == "private_thread"
+        self.auto_archive_duration = int(
+            getattr(raw, "auto_archive_duration", 0) or 0)
+        self.message_count = int(
+            getattr(raw, "message_count", 0) or 0)
+        self.archived_at = _iso(getattr(raw, "archive_timestamp", None))
+
+    @property
+    def owner(self) -> Any:
+        raw_owner = getattr(self.raw, "owner", None)
+        return _MemberView(raw_owner) if raw_owner is not None else None
 
 
 class _GuildView:
@@ -93,6 +249,13 @@ class _GuildView:
         self.raw = raw
         self.id = str(getattr(raw, "id", "")) if raw is not None else ""
         self.name = str(getattr(raw, "name", "")) if raw is not None else ""
+        self.description = str(
+            getattr(raw, "description", "") or "") if raw else ""
+        self.icon_url = _asset_url(getattr(raw, "icon", None)) if raw else ""
+        self.banner_url = _asset_url(
+            getattr(raw, "banner", None)) if raw else ""
+        self.created_at = _iso(
+            getattr(raw, "created_at", None)) if raw else ""
         self.member_count = (
             int(getattr(raw, "member_count", 0) or 0) if raw is not None else 0
         )
@@ -101,6 +264,327 @@ class _GuildView:
         self.role_count = len(getattr(raw, "roles", []) or []) if raw else 0
         self.channel_count = (
             len(getattr(raw, "channels", []) or []) if raw else 0)
+        self.emoji_count = len(getattr(raw, "emojis", []) or []) if raw else 0
+        self.sticker_count = (
+            len(getattr(raw, "stickers", []) or []) if raw else 0)
+        self.premium_tier = int(
+            getattr(raw, "premium_tier", 0) or 0) if raw else 0
+        self.boost_count = int(
+            getattr(raw, "premium_subscription_count", 0) or 0
+        ) if raw else 0
+
+    @property
+    def members(self) -> list[Any]:
+        if self.raw is None:
+            return []
+        return [_MemberView(m) for m in getattr(self.raw, "members", [])]
+
+    @property
+    def roles(self) -> list[Any]:
+        if self.raw is None:
+            return []
+        return [_RoleView(r) for r in getattr(self.raw, "roles", [])]
+
+    @property
+    def channels(self) -> list[Any]:
+        if self.raw is None:
+            return []
+        return [_ChannelView(c) for c in getattr(self.raw, "channels", [])]
+
+    @property
+    def categories(self) -> list[Any]:
+        if self.raw is None:
+            return []
+        return [_ChannelView(c)
+                for c in getattr(self.raw, "categories", [])]
+
+    @property
+    def text_channels(self) -> list[Any]:
+        if self.raw is None:
+            return []
+        return [_ChannelView(c)
+                for c in getattr(self.raw, "text_channels", [])]
+
+    @property
+    def voice_channels(self) -> list[Any]:
+        if self.raw is None:
+            return []
+        return [_ChannelView(c)
+                for c in getattr(self.raw, "voice_channels", [])]
+
+    @property
+    def threads(self) -> list[Any]:
+        if self.raw is None:
+            return []
+        return [_ThreadView(t) for t in getattr(self.raw, "threads", [])]
+
+    @property
+    def emojis(self) -> list[Any]:
+        if self.raw is None:
+            return []
+        return [_EmojiView(e) for e in getattr(self.raw, "emojis", [])]
+
+    @property
+    def stickers(self) -> list[Any]:
+        if self.raw is None:
+            return []
+        return [_StickerView(s) for s in getattr(self.raw, "stickers", [])]
+
+
+class _InviteView:
+    def __init__(self, raw: Any) -> None:
+        self.raw = raw
+        self.code = str(getattr(raw, "code", "") or "")
+        self.url = str(getattr(raw, "url", "") or
+                       (f"https://discord.gg/{self.code}"
+                        if self.code else ""))
+        self.uses = int(getattr(raw, "uses", 0) or 0)
+        self.max_uses = int(getattr(raw, "max_uses", 0) or 0)
+        self.max_age = int(getattr(raw, "max_age", 0) or 0)
+        self.temporary = bool(getattr(raw, "temporary", False))
+        self.created_at = _iso(getattr(raw, "created_at", None))
+        self.expires_at = _iso(getattr(raw, "expires_at", None))
+
+    @property
+    def channel(self) -> Any:
+        raw_channel = getattr(self.raw, "channel", None)
+        return (_ChannelView(raw_channel)
+                if raw_channel is not None else None)
+
+    @property
+    def guild(self) -> Any:
+        raw_guild = getattr(self.raw, "guild", None)
+        return _GuildView(raw_guild) if raw_guild is not None else None
+
+    @property
+    def inviter(self) -> Any:
+        raw_inviter = getattr(self.raw, "inviter", None)
+        return (_MemberView(raw_inviter)
+                if raw_inviter is not None else None)
+
+    def __str__(self) -> str:
+        return self.url
+
+
+class _EmojiView:
+    def __init__(self, raw: Any) -> None:
+        self.raw = raw
+        self.id = str(getattr(raw, "id", "") or "")
+        self.name = str(getattr(raw, "name", "") or "")
+        self.url = _asset_url(raw)
+        self.animated = bool(getattr(raw, "animated", False))
+        self.available = bool(getattr(raw, "available", True))
+        self.managed = bool(getattr(raw, "managed", False))
+        self.require_colons = bool(getattr(raw, "require_colons", True))
+        self.created_at = _iso(getattr(raw, "created_at", None))
+        prefix = "a" if self.animated else ""
+        self.mention = f"<{prefix}:{self.name}:{self.id}>"
+
+    @property
+    def guild(self) -> Any:
+        raw_guild = getattr(self.raw, "guild", None)
+        return _GuildView(raw_guild) if raw_guild is not None else None
+
+
+class _StickerView:
+    def __init__(self, raw: Any) -> None:
+        self.raw = raw
+        self.id = str(getattr(raw, "id", "") or "")
+        self.name = str(getattr(raw, "name", "") or "")
+        self.description = str(getattr(raw, "description", "") or "")
+        sticker_format = getattr(raw, "format", "")
+        self.format = str(getattr(sticker_format, "name", sticker_format))
+        self.url = _asset_url(raw)
+        self.available = bool(getattr(raw, "available", True))
+        self.tags = str(getattr(raw, "tags", "") or "")
+        self.emoji = str(getattr(raw, "emoji", "") or "")
+
+    @property
+    def guild(self) -> Any:
+        raw_guild = getattr(self.raw, "guild", None)
+        return _GuildView(raw_guild) if raw_guild is not None else None
+
+
+class _PresenceView:
+    def __init__(self, raw: Any) -> None:
+        self.raw = raw
+        self.status = str(getattr(raw, "status", "offline"))
+        self.activity = _activity_text(raw)
+        self.activities = [
+            str(getattr(item, "name", "") or "")
+            for item in getattr(raw, "activities", []) or []]
+        self.mobile_status = str(
+            getattr(raw, "mobile_status", "offline"))
+        self.desktop_status = str(
+            getattr(raw, "desktop_status", "offline"))
+        self.web_status = str(getattr(raw, "web_status", "offline"))
+
+    @property
+    def member(self) -> Any:
+        return _MemberView(self.raw)
+
+    @property
+    def guild(self) -> Any:
+        raw_guild = getattr(self.raw, "guild", None)
+        return _GuildView(raw_guild) if raw_guild is not None else None
+
+
+class _ScheduledEventView:
+    def __init__(self, raw: Any) -> None:
+        self.raw = raw
+        self.id = str(getattr(raw, "id", "") or "")
+        self.name = str(getattr(raw, "name", "") or "")
+        self.description = str(getattr(raw, "description", "") or "")
+        self.location = str(getattr(raw, "location", "") or "")
+        self.start_at = _iso(getattr(raw, "start_time", None))
+        self.end_at = _iso(getattr(raw, "end_time", None))
+        status = getattr(raw, "status", "")
+        self.status = str(getattr(status, "name", status))
+        entity_type = getattr(raw, "entity_type", "")
+        self.entity_type = str(getattr(entity_type, "name", entity_type))
+        self.user_count = int(getattr(raw, "user_count", 0) or 0)
+        self.cover_url = _asset_url(getattr(raw, "cover", None))
+        self.url = str(getattr(raw, "url", "") or "")
+        self.created_at = _iso(getattr(raw, "created_at", None))
+
+    @property
+    def channel(self) -> Any:
+        raw_channel = getattr(self.raw, "channel", None)
+        return (_ChannelView(raw_channel)
+                if raw_channel is not None else None)
+
+    @property
+    def guild(self) -> Any:
+        raw_guild = getattr(self.raw, "guild", None)
+        return _GuildView(raw_guild) if raw_guild is not None else None
+
+    @property
+    def creator(self) -> Any:
+        raw_creator = getattr(self.raw, "creator", None)
+        return (_MemberView(raw_creator)
+                if raw_creator is not None else None)
+
+
+class _AutoModRuleView:
+    def __init__(self, raw: Any) -> None:
+        self.raw = raw
+        self.id = str(getattr(raw, "id", "") or "")
+        self.name = str(getattr(raw, "name", "") or "")
+        self.enabled = bool(getattr(raw, "enabled", True))
+        event_type = getattr(raw, "event_type", "")
+        self.event_type = str(getattr(event_type, "name", event_type))
+        trigger = getattr(raw, "trigger", None)
+        trigger_type = getattr(trigger, "type", "")
+        self.trigger_type = str(
+            getattr(trigger_type, "name", trigger_type))
+        self.actions = [
+            str(getattr(getattr(action, "type", ""), "name",
+                        getattr(action, "type", "")))
+            for action in getattr(raw, "actions", []) or []]
+        self.exempt_role_ids = [
+            str(role_id) for role_id in
+            getattr(raw, "exempt_role_ids", []) or []]
+        self.exempt_channel_ids = [
+            str(channel_id) for channel_id in
+            getattr(raw, "exempt_channel_ids", []) or []]
+
+    @property
+    def guild(self) -> Any:
+        raw_guild = getattr(self.raw, "guild", None)
+        return _GuildView(raw_guild) if raw_guild is not None else None
+
+
+class _AutoModExecutionView:
+    def __init__(self, raw: Any, member: Any = None,
+                 channel: Any = None) -> None:
+        self.raw = raw
+        self.rule_id = str(getattr(raw, "rule_id", "") or "")
+        self.rule_name = ""
+        action = getattr(raw, "action", None)
+        action_type = getattr(action, "type", "")
+        self.action_type = str(getattr(action_type, "name", action_type))
+        self.message_id = str(getattr(raw, "message_id", "") or "")
+        self.content = str(getattr(raw, "content", "") or "")
+        self.matched_keyword = str(
+            getattr(raw, "matched_keyword", "") or "")
+        self.matched_content = str(
+            getattr(raw, "matched_content", "") or "")
+        self.alert_message_id = str(
+            getattr(raw, "alert_system_message_id", "") or "")
+        self._member = member
+        self._channel = channel
+
+    @property
+    def member(self) -> Any:
+        return _MemberView(self._member) if self._member else None
+
+    @property
+    def user(self) -> Any:
+        return self.member
+
+    @property
+    def channel(self) -> Any:
+        return _ChannelView(self._channel) if self._channel else None
+
+    @property
+    def guild(self) -> Any:
+        raw_guild = getattr(self.raw, "guild", None)
+        return _GuildView(raw_guild) if raw_guild is not None else None
+
+
+class _AuditLogEntryView:
+    def __init__(self, raw: Any) -> None:
+        self.raw = raw
+        self.id = str(getattr(raw, "id", "") or "")
+        action = getattr(raw, "action", "")
+        self.action = str(getattr(action, "name", action))
+        category = getattr(raw, "category", "")
+        self.category = str(getattr(category, "name", category))
+        target = getattr(raw, "target", None)
+        self.target_id = str(getattr(target, "id", "") or "")
+        self.target_type = type(target).__name__ if target else ""
+        self.reason = str(getattr(raw, "reason", "") or "")
+        self.created_at = _iso(getattr(raw, "created_at", None))
+
+    @property
+    def user(self) -> Any:
+        raw_user = getattr(self.raw, "user", None)
+        return _MemberView(raw_user) if raw_user is not None else None
+
+    @property
+    def member(self) -> Any:
+        return self.user
+
+    @property
+    def guild(self) -> Any:
+        raw_guild = getattr(self.raw, "guild", None)
+        return _GuildView(raw_guild) if raw_guild is not None else None
+
+
+class _WebhookView:
+    # 💡 URLとトークンは秘密情報のため公開しない
+    def __init__(self, raw: Any) -> None:
+        self.raw = raw
+        self.id = str(getattr(raw, "id", "") or "")
+        self.name = str(getattr(raw, "name", "") or "")
+        self.avatar_url = _asset_url(getattr(raw, "avatar", None))
+        self.created_at = _iso(getattr(raw, "created_at", None))
+        webhook_type = getattr(raw, "type", "")
+        self.type = str(getattr(webhook_type, "name", webhook_type))
+
+    @property
+    def channel(self) -> Any:
+        raw_channel = getattr(self.raw, "channel", None)
+        return (_ChannelView(raw_channel)
+                if raw_channel is not None else None)
+
+    @property
+    def guild(self) -> Any:
+        raw_guild = getattr(self.raw, "guild", None)
+        return _GuildView(raw_guild) if raw_guild is not None else None
+
+    def __str__(self) -> str:
+        return self.name
 
 
 class _PollView:
@@ -269,6 +753,14 @@ class _AttachmentView:
 class _BotInfo:
     def __init__(self, name: str) -> None:
         self.name = name
+        self.id = ""
+        self.avatar_url = ""
+        self.status = "online"
+        self.activity = ""
+
+    @property
+    def mention(self) -> str:
+        return f"<@{self.id}>" if self.id else self.name
 
 
 def _unwrap(value: Any) -> Any:
@@ -322,6 +814,8 @@ def run_bot(program: ast.Program, token: str,
     # 💡 エラー通知先は環境変数だけ。同じ通知は60秒に1回まで
     notifier = ErrorNotifier.from_env()
     _ready_count = 0
+    _disconnect_count = 0
+    _reconnect_count = 0
 
     async def notify_text(key: str, text: str) -> None:
         if not notifier.should_notify(key):
@@ -1301,23 +1795,259 @@ def run_bot(program: ast.Program, token: str,
                 view.message = sent
             payload["message"] = _MessageView(sent)
 
+        async def set_presence(self, status: str, activity: str,
+                               text: str, url: str = "") -> None:
+            status_map = {
+                "online": discord.Status.online,
+                "idle": discord.Status.idle,
+                "dnd": discord.Status.dnd,
+                "invisible": discord.Status.invisible,
+                "offline": discord.Status.offline,
+            }
+            activity_obj = None
+            if activity == "playing":
+                activity_obj = discord.Game(name=text)
+            elif activity == "streaming":
+                activity_obj = discord.Streaming(name=text, url=url)
+            elif activity in {"listening", "watching", "competing"}:
+                activity_obj = discord.Activity(
+                    type=getattr(discord.ActivityType, activity),
+                    name=text)
+            elif activity == "custom":
+                activity_obj = discord.CustomActivity(name=text)
+            await client.change_presence(
+                status=status_map.get(status, discord.Status.online),
+                activity=activity_obj)
+            bot_info.status = status
+            bot_info.activity = text if activity not in {
+                "", "none"} else ""
+
+        async def set_nickname(self, member: Any, nickname: str,
+                               options: dict[str, Any]) -> None:
+            await _unwrap(member).edit(
+                nick=nickname or None, reason=self._reason(options))
+
+        async def edit_role(self, role: Any,
+                            options: dict[str, Any]) -> None:
+            kwargs: dict[str, Any] = {}
+            if "name" in options:
+                kwargs["name"] = options["name"]
+            if "color" in options:
+                kwargs["color"] = discord.Color(
+                    int(str(options["color"]).lstrip("#"), 16))
+            if "position" in options:
+                kwargs["position"] = int(options["position"])
+            if "hoist" in options:
+                kwargs["hoist"] = bool(options["hoist"])
+            if "mentionable" in options:
+                kwargs["mentionable"] = bool(options["mentionable"])
+            if "permissions" in options:
+                kwargs["permissions"] = discord.Permissions(
+                    **{name: True for name in options["permissions"]})
+            await _unwrap(role).edit(
+                reason=self._reason(options), **kwargs)
+
+        async def edit_channel(self, channel: Any,
+                               options: dict[str, Any]) -> None:
+            kwargs: dict[str, Any] = {}
+            for key in ("name", "topic", "position", "nsfw"):
+                if key in options:
+                    kwargs[key] = options[key]
+            if "slowmode_delay" in options:
+                kwargs["slowmode_delay"] = int(
+                    options["slowmode_delay"])
+            if "category" in options:
+                category = options["category"]
+                kwargs["category"] = (
+                    _unwrap(category) if category is not None else None)
+            await _unwrap(channel).edit(
+                reason=self._reason(options), **kwargs)
+
+        async def set_channel_overwrite(
+                self, channel: Any, target: Any,
+                options: dict[str, Any]) -> None:
+            overwrite_kwargs: dict[str, bool] = {}
+            for name in options.get("allow", []):
+                overwrite_kwargs[name] = True
+            for name in options.get("deny", []):
+                overwrite_kwargs[name] = False
+            await _unwrap(channel).set_permissions(
+                _unwrap(target),
+                overwrite=discord.PermissionOverwrite(
+                    **overwrite_kwargs),
+                reason=self._reason(options))
+
+        async def clear_channel_overwrite(
+                self, channel: Any, target: Any,
+                options: dict[str, Any]) -> None:
+            await _unwrap(channel).set_permissions(
+                _unwrap(target), overwrite=None,
+                reason=self._reason(options))
+
+        async def create_dm(self, member: Any) -> Any:
+            channel = await _unwrap(member).create_dm()
+            return _ChannelView(channel)
+
+        async def fetch_member(self, guild: Any,
+                               member_id: str) -> Any:
+            try:
+                found = await _unwrap(guild).fetch_member(
+                    int(member_id))
+            except Exception as exc:
+                if type(exc).__name__ == "NotFound":
+                    return None
+                raise
+            return _MemberView(found)
+
+        async def search_members(self, guild: Any, query: str,
+                                 limit: int) -> list[Any]:
+            found = await _unwrap(guild).query_members(
+                query=query, limit=limit)
+            return [_MemberView(member) for member in found]
+
+        async def list_members(self, guild: Any,
+                               limit: int) -> list[Any]:
+            found = []
+            async for member in _unwrap(guild).fetch_members(
+                    limit=limit):
+                found.append(_MemberView(member))
+            return found
+
+        async def create_invite(self, channel: Any,
+                                options: dict[str, Any]) -> Any:
+            invite = await _unwrap(channel).create_invite(
+                max_age=int(options.get("max_age", 86400)),
+                max_uses=int(options.get("max_uses", 0)),
+                temporary=bool(options.get("temporary", False)),
+                unique=bool(options.get("unique", True)),
+                reason=self._reason(options))
+            return _InviteView(invite)
+
+        async def list_invites(self, target: Any) -> list[Any]:
+            invites = await _unwrap(target).invites()
+            return [_InviteView(invite) for invite in invites]
+
+        async def delete_invite(self, invite: Any,
+                                options: dict[str, Any]) -> None:
+            if isinstance(invite, str):
+                code = invite.rstrip("/").rsplit("/", 1)[-1]
+                found = await client.fetch_invite(code)
+                await found.delete(reason=self._reason(options))
+            else:
+                await _unwrap(invite).delete(
+                    reason=self._reason(options))
+
+        async def create_webhook(self, channel: Any, name: str,
+                                 options: dict[str, Any]) -> Any:
+            webhook = await _unwrap(channel).create_webhook(
+                name=name, reason=self._reason(options))
+            return _WebhookView(webhook)
+
+        async def list_webhooks(self, target: Any) -> list[Any]:
+            webhooks = await _unwrap(target).webhooks()
+            return [_WebhookView(hook) for hook in webhooks]
+
+        async def delete_webhook(self, webhook: Any,
+                                 options: dict[str, Any]) -> None:
+            await _unwrap(webhook).delete(
+                reason=self._reason(options))
+
+        async def edit_webhook(self, webhook: Any,
+                               options: dict[str, Any]) -> None:
+            kwargs: dict[str, Any] = {}
+            if "name" in options:
+                kwargs["name"] = options["name"]
+            await _unwrap(webhook).edit(
+                reason=self._reason(options), **kwargs)
+
+        async def send_webhook(self, webhook: Any,
+                               payload: Any) -> None:
+            if isinstance(payload, str):
+                payload = {"content": payload, "embeds": [],
+                           "components": []}
+            view = make_view(payload)
+            kwargs = payload_kwargs(payload)
+            if payload.get("username"):
+                kwargs["username"] = payload["username"]
+            if payload.get("avatar_url"):
+                kwargs["avatar_url"] = payload["avatar_url"]
+            sent = await _unwrap(webhook).send(
+                view=view, wait=True, **kwargs)
+            if view is not None:
+                view.message = sent
+            payload["message"] = _MessageView(sent)
+
         async def create_role(self, guild: Any, name: str,
-                              color: str) -> Any:
+                              color: str,
+                              options: dict[str, Any] | None = None
+                              ) -> Any:
+            options = options or {}
             kwargs: dict[str, Any] = {"name": name}
             if color:
-                kwargs["color"] = discord.Color(int(color.lstrip("#"), 16))
+                kwargs["color"] = discord.Color(
+                    int(color.lstrip("#"), 16))
+            if "permissions" in options:
+                kwargs["permissions"] = discord.Permissions(
+                    **{n: True for n in options["permissions"]})
+            if "hoist" in options:
+                kwargs["hoist"] = bool(options["hoist"])
+            if "mentionable" in options:
+                kwargs["mentionable"] = bool(options["mentionable"])
+            kwargs["reason"] = self._reason(options)
             created = await _unwrap(guild).create_role(**kwargs)
+            if "position" in options:
+                await created.edit(
+                    position=int(options["position"]),
+                    reason=self._reason(options))
             return _RoleView(created)
 
         async def create_channel(self, guild: Any, name: str,
-                                 channel_type: str) -> Any:
+                                 channel_type: str,
+                                 options: dict[str, Any] | None = None
+                                 ) -> Any:
+            options = options or {}
             raw_guild = _unwrap(guild)
+            kwargs: dict[str, Any] = {}
+            if options.get("category") is not None:
+                kwargs["category"] = _unwrap(options["category"])
+            if "position" in options:
+                kwargs["position"] = int(options["position"])
+            kwargs["reason"] = self._reason(options)
             if channel_type == "voice":
-                created = await raw_guild.create_voice_channel(name)
+                if "bitrate" in options:
+                    kwargs["bitrate"] = int(options["bitrate"])
+                if "user_limit" in options:
+                    kwargs["user_limit"] = int(options["user_limit"])
+                created = await raw_guild.create_voice_channel(
+                    name, **kwargs)
+            elif channel_type == "stage_voice":
+                created = await raw_guild.create_stage_channel(
+                    name, **kwargs)
             elif channel_type == "category":
-                created = await raw_guild.create_category(name)
+                created = await raw_guild.create_category(name, **kwargs)
+            elif channel_type == "forum":
+                if "topic" in options:
+                    kwargs["topic"] = options["topic"]
+                if "slowmode_delay" in options:
+                    kwargs["default_thread_slowmode_delay"] = int(
+                        options["slowmode_delay"])
+                if "nsfw" in options:
+                    kwargs["nsfw"] = bool(options["nsfw"])
+                created = await raw_guild.create_forum(name, **kwargs)
             else:
-                created = await raw_guild.create_text_channel(name)
+                if "topic" in options:
+                    kwargs["topic"] = options["topic"]
+                if "slowmode_delay" in options:
+                    kwargs["slowmode_delay"] = int(
+                        options["slowmode_delay"])
+                if "nsfw" in options:
+                    kwargs["nsfw"] = bool(options["nsfw"])
+                created = await raw_guild.create_text_channel(
+                    name, **kwargs)
+                if channel_type == "news":
+                    await created.edit(
+                        type=discord.ChannelType.news,
+                        reason=self._reason(options))
             return _ChannelView(created)
 
         # 📌 音声操作（共有マネージャへ委ねる）
@@ -1352,20 +2082,29 @@ def run_bot(program: ast.Program, token: str,
                                 options: dict[str, Any]) -> None:
             await voice_manager.stop_playback(guild, options)
 
+        @staticmethod
+        def _find(items: Any, wanted: str) -> Any:
+            for item in items or []:
+                names = {
+                    str(getattr(item, "id", "") or ""),
+                    str(getattr(item, "name", "") or ""),
+                    str(getattr(item, "display_name", "") or ""),
+                    str(getattr(item, "nick", "") or ""),
+                }
+                if wanted in names:
+                    return item
+            return None
+
         def find_channel(self, guild: Any, name: str) -> Any:
-            found = discord.utils.get(
-                _unwrap(guild).channels, name=name)
+            found = self._find(_unwrap(guild).channels, name)
             return _ChannelView(found) if found is not None else None
 
         def find_role(self, guild: Any, name: str) -> Any:
-            found = discord.utils.get(_unwrap(guild).roles, name=name)
+            found = self._find(_unwrap(guild).roles, name)
             return _RoleView(found) if found is not None else None
 
         def find_member(self, guild: Any, member_id: str) -> Any:
-            try:
-                found = _unwrap(guild).get_member(int(member_id))
-            except (TypeError, ValueError):
-                return None
+            found = self._find(_unwrap(guild).members, member_id)
             return _MemberView(found) if found is not None else None
 
     # 📌 送信アダプタ
@@ -1707,10 +2446,20 @@ def run_bot(program: ast.Program, token: str,
 
     voice_manager.on_track_end = _dispatch_playback_end
 
+    async def apply_declared_presence() -> None:
+        if bot_decl.presence_status:
+            await LogAdapter().set_presence(
+                bot_decl.presence_status, bot_decl.presence_activity,
+                bot_decl.presence_text, bot_decl.presence_url)
+
     @client.event
     async def on_ready() -> None:
-        nonlocal _ready_count
+        nonlocal _ready_count, _reconnect_count
         _ready_count += 1
+        if client.user is not None:
+            bot_info.id = str(client.user.id)
+            bot_info.avatar_url = _asset_url(
+                getattr(client.user, "display_avatar", None))
         if _ready_count > 1:
             guidance = reconnect_guidance(_ready_count - 1)
             print(guidance, file=sys.stderr)
@@ -1718,6 +2467,10 @@ def run_bot(program: ast.Program, token: str,
                               f"ℹ️ {guidance}")
         await register_persistent()
         start_schedules()
+        try:
+            await apply_declared_presence()
+        except Exception as exc:
+            await report_error("presence", exc)
         for handler in program.handlers:
             if handler.event != "ready":
                 continue
@@ -1727,15 +2480,34 @@ def run_bot(program: ast.Program, token: str,
             try:
                 await runtime.run_body(handler.body)
             except SabaError as exc:
-                await report_error(f"on ready", exc)
+                await report_error("on ready", exc)
+        if _ready_count > 1:
+            _reconnect_count += 1
+            await dispatch_event(
+                "reconnect",
+                {"bot": bot_info,
+                 "reconnect_count": _reconnect_count},
+                LogAdapter())
 
     @client.event
     async def on_disconnect() -> None:
+        nonlocal _disconnect_count
+        _disconnect_count += 1
         print(disconnect_guidance(), file=sys.stderr)
+        await dispatch_event(
+            "disconnect",
+            {"bot": bot_info, "disconnect_count": _disconnect_count},
+            LogAdapter())
 
     @client.event
     async def on_resumed() -> None:
+        nonlocal _reconnect_count
+        _reconnect_count += 1
         print("Discordとの接続が再開しました。", file=sys.stderr)
+        await dispatch_event(
+            "reconnect",
+            {"bot": bot_info, "reconnect_count": _reconnect_count},
+            LogAdapter())
 
     # 📌 プレフィックスコマンド（実Discord）
     async def dispatch_prefix(message: Any) -> bool:
@@ -2169,6 +2941,260 @@ def run_bot(program: ast.Program, token: str,
         await dispatch_event(
             "guild_leave", {"guild": _GuildView(guild)},
             LogAdapter(guild=guild), guild)
+
+    @client.event
+    async def on_bulk_message_delete(messages: Any) -> None:
+        items = list(messages)
+        if not items:
+            return
+        channel = items[0].channel
+        guild = getattr(channel, "guild", None)
+        views = [_MessageView(message) for message in items]
+        await dispatch_event(
+            "message_bulk_delete",
+            {"messages": views, "message_count": len(views),
+             "channel": _ChannelView(channel),
+             "guild": _GuildView(guild)},
+            LogAdapter(guild=guild), guild)
+
+    @client.event
+    async def on_thread_create(thread: Any) -> None:
+        view = _ThreadView(thread)
+        await dispatch_event(
+            "thread_create",
+            {"thread": view, "channel": view,
+             "guild": _GuildView(thread.guild)},
+            LogAdapter(guild=thread.guild), thread.guild)
+
+    @client.event
+    async def on_thread_delete(thread: Any) -> None:
+        view = _ThreadView(thread)
+        await dispatch_event(
+            "thread_delete",
+            {"thread": view, "channel": view,
+             "guild": _GuildView(thread.guild)},
+            LogAdapter(guild=thread.guild), thread.guild)
+
+    @client.event
+    async def on_thread_update(before: Any, after: Any) -> None:
+        view = _ThreadView(after)
+        await dispatch_event(
+            "thread_update",
+            {"thread": view, "channel": view,
+             "before": _ThreadView(before), "after": view,
+             "guild": _GuildView(after.guild)},
+            LogAdapter(guild=after.guild), after.guild)
+
+    def _thread_member_view(thread_member: Any) -> Any:
+        thread = thread_member.thread
+        guild = thread.guild
+        member = guild.get_member(thread_member.id)
+        if member is None:
+            member = SimpleNamespace(
+                id=thread_member.id, name=str(thread_member.id),
+                display_name=str(thread_member.id), guild=guild,
+                roles=[], bot=False)
+        return _MemberView(member), thread, guild
+
+    @client.event
+    async def on_thread_member_join(thread_member: Any) -> None:
+        member_view, thread, guild = _thread_member_view(thread_member)
+        view = _ThreadView(thread)
+        await dispatch_event(
+            "thread_member_join",
+            {"thread": view, "channel": view, "member": member_view,
+             "guild": _GuildView(guild)},
+            LogAdapter(guild=guild), guild)
+
+    @client.event
+    async def on_thread_member_remove(thread_member: Any) -> None:
+        member_view, thread, guild = _thread_member_view(thread_member)
+        view = _ThreadView(thread)
+        await dispatch_event(
+            "thread_member_leave",
+            {"thread": view, "channel": view, "member": member_view,
+             "guild": _GuildView(guild)},
+            LogAdapter(guild=guild), guild)
+
+    @client.event
+    async def on_invite_create(invite: Any) -> None:
+        view = _InviteView(invite)
+        guild = getattr(invite, "guild", None)
+        await dispatch_event(
+            "invite_create",
+            {"invite": view, "channel": view.channel,
+             "guild": _GuildView(guild)},
+            LogAdapter(guild=guild), guild)
+
+    @client.event
+    async def on_invite_delete(invite: Any) -> None:
+        view = _InviteView(invite)
+        guild = getattr(invite, "guild", None)
+        await dispatch_event(
+            "invite_delete",
+            {"invite": view, "channel": view.channel,
+             "guild": _GuildView(guild)},
+            LogAdapter(guild=guild), guild)
+
+    @client.event
+    async def on_guild_emojis_update(
+            guild: Any, before: Any, after: Any) -> None:
+        after_views = [_EmojiView(emoji) for emoji in after]
+        await dispatch_event(
+            "emoji_update",
+            {"guild": _GuildView(guild),
+             "before": [_EmojiView(emoji) for emoji in before],
+             "after": after_views, "emojis": after_views},
+            LogAdapter(guild=guild), guild)
+
+    @client.event
+    async def on_guild_stickers_update(
+            guild: Any, before: Any, after: Any) -> None:
+        after_views = [_StickerView(sticker) for sticker in after]
+        await dispatch_event(
+            "sticker_update",
+            {"guild": _GuildView(guild),
+             "before": [_StickerView(sticker) for sticker in before],
+             "after": after_views, "stickers": after_views},
+            LogAdapter(guild=guild), guild)
+
+    @client.event
+    async def on_presence_update(before: Any, after: Any) -> None:
+        await dispatch_event(
+            "presence_update",
+            {"member": _MemberView(after),
+             "before": _PresenceView(before),
+             "after": _PresenceView(after),
+             "presence": _PresenceView(after),
+             "guild": _GuildView(after.guild)},
+            LogAdapter(guild=after.guild), after.guild)
+
+    @client.event
+    async def on_typing(channel: Any, user: Any, when: Any) -> None:
+        if client.user is not None and user.id == client.user.id:
+            return
+        guild = getattr(channel, "guild", None)
+        member_view = _MemberView(user)
+        await dispatch_event(
+            "typing_start",
+            {"member": member_view, "author": member_view,
+             "channel": _ChannelView(channel),
+             "guild": _GuildView(guild),
+             "started_at": _iso(when)},
+            LogAdapter(guild=guild), guild)
+
+    @client.event
+    async def on_webhooks_update(channel: Any) -> None:
+        guild = getattr(channel, "guild", None)
+        await dispatch_event(
+            "webhook_update",
+            {"channel": _ChannelView(channel),
+             "guild": _GuildView(guild)},
+            LogAdapter(guild=guild), guild)
+
+    def _scheduled_context(event: Any) -> dict[str, Any]:
+        view = _ScheduledEventView(event)
+        return {"event": view, "scheduled_event": view,
+                "channel": view.channel,
+                "guild": _GuildView(event.guild)}
+
+    @client.event
+    async def on_scheduled_event_create(event: Any) -> None:
+        await dispatch_event(
+            "scheduled_event_create", _scheduled_context(event),
+            LogAdapter(guild=event.guild), event.guild)
+
+    @client.event
+    async def on_scheduled_event_update(
+            before: Any, after: Any) -> None:
+        context = _scheduled_context(after)
+        context["before"] = _ScheduledEventView(before)
+        context["after"] = context["event"]
+        await dispatch_event(
+            "scheduled_event_update", context,
+            LogAdapter(guild=after.guild), after.guild)
+        before_status = str(getattr(
+            getattr(before, "status", ""), "name",
+            getattr(before, "status", "")))
+        after_status = str(getattr(
+            getattr(after, "status", ""), "name",
+            getattr(after, "status", "")))
+        if after_status == "active" and before_status != "active":
+            await dispatch_event(
+                "scheduled_event_start", _scheduled_context(after),
+                LogAdapter(guild=after.guild), after.guild)
+        elif after_status in {"completed", "canceled"} and (
+                before_status != after_status):
+            await dispatch_event(
+                "scheduled_event_end", _scheduled_context(after),
+                LogAdapter(guild=after.guild), after.guild)
+
+    @client.event
+    async def on_scheduled_event_delete(event: Any) -> None:
+        await dispatch_event(
+            "scheduled_event_delete", _scheduled_context(event),
+            LogAdapter(guild=event.guild), event.guild)
+
+    @client.event
+    async def on_automod_rule_create(rule: Any) -> None:
+        await dispatch_event(
+            "automod_rule_create",
+            {"rule": _AutoModRuleView(rule),
+             "guild": _GuildView(rule.guild)},
+            LogAdapter(guild=rule.guild), rule.guild)
+
+    @client.event
+    async def on_automod_rule_update(before: Any, after: Any) -> None:
+        await dispatch_event(
+            "automod_rule_update",
+            {"rule": _AutoModRuleView(after),
+             "before": _AutoModRuleView(before),
+             "after": _AutoModRuleView(after),
+             "guild": _GuildView(after.guild)},
+            LogAdapter(guild=after.guild), after.guild)
+
+    @client.event
+    async def on_automod_rule_delete(rule: Any) -> None:
+        await dispatch_event(
+            "automod_rule_delete",
+            {"rule": _AutoModRuleView(rule),
+             "guild": _GuildView(rule.guild)},
+            LogAdapter(guild=rule.guild), rule.guild)
+
+    @client.event
+    async def on_automod_action(execution: Any) -> None:
+        guild = execution.guild
+        member = None
+        if getattr(execution, "user_id", None):
+            member = guild.get_member(execution.user_id)
+        channel = None
+        if getattr(execution, "channel_id", None):
+            channel = guild.get_channel(execution.channel_id)
+        view = _AutoModExecutionView(execution, member, channel)
+        member_view = view.member
+        rule = _AutoModRuleView(SimpleNamespace(
+            id=getattr(execution, "rule_id", ""), name="",
+            guild=guild, enabled=True, actions=[]))
+        await dispatch_event(
+            "automod_execution",
+            {"execution": view, "rule": rule,
+             "member": member_view, "author": member_view,
+             "channel": view.channel, "guild": _GuildView(guild)},
+            LogAdapter(guild=guild), guild)
+
+    @client.event
+    async def on_audit_log_entry_create(entry: Any) -> None:
+        view = _AuditLogEntryView(entry)
+        member_view = view.user
+        if member_view is None and client.user is not None:
+            member_view = _MemberView(client.user)
+        await dispatch_event(
+            "audit_log_create",
+            {"entry": view, "member": member_view,
+             "author": member_view,
+             "guild": _GuildView(entry.guild)},
+            LogAdapter(guild=entry.guild), entry.guild)
+
 
     # 📌 コマンド登録
     type_map = {

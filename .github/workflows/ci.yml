@@ -30,6 +30,7 @@ jobs:
           saba check examples/games.saba
           saba check examples/commands.saba
           saba check examples/messages.saba
+          saba check examples/community.saba
           saba run --dry-run examples/ping.saba --command ping
           saba run --dry-run examples/greeting.saba --message "おはよう"
           saba run --dry-run examples/panel.saba --command panel --button yes
@@ -47,5 +48,7 @@ jobs:
           saba run --dry-run examples/messages.saba --command layout_demo
           saba run --dry-run examples/messages.saba --command pick --select target_user=100000000000000009
           saba run --dry-run examples/messages.saba --command apply --modal application --field assignee=100000000000000009 --field screenshot=a.png
+          saba run --dry-run examples/community.saba --event presence_update
+          saba run --dry-run examples/community.saba --command webhook_demo
           saba test examples
           saba doctor examples/ping.saba

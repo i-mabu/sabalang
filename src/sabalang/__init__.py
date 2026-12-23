@@ -5,19 +5,29 @@ from .checker import CheckResult, check_program
 from .errors import SabaError
 from .fake import (
     FakeAttachment,
+    FakeAuditLogEntry,
+    FakeAutoModExecution,
+    FakeAutoModRule,
     FakeChannel,
     FakeDiscord,
+    FakeEmoji,
     FakeGuild,
+    FakeInvite,
     FakeMember,
     FakeMentionable,
     FakeMessage,
     FakePoll,
     FakePollAnswer,
+    FakePresence,
     FakeReaction,
     FakeRole,
+    FakeScheduledEvent,
+    FakeSticker,
+    FakeThread,
     FakeTrack,
     FakeUser,
     FakeVoiceState,
+    FakeWebhook,
 )
 from .ops import (
     DoctorCheck,
@@ -32,24 +42,34 @@ from .parser import parse_source
 from .store import MemoryStore, SqliteStore
 from .tts import TextToSpeech
 
-__version__ = "0.9.0"
+__version__ = "0.10.0"
 
 __all__ = [
     "CheckResult",
     "FakeAttachment",
+    "FakeAuditLogEntry",
+    "FakeAutoModExecution",
+    "FakeAutoModRule",
     "FakeChannel",
     "FakeDiscord",
+    "FakeEmoji",
     "FakeGuild",
+    "FakeInvite",
     "FakeMember",
     "FakeMentionable",
     "FakeMessage",
     "FakePoll",
     "FakePollAnswer",
+    "FakePresence",
     "FakeReaction",
     "FakeRole",
+    "FakeScheduledEvent",
+    "FakeSticker",
+    "FakeThread",
     "FakeTrack",
     "FakeUser",
     "FakeVoiceState",
+    "FakeWebhook",
     "MemoryStore",
     "SabaError",
     "SqliteStore",

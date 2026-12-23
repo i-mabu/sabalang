@@ -430,7 +430,9 @@ def run_tests(path_text: str = ".") -> TestReport:
             "kick_members", "ban_members", "moderate_members",
             "manage_roles", "manage_channels", "manage_messages",
             "manage_guild", "connect", "speak",
-            "read_message_history", "send_polls"},
+            "read_message_history", "send_polls", "manage_nicknames",
+            "create_instant_invite", "manage_webhooks",
+            "view_audit_log"},
             voice_channel=FakeChannel(
                 id="200000000000000003", name="vc", type="voice"))
         guild = FakeGuild(

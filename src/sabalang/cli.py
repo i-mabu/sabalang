@@ -190,7 +190,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
                     "manage_roles", "manage_channels",
                     "manage_messages", "manage_guild",
                     "connect", "speak", "read_message_history",
-                    "send_polls"},
+                    "send_polls", "manage_nicknames",
+                    "create_instant_invite", "manage_webhooks",
+                    "view_audit_log"},
                     voice_channel=FakeChannel(
                         id="200000000000000003", name="vc", type="voice")),
                 guild=FakeGuild(channels=[
@@ -260,7 +262,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 "kick_members", "ban_members", "moderate_members",
                 "manage_roles", "manage_channels", "manage_messages",
                 "connect", "speak", "read_message_history",
-                "send_polls"},
+                "send_polls", "manage_nicknames",
+                "create_instant_invite", "manage_webhooks",
+                "view_audit_log"},
                 voice_channel=FakeChannel(
                     id="200000000000000003", name="vc", type="voice"))
             dispatchers = {
@@ -289,6 +293,52 @@ def _cmd_run(args: argparse.Namespace) -> int:
                     guild=guild),
                 "guild_join": lambda: fake.dispatch_guild_join(guild),
                 "guild_leave": lambda: fake.dispatch_guild_leave(guild),
+                "message_bulk_delete": lambda: (
+                    fake.dispatch_message_bulk_delete(guild=guild)),
+                "thread_create": lambda: fake.dispatch_thread_create(
+                    guild=guild),
+                "thread_delete": lambda: fake.dispatch_thread_delete(
+                    guild=guild),
+                "thread_member_join": lambda: (
+                    fake.dispatch_thread_member_join(
+                        member, guild=guild)),
+                "thread_member_leave": lambda: (
+                    fake.dispatch_thread_member_leave(
+                        member, guild=guild)),
+                "invite_create": lambda: fake.dispatch_invite_create(
+                    guild=guild),
+                "invite_delete": lambda: fake.dispatch_invite_delete(
+                    guild=guild),
+                "emoji_update": lambda: fake.dispatch_emoji_update(
+                    guild=guild),
+                "sticker_update": lambda: fake.dispatch_sticker_update(
+                    guild=guild),
+                "presence_update": lambda: (
+                    fake.dispatch_presence_update(member, guild=guild)),
+                "typing_start": lambda: fake.dispatch_typing_start(
+                    member, guild=guild),
+                "webhook_update": lambda: fake.dispatch_webhook_update(
+                    guild=guild),
+                "scheduled_event_create": lambda: (
+                    fake.dispatch_scheduled_event_create(guild=guild)),
+                "scheduled_event_delete": lambda: (
+                    fake.dispatch_scheduled_event_delete(guild=guild)),
+                "scheduled_event_start": lambda: (
+                    fake.dispatch_scheduled_event_start(guild=guild)),
+                "scheduled_event_end": lambda: (
+                    fake.dispatch_scheduled_event_end(guild=guild)),
+                "automod_rule_create": lambda: (
+                    fake.dispatch_automod_rule_create(guild=guild)),
+                "automod_rule_delete": lambda: (
+                    fake.dispatch_automod_rule_delete(guild=guild)),
+                "automod_execution": lambda: (
+                    fake.dispatch_automod_execution(
+                        member=member, guild=guild)),
+                "audit_log_create": lambda: (
+                    fake.dispatch_audit_log_create(
+                        member=member, guild=guild)),
+                "disconnect": lambda: fake.dispatch_disconnect(),
+                "reconnect": lambda: fake.dispatch_reconnect(),
             }
             if args.event not in dispatchers:
                 raise SabaError(

@@ -6,10 +6,13 @@ from dataclasses import dataclass, field
 
 from . import ast_nodes as ast
 from .commands import (
+    ACTIVITY_TYPES,
     CONTEXT_NAMES,
     COOLDOWN_SCOPES,
     INSTALL_NAMES,
     LOCALES,
+    PERMISSION_NAMES,
+    PRESENCE_STATUSES,
     is_guild_id,
     resolve_commands,
 )
@@ -59,6 +62,55 @@ OPTION_TYPE_MAP = {
 }
 
 # 📌 プロパティの型表
+_MEMBER_PROPS = {
+    "id": "string",
+    "name": "string",
+    "username": "string",
+    "global_name": "string",
+    "display_name": "string",
+    "nickname": "string",
+    "nick": "string",
+    "mention": "string",
+    "bot": "boolean",
+    "avatar_url": "string",
+    "created_at": "string",
+    "joined_at": "string",
+    "roles": "list",
+    "role_count": "number",
+    "role_names": "list",
+    "top_role": "role",
+    "color": "string",
+    "guild": "guild",
+    "voice_channel": "channel",
+    "status": "string",
+    "activity": "string",
+    "activities": "list",
+    "presence": "presence",
+    "pending": "boolean",
+    "premium_since": "string",
+    "timed_out_until": "string",
+    "is_on_mobile": "boolean",
+}
+_CHANNEL_PROPS = {
+    "id": "string",
+    "name": "string",
+    "mention": "string",
+    "type": "string",
+    "voice": "boolean",
+    "topic": "string",
+    "guild": "guild",
+    "position": "number",
+    "category": "channel",
+    "category_id": "string",
+    "slowmode_delay": "number",
+    "nsfw": "boolean",
+    "created_at": "string",
+    "jump_url": "string",
+    "member_count": "number",
+    "members": "list",
+    "overwrites": "list",
+    "parent": "channel",
+}
 PROPERTIES: dict[str, dict[str, str]] = {
     "message": {
         "id": "string",
@@ -101,39 +153,44 @@ PROPERTIES: dict[str, dict[str, str]] = {
         "finalized": "boolean",
         "victor": "string",
     },
-    "member": {
-        "id": "string",
-        "name": "string",
-        "display_name": "string",
-        "mention": "string",
-        "bot": "boolean",
-        "top_role": "role",
-        "joined_at": "string",
-        "voice_channel": "channel",
-    },
-    "user": {
-        "id": "string",
-        "name": "string",
-        "display_name": "string",
-        "mention": "string",
-        "bot": "boolean",
-    },
-    "channel": {
-        "id": "string",
-        "name": "string",
-        "mention": "string",
-        "type": "string",
-        "voice": "boolean",
-        "topic": "string",
-        "guild": "guild",
+    "member": dict(_MEMBER_PROPS),
+    "user": dict(_MEMBER_PROPS),
+    "channel": dict(_CHANNEL_PROPS),
+    "thread": {
+        **_CHANNEL_PROPS,
+        "parent": "channel",
+        "owner": "member",
+        "archived": "boolean",
+        "locked": "boolean",
+        "private": "boolean",
+        "auto_archive_duration": "number",
+        "message_count": "number",
+        "archived_at": "string",
     },
     "guild": {
         "id": "string",
         "name": "string",
+        "description": "string",
+        "icon_url": "string",
+        "banner_url": "string",
+        "created_at": "string",
         "member_count": "number",
         "owner": "member",
         "role_count": "number",
         "channel_count": "number",
+        "emoji_count": "number",
+        "sticker_count": "number",
+        "premium_tier": "number",
+        "boost_count": "number",
+        "members": "list",
+        "roles": "list",
+        "channels": "list",
+        "categories": "list",
+        "text_channels": "list",
+        "voice_channels": "list",
+        "threads": "list",
+        "emojis": "list",
+        "stickers": "list",
     },
     "role": {
         "id": "string",
@@ -142,6 +199,15 @@ PROPERTIES: dict[str, dict[str, str]] = {
         "color": "string",
         "position": "number",
         "managed": "boolean",
+        "hoist": "boolean",
+        "mentionable": "boolean",
+        "created_at": "string",
+        "member_count": "number",
+        "members": "list",
+        "permissions": "list",
+        "icon_url": "string",
+        "unicode_emoji": "string",
+        "is_default": "boolean",
         "guild": "guild",
     },
     "reaction": {
@@ -187,6 +253,11 @@ PROPERTIES: dict[str, dict[str, str]] = {
     },
     "bot": {
         "name": "string",
+        "id": "string",
+        "mention": "string",
+        "avatar_url": "string",
+        "status": "string",
+        "activity": "string",
     },
     "component": {
         "id": "string",
@@ -202,6 +273,116 @@ PROPERTIES: dict[str, dict[str, str]] = {
     "track": {
         "title": "string",
         "kind": "string",
+    },
+    "invite": {
+        "code": "string",
+        "url": "string",
+        "channel": "channel",
+        "guild": "guild",
+        "inviter": "member",
+        "uses": "number",
+        "max_uses": "number",
+        "max_age": "number",
+        "temporary": "boolean",
+        "created_at": "string",
+        "expires_at": "string",
+    },
+    "emoji": {
+        "id": "string",
+        "name": "string",
+        "mention": "string",
+        "url": "string",
+        "animated": "boolean",
+        "available": "boolean",
+        "managed": "boolean",
+        "require_colons": "boolean",
+        "created_at": "string",
+        "guild": "guild",
+    },
+    "sticker": {
+        "id": "string",
+        "name": "string",
+        "description": "string",
+        "format": "string",
+        "url": "string",
+        "available": "boolean",
+        "tags": "string",
+        "emoji": "string",
+        "guild": "guild",
+    },
+    "presence": {
+        "status": "string",
+        "activity": "string",
+        "activities": "list",
+        "member": "member",
+        "guild": "guild",
+        "mobile_status": "string",
+        "desktop_status": "string",
+        "web_status": "string",
+    },
+    "scheduled_event": {
+        "id": "string",
+        "name": "string",
+        "description": "string",
+        "location": "string",
+        "channel": "channel",
+        "guild": "guild",
+        "creator": "member",
+        "start_at": "string",
+        "end_at": "string",
+        "status": "string",
+        "entity_type": "string",
+        "user_count": "number",
+        "cover_url": "string",
+        "url": "string",
+        "created_at": "string",
+    },
+    "automod_rule": {
+        "id": "string",
+        "name": "string",
+        "guild": "guild",
+        "enabled": "boolean",
+        "event_type": "string",
+        "trigger_type": "string",
+        "actions": "list",
+        "exempt_role_ids": "list",
+        "exempt_channel_ids": "list",
+    },
+    "automod_execution": {
+        "rule_id": "string",
+        "rule_name": "string",
+        "action_type": "string",
+        "member": "member",
+        "user": "member",
+        "channel": "channel",
+        "guild": "guild",
+        "message_id": "string",
+        "content": "string",
+        "matched_keyword": "string",
+        "matched_content": "string",
+        "alert_message_id": "string",
+    },
+    "audit_log_entry": {
+        "id": "string",
+        "action": "string",
+        "category": "string",
+        "user": "member",
+        "member": "member",
+        "target_id": "string",
+        "target_type": "string",
+        "reason": "string",
+        "created_at": "string",
+        "guild": "guild",
+    },
+    "webhook": {
+        # 💡 URLとトークンは秘密情報のため公開しない
+        "id": "string",
+        "name": "string",
+        "channel": "channel",
+        "guild": "guild",
+        "avatar_url": "string",
+        "created_at": "string",
+        "type": "string",
     },
 }
 
@@ -287,6 +468,76 @@ CONTEXTS: dict[str, dict[str, str]] = {
     "guild_leave": {"guild": "guild", "bot": "bot"},
     "playback_end": {
         "guild": "guild", "bot": "bot", "track": "track"},
+    "message_bulk_delete": {
+        "messages": "list", "message_count": "number",
+        "channel": "channel", "guild": "guild", "bot": "bot"},
+    "thread_create": {
+        "thread": "thread", "channel": "thread", "guild": "guild",
+        "bot": "bot"},
+    "thread_delete": {
+        "thread": "thread", "channel": "thread", "guild": "guild",
+        "bot": "bot"},
+    "thread_update": {
+        "thread": "thread", "channel": "thread", "before": "thread",
+        "after": "thread", "guild": "guild", "bot": "bot"},
+    "thread_member_join": {
+        "thread": "thread", "channel": "thread", "member": "member",
+        "guild": "guild", "bot": "bot"},
+    "thread_member_leave": {
+        "thread": "thread", "channel": "thread", "member": "member",
+        "guild": "guild", "bot": "bot"},
+    "invite_create": {
+        "invite": "invite", "channel": "channel", "guild": "guild",
+        "bot": "bot"},
+    "invite_delete": {
+        "invite": "invite", "channel": "channel", "guild": "guild",
+        "bot": "bot"},
+    "emoji_update": {
+        "guild": "guild", "before": "list", "after": "list",
+        "emojis": "list", "bot": "bot"},
+    "sticker_update": {
+        "guild": "guild", "before": "list", "after": "list",
+        "stickers": "list", "bot": "bot"},
+    "presence_update": {
+        "member": "member", "before": "presence", "after": "presence",
+        "presence": "presence", "guild": "guild", "bot": "bot"},
+    "typing_start": {
+        "member": "member", "author": "member", "channel": "channel",
+        "guild": "guild", "bot": "bot", "started_at": "string"},
+    "webhook_update": {
+        "channel": "channel", "guild": "guild", "bot": "bot"},
+    "scheduled_event_create": {
+        "event": "scheduled_event", "scheduled_event": "scheduled_event",
+        "channel": "channel", "guild": "guild", "bot": "bot"},
+    "scheduled_event_update": {
+        "event": "scheduled_event", "scheduled_event": "scheduled_event",
+        "before": "scheduled_event", "after": "scheduled_event",
+        "channel": "channel", "guild": "guild", "bot": "bot"},
+    "scheduled_event_delete": {
+        "event": "scheduled_event", "scheduled_event": "scheduled_event",
+        "channel": "channel", "guild": "guild", "bot": "bot"},
+    "scheduled_event_start": {
+        "event": "scheduled_event", "scheduled_event": "scheduled_event",
+        "channel": "channel", "guild": "guild", "bot": "bot"},
+    "scheduled_event_end": {
+        "event": "scheduled_event", "scheduled_event": "scheduled_event",
+        "channel": "channel", "guild": "guild", "bot": "bot"},
+    "automod_rule_create": {
+        "rule": "automod_rule", "guild": "guild", "bot": "bot"},
+    "automod_rule_update": {
+        "rule": "automod_rule", "before": "automod_rule",
+        "after": "automod_rule", "guild": "guild", "bot": "bot"},
+    "automod_rule_delete": {
+        "rule": "automod_rule", "guild": "guild", "bot": "bot"},
+    "automod_execution": {
+        "execution": "automod_execution", "rule": "automod_rule",
+        "member": "member", "author": "member", "channel": "channel",
+        "guild": "guild", "bot": "bot"},
+    "audit_log_create": {
+        "entry": "audit_log_entry", "member": "member",
+        "author": "member", "guild": "guild", "bot": "bot"},
+    "disconnect": {"bot": "bot", "disconnect_count": "number"},
+    "reconnect": {"bot": "bot", "reconnect_count": "number"},
 }
 
 # 💡 サーバーがある文脈では音声状態 voice も使える
@@ -295,20 +546,7 @@ for _context in CONTEXTS.values():
         _context["voice"] = "voice"
 
 # 📌 権限一覧と操作ごとの必須権限
-PERMISSIONS = {
-    "kick_members": "メンバーをキック",
-    "ban_members": "メンバーをBAN",
-    "moderate_members": "メンバーをタイムアウト",
-    "manage_roles": "ロールの管理",
-    "manage_channels": "チャンネルの管理",
-    "manage_messages": "メッセージの管理",
-    "manage_guild": "サーバーの管理",
-    "connect": "ボイスチャンネルへの接続",
-    "speak": "ボイスチャンネルでの発言",
-    "read_message_history": "メッセージ履歴の閲覧",
-    "send_polls": "投票の作成",
-    "administrator": "管理者",
-}
+PERMISSIONS = PERMISSION_NAMES
 ACTION_PERMISSIONS = {
     "kick": "kick_members",
     "ban": "ban_members",
@@ -319,10 +557,21 @@ ACTION_PERMISSIONS = {
     "remove_role": "manage_roles",
     "delete_role": "manage_roles",
     "create_role": "manage_roles",
+    "edit_role": "manage_roles",
     "delete_channel": "manage_channels",
     "create_channel": "manage_channels",
     "rename_channel": "manage_channels",
     "set_topic": "manage_channels",
+    "edit_channel": "manage_channels",
+    "set_channel_overwrite": "manage_roles",
+    "clear_channel_overwrite": "manage_roles",
+    "set_nickname": "manage_nicknames",
+    "create_invite": "create_instant_invite",
+    "delete_invite": "manage_guild",
+    "create_webhook": "manage_webhooks",
+    "delete_webhook": "manage_webhooks",
+    "edit_webhook": "manage_webhooks",
+    "list_webhooks": "manage_webhooks",
     "pin": "manage_messages",
     "unpin": "manage_messages",
     "delete_message": "manage_messages",
@@ -354,6 +603,29 @@ EVENT_INTENTS = {
     "guild_join": "guilds",
     "guild_leave": "guilds",
     "playback_end": "guild_voice_states",
+    "message_bulk_delete": "guild_messages",
+    "thread_create": "guilds",
+    "thread_delete": "guilds",
+    "thread_update": "guilds",
+    "thread_member_join": "guild_members",
+    "thread_member_leave": "guild_members",
+    "invite_create": "guild_invites",
+    "invite_delete": "guild_invites",
+    "emoji_update": "guild_emojis_and_stickers",
+    "sticker_update": "guild_emojis_and_stickers",
+    "presence_update": "guild_presences",
+    "typing_start": "guild_typing",
+    "webhook_update": "guild_webhooks",
+    "scheduled_event_create": "guild_scheduled_events",
+    "scheduled_event_update": "guild_scheduled_events",
+    "scheduled_event_delete": "guild_scheduled_events",
+    "scheduled_event_start": "guild_scheduled_events",
+    "scheduled_event_end": "guild_scheduled_events",
+    "automod_rule_create": "auto_moderation_configuration",
+    "automod_rule_update": "auto_moderation_configuration",
+    "automod_rule_delete": "auto_moderation_configuration",
+    "automod_execution": "auto_moderation_execution",
+    "audit_log_create": "guild_moderation",
 }
 # 📌 サーバー内が保証される文脈
 GUILD_CONTEXTS = {
@@ -362,6 +634,15 @@ GUILD_CONTEXTS = {
     "reaction_remove", "voice_state", "channel_create", "channel_delete",
     "channel_update", "role_create", "role_delete", "role_update",
     "guild_join", "guild_leave", "playback_end",
+    "message_bulk_delete", "thread_create", "thread_delete",
+    "thread_update", "thread_member_join", "thread_member_leave",
+    "invite_create", "invite_delete", "emoji_update",
+    "sticker_update", "presence_update", "webhook_update",
+    "scheduled_event_create", "scheduled_event_update",
+    "scheduled_event_delete", "scheduled_event_start",
+    "scheduled_event_end", "automod_rule_create",
+    "automod_rule_update", "automod_rule_delete",
+    "automod_execution", "audit_log_create",
 }
 
 # 📌 音声操作と再生できる拡張子
@@ -398,6 +679,16 @@ _TYPE_NAMES_JA = {
     "voice": "音声",
     "track": "再生中の曲",
     "poll": "投票",
+    "thread": "スレッド",
+    "invite": "招待",
+    "emoji": "絵文字",
+    "sticker": "ステッカー",
+    "presence": "プレゼンス",
+    "scheduled_event": "スケジュールイベント",
+    "automod_rule": "AutoModルール",
+    "automod_execution": "AutoMod実行",
+    "audit_log_entry": "監査ログ",
+    "webhook": "Webhook",
     "none": "値なし",
     "unknown": "不明",
     "list": "リスト",
@@ -622,6 +913,11 @@ class Checker:
             "fetch_message", "fetch_messages", "search_messages",
             "purge_messages",
             "create_channel", "member_store_for", "guild_store_for",
+            "find_member", "search_members", "list_members",
+            "fetch_member", "create_dm", "open_dm", "role_members",
+            "list_roles", "search_roles", "list_channels",
+            "search_channels", "list_categories", "create_invite",
+            "list_invites", "create_webhook", "list_webhooks",
         }
         for decl in self.program.functions:
             if decl.name in self.function_decls:
@@ -642,7 +938,9 @@ class Checker:
                 "bot": "bot", "guild": "guild", "member": "member",
                 "author": "member", "channel": "channel",
                 "message": "message", "interaction": "interaction",
-                "voice": "voice",
+                "voice": "voice", "thread": "thread",
+                "invite": "invite", "webhook": "webhook",
+                "event": "scheduled_event",
             }
             seen: set[str] = set()
             for param_name, type_name in decl.params:
@@ -654,7 +952,10 @@ class Checker:
                         "unknown", "string", "number", "boolean",
                         "list", "record", "member", "user", "channel",
                         "guild", "role", "message", "mentionable",
-                        "attachment"}:
+                        "attachment", "thread", "invite", "emoji",
+                        "sticker", "presence", "scheduled_event",
+                        "automod_rule", "automod_execution",
+                        "audit_log_entry", "webhook"}:
                     raise self.error(
                         f"知らない引数の型 {type_name} です。",
                         decl.line)
@@ -943,10 +1244,40 @@ class Checker:
                     "command_sync guilds のサーバーIDが重なっています。",
                     bot.line)
             seen.add(guild_id)
+        if bot.presence_status:
+            self._check_presence_values(
+                bot.presence_status, bot.presence_activity,
+                bot.presence_text, bot.presence_url, bot.line)
         if bot.sync_mode == "guilds" and not bot.sync_guild_ids:
             raise self.error(
                 "command_sync guilds にはサーバーIDが必要です。",
                 bot.line)
+
+    def _check_presence_values(self, status: str, activity: str,
+                               text: str, url: str, line: int) -> None:
+        if status not in PRESENCE_STATUSES:
+            raise self.error(
+                "プレゼンスの状態は online、idle、dnd、invisible、"
+                "offline のどれかです。", line)
+        if activity and activity not in ACTIVITY_TYPES:
+            raise self.error(
+                "アクティビティは playing、streaming、listening、"
+                "watching、competing、custom、none のどれかです。", line)
+        if activity and activity != "none" and not text.strip():
+            raise self.error(
+                "アクティビティの文章が空です。", line)
+        if len(text) > 128:
+            raise self.error(
+                "アクティビティの文章は128文字以内にしてください。", line)
+        if activity == "streaming":
+            if not url.startswith("https://"):
+                raise self.error(
+                    "streaming には https の url が必要です"
+                    '（例: url "https://twitch.tv/example"）。', line)
+        elif url:
+            raise self.error(
+                "url は streaming のときだけ書けます。", line)
+        self._warn_token_like(text, line)
 
     def _check_prefix_text(self, prefix: str, line: int) -> None:
         if not prefix or len(prefix) > 5 or any(
@@ -1575,6 +1906,14 @@ class Checker:
                 raise self.error("if の条件は真偽値にしてください。", stmt.line)
             self._check_body(stmt.then_body, scope, context, permissions, guild_only)
             self._check_body(stmt.else_body, scope, context, permissions, guild_only)
+        elif context == "disconnect" and isinstance(
+                stmt, (ast.Reply, ast.Followup, ast.Send, ast.Update,
+                       ast.Defer, ast.ShowModal, ast.Typing,
+                       ast.EditMessage, ast.PurgeMessages)):
+            raise self.error(
+                "on disconnect の中では送信できません。"
+                "接続が切れているため、log と store への記録だけ"
+                "にしてください。", stmt.line)
         elif isinstance(stmt, (ast.Reply, ast.Followup)):
             name = "reply" if isinstance(stmt, ast.Reply) else "followup"
             if name == "followup":
@@ -1846,6 +2185,40 @@ class Checker:
                 "入れようとしています。", stmt.line)
 
     # 📌 サーバー管理操作の検査
+    def _check_permission_list(self, expr: object, scope: dict[str, str],
+                               context: str, permissions: frozenset,
+                               guild_only: bool, line: int,
+                               what: str) -> None:
+        value_type = self._check_expr(
+            expr, scope, context, permissions, guild_only)
+        if value_type not in {"list", "unknown"}:
+            raise self.error(
+                f"{what} は権限名の並びにしてください"
+                "（例: permissions manage_messages, kick_members）。",
+                line)
+        if isinstance(expr, ast.ListLiteral):
+            seen: set[str] = set()
+            for item in expr.items:
+                if not isinstance(item, ast.Literal) or not isinstance(
+                        item.value, str):
+                    continue
+                name = item.value
+                if name not in PERMISSIONS:
+                    raise self.error(
+                        f"知らない権限 {name} です。使えるのは "
+                        + "、".join(PERMISSIONS) + " です。", line)
+                if name in seen:
+                    raise self.error(
+                        f"権限 {name} が重なっています。", line)
+                seen.add(name)
+                if (name == "administrator"
+                        and "administrator" not in permissions):
+                    raise self.error(
+                        "administrator 権限を与えるには "
+                        "permission administrator の宣言が必要です。"
+                        "強すぎるため、必要な権限だけにしてください。",
+                        line)
+
     def _check_action(self, stmt: ast.ActionStmt, scope: dict[str, str],
                       context: str, permissions: frozenset,
                       guild_only: bool) -> None:
@@ -1857,6 +2230,46 @@ class Checker:
                 raise self.error(
                     f"{stmt.kind} はサーバー内だけの操作です。"
                     "guild_only を宣言してください。", stmt.line)
+        if stmt.kind == "set_presence":
+            if context == "disconnect":
+                raise self.error(
+                    "on disconnect の中ではプレゼンスを変更できません。",
+                    stmt.line)
+            status = (stmt.args[0].value
+                      if stmt.args and isinstance(
+                          stmt.args[0], ast.Literal) else "")
+            activity = (stmt.args[1].value
+                        if len(stmt.args) > 1 and isinstance(
+                            stmt.args[1], ast.Literal) else "")
+            text = ""
+            if len(stmt.args) > 2:
+                text_type = self._check_expr(
+                    stmt.args[2], scope, context, permissions, guild_only)
+                if text_type not in {"string", "unknown"}:
+                    raise self.error(
+                        "アクティビティの文章は文字列にしてください。",
+                        stmt.line)
+                if isinstance(stmt.args[2], ast.Literal):
+                    text = str(stmt.args[2].value)
+            url = ""
+            if "url" in stmt.options:
+                self._check_text_expr(
+                    stmt.options["url"], scope, context, "url",
+                    permissions, guild_only)
+                if isinstance(stmt.options["url"], ast.Literal):
+                    url = str(stmt.options["url"].value)
+            # 💡 式の文章・URLは実行時にも検査する
+            if isinstance(stmt.args[2], ast.Literal) if len(
+                    stmt.args) > 2 else True:
+                self._check_presence_values(
+                    str(status), str(activity), text, url, stmt.line)
+            else:
+                self._check_presence_values(
+                    str(status), str(activity), "x",
+                    url or ("https://example.com"
+                            if activity == "streaming" else ""),
+                    stmt.line)
+            return
         arg_types = {
             "kick": ["member"], "ban": ["member"], "unban": ["user"],
             "timeout": ["member"], "remove_timeout": ["member"],
@@ -1874,22 +2287,38 @@ class Checker:
             "play": ["string"], "speak": ["string"],
             "pause_playback": [], "resume_playback": [],
             "stop_playback": [],
+            "set_nickname": ["member", "string"],
+            "edit_role": ["role"],
+            "edit_channel": ["channel"],
+            "set_channel_overwrite": ["channel", "role"],
+            "clear_channel_overwrite": ["channel", "role"],
+            "delete_invite": ["invite"],
+            "delete_webhook": ["webhook"],
+            "edit_webhook": ["webhook"],
+            "send_webhook": ["webhook"],
         }[stmt.kind]
-        # 💡 unban はメンバーでもユーザーでも受け付ける
         for expr, expected in zip(stmt.args, arg_types):
             actual = self._check_expr(expr, scope, context, permissions,
                                       guild_only)
             allowed = {expected, "unknown"}
             if expected == "user":
                 allowed.add("member")
-            if expected == "member":
-                allowed.add("user") if stmt.kind == "send_dm" else None
+            if expected == "member" and stmt.kind == "send_dm":
+                allowed.add("user")
+            if expected == "channel":
+                allowed.add("thread")
+            if expected == "role" and stmt.kind in {
+                    "set_channel_overwrite",
+                    "clear_channel_overwrite"}:
+                allowed.update({"member", "user", "mentionable"})
+            if expected == "invite":
+                allowed.add("string")
             if actual not in allowed:
                 raise self.error(
                     f"{stmt.kind} の引数は"
                     f"{_TYPE_NAMES_JA.get(expected, expected)}に"
                     "してください。", stmt.line)
-        if stmt.kind == "send_dm":
+        if stmt.kind in {"send_dm", "send_webhook"}:
             self._check_send_options(
                 {k: v for k, v in stmt.options.items()
                  if k in {"allow_mentions", "allow_targets", "reference"}},
@@ -1899,11 +2328,9 @@ class Checker:
                 self._check_payload(stmt.payload, scope, context,
                                     permissions, guild_only)
             elif len(stmt.args) > 1:
-                self._check_text_expr(stmt.args[1], scope, context,
-                                      "send_dm の本文", permissions,
-                                      guild_only)
-        if stmt.kind == "send_dm":
-            # 💡 メンション許可は上で検査済み
+                self._check_text_expr(
+                    stmt.args[1], scope, context,
+                    f"{stmt.kind} の本文", permissions, guild_only)
             stmt_options = {k: v for k, v in stmt.options.items()
                             if k not in {"allow_mentions",
                                          "allow_targets", "reference"}}
@@ -1915,10 +2342,35 @@ class Checker:
             "timeout": {"reason", "minutes", "hours", "days"},
             "remove_timeout": {"reason"}, "delete_role": {"reason"},
             "delete_channel": {"reason"}, "rename_channel": {"reason"},
+            "set_topic": {"reason"}, "add_role": {"reason"},
+            "remove_role": {"reason"},
             "delete_message": {"delay"},
             "play": {"volume", "loop"},
             "speak": {"speaker", "rate", "volume"},
+            "set_nickname": {"reason"},
+            "edit_role": {"name", "color", "position", "hoist",
+                          "mentionable", "permissions", "reason"},
+            "edit_channel": {"name", "topic", "category", "position",
+                             "slowmode", "nsfw", "reason"},
+            "set_channel_overwrite": {"allow", "deny", "reason"},
+            "clear_channel_overwrite": {"reason"},
+            "delete_invite": {"reason"},
+            "delete_webhook": {"reason"},
+            "edit_webhook": {"name", "reason"},
+            "send_webhook": {"username", "avatar_url"},
         }.get(stmt.kind, set())
+        if stmt.kind in {"edit_role", "edit_channel", "edit_webhook"}:
+            changed = set(stmt_options) - {"reason"}
+            if not changed:
+                raise self.error(
+                    f"{stmt.kind} には変更する項目が必要です"
+                    "（例: edit_role role name \"新しい名前\"）。",
+                    stmt.line)
+        if stmt.kind == "set_channel_overwrite" and not (
+                {"allow", "deny"} & set(stmt_options)):
+            raise self.error(
+                "set_channel_overwrite には allow か deny が"
+                "必要です。", stmt.line)
         for key, expr in stmt_options.items():
             if key not in allowed_options:
                 raise self.error(
@@ -1932,6 +2384,53 @@ class Checker:
                         "reason は512文字以内にしてください。", stmt.line)
             elif key == "loop":
                 continue
+            elif key in {"permissions", "allow", "deny"}:
+                self._check_permission_list(
+                    expr, scope, context, permissions, guild_only,
+                    stmt.line, key)
+            elif key in {"name", "color", "topic", "username",
+                         "avatar_url"}:
+                self._check_text_expr(expr, scope, context, key,
+                                      permissions, guild_only)
+                if isinstance(expr, ast.Literal):
+                    text = str(expr.value)
+                    if key == "color" and not re.fullmatch(
+                            r"#[0-9A-Fa-f]{6}", text):
+                        raise self.error(
+                            "color は #RRGGBB の形で書いてください。",
+                            stmt.line)
+                    if key == "name" and not 1 <= len(text.strip()) <= 100:
+                        raise self.error(
+                            "name は1〜100文字にしてください。", stmt.line)
+                    if key == "topic" and len(text) > 1024:
+                        raise self.error(
+                            "topic は1024文字以内にしてください。",
+                            stmt.line)
+                    if key == "username" and not 1 <= len(
+                            text.strip()) <= 80:
+                        raise self.error(
+                            "username は1〜80文字にしてください。",
+                            stmt.line)
+                    if key == "avatar_url" and not text.startswith(
+                            "https://"):
+                        raise self.error(
+                            "avatar_url は https のURLにしてください。",
+                            stmt.line)
+            elif key == "category":
+                category_type = self._check_expr(
+                    expr, scope, context, permissions, guild_only)
+                if category_type not in {"channel", "string", "none",
+                                         "unknown"}:
+                    raise self.error(
+                        "category にはカテゴリチャンネルか none が"
+                        "必要です。", stmt.line)
+            elif key in {"hoist", "mentionable", "nsfw"}:
+                value_type = self._check_expr(
+                    expr, scope, context, permissions, guild_only)
+                if value_type not in {"boolean", "unknown"}:
+                    raise self.error(
+                        f"{key} は true か false にしてください。",
+                        stmt.line)
             else:
                 value_type = self._check_expr(
                     expr, scope, context, permissions, guild_only)
@@ -1961,6 +2460,25 @@ class Checker:
                         raise self.error(
                             "delay は0〜3600秒にしてください。",
                             stmt.line)
+                    if key == "position" and not (
+                            float(value).is_integer()
+                            and 0 <= value <= 1000):
+                        raise self.error(
+                            "position は0〜1000の整数にしてください。",
+                            stmt.line)
+                    if key == "slowmode" and not (
+                            float(value).is_integer()
+                            and 0 <= value <= 21600):
+                        raise self.error(
+                            "slowmode は0〜21600秒の整数に"
+                            "してください。", stmt.line)
+        if stmt.kind == "set_nickname" and len(stmt.args) > 1:
+            expr = stmt.args[1]
+            if isinstance(expr, ast.Literal) and len(
+                    str(expr.value)) > 32:
+                raise self.error(
+                    "ニックネームは32文字以内にしてください"
+                    "（空文字で元に戻ります）。", stmt.line)
         if stmt.kind in {"play", "speak"} and stmt.args:
             expr = stmt.args[0]
             if isinstance(expr, ast.Literal) and isinstance(
@@ -2730,6 +3248,15 @@ class Checker:
         if isinstance(expr, ast.Property):
             target_type = self._check_expr(expr.target, scope, context, permissions, guild_only)
             # 💡 message.content は特権 intent が必須
+            if (target_type in {"member", "user"}
+                    and expr.name in {"status", "activity", "activities",
+                                      "presence", "is_on_mobile"}
+                    and self.program.bot is not None
+                    and "guild_presences" not in self.program.bot.intents):
+                raise self.error(
+                    f"member.{expr.name} を読むには、bot 宣言の "
+                    "intents に guild_presences（特権intent）が"
+                    "必要です。", expr.line)
             if target_type == "member" and expr.name == "voice_channel":
                 self._require_voice_intent(
                     expr.line, "member.voice_channel")
@@ -2828,39 +3355,16 @@ class Checker:
                     raise self.error(
                         f"{name} の引数が正しくありません。", expr.line)
                 return f"store_{scope_name}"
-            if name in {"find_channel", "find_role"}:
-                require({2}, name)
-                types = arg_types()
-                expected = "channel" if name == "find_channel" else "role"
-                if types[0] not in {"guild", "unknown"} or types[1] not in {
-                        "string", "unknown"}:
-                    raise self.error(
-                        f"{name} は (guild, 名前) の形で書いてください。",
-                        expr.line)
-                return expected
-            if name in {"create_role", "create_channel"}:
-                self._require_permission(name, permissions, guild_only,
-                                         context, expr.line)
-                require({1, 2}, name)
-                types = arg_types()
-                if any(t not in {"string", "unknown"} for t in types):
-                    raise self.error(
-                        f"{name} の引数は文字列にしてください。", expr.line)
-                if name == "create_channel" and len(expr.args) == 2:
-                    second = expr.args[1]
-                    if isinstance(second, ast.Literal) and second.value not in {
-                            "text", "voice", "category"}:
-                        raise self.error(
-                            "チャンネルの種類は text、voice、category の"
-                            "どれかです。", expr.line)
-                if name == "create_role" and len(expr.args) == 2:
-                    second = expr.args[1]
-                    if isinstance(second, ast.Literal) and not re.fullmatch(
-                            r"#[0-9A-Fa-f]{6}", str(second.value)):
-                        raise self.error(
-                            "color は #RRGGBB の形で書いてください。",
-                            expr.line)
-                return "role" if name == "create_role" else "channel"
+            if name in {"find_channel", "find_role", "find_member",
+                        "search_members", "list_members", "fetch_member",
+                        "create_dm", "open_dm", "role_members",
+                        "list_roles", "search_roles", "list_channels",
+                        "search_channels", "list_categories",
+                        "create_invite", "list_invites",
+                        "create_webhook", "list_webhooks",
+                        "create_role", "create_channel"}:
+                return self._check_community_builtin(
+                    name, expr, scope, context, permissions, guild_only)
             # 💡 ユーザー定義関数
             decl = self.function_decls.get(name)
             if decl is not None:
@@ -2901,7 +3405,7 @@ class Checker:
                 expr.func.target, scope, context, permissions, guild_only)
             method = expr.func.name
             if target_type == "guild" and method in {
-                    "channel", "role", "member"}:
+                    "channel", "role", "member", "category"}:
                 require({1}, f"guild.{method}")
                 types = arg_types()
                 if types[0] not in {"string", "unknown"}:
@@ -2909,7 +3413,16 @@ class Checker:
                         f"guild.{method} の引数は文字列にしてください。",
                         expr.line)
                 return {"channel": "channel", "role": "role",
-                        "member": "member"}[method]
+                        "member": "member",
+                        "category": "channel"}[method]
+            if target_type == "role" and method == "has_member":
+                require({1}, "role.has_member")
+                types = arg_types()
+                if types[0] not in {"member", "user", "unknown"}:
+                    raise self.error(
+                        "role.has_member の引数はメンバーに"
+                        "してください。", expr.line)
+                return "boolean"
             if target_type == "member" and method == "has_role":
                 require({1}, "member.has_role")
                 types = arg_types()
@@ -2922,6 +3435,279 @@ class Checker:
                 f"{_TYPE_NAMES_JA.get(target_type, target_type)}に"
                 f"メソッド {method} はありません。", expr.line)
         raise self.error("この形の呼び出しは使えません。", expr.line)
+
+    # 📌 メンバー・ロール・チャンネル系組み込みの検査
+    def _check_community_builtin(
+            self, name: str, expr: ast.Call, scope: dict[str, str],
+            context: str, permissions: frozenset,
+            guild_only: bool) -> str:
+        def types() -> list[str]:
+            return [self._check_expr(arg, scope, context, permissions,
+                                     guild_only) for arg in expr.args]
+
+        def require(counts: set[int], shape: str) -> None:
+            if len(expr.args) not in counts:
+                raise self.error(
+                    f"{name} は {shape} の形で書いてください。",
+                    expr.line)
+
+        def check_limit(arg: object, arg_type: str, maximum: int) -> None:
+            if arg_type not in {"number", "unknown"}:
+                raise self.error(
+                    f"{name} の件数は整数にしてください。", expr.line)
+            if isinstance(arg, ast.Literal):
+                value = arg.value
+                if (not isinstance(value, (int, float))
+                        or isinstance(value, bool)
+                        or not float(value).is_integer()
+                        or not 1 <= value <= maximum):
+                    raise self.error(
+                        f"{name} の件数は1〜{maximum}の整数に"
+                        "してください。", expr.line)
+
+        def check_record(arg: object, allowed: set[str]) -> None:
+            if not isinstance(arg, ast.RecordLiteral):
+                raise self.error(
+                    f"{name} のオプションはレコードにしてください"
+                    "（例: {reason: \"理由\"}）。", expr.line)
+            for key, _value in arg.items:
+                if key not in allowed:
+                    raise self.error(
+                        f"{name} に {key} は書けません。使えるのは "
+                        + "、".join(sorted(allowed)) + " です。",
+                        expr.line)
+
+        def require_members_intent() -> None:
+            if (self.program.bot is not None
+                    and "guild_members" not in self.program.bot.intents):
+                raise self.error(
+                    f"{name} には bot 宣言の intents に "
+                    "guild_members（特権intent）が必要です。",
+                    expr.line)
+
+        if name in {"find_channel", "find_role", "find_member"}:
+            require({2}, "(guild, 名前かID)")
+            found = types()
+            if found[0] not in {"guild", "unknown"} or found[1] not in {
+                    "string", "unknown"}:
+                raise self.error(
+                    f"{name} は (guild, 名前かID) の形で"
+                    "書いてください。", expr.line)
+            return {"find_channel": "channel", "find_role": "role",
+                    "find_member": "member"}[name]
+        if name == "fetch_member":
+            require({2}, "(guild, メンバーID)")
+            require_members_intent()
+            found = types()
+            if found[0] not in {"guild", "unknown"} or found[1] not in {
+                    "string", "unknown"}:
+                raise self.error(
+                    "fetch_member は (guild, メンバーID) の形で"
+                    "書いてください。", expr.line)
+            return "member"
+        if name in {"search_members", "search_roles",
+                    "search_channels"}:
+            require({3}, "(guild, キーワード, 件数)")
+            if name == "search_members":
+                require_members_intent()
+            found = types()
+            if found[0] not in {"guild", "unknown"} or found[1] not in {
+                    "string", "unknown"}:
+                raise self.error(
+                    f"{name} は (guild, キーワード, 件数) の形で"
+                    "書いてください。件数は必須です。", expr.line)
+            check_limit(expr.args[2], found[2], 100)
+            return "list"
+        if name == "list_members":
+            require({2}, "(guild, 件数)")
+            require_members_intent()
+            found = types()
+            if found[0] not in {"guild", "unknown"}:
+                raise self.error(
+                    "list_members は (guild, 件数) の形で"
+                    "書いてください。件数は必須です。", expr.line)
+            check_limit(expr.args[1], found[1], 1000)
+            return "list"
+        if name in {"list_roles", "list_categories"}:
+            require({1}, "(guild)")
+            found = types()
+            if found[0] not in {"guild", "unknown"}:
+                raise self.error(
+                    f"{name} は (guild) の形で書いてください。",
+                    expr.line)
+            return "list"
+        if name == "list_channels":
+            require({1, 2}, "(guild) か (guild, 種類)")
+            found = types()
+            if found[0] not in {"guild", "unknown"}:
+                raise self.error(
+                    "list_channels は (guild) の形で書いてください。",
+                    expr.line)
+            if len(expr.args) == 2:
+                if found[1] not in {"string", "unknown"}:
+                    raise self.error(
+                        "list_channels の種類は文字列にしてください。",
+                        expr.line)
+                second = expr.args[1]
+                if isinstance(second, ast.Literal) and second.value not in {
+                        "text", "voice", "category", "news",
+                        "stage_voice", "forum", "media",
+                        "public_thread", "private_thread",
+                        "news_thread"}:
+                    raise self.error(
+                        "チャンネルの種類が正しくありません"
+                        "（例: \"text\"、\"voice\"、\"category\"）。",
+                        expr.line)
+            return "list"
+        if name in {"create_dm", "open_dm"}:
+            require({1}, "(member)")
+            found = types()
+            if found[0] not in {"member", "user", "unknown"}:
+                raise self.error(
+                    f"{name} の引数はメンバーにしてください。",
+                    expr.line)
+            return "channel"
+        if name == "role_members":
+            require({1}, "(role)")
+            found = types()
+            if found[0] not in {"role", "unknown"}:
+                raise self.error(
+                    "role_members の引数はロールにしてください。",
+                    expr.line)
+            return "list"
+        if name == "create_invite":
+            self._require_permission(
+                name, permissions, guild_only, context, expr.line)
+            require({1, 2}, "(channel) か (channel, {max_age: 秒数})")
+            found = types()
+            if found[0] not in {"channel", "thread", "unknown"}:
+                raise self.error(
+                    "create_invite の1番目はチャンネルに"
+                    "してください。", expr.line)
+            if len(expr.args) == 2:
+                check_record(expr.args[1], {
+                    "max_age", "max_uses", "temporary", "unique",
+                    "reason"})
+                record = expr.args[1]
+                if isinstance(record, ast.RecordLiteral):
+                    for key, value in record.items:
+                        if not isinstance(value, ast.Literal):
+                            continue
+                        if key == "max_age" and not (
+                                isinstance(value.value, (int, float))
+                                and float(value.value).is_integer()
+                                and 0 <= value.value <= 604800):
+                            raise self.error(
+                                "max_age は0〜604800秒の整数に"
+                                "してください（0は無期限）。", expr.line)
+                        if key == "max_uses" and not (
+                                isinstance(value.value, (int, float))
+                                and float(value.value).is_integer()
+                                and 0 <= value.value <= 100):
+                            raise self.error(
+                                "max_uses は0〜100の整数に"
+                                "してください（0は無制限）。", expr.line)
+            return "invite"
+        if name == "list_invites":
+            require({1}, "(guild) か (channel)")
+            found = types()
+            if found[0] not in {"guild", "channel", "thread",
+                                "unknown"}:
+                raise self.error(
+                    "list_invites は (guild) か (channel) の形で"
+                    "書いてください。", expr.line)
+            return "list"
+        if name == "create_webhook":
+            self._require_permission(
+                name, permissions, guild_only, context, expr.line)
+            require({2, 3}, "(channel, 名前)")
+            found = types()
+            if found[0] not in {"channel", "thread", "unknown"} or (
+                    found[1] not in {"string", "unknown"}):
+                raise self.error(
+                    "create_webhook は (channel, 名前) の形で"
+                    "書いてください。", expr.line)
+            if isinstance(expr.args[1], ast.Literal):
+                webhook_name = str(expr.args[1].value).strip()
+                if not 1 <= len(webhook_name) <= 80 or (
+                        "discord" in webhook_name.lower()
+                        or "clyde" in webhook_name.lower()):
+                    raise self.error(
+                        "Webhookの名前は1〜80文字で、discord / "
+                        "clyde を含められません。", expr.line)
+            if len(expr.args) == 3:
+                check_record(expr.args[2], {"reason"})
+            return "webhook"
+        if name == "list_webhooks":
+            self._require_permission(
+                name, permissions, guild_only, context, expr.line)
+            require({1}, "(channel) か (guild)")
+            found = types()
+            if found[0] not in {"channel", "thread", "guild",
+                                "unknown"}:
+                raise self.error(
+                    "list_webhooks は (channel) か (guild) の形で"
+                    "書いてください。", expr.line)
+            return "list"
+        # 💡 create_role / create_channel（オプション付き）
+        self._require_permission(name, permissions, guild_only,
+                                 context, expr.line)
+        require({1, 2, 3}, "(名前) など")
+        found = types()
+        if found[0] not in {"string", "unknown"}:
+            raise self.error(
+                f"{name} の名前は文字列にしてください。", expr.line)
+        if isinstance(expr.args[0], ast.Literal) and not 1 <= len(
+                str(expr.args[0].value).strip()) <= 100:
+            raise self.error(
+                f"{name} の名前は1〜100文字にしてください。",
+                expr.line)
+        options_arg = None
+        if len(expr.args) >= 2:
+            second = expr.args[1]
+            if isinstance(second, ast.RecordLiteral):
+                options_arg = second
+            elif found[1] not in {"string", "unknown"}:
+                raise self.error(
+                    f"{name} の2番目は文字列かオプションの"
+                    "レコードにしてください。", expr.line)
+            elif name == "create_channel" and isinstance(
+                    second, ast.Literal) and second.value not in {
+                    "text", "voice", "category", "news",
+                    "stage_voice", "forum"}:
+                raise self.error(
+                    "チャンネルの種類は text、voice、category、"
+                    "news、stage_voice、forum のどれかです。",
+                    expr.line)
+            elif name == "create_role" and isinstance(
+                    second, ast.Literal) and second.value and not (
+                    re.fullmatch(r"#[0-9A-Fa-f]{6}",
+                                 str(second.value))):
+                raise self.error(
+                    "color は #RRGGBB の形で書いてください。",
+                    expr.line)
+        if len(expr.args) == 3:
+            if options_arg is not None:
+                raise self.error(
+                    f"{name} のオプションは1つだけ書けます。",
+                    expr.line)
+            options_arg = expr.args[2]
+        if options_arg is not None:
+            if name == "create_channel":
+                check_record(options_arg, {
+                    "category", "topic", "position", "slowmode",
+                    "nsfw", "reason", "bitrate", "user_limit"})
+            else:
+                check_record(options_arg, {
+                    "color", "permissions", "hoist", "mentionable",
+                    "position", "reason"})
+                if isinstance(options_arg, ast.RecordLiteral):
+                    for key, value in options_arg.items:
+                        if key == "permissions":
+                            self._check_permission_list(
+                                value, scope, context, permissions,
+                                guild_only, expr.line, "permissions")
+        return "role" if name == "create_role" else "channel"
 
     # 📌 乱数・リスト・集計・履歴の組み込み検査
     def _check_builtin(

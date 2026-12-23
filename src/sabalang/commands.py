@@ -16,6 +16,63 @@ LOCALES = {
     "sv-SE", "th", "tr", "uk", "vi",
 }
 
+# 📌 Discord の権限名と日本語名
+PERMISSION_NAMES = {
+    "create_instant_invite": "招待の作成",
+    "kick_members": "メンバーをキック",
+    "ban_members": "メンバーをBAN",
+    "administrator": "管理者",
+    "manage_channels": "チャンネルの管理",
+    "manage_guild": "サーバーの管理",
+    "add_reactions": "リアクションの追加",
+    "view_audit_log": "監査ログの閲覧",
+    "priority_speaker": "優先スピーカー",
+    "stream": "配信",
+    "view_channel": "チャンネルの閲覧",
+    "send_messages": "メッセージの送信",
+    "send_tts_messages": "TTSメッセージの送信",
+    "manage_messages": "メッセージの管理",
+    "embed_links": "リンクの埋め込み",
+    "attach_files": "ファイルの添付",
+    "read_message_history": "メッセージ履歴の閲覧",
+    "mention_everyone": "everyone のメンション",
+    "use_external_emojis": "外部絵文字の使用",
+    "view_guild_insights": "サーバーインサイトの閲覧",
+    "connect": "ボイスチャンネルへの接続",
+    "speak": "ボイスチャンネルでの発言",
+    "mute_members": "メンバーのミュート",
+    "deafen_members": "メンバーのスピーカーミュート",
+    "move_members": "メンバーの移動",
+    "use_voice_activation": "音声検出の使用",
+    "change_nickname": "ニックネームの変更",
+    "manage_nicknames": "ニックネームの管理",
+    "manage_roles": "ロールの管理",
+    "manage_webhooks": "Webhookの管理",
+    "manage_emojis_and_stickers": "絵文字・ステッカーの管理",
+    "use_application_commands": "アプリコマンドの使用",
+    "request_to_speak": "スピーカー希望",
+    "manage_events": "イベントの管理",
+    "manage_threads": "スレッドの管理",
+    "create_public_threads": "公開スレッドの作成",
+    "create_private_threads": "プライベートスレッドの作成",
+    "use_external_stickers": "外部ステッカーの使用",
+    "send_messages_in_threads": "スレッドでの送信",
+    "use_embedded_activities": "アクティビティの使用",
+    "moderate_members": "メンバーをタイムアウト",
+    "use_soundboard": "サウンドボードの使用",
+    "create_events": "イベントの作成",
+    "send_voice_messages": "ボイスメッセージの送信",
+    "send_polls": "投票の作成",
+    "use_external_apps": "外部アプリの使用",
+}
+
+# 📌 プレゼンスの状態とアクティビティ種別
+PRESENCE_STATUSES = {"online", "idle", "dnd", "invisible", "offline"}
+ACTIVITY_TYPES = {
+    "playing", "streaming", "listening", "watching", "competing",
+    "custom", "none",
+}
+
 # 📌 実行文脈とインストール種別
 CONTEXT_NAMES = {"guild", "bot_dm", "private_channel"}
 INSTALL_NAMES = {"guild", "user"}
