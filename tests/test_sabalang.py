@@ -186,13 +186,24 @@ class CheckerTest(unittest.TestCase):
             )
 
     def test_option_type_and_order(self):
+        # 💡 第19段階: スラッシュコマンドは宣言順自由
+        # （登録時に required 優先で並べ替える）
+        self.check(
+            'bot "b" { intents guilds }\n'
+            'command c { description "d"\n'
+            '  option a: string { description "a" }\n'
+            '  option b: string { description "b" required }\n'
+            '  reply b }'
+        )
+        # 💡 プレフィックスコマンドは位置で受け取るため従来どおり
         with self.assertRaises(SabaError):
             self.check(
-                'bot "b" { intents guilds }\n'
-                'command c { description "d"\n'
+                'bot "b" { intents guilds, guild_messages, '
+                'message_content prefix "!" }\n'
+                'prefix_command c { description "d"\n'
                 '  option a: string { description "a" }\n'
                 '  option b: string { description "b" required }\n'
-                '  reply a }'
+                '  reply b }'
             )
 
     def test_option_min_max_only_number(self):

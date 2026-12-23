@@ -329,14 +329,16 @@ def _dummy_options(command: Any) -> dict[str, Any]:
             if option.max_length and len(value) > option.max_length:
                 value = value[:option.max_length]
             options[option.name] = value
-        elif option.type_name == "number":
+        elif option.type_name in {"number", "integer"}:
             value = option.minimum if option.minimum is not None else 1
             if option.maximum is not None:
                 value = min(value, option.maximum)
+            if option.type_name == "integer":
+                value = int(value)
             options[option.name] = value
         elif option.type_name == "boolean":
             options[option.name] = False
-        elif option.type_name == "channel":
+        elif option.type_name in {"channel", "text_channel"}:
             options[option.name] = FakeChannel(name="general")
         elif option.type_name == "voice_channel":
             options[option.name] = FakeChannel(name="vc", type="voice")
@@ -419,10 +421,13 @@ def _run_prefix_case(fake: FakeDiscord, command: Any,
             tokens.append(f"<@{member.id}>")
         elif option.type_name == "role":
             tokens.append(f"<@&{guild.roles[0].id}>")
-        elif option.type_name in {"channel", "voice_channel"}:
+        elif option.type_name in {
+                "channel", "text_channel", "voice_channel"}:
             channel = next(
                 (c for c in guild.channels
-                 if option.type_name != "voice_channel" or c.voice),
+                 if (option.type_name != "voice_channel" or c.voice)
+                 and (option.type_name != "text_channel"
+                      or c.type in {"text", "news"})),
                 guild.channels[0])
             tokens.append(f"<#{channel.id}>")
         elif option.type_name == "boolean":

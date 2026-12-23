@@ -17,6 +17,7 @@ from .commands import (
     cooldown_notice,
     normalize_autocomplete,
     registered_names,
+    registration_options,
     split_prefix_args,
     sync_plan,
     usage_text,
@@ -844,10 +845,27 @@ class FakeBotInfo:
     shard_count: int = 1
     shard_ids: list[int] = field(default_factory=list)
     timezone: str = "Asia/Tokyo"
+    # 💡 Gateway 遅延（ミリ秒）。偽Discordでは決定的な既定値で、
+    # テストから fake.bot_info.ping へ代入して変えられる
+    ping: float = 42.0
+    # 💡 稼働時間の基準。FakeDiscord が偽の時計へつなぐ
+    _uptime_offset: float = field(default=0.0, repr=False)
+    _now_source: Any = field(default=None, repr=False)
 
     @property
     def mention(self) -> str:
         return f"<@{self.id}>"
+
+    @property
+    def uptime(self) -> float:
+        """起動からの経過秒数（advance_time で進む）。"""
+        elapsed = self._now_source() if self._now_source else 0.0
+        return self._uptime_offset + elapsed
+
+    @uptime.setter
+    def uptime(self, value: float) -> None:
+        elapsed = self._now_source() if self._now_source else 0.0
+        self._uptime_offset = float(value) - elapsed
 
 
 class _RecordingAdapter:
@@ -2884,6 +2902,8 @@ class FakeDiscord:
                 program.bot.presence_url)
         self.sessions: dict[str, dict[str, Any]] = {}
         self.now = 0.0
+        # 💡 bot.uptime は偽の時計（advance_time）で進む
+        self.bot_info._now_source = lambda: self.now
         self.cooldowns = CooldownTracker()
         # 💡 偽Botの権限。既定は全部あり、テストで絞れる
         self._bot_permissions: set[str] | None = None
@@ -4043,6 +4063,11 @@ class FakeDiscord:
             except ValueError:
                 return _PREFIX_INVALID
             return int(value) if value.is_integer() else value
+        if kind == "integer":
+            try:
+                return int(token)
+            except ValueError:
+                return _PREFIX_INVALID
         if kind == "boolean":
             lowered = token.lower()
             if lowered in {"true", "yes", "on", "1", "はい"}:
@@ -4051,7 +4076,7 @@ class FakeDiscord:
                 return False
             return _PREFIX_INVALID
         if kind in {"member", "user", "mentionable", "role", "channel",
-                    "voice_channel"}:
+                    "text_channel", "voice_channel"}:
             return self._resolve_prefix_target(kind, token, guild)
         return _PREFIX_INVALID
 
@@ -4082,7 +4107,7 @@ class FakeDiscord:
             return find_member() or _PREFIX_INVALID
         if kind == "role":
             return find_role() or _PREFIX_INVALID
-        if kind in {"channel", "voice_channel"}:
+        if kind in {"channel", "text_channel", "voice_channel"}:
             if channel_match:
                 found = next((c for c in guild.channels
                               if c.id == channel_match.group(1)), None)
@@ -4095,6 +4120,9 @@ class FakeDiscord:
                 if channel is None:
                     return _PREFIX_INVALID
             if kind == "voice_channel" and not channel.voice:
+                return _PREFIX_INVALID
+            if kind == "text_channel" and channel.type not in {
+                    "text", "news"}:
                 return _PREFIX_INVALID
             return channel
         # 💡 mentionable はメンバー優先、次にロール
@@ -4300,6 +4328,16 @@ class FakeDiscord:
             self, guild_id: str | None = None) -> list[str]:
         """指定サーバー（省略時は全体）へ登録されるコマンド名。"""
         return registered_names(self.program, guild_id)
+
+    def registered_option_names(self, name: str) -> list[str]:
+        """Discord へ登録される順のオプション名（required 優先）。"""
+        command = self.find_command(name)
+        if command is None:
+            raise SabaError(
+                f"コマンド {name} がありません。", None,
+                self.program.filename)
+        return [option.name
+                for option in registration_options(command)]
 
     # 📌 コマンド実行の共通処理
     async def _execute_command(
@@ -5036,9 +5074,13 @@ class FakeDiscord:
             "string": isinstance(value, str),
             "number": isinstance(value, (int, float))
             and not isinstance(value, bool),
+            "integer": isinstance(value, int)
+            and not isinstance(value, bool),
             "boolean": isinstance(value, bool),
             "member": isinstance(value, FakeMember),
             "channel": isinstance(value, FakeChannel),
+            "text_channel": isinstance(value, FakeChannel)
+            and value.type in {"text", "news"},
             "voice_channel": isinstance(value, FakeChannel)
             and value.voice,
             "role": isinstance(value, FakeRole),
@@ -5053,7 +5095,7 @@ class FakeDiscord:
                 option.line,
                 self.program.filename,
             )
-        if option.type_name == "number":
+        if option.type_name in {"number", "integer"}:
             if option.minimum is not None and value < option.minimum:
                 raise SabaError(
                     f"オプション {option.name} は {option.minimum} 以上に"

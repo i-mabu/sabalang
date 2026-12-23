@@ -20,6 +20,7 @@ from .commands import (
     context_notice,
     cooldown_notice,
     normalize_autocomplete,
+    registration_options,
     resolve_commands,
     split_prefix_args,
     sync_plan,
@@ -1104,10 +1105,32 @@ class _BotInfo:
         self.shard_count = 1
         self.shard_ids: list[int] = []
         self.timezone = "Asia/Tokyo"
+        # 💡 稼働時間の起点（プロセス起動時）。ホットリロードでは
+        # 引き継ぐため、読み直しても稼働時間は戻らない
+        self._started_at = time.monotonic()
+        # 💡 Gateway 遅延の取得元。接続後に run_bot が差し込む
+        self.client: Any = None
 
     @property
     def mention(self) -> str:
         return f"<@{self.id}>" if self.id else self.name
+
+    @property
+    def ping(self) -> float:
+        """Gateway 遅延（ミリ秒）。未接続・未計測時は -1。"""
+        latency = getattr(self.client, "latency", None)
+        if not isinstance(latency, (int, float)):
+            return -1.0
+        millis = float(latency) * 1000.0
+        # 💡 接続前は無限大が返るため、未計測として -1 にそろえる
+        if millis != millis or millis in {float("inf"), float("-inf")}:
+            return -1.0
+        return millis
+
+    @property
+    def uptime(self) -> float:
+        """起動からの経過秒数。"""
+        return max(0.0, time.monotonic() - self._started_at)
 
 
 def _unwrap(value: Any) -> Any:
@@ -1251,6 +1274,7 @@ def run_bot(program: ast.Program, token: str,
 
     client = SabaClient()
     bot_info = _BotInfo(bot_decl.name)
+    bot_info.client = client
     bot_info.timezone = bot_decl.timezone_name
     bot_info.shard_count = shard_count or 1
     bot_info.shard_ids = list(shard_ids)
@@ -4826,6 +4850,11 @@ def run_bot(program: ast.Program, token: str,
             except ValueError:
                 return None
             return int(value) if value.is_integer() else value
+        if kind == "integer":
+            try:
+                return int(token)
+            except ValueError:
+                return None
         if kind == "boolean":
             lowered = token.lower()
             if lowered in {"true", "yes", "on", "1", "はい"}:
@@ -4858,7 +4887,7 @@ def run_bot(program: ast.Program, token: str,
         if kind == "role":
             found = find_role()
             return _RoleView(found) if found is not None else None
-        if kind in {"channel", "voice_channel"}:
+        if kind in {"channel", "text_channel", "voice_channel"}:
             if guild is None:
                 return None
             if channel_match:
@@ -4870,6 +4899,9 @@ def run_bot(program: ast.Program, token: str,
                 return None
             view = _ChannelView(found)
             if kind == "voice_channel" and not view.voice:
+                return None
+            if kind == "text_channel" and view.type not in {
+                    "text", "news"}:
                 return None
             return view
         if kind == "mentionable":
@@ -4903,7 +4935,7 @@ def run_bot(program: ast.Program, token: str,
                     and len(value) > option.max_length):
                 return (f"オプション {option.name} は "
                         f"{option.max_length} 文字以内にしてください。")
-        if option.type_name == "number" and isinstance(
+        if option.type_name in {"number", "integer"} and isinstance(
                 value, (int, float)):
             if option.minimum is not None and value < option.minimum:
                 return (f"オプション {option.name} は "
@@ -5408,12 +5440,16 @@ def run_bot(program: ast.Program, token: str,
 
 
     # 📌 コマンド登録
+    # 💡 channel は全ギルドチャンネル、text_channel はテキスト
+    # （アナウンス含む）だけ、voice_channel はVCだけに絞る
     type_map = {
         "string": str,
         "number": float,
+        "integer": int,
         "boolean": bool,
         "member": discord.Member,
-        "channel": discord.TextChannel,
+        "channel": discord.abc.GuildChannel,
+        "text_channel": discord.TextChannel,
         "voice_channel": discord.VoiceChannel,
         "role": discord.Role,
         "user": discord.User,
@@ -5557,7 +5593,8 @@ def run_bot(program: ast.Program, token: str,
             if value is not None:
                 if option.type_name == "member":
                     value = _MemberView(value)
-                elif option.type_name in {"channel", "voice_channel"}:
+                elif option.type_name in {
+                        "channel", "text_channel", "voice_channel"}:
                     value = _ChannelView(value)
                 elif option.type_name == "role":
                     value = _RoleView(value)
@@ -5605,7 +5642,9 @@ def run_bot(program: ast.Program, token: str,
             )
         ]
         annotations: dict[str, Any] = {"interaction": discord.Interaction}
-        for option in command.options:
+        # 💡 宣言順は自由だが、Discord の登録と Python の署名は
+        # required を前に並べる決まりのため、登録時に並べ替える
+        for option in registration_options(command):
             annotation = type_map[option.type_name]
             if option.type_name == "string" and (
                     option.min_length is not None
@@ -5643,11 +5682,12 @@ def run_bot(program: ast.Program, token: str,
             if option.name_localizations:
                 param._rename = localized(  # noqa: SLF001
                     option.name, option.name_localizations)
-            if option.type_name == "number":
+            if option.type_name in {"number", "integer"}:
+                cast = int if option.type_name == "integer" else float
                 if option.minimum is not None:
-                    param.min_value = float(option.minimum)
+                    param.min_value = cast(option.minimum)
                 if option.maximum is not None:
-                    param.max_value = float(option.maximum)
+                    param.max_value = cast(option.maximum)
             if option.choices:
                 param.choices = [
                     app_commands.Choice(
@@ -5689,7 +5729,9 @@ def run_bot(program: ast.Program, token: str,
 
         autocomplete_callback.__annotations__ = {
             "interaction": discord.Interaction,
-            "current": float if option.type_name == "number" else str,
+            "current": (int if option.type_name == "integer"
+                        else float if option.type_name == "number"
+                        else str),
         }
         app_command.autocomplete(option.name)(autocomplete_callback)
 

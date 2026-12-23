@@ -1,0 +1,1 @@
+{"expect":{"command:dictionary":["調べます"],"command:ping":["pong"],"command:role-panel":["パネル"],"command:transcribe stop":["停止しました"],"command:welcome disable":["ようこそメッセージを無効化しました"],"command:welcome reset":["ようこそ設定を初期化しました"]}}

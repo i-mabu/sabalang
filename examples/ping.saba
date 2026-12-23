@@ -9,7 +9,8 @@ on ready {
 
 command ping {
   description "応答速度を確認します"
-  reply "pong"
+  # 💡 bot.ping は Gateway 遅延（ミリ秒）、bot.uptime は稼働秒数
+  reply "pong（{bot.ping}ms、稼働 {bot.uptime} 秒）"
 }
 
 command echo {

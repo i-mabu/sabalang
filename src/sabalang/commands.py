@@ -241,6 +241,20 @@ def _resolve_group(group: ast.CommandGroup, path: tuple[str, ...],
         _resolve_group(subgroup, path + (subgroup.name,), effective)
 
 
+# 📌 登録時のオプション順
+def registration_options(command: ast.Command) -> list[ast.Option]:
+    """Discord へ登録する順のオプション一覧を返す。
+
+    宣言順は自由に書けるが、Discord の登録では required を
+    任意より前に並べる決まりがあるため、required 優先で
+    安定に並べ替える（各グループ内は宣言順のまま）。
+    Discord クライアントでの表示順もこの順になる。
+    """
+    return ([option for option in command.options if option.required]
+            + [option for option in command.options
+               if not option.required])
+
+
 # 📌 クールダウン
 class CooldownTracker:
     """コマンドごとのクールダウンを数える。
@@ -410,12 +424,18 @@ def normalize_autocomplete(values: Any, option: ast.Option) -> list[dict[str, An
         else:
             name = item
             value = item
-        if option.type_name == "number":
+        if option.type_name in {"number", "integer"}:
             if not isinstance(value, (int, float)) or isinstance(
                     value, bool):
                 raise SabaError(
                     "autocomplete の候補は数値にしてください。",
                     option.line)
+            if option.type_name == "integer":
+                if not float(value).is_integer():
+                    raise SabaError(
+                        "autocomplete の候補は整数にしてください。",
+                        option.line)
+                value = int(value)
             shown = str(name)
         else:
             if not isinstance(value, str):

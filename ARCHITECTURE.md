@@ -404,3 +404,31 @@ src/sabalang/
   共有対象の名前だけを出し、値は出さない。
 - サンプル `examples/guild-access.saba`（期待値JSON付き）を
   追加し、CI の check / dry-run 対象へ入れた。
+
+## コマンド名・オプション（第19段階）
+
+- 予約語は字句では分けず、parser が文脈で判定する。
+  コマンド名・オプション名の位置と式の中では名前として
+  読み、文の先頭では従来どおり文として読む。演算子・
+  固定値の語（`OPERATOR_WORDS`）だけは式で参照できない
+  ためオプション名を弾く。定義されていない名前は
+  checker が行番号付き日本語エラーにするため、予約語を
+  式で読んでも誤りは実行前に分かる。
+- オプション宣言順は AST にそのまま残し、登録時だけ
+  `commands.registration_options` で required 優先に
+  安定並べ替えする。discord.py の署名生成はこの順を使い、
+  値の受け渡しは名前で行うため本文へ影響しない。
+  プレフィックスコマンドは位置引数のため checker で
+  従来の順序を要求し続ける。
+- `integer` / `text_channel` は checker の型表で
+  `number` / `channel` へ写し、本文の型検査は変えない。
+  絞り込みは登録時の注釈（`int` / `discord.TextChannel`。
+  `channel` は `discord.abc.GuildChannel`）と、偽Discord・
+  プレフィックス変換の値検証で行う。
+- `bot.ping` / `bot.uptime` は bot 情報オブジェクトの
+  プロパティで、checker のプロパティ表へ足しただけ。
+  実接続は `client.latency`（秒→ミリ秒、無限大は -1）と
+  単調時計の起点、偽Discordは決定的な既定値と偽の時計
+  （`advance_time`）から返す。
+- サンプル `examples/command-options.saba` を追加し、
+  CI の check / dry-run 対象へ入れた。

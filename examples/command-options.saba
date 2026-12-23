@@ -1,0 +1,93 @@
+# 📌 コマンド名・オプションのサンプル（第19段階）
+# 予約語のサブコマンド名（disable / reset / stop）と
+# オプション名（title）、宣言順自由のオプション、
+# integer / text_channel 型、bot.ping / bot.uptime の例です。
+
+bot "optionbot" {
+  intents guilds
+}
+
+on ready {
+  log "optionbot が起動しました"
+}
+
+# 💡 disable / reset は予約語ですが、コマンド名の位置では
+# そのまま書けます（引用符表記 command "reset" でも同じです）
+command_group welcome {
+  description "ようこそ設定"
+
+  command disable {
+    description "ようこそメッセージを無効化します"
+    reply ephemeral "ようこそメッセージを無効化しました"
+  }
+
+  command reset {
+    description "ようこそ設定を初期化します"
+    reply ephemeral "ようこそ設定を初期化しました"
+  }
+}
+
+# 💡 stop も同様です。投稿先は text_channel 型で
+# テキストチャンネルだけ、話者は integer 型で整数だけ受けます
+command_group transcribe {
+  description "文字起こし"
+
+  command stop {
+    description "文字起こしを停止します"
+
+    option destination: text_channel {
+      description "結果の投稿先"
+    }
+
+    option speaker: integer {
+      description "話者番号"
+      min 0
+      max 100
+      default 1
+    }
+
+    if destination exists {
+      reply ephemeral "停止しました（話者 {speaker}、投稿先 {destination.name}）"
+    } else {
+      reply ephemeral "停止しました（話者 {speaker}）"
+    }
+  }
+}
+
+# 💡 title は予約語ですが、オプション名として書けて
+# 本文でも {title} のようにそのまま参照できます
+command role-panel {
+  description "ロールパネルを出します"
+
+  option title: string {
+    description "パネルの題名"
+    required
+  }
+
+  reply ephemeral "パネル「{title}」を出しました"
+}
+
+# 💡 宣言順は自由です。任意の target を必須の word より前に
+# 書いても、Discord への登録時は必須が先に並び替わります
+# （クライアントでの表示順も登録順になります）
+command dictionary {
+  description "辞書を引く"
+
+  option target: member {
+    description "対象メンバー（任意）"
+  }
+
+  option word: string {
+    description "調べる単語"
+    required
+  }
+
+  reply ephemeral "「{word}」を調べます"
+}
+
+# 💡 bot.ping は Gateway 遅延（ミリ秒）、bot.uptime は
+# 起動からの経過秒数です
+command ping {
+  description "応答速度と稼働時間を確認します"
+  reply ephemeral "pong（{bot.ping}ms、稼働 {bot.uptime} 秒）"
+}

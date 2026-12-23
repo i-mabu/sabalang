@@ -68,15 +68,20 @@ KNOWN_INTENTS = {
 }
 
 # 📌 オプション型
-OPTION_TYPES = {"string", "number", "boolean", "member", "channel",
-                "voice_channel", "role", "user", "mentionable",
-                "attachment"}
+# 💡 integer は整数だけ（Discord の INTEGER）、text_channel は
+# テキストチャンネルだけ（アナウンス含む）に絞る型。
+# 本文での型はそれぞれ number / channel として扱う
+OPTION_TYPES = {"string", "number", "integer", "boolean", "member",
+                "channel", "text_channel", "voice_channel", "role",
+                "user", "mentionable", "attachment"}
 OPTION_TYPE_MAP = {
     "string": "string",
     "number": "number",
+    "integer": "number",
     "boolean": "boolean",
     "member": "member",
     "channel": "channel",
+    "text_channel": "channel",
     "voice_channel": "channel",
     "role": "role",
     "user": "user",
@@ -372,6 +377,10 @@ PROPERTIES: dict[str, dict[str, str]] = {
         "shard_count": "number",
         "shard_ids": "list",
         "timezone": "string",
+        # 💡 ping は Gateway 遅延（ミリ秒、未接続時は -1）、
+        # uptime は起動からの経過秒数
+        "ping": "number",
+        "uptime": "number",
     },
     "component": {
         "id": "string",
@@ -2155,9 +2164,10 @@ class Checker:
             if option.type_name not in OPTION_TYPES:
                 raise self.error(
                     f"知らないオプション型 {option.type_name} です。"
-                    "使えるのは string、number、boolean、member、"
-                    "channel、voice_channel、role、user、mentionable、"
-                    "attachment です。", option.line)
+                    "使えるのは string、number、integer、boolean、"
+                    "member、channel、text_channel、voice_channel、"
+                    "role、user、mentionable、attachment です。",
+                    option.line)
             if not option.description.strip():
                 raise self.error(
                     f"オプション {option.name} には description が"
@@ -2166,10 +2176,17 @@ class Checker:
                 raise self.error(
                     "オプションの description は100文字以内に"
                     "してください。", option.line)
-            if option.required and seen_optional:
+            # 💡 スラッシュコマンドは宣言順を自由に書ける。
+            # Discord の登録では required を前に並べる決まりのため、
+            # 登録時に required 優先で並べ替える（commands.py）。
+            # プレフィックスコマンドは位置で受け取るため、任意の
+            # 後ろの required は省略できず従来どおり弾く
+            if (option.required and seen_optional
+                    and command.kind == "prefix"):
                 raise self.error(
-                    "required のオプションは、任意のオプションより前に"
-                    "書いてください。", option.line)
+                    "prefix_command では required のオプションは、"
+                    "任意のオプションより前に書いてください"
+                    "（位置で受け取るため）。", option.line)
             if not option.required:
                 seen_optional = True
             if option.required and option.has_default:
@@ -2196,10 +2213,16 @@ class Checker:
                 "prefix_command のオプションには多言語化を"
                 "書けません。", option.line)
         if (option.minimum is not None or option.maximum is not None) and (
-                option.type_name != "number"):
+                option.type_name not in {"number", "integer"}):
             raise self.error(
-                "min と max は number 型のオプションだけに書けます。",
-                option.line)
+                "min と max は number 型か integer 型のオプションだけに"
+                "書けます。", option.line)
+        if option.type_name == "integer":
+            for bound in (option.minimum, option.maximum):
+                if bound is not None and not float(bound).is_integer():
+                    raise self.error(
+                        "integer 型の min と max は整数にしてください。",
+                        option.line)
         if (option.minimum is not None and option.maximum is not None
                 and option.minimum > option.maximum):
             raise self.error(
@@ -2225,10 +2248,10 @@ class Checker:
                     "min_length が max_length より大きくなっています。",
                     option.line)
         if option.choices:
-            if option.type_name not in {"string", "number"}:
+            if option.type_name not in {"string", "number", "integer"}:
                 raise self.error(
-                    "choices は string 型か number 型のオプションだけに"
-                    "書けます。", option.line)
+                    "choices は string 型、number 型、integer 型の"
+                    "オプションだけに書けます。", option.line)
             if len(option.choices) > 25:
                 raise self.error(
                     "choices は25件までです。", option.line)
@@ -2244,10 +2267,14 @@ class Checker:
                         "choice の表示名が重なっています。", choice.line)
                 seen_names.add(choice.name)
                 value = choice.value
-                ok = (isinstance(value, str)
-                      if option.type_name == "string"
-                      else isinstance(value, (int, float))
-                      and not isinstance(value, bool))
+                if option.type_name == "string":
+                    ok = isinstance(value, str)
+                elif option.type_name == "integer":
+                    ok = (isinstance(value, int)
+                          and not isinstance(value, bool))
+                else:
+                    ok = (isinstance(value, (int, float))
+                          and not isinstance(value, bool))
                 if not ok:
                     raise self.error(
                         "choice の値がオプションの型と合っていません。",
@@ -2271,7 +2298,7 @@ class Checker:
                         raise self.error(
                             "choice の値が max_length を超えています。",
                             choice.line)
-                if option.type_name == "number":
+                if option.type_name in {"number", "integer"}:
                     if (option.minimum is not None
                             and float(value) < option.minimum):
                         raise self.error(
@@ -2296,9 +2323,9 @@ class Checker:
                 raise self.error(
                     "autocomplete はスラッシュコマンドだけに書けます。",
                     option.line)
-            if option.type_name not in {"string", "number"}:
+            if option.type_name not in {"string", "number", "integer"}:
                 raise self.error(
-                    "autocomplete は string 型か number 型の"
+                    "autocomplete は string 型、number 型、integer 型の"
                     "オプションだけに書けます。", option.line)
             if option.choices:
                 raise self.error(
@@ -2346,9 +2373,12 @@ class Checker:
             "string": isinstance(value, str),
             "number": isinstance(value, (int, float))
             and not isinstance(value, bool),
+            "integer": isinstance(value, int)
+            and not isinstance(value, bool),
             "boolean": isinstance(value, bool),
             "member": False,
             "channel": False,
+            "text_channel": False,
             "voice_channel": False,
             "role": False,
             "user": False,
@@ -2369,7 +2399,7 @@ class Checker:
                     and len(value) > option.max_length):
                 raise self.error(
                     "default が max_length を超えています。", option.line)
-        if option.type_name == "number":
+        if option.type_name in {"number", "integer"}:
             if option.minimum is not None and value < option.minimum:
                 raise self.error(
                     "default が min より小さくなっています。", option.line)

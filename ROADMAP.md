@@ -417,3 +417,36 @@ nightcalm 試作の残件実装（#9）の第1段階。許可サーバー以外�
   起動エラー
 - サンプル `examples/guild-access.saba` を追加。
   実Discordでの退出確認は未実施（偽Discordまでの検証）
+
+## ✅ 第19段階: 予約語の名前・オプション順序・型・ping（v0.19.0）
+
+nightcalm 試作の残件実装（#9）の第2段階。現行版の
+コマンド名・オプション名・順序・型をそのまま書けず、
+`disable`→`off` のような改名や型の代用が必要だった
+問題への対応。
+
+- 予約語の名前: コマンド名・グループ名・サブコマンド名・
+  プレフィックスコマンド名と別名・オプション名に予約語を
+  使える（`command disable`、`option title: string`）。
+  引用符表記（`command "stop"`、`option "title": string`）も
+  可。文の先頭では従来どおり文として読むため、`stop` 文・
+  `disable buttons`・`reset store項目` は変わらない。
+  演算子・固定値の語（`and` / `true` / `none` 等）は式で
+  参照できないためオプション名には使えない
+- オプション順序: スラッシュコマンドは宣言順自由。
+  Discord の登録では required を前に並べる決まりのため、
+  登録時に required 優先で安定に並べ替える（表示順も
+  登録順。任意→必須の表示は Discord 側制約で不可）。
+  プレフィックスコマンドは位置で受け取るため従来どおり
+  required 先行を要求する
+- 型: `integer`（整数だけ。min / max / default / choices /
+  autocomplete 対応）と `text_channel`（テキストだけ。
+  アナウンス含む）を追加。`channel` は全ギルドチャンネル
+  へそろえた
+- `bot.ping`（Gateway遅延・ミリ秒、未接続時は -1）と
+  `bot.uptime`（稼働秒数、ホットリロードで戻らない）を
+  追加。偽Discordは決定的な既定値と advance_time で再現
+- サンプル `examples/command-options.saba` を追加し、
+  `examples/ping.saba` へ ping / uptime 表示を入れた。
+  実Discordでの登録・表示順確認は未実施（偽Discordと
+  登録順の単体確認まで）

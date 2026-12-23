@@ -1,6 +1,8 @@
 # 📌 構文解析
 """SabaLang の構文解析。"""
 
+import re
+
 from . import ast_nodes as ast
 from .commands import resolve_commands
 from .errors import SabaError
@@ -47,6 +49,15 @@ RESERVED = {
     "defer", "followup", "edit_message",
     "while", "try", "catch", "finally", "throw",
     "import", "extension", "reminder", "remind",
+}
+
+# 📌 演算子・固定値としてだけ使う語（変数名・オプション名には使えない）
+# 💡 これ以外の予約語は、コマンド名・オプション名の位置と式の中では
+# 文脈で判定して名前として読む（例: command disable、option title）。
+# 文の先頭では従来どおり文として読むため、既存構文は変わらない
+OPERATOR_WORDS = {
+    "true", "false", "none", "and", "or", "not", "contains",
+    "exists", "in", "else",
 }
 
 
@@ -886,7 +897,14 @@ class Parser:
 
     # 📌 コマンド宣言
     def _parse_command_name(self, what: str) -> str:
-        name = self.expect_new_name(what)
+        # 💡 名前の位置は文脈が確定するため、予約語もそのまま使える
+        # （例: command disable、command_group reset）。
+        # 引用符表記（command "stop"）も同じ名前として読む
+        token = self.peek()
+        if token.kind == "STRING":
+            self.advance()
+            return self._plain_string(token)
+        name = self.expect_ident(what)
         command_name = str(name.value)
         # 💡 コマンド名のハイフン（例: game-points）を受け付ける
         while self._is_symbol("-"):
@@ -968,6 +986,11 @@ class Parser:
 
         本文が始まった後の宣言は受け付けない（呼び出し側で制御する）。
         """
+        # 💡 予約語のオプション名への代入（例: description = "..."）は
+        # 宣言ではなく本文として読む
+        if (self._peek_at(1).kind == "SYMBOL"
+                and self._peek_at(1).value in {"=", "+=", "-="}):
+            return False
         if self._is_ident("permission"):
             self.advance()
             target.permissions.extend(  # type: ignore[attr-defined]
@@ -1065,7 +1088,10 @@ class Parser:
                     allow_description=allow_description):
                 pass
             elif (not command.body and self._is_ident("option")
-                    and allow_options):
+                    and allow_options
+                    and not (self._peek_at(1).kind == "SYMBOL"
+                             and self._peek_at(1).value in {
+                                 "=", "+=", "-="})):
                 command.options.append(self.parse_option())
             elif (not command.body and command.kind == "prefix"
                     and self._is_ident("aliases")
@@ -1086,10 +1112,16 @@ class Parser:
                     raise self.error("prefix は1つだけ書けます。", start)
                 command.prefix = self._plain_string(
                     self._expect_string("prefix"))
-            elif not command.body and self._is_ident("option"):
+            elif (not command.body and self._is_ident("option")
+                    and not (self._peek_at(1).kind == "SYMBOL"
+                             and self._peek_at(1).value in {
+                                 "=", "+=", "-="})):
                 raise self.error(
                     "ここには option を書けません。", start)
-            elif not command.body and self._is_ident("description"):
+            elif (not command.body and self._is_ident("description")
+                    and not (self._peek_at(1).kind == "SYMBOL"
+                             and self._peek_at(1).value in {
+                                 "=", "+=", "-="})):
                 raise self.error(
                     "ここには description を書けません。", start)
             else:
@@ -1152,11 +1184,29 @@ class Parser:
 
     def parse_option(self) -> ast.Option:
         start = self.advance()  # 💡 option
-        name = self.expect_new_name("オプション名")
+        # 💡 名前の位置は文脈が確定するため、予約語もそのまま使える
+        # （例: option title: string）。引用符表記
+        # （option "title": string）も同じ名前として読む。
+        # 演算子・固定値の語だけは式の中で参照できないため弾く
+        token = self.peek()
+        if token.kind == "STRING":
+            self.advance()
+            option_name = self._plain_string(token)
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", option_name):
+                raise self.error(
+                    "引用符で書くオプション名は、英字か _ で始まる"
+                    "英数字と _ だけにしてください"
+                    "（本文でそのまま参照するため）。", token)
+        else:
+            option_name = str(self.expect_ident("オプション名").value)
+        if option_name in OPERATOR_WORDS:
+            raise self.error(
+                f"{option_name} は演算子・固定値のため"
+                "オプション名に使えません。", token)
         self.expect_symbol(":", "option 宣言")
         type_token = self.expect_ident("オプションの型")
         option = ast.Option(
-            name=str(name.value), type_name=str(type_token.value),
+            name=option_name, type_name=str(type_token.value),
             line=start.line)
         self.skip_separators()
         self.expect_symbol("{", "option 宣言")
@@ -1812,6 +1862,18 @@ class Parser:
     # 📌 文
     def parse_statement(self) -> object:
         token = self.peek()
+        # 💡 予約語のオプション名への代入（例: title = "..."）。
+        # 後ろが代入記号なら文ではなく代入として読む
+        if (token.kind == "IDENT"
+                and token.value not in OPERATOR_WORDS
+                and self._peek_at(1).kind == "SYMBOL"
+                and self._peek_at(1).value in {"=", "+=", "-="}):
+            self.advance()
+            op = str(self.advance().value)
+            return ast.Assign(
+                target=ast.Var(name=str(token.value), line=token.line),
+                value=self.parse_expression(),
+                line=token.line, op=op)
         if self._is_ident("let"):
             self.advance()
             name = self.expect_new_name("変数名")
@@ -2543,10 +2605,13 @@ class Parser:
             if token.value == "none":
                 self.advance()
                 return ast.Literal(value=None, line=token.line)
-            if token.value in RESERVED and token.value not in {
-                    "guild_store", "member_store", "global_store",
-                    "bot"}:
-                raise self.error(f"{token.value} はここでは使えません。", token)
+            # 💡 式の中では、演算子・固定値以外の予約語も名前として
+            # 読む（予約語のオプション名を {title} のように参照する
+            # ため）。定義されていない名前は検査で日本語エラーになる
+            if token.value in OPERATOR_WORDS:
+                raise self.error(
+                    f"{token.value} は演算子・固定値のため"
+                    "ここでは使えません。", token)
             self.advance()
             return ast.Var(name=str(token.value), line=token.line)
         raise self.error("値が必要です。", token)

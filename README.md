@@ -4,8 +4,8 @@ Discordbot専用言語。拡張子は `.saba`、コマンドは `saba` です。
 
 | 項目 | 内容 |
 |---|---|
-| バージョン | v0.18.0 |
-| 状態 | 第18段階（ギルド退出・共有履歴・環境変数上書き） |
+| バージョン | v0.19.0 |
+| 状態 | 第19段階（予約語の名前・オプション順序・型・ping） |
 | 実装 | Python 3.11+ |
 | ライセンス | MIT |
 
@@ -175,7 +175,8 @@ Bot自身のメッセージは、既定で `on message` の対象になりませ
   `voice.channel` / `voice.queue_count` / `voice.current`
 - `track.title` / `track.kind`（`on playback_end` の中）
 - `bot.name` / `bot.id` / `bot.mention` / `bot.avatar_url` /
-  `bot.status` / `bot.activity`
+  `bot.status` / `bot.activity` / `bot.ping`（Gateway遅延・
+  ミリ秒、未接続時は -1）/ `bot.uptime`（稼働秒数）
 - メンバー・ロール・チャンネルの拡充プロパティは
   第10段階の節を参照してください
 
@@ -203,13 +204,25 @@ command echo {
 }
 ```
 
-- オプション型: `string` / `number` / `boolean` / `member` / `channel` /
-  `voice_channel` / `role` / `user` / `mentionable` / `attachment`
-  （`voice_channel` はVCだけ選べます）
+- オプション型: `string` / `number` / `integer` / `boolean` /
+  `member` / `channel` / `text_channel` / `voice_channel` /
+  `role` / `user` / `mentionable` / `attachment`
+  （`integer` は整数だけ、`text_channel` はテキストチャンネル
+  だけ、`voice_channel` はVCだけ選べます。`channel` は
+  全ギルドチャンネルです）
 - `member` / `channel` オプションは、文脈変数を対象として上書きできます。実行者は `author` で取れます。
-- `required` のオプションは、任意のオプションより前に書きます。
+- オプションの宣言順は自由です。Discord の登録では
+  `required` を任意より前に並べる決まりのため、登録時に
+  `required` 優先で並べ替えます（表示順も登録順になります）。
+  プレフィックスコマンドは位置で受け取るため、従来どおり
+  `required` を前に書きます。
+- コマンド名・サブコマンド名・オプション名には予約語も
+  使えます（例: `command disable`、`option title: string`。
+  引用符表記 `command "stop"` / `option "title": string` も
+  可）。演算子・固定値の語（`and` / `true` / `none` 等）は
+  オプション名には使えません。
 - `default` は固定値だけ書けます。`required` とは併用できません。
-- `min` / `max` は `number` 型だけに書けます。
+- `min` / `max` は `number` 型と `integer` 型だけに書けます。
 - コマンド名は小文字の英数字、`-`、`_` の1〜32文字です。
 - `description` はコマンドとオプションの両方に必要です（100文字以内）。
 
@@ -2715,6 +2728,148 @@ command allow_current {
   実行結果の `env_overrides` には名前と操作と件数だけが入り、
   値は記録・表示されません。
 
+## コマンド名・オプション（第19段階）
+
+サンプルは `examples/command-options.saba` です。
+nightcalm 試作の残件実装（#9）の第2段階で、現行版の
+コマンド名・オプション名・順序・型をそのまま書けるように
+しました。既存の `.saba` はそのまま動きます。
+
+### 予約語の名前
+
+名前の位置は文脈が確定するため、予約語をそのまま使えます。
+引用符表記も同じ名前として読みます。
+
+```saba
+command_group welcome {
+  description "ようこそ設定"
+
+  command disable {
+    description "ようこそメッセージを無効化します"
+    reply ephemeral "無効化しました"
+  }
+
+  command "reset" {
+    description "ようこそ設定を初期化します"
+    reply ephemeral "初期化しました"
+  }
+}
+
+command role-panel {
+  description "ロールパネルを出します"
+
+  option title: string {
+    description "パネルの題名"
+    required
+  }
+
+  reply ephemeral "パネル「{title}」を出しました"
+}
+```
+
+- 対象はコマンド名、グループ名、サブコマンド名、
+  プレフィックスコマンド名と別名、オプション名です。
+- オプション名は本文でもそのまま参照でき、代入
+  （`title = title + "!"`）も書けます。
+- 文の先頭では従来どおり文として読みます。`stop` 文、
+  `disable buttons`、`reset member_store.points` は
+  これまでどおり動きます。
+- 演算子・固定値の語（`true` / `false` / `none` / `and` /
+  `or` / `not` / `contains` / `exists` / `in` / `else`）は
+  式の中で参照できないため、オプション名には使えません
+  （行番号付き日本語エラーになります）。コマンド名には
+  使えます。
+- 引用符で書くオプション名は、本文で参照するため英字か
+  `_` で始まる英数字と `_` だけにしてください。
+
+### オプションの宣言順
+
+スラッシュコマンドでは、任意のオプションを必須より前に
+書けます。
+
+```saba
+command dictionary {
+  description "辞書を引く"
+
+  option target: member {
+    description "対象メンバー（任意）"
+  }
+
+  option word: string {
+    description "調べる単語"
+    required
+  }
+
+  reply ephemeral "「{word}」を調べます"
+}
+```
+
+- Discord の登録では `required` を任意より前に並べる
+  決まりがあるため、登録時に `required` 優先で安定に
+  並べ替えます（各グループ内は宣言順のまま）。
+  Discord クライアントでの表示順も登録順になり、
+  任意→必須の表示順そのものは Discord 側の制約で
+  実現できません。
+- 偽Discordでは
+  `fake.registered_option_names("dictionary")` で登録順を
+  確認できます。
+- プレフィックスコマンドは位置で引数を受け取るため、
+  任意の後ろの `required` は省略できず、従来どおり
+  検査エラーになります。
+
+### integer / text_channel 型
+
+```saba
+command_group transcribe {
+  description "文字起こし"
+
+  command stop {
+    description "文字起こしを停止します"
+
+    option destination: text_channel {
+      description "結果の投稿先"
+    }
+
+    option speaker: integer {
+      description "話者番号"
+      min 0
+      max 100
+      default 1
+    }
+
+    reply ephemeral "停止しました（話者 {speaker}）"
+  }
+}
+```
+
+- `integer` は整数だけを受けます（Discord の INTEGER）。
+  `min` / `max`（整数のみ）、`default`、`choices`、
+  `autocomplete` に対応し、小数や真偽値は弾きます。
+  本文では `number` として扱います。
+- `text_channel` はテキストチャンネルだけを選べます
+  （アナウンスチャンネル含む）。`voice_channel` はVCだけ、
+  `channel` は全ギルドチャンネルです。本文では
+  `channel` として扱います。
+- プレフィックスコマンドでも同じ判定をします
+  （`integer` は `3` のような整数表記だけ）。
+
+### bot.ping / bot.uptime
+
+```saba
+command ping {
+  description "応答速度と稼働時間を確認します"
+  reply ephemeral "pong（{bot.ping}ms、稼働 {bot.uptime} 秒）"
+}
+```
+
+- `bot.ping` は Gateway 遅延（ミリ秒）です。未接続・
+  未計測時は `-1` を返します。
+- `bot.uptime` は起動からの経過秒数です。ホットリロード
+  では戻りません。
+- 偽Discordでは `bot.ping` は決定的な既定値 `42` で、
+  `fake.bot_info.ping` への代入で変えられます。
+  `bot.uptime` は `advance_time(秒数)` で進みます。
+
 ## 安全側の既定値
 
 - トークンは環境変数 `DISCORD_TOKEN` のみ。値は表示しません。
@@ -2932,6 +3087,9 @@ Botの権限不足も再現できます。
 ギルド退出は偽サーバーの `left` / `leave_reason` と結果の
 `guild_leaves`、環境変数の上書きは結果の `env_overrides`
 （名前・操作・件数のみ）で確認できます。
+登録順のオプション名は `fake.registered_option_names(名前)`、
+`bot.ping` は `fake.bot_info.ping` への代入、
+`bot.uptime` は `advance_time(秒数)` で再現できます。
 `FakeDiscord.from_file` は import を解決し、`fake.reload()` で
 ホットリロードを再現できます。シャード数は
 `fake.bot_info.shard_count`、サーバーの担当は
@@ -2958,7 +3116,9 @@ Bot権限だけの宣言・環境変数・Botオーナー確認、#8）、
 第16段階（v0.16.0: Bot間DB共有・共有store、#8）、
 第17段階（v0.17.0: localhost HTTP・文字起こし実接続、#8）、
 第18段階（v0.18.0: ギルド退出・共有履歴・環境変数上書き、
-#9）の範囲は実装済みです。
+#9）、第19段階（v0.19.0: 予約語の名前・オプション順序・
+integer / text_channel 型・bot.ping / bot.uptime、#9）の
+範囲は実装済みです。
 対応範囲表140件のうち、意図的に対応しない7件を除く
 133件が対応済みです。
 任意ファイル読み書き、非同期の直接記述、クラスは

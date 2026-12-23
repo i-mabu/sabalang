@@ -220,7 +220,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
                             options[option.name] = FakeMember(
                                 name=str(options[option.name])
                             )
-                        elif option.type_name == "channel":
+                        elif option.type_name in {
+                                "channel", "text_channel"}:
                             options[option.name] = FakeChannel(
                                 name=str(options[option.name])
                             )
