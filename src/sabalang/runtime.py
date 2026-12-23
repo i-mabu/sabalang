@@ -49,6 +49,9 @@ class Action:
     components: list[dict[str, Any]] = field(default_factory=list)
     modal: dict[str, Any] | None = None
     payload: dict[str, Any] | None = None
+    target: Any = None
+    reason: str = ""
+    details: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -87,6 +90,17 @@ class ExecutionResult:
     @property
     def modals(self) -> list[dict[str, Any]]:
         return [a.modal for a in self.actions if a.modal is not None]
+
+    @property
+    def moderations(self) -> list[Action]:
+        kinds = {
+            "kick", "ban", "unban", "timeout", "remove_timeout",
+            "add_role", "remove_role", "delete_role", "delete_channel",
+            "rename_channel", "set_topic", "pin", "unpin",
+            "delete_message", "add_reaction", "remove_reaction",
+            "clear_reactions", "create_role", "create_channel",
+        }
+        return [a for a in self.actions if a.kind in kinds]
 
 
 class _StopSignal(Exception):
@@ -127,29 +141,29 @@ class Runtime:
     # 📌 文の実行
     async def exec_statement(self, stmt: Any) -> None:
         if isinstance(stmt, ast.Let):
-            self.env[stmt.name] = self.eval_expr(stmt.value)
+            self.env[stmt.name] = await self.eval_expr(stmt.value)
         elif isinstance(stmt, ast.Assign):
-            self.env[stmt.name] = self.eval_expr(stmt.value)
+            self.env[stmt.name] = await self.eval_expr(stmt.value)
         elif isinstance(stmt, ast.If):
-            condition = self.eval_expr(stmt.condition)
+            condition = await self.eval_expr(stmt.condition)
             if not isinstance(condition, bool):
                 raise self.error("if の条件は真偽値にしてください。", stmt.line)
             body = stmt.then_body if condition else stmt.else_body
             for inner in body:
                 await self.exec_statement(inner)
         elif isinstance(stmt, ast.Reply):
-            payload = self._payload(stmt.payload, stmt.value, stmt.line)
+            payload = await self._payload(stmt.payload, stmt.value, stmt.line)
             action = self._action("reply", payload, ephemeral=stmt.ephemeral)
             self.result.actions.append(action)
             await self._call_adapter("reply", payload, stmt.ephemeral)
         elif isinstance(stmt, ast.Send):
-            channel = self.eval_expr(stmt.channel)
-            payload = self._payload(stmt.payload, stmt.value, stmt.line)
+            channel = await self.eval_expr(stmt.channel)
+            payload = await self._payload(stmt.payload, stmt.value, stmt.line)
             action = self._action("send", payload, channel=channel)
             self.result.actions.append(action)
             await self._call_adapter("send", channel, payload)
         elif isinstance(stmt, ast.Update):
-            payload = self._payload(stmt.payload, stmt.value, stmt.line)
+            payload = await self._payload(stmt.payload, stmt.value, stmt.line)
             action = self._action("update", payload)
             self.result.actions.append(action)
             await self._call_adapter("update", payload)
@@ -160,8 +174,10 @@ class Runtime:
         elif isinstance(stmt, ast.DisableComponents):
             self.result.actions.append(Action(kind="disable"))
             await self._call_adapter("disable_components")
+        elif isinstance(stmt, ast.ActionStmt):
+            await self._exec_action(stmt)
         elif isinstance(stmt, ast.Log):
-            text = to_text(self.eval_expr(stmt.value))
+            text = to_text(await self.eval_expr(stmt.value))
             self.result.actions.append(Action(kind="log", text=text))
             await self._call_adapter("log", text)
         elif isinstance(stmt, ast.Stop):
@@ -176,13 +192,13 @@ class Runtime:
                       components=payload.get("components", []),
                       payload=payload, **kwargs)
 
-    def _payload(self, decl: Any, value: Any, line: int) -> dict[str, Any]:
+    async def _payload(self, decl: Any, value: Any, line: int) -> dict[str, Any]:
         if decl is None:
-            text = sanitize_mentions(to_text(self.eval_expr(value)))
+            text = sanitize_mentions(to_text(await self.eval_expr(value)))
             self._check_length(text, 2000, "本文", line)
             return {"content": text, "embeds": [], "components": [],
                     "timeout": None, "owner_only": False, "pages": []}
-        pages = [self._page(page) for page in decl.pages]
+        pages = [await self._page(page) for page in decl.pages]
         if pages:
             content = pages[0]["content"]
             embeds = pages[0]["embeds"]
@@ -191,23 +207,23 @@ class Runtime:
             content = ""
             if decl.content is not None:
                 content = sanitize_mentions(
-                    to_text(self.eval_expr(decl.content)))
-            embeds = [self._embed(e) for e in decl.embeds]
-            components = [self._button(b) for b in decl.buttons]
-            components.extend(self._select(sel) for sel in decl.selects)
+                    to_text(await self.eval_expr(decl.content)))
+            embeds = [await self._embed(e) for e in decl.embeds]
+            components = [await self._button(b) for b in decl.buttons]
+            components.extend([await self._select(sel) for sel in decl.selects])
         self._check_length(content, 2000, "本文", line)
         return {"content": content, "embeds": embeds,
                 "components": components, "timeout": decl.timeout,
                 "owner_only": decl.owner_only, "pages": pages,
                 "page_index": 0}
 
-    def _page(self, page: Any) -> dict[str, Any]:
+    async def _page(self, page: Any) -> dict[str, Any]:
         content = ""
         if page.content is not None:
-            content = sanitize_mentions(to_text(self.eval_expr(page.content)))
+            content = sanitize_mentions(to_text(await self.eval_expr(page.content)))
         self._check_length(content, 2000, "本文", page.line)
         return {"content": content,
-                "embeds": [self._embed(e) for e in page.embeds]}
+                "embeds": [await self._embed(e) for e in page.embeds]}
 
     @staticmethod
     def _page_components(index: int, total: int) -> list[dict[str, Any]]:
@@ -224,12 +240,12 @@ class Runtime:
              "persistent": False, "url": None, "emoji": None},
         ]
 
-    def _embed(self, decl: Any) -> dict[str, Any]:
+    async def _embed(self, decl: Any) -> dict[str, Any]:
         embed: dict[str, Any] = {"fields": []}
         limits = {"title": 256, "description": 4096, "footer": 2048,
                   "author": 256}
         for key, expr, line in decl.items:
-            text = sanitize_mentions(to_text(self.eval_expr(expr)))
+            text = sanitize_mentions(to_text(await self.eval_expr(expr)))
             if key in limits:
                 self._check_length(text, limits[key], key, line)
             if key == "color":
@@ -240,8 +256,8 @@ class Runtime:
             else:
                 embed[key] = text
         for field_decl in decl.fields:
-            name = sanitize_mentions(to_text(self.eval_expr(field_decl.name)))
-            value = sanitize_mentions(to_text(self.eval_expr(field_decl.value)))
+            name = sanitize_mentions(to_text(await self.eval_expr(field_decl.name)))
+            value = sanitize_mentions(to_text(await self.eval_expr(field_decl.value)))
             self._check_length(name, 256, "field 名", field_decl.line)
             self._check_length(value, 1024, "field の値", field_decl.line)
             embed["fields"].append({"name": name, "value": value,
@@ -252,35 +268,35 @@ class Runtime:
             raise self.error("embed の合計は6000文字以内です。", decl.line)
         return embed
 
-    def _button(self, decl: Any) -> dict[str, Any]:
-        label = sanitize_mentions(to_text(self.eval_expr(decl.label)))
+    async def _button(self, decl: Any) -> dict[str, Any]:
+        label = sanitize_mentions(to_text(await self.eval_expr(decl.label)))
         self._check_length(label, 80, "button のラベル", decl.line)
         return {"kind": "button", "id": decl.id, "label": label,
                 "style": decl.style,
-                "url": to_text(self.eval_expr(decl.url)) if decl.url else None,
-                "emoji": to_text(self.eval_expr(decl.emoji)) if decl.emoji else None,
+                "url": to_text(await self.eval_expr(decl.url)) if decl.url else None,
+                "emoji": to_text(await self.eval_expr(decl.emoji)) if decl.emoji else None,
                 "disabled": decl.disabled, "persistent": decl.persistent}
 
-    def _select(self, decl: Any) -> dict[str, Any]:
+    async def _select(self, decl: Any) -> dict[str, Any]:
         placeholder = sanitize_mentions(
-            to_text(self.eval_expr(decl.placeholder)))
+            to_text(await self.eval_expr(decl.placeholder)))
         self._check_length(placeholder, 150, "placeholder", decl.line)
         options = []
         for option in decl.options:
-            value = to_text(self.eval_expr(option.value))
-            label = sanitize_mentions(to_text(self.eval_expr(option.label)))
+            value = to_text(await self.eval_expr(option.value))
+            label = sanitize_mentions(to_text(await self.eval_expr(option.label)))
             self._check_length(value, 100, "option の値", option.line)
             self._check_length(label, 100, "option のラベル", option.line)
             description = None
             if option.description is not None:
                 description = sanitize_mentions(
-                    to_text(self.eval_expr(option.description)))
+                    to_text(await self.eval_expr(option.description)))
                 self._check_length(description, 100, "option の説明",
                                    option.line)
             options.append({
                 "value": value, "label": label,
                 "description": description,
-                "emoji": to_text(self.eval_expr(option.emoji))
+                "emoji": to_text(await self.eval_expr(option.emoji))
                 if option.emoji else None})
         return {"kind": "select", "id": decl.id,
                 "placeholder": placeholder, "options": options,
@@ -303,16 +319,92 @@ class Runtime:
             raise self.error(f"{what}は{limit}文字以内にしてください。", line)
 
 
-    async def _call_adapter(self, method: str, *args: Any) -> None:
+    # 📌 サーバー管理操作の実行
+    async def _exec_action(self, stmt: Any) -> None:
+        args = [await self.eval_expr(arg) for arg in stmt.args]
+        options: dict[str, Any] = {}
+        for key, expr in stmt.options.items():
+            value = await self.eval_expr(expr)
+            if key == "reason":
+                value = sanitize_mentions(to_text(value))
+                self._check_length(value, 512, "reason", stmt.line)
+            options[key] = value
+        if stmt.kind == "timeout":
+            minutes = None
+            for key, factor in (("minutes", 1), ("hours", 60),
+                                ("days", 1440)):
+                if key in options:
+                    minutes = float(options.pop(key)) * factor
+            if minutes is None or not 1 <= minutes <= 40320:
+                raise self.error(
+                    "timeout は1分〜28日にしてください。", stmt.line)
+            options["duration_minutes"] = minutes
+        if stmt.kind == "ban" and "delete_days" in options:
+            days = options["delete_days"]
+            if not float(days).is_integer() or not 0 <= days <= 7:
+                raise self.error(
+                    "delete_days は0〜7の整数にしてください。", stmt.line)
+            options["delete_days"] = int(days)
+        target = args[0] if args else None
+        if target is None:
+            raise self.error(
+                f"{stmt.kind} の対象がありません。", stmt.line)
+        payload = None
+        if stmt.kind == "send_dm":
+            if stmt.payload is not None:
+                payload = await self._payload(stmt.payload, None, stmt.line)
+            else:
+                payload = await self._payload(None, stmt.args[1], stmt.line)
+            action = self._action("send_dm", payload, channel=target)
+            action.target = target
+            self.result.actions.append(action)
+            await self._call_adapter("send_dm", target, payload,
+                                     line=stmt.line)
+            return
+        text = ""
+        if stmt.kind in {"rename_channel", "set_topic",
+                         "add_reaction", "remove_reaction"}:
+            text = sanitize_mentions(to_text(args[1]))
+            limit = 100 if stmt.kind == "rename_channel" else 1024
+            if stmt.kind == "set_topic":
+                self._check_length(text, limit, "topic", stmt.line)
+        action = Action(
+            kind=stmt.kind, text=text, target=target,
+            reason=str(options.get("reason", "")),
+            details={**options, "args": args[1:]})
+        self.result.actions.append(action)
+        await self._call_adapter(stmt.kind, *args, options, line=stmt.line)
+
+    async def _call_adapter(self, method: str, *args: Any,
+                            line: int | None = None) -> Any:
         func = getattr(self.adapter, method, None)
         if func is None:
-            return
-        outcome = func(*args)
-        if inspect.isawaitable(outcome):
-            await outcome
+            return None
+        try:
+            outcome = func(*args)
+            if inspect.isawaitable(outcome):
+                outcome = await outcome
+        except SabaError:
+            raise
+        except Exception as exc:
+            # 💡 権限不足などを日本語エラーへそろえる
+            name = type(exc).__name__
+            if name in {"Forbidden", "MissingPermissions"}:
+                raise self.error(
+                    "権限が足りないため操作できませんでした。"
+                    "Botの権限とロール順位を確認してください。",
+                    line or 1) from exc
+            if name in {"NotFound", "Unknown"}:
+                raise self.error(
+                    "対象が見つかりませんでした。削除済みの"
+                    "可能性があります。", line or 1) from exc
+            raise self.error(
+                f"Discord側でエラーが発生しました（{name}）。",
+                line or 1) from exc
+        return outcome
 
     # 📌 式の評価
-    def eval_expr(self, expr: Any) -> Any:
+    async def eval_expr(self, expr: Any) -> Any:
         if isinstance(expr, ast.Literal):
             return expr.value
         if isinstance(expr, ast.StringTemplate):
@@ -321,17 +413,19 @@ class Runtime:
                 if isinstance(part, str):
                     chunks.append(part)
                 else:
-                    chunks.append(to_text(self.eval_expr(part)))
+                    chunks.append(to_text(await self.eval_expr(part)))
             return "".join(chunks)
         if isinstance(expr, ast.Var):
             if expr.name not in self.env:
                 raise self.error(f"変数 {expr.name} がありません。", expr.line)
             return self.env[expr.name]
         if isinstance(expr, ast.Property):
-            target = self.eval_expr(expr.target)
+            target = await self.eval_expr(expr.target)
             return self._get_property(target, expr.name, expr.line)
         if isinstance(expr, ast.Unary):
-            value = self.eval_expr(expr.operand)
+            value = await self.eval_expr(expr.operand)
+            if expr.op == "exists":
+                return value is not None
             if expr.op == "not":
                 if not isinstance(value, bool):
                     raise self.error(
@@ -341,9 +435,83 @@ class Runtime:
             if not self._is_number(value):
                 raise self.error("- の後ろは数値にしてください。", expr.line)
             return -value
+        if isinstance(expr, ast.Call):
+            return await self._eval_call(expr)
         if isinstance(expr, ast.Binary):
-            return self._eval_binary(expr)
+            return await self._eval_binary(expr)
         raise self.error("知らない式です。", getattr(expr, "line", 1))
+
+    # 📌 組み込み呼び出しの評価
+    async def _eval_call(self, expr: Any) -> Any:
+        args = [await self.eval_expr(arg) for arg in expr.args]
+        if isinstance(expr.func, ast.Var):
+            name = expr.func.name
+            if name in {"find_channel", "find_role"}:
+                guild, wanted = args
+                return await self._find_in_guild(
+                    guild, "channels" if name == "find_channel" else "roles",
+                    to_text(wanted), expr.line)
+            if name in {"create_role", "create_channel"}:
+                guild = self.env.get("guild")
+                if guild is None:
+                    raise self.error(
+                        f"{name} はサーバー内だけで使えます。", expr.line)
+                label = to_text(args[0]).strip()
+                if not label:
+                    raise self.error(
+                        f"{name} の名前が空です。", expr.line)
+                extra = to_text(args[1]) if len(args) > 1 else (
+                    "" if name == "create_role" else "text")
+                created = await self._call_adapter(
+                    name, guild, label, extra, line=expr.line)
+                self.result.actions.append(Action(
+                    kind=name, text=label, target=created,
+                    details={"guild": guild, "extra": extra}))
+                return created
+            raise self.error(f"{name} は呼び出せません。", expr.line)
+        if isinstance(expr.func, ast.Property):
+            target = await self.eval_expr(expr.func.target)
+            method = expr.func.name
+            if method in {"channel", "role", "member"}:
+                attr = {"channel": "channels", "role": "roles",
+                        "member": "members"}[method]
+                return await self._find_in_guild(
+                    target, attr, to_text(args[0]), expr.line,
+                    by_id=(method == "member"))
+            if method == "has_role":
+                roles = getattr(target, "roles", None)
+                if roles is None:
+                    raw = getattr(target, "raw", target)
+                    roles = getattr(raw, "roles", [])
+                wanted = args[0]
+                wanted_id = str(getattr(wanted, "id", wanted))
+                return any(str(getattr(role, "id", role)) == wanted_id
+                           for role in roles)
+            raise self.error(
+                f"メソッド {method} はありません。", expr.line)
+        raise self.error("この形の呼び出しは使えません。", expr.line)
+
+    async def _find_in_guild(self, guild: Any, attr: str, wanted: str,
+                             line: int, by_id: bool = False) -> Any:
+        if guild is None:
+            return None
+        finder = getattr(self.adapter, f"find_{attr[:-1]}", None)
+        if finder is not None:
+            outcome = finder(guild, wanted)
+            if inspect.isawaitable(outcome):
+                outcome = await outcome
+            return outcome
+        items = getattr(guild, attr, None)
+        if items is None:
+            raw = getattr(guild, "raw", guild)
+            items = getattr(raw, attr, [])
+        for item in items:
+            if by_id:
+                if str(getattr(item, "id", "")) == wanted:
+                    return item
+            elif str(getattr(item, "name", "")) == wanted:
+                return item
+        return None
 
     def _get_property(self, target: Any, name: str, line: int) -> Any:
         if target is None:
@@ -362,32 +530,32 @@ class Runtime:
     def _is_number(value: Any) -> bool:
         return isinstance(value, (int, float)) and not isinstance(value, bool)
 
-    def _eval_binary(self, expr: ast.Binary) -> Any:
+    async def _eval_binary(self, expr: ast.Binary) -> Any:
         op = expr.op
         # 💡 and / or は短絡評価する
         if op == "and":
-            left = self.eval_expr(expr.left)
+            left = await self.eval_expr(expr.left)
             if not isinstance(left, bool):
                 raise self.error("and の両側は真偽値にしてください。", expr.line)
             if not left:
                 return False
-            right = self.eval_expr(expr.right)
+            right = await self.eval_expr(expr.right)
             if not isinstance(right, bool):
                 raise self.error("and の両側は真偽値にしてください。", expr.line)
             return right
         if op == "or":
-            left = self.eval_expr(expr.left)
+            left = await self.eval_expr(expr.left)
             if not isinstance(left, bool):
                 raise self.error("or の両側は真偽値にしてください。", expr.line)
             if left:
                 return True
-            right = self.eval_expr(expr.right)
+            right = await self.eval_expr(expr.right)
             if not isinstance(right, bool):
                 raise self.error("or の両側は真偽値にしてください。", expr.line)
             return right
 
-        left = self.eval_expr(expr.left)
-        right = self.eval_expr(expr.right)
+        left = await self.eval_expr(expr.left)
+        right = await self.eval_expr(expr.right)
 
         if op == "contains":
             if not isinstance(left, str) or not isinstance(right, str):

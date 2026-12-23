@@ -9,7 +9,7 @@ from pathlib import Path
 from . import __version__
 from .checker import check_program
 from .errors import SabaError
-from .fake import FakeDiscord, FakeMember
+from .fake import FakeChannel, FakeDiscord, FakeGuild, FakeMember, FakeRole
 from .parser import parse_source
 
 
@@ -54,7 +54,10 @@ def _cmd_check(args: argparse.Namespace) -> int:
 def _print_actions(label: str, result) -> None:
     for action in result.actions:
         suffix = " (ephemeral)" if action.ephemeral else ""
-        print(f"[{label}:{action.kind}] {action.text}{suffix}")
+        target = getattr(action.target, "name", "") if action.target else ""
+        reason = f" reason={action.reason}" if action.reason else ""
+        print(f"[{label}:{action.kind}] {target} {action.text}{suffix}"
+              f"{reason}".replace("  ", " "))
         for embed in action.embeds:
             title = embed.get("title", "")
             description = embed.get("description", "")
@@ -110,8 +113,6 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 (c for c in program.commands if c.name == args.command), None
             )
             if command is not None:
-                from .fake import FakeChannel
-
                 for option in command.options:
                     if option.name in options:
                         if option.type_name == "member":
@@ -122,7 +123,25 @@ def _cmd_run(args: argparse.Namespace) -> int:
                             options[option.name] = FakeChannel(
                                 name=str(options[option.name])
                             )
-            result = fake.run_command(args.command, options)
+                        elif option.type_name == "role":
+                            options[option.name] = FakeRole(
+                                name=str(options[option.name])
+                            )
+                        elif option.type_name == "user":
+                            options[option.name] = FakeMember(
+                                name=str(options[option.name])
+                            )
+            result = fake.run_command(
+                args.command, options,
+                member=FakeMember(permissions={
+                    "kick_members", "ban_members", "moderate_members",
+                    "manage_roles", "manage_channels",
+                    "manage_messages", "manage_guild"}),
+                guild=FakeGuild(channels=[
+                    FakeChannel(name="ようこそ"), FakeChannel(
+                        id="200000000000000002", name="general")],
+                    roles=[FakeRole(name="member"), FakeRole(
+                        id="600000000000000002", name="運営")]))
             _print_actions("command", result)
         if args.button is not None:
             _print_actions("button", fake.dispatch_button(args.button))
@@ -140,6 +159,47 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 key, value = item.split("=", 1)
                 fields[key] = value
             _print_actions("modal", fake.submit_modal(args.modal, fields))
+        if args.event is not None:
+            guild = FakeGuild(channels=[
+                FakeChannel(name="ようこそ"), FakeChannel(
+                    id="200000000000000002", name="general")],
+                roles=[FakeRole(name="member"), FakeRole(
+                    id="600000000000000002", name="運営")])
+            member = FakeMember(permissions={
+                "kick_members", "ban_members", "moderate_members",
+                "manage_roles", "manage_channels", "manage_messages"})
+            dispatchers = {
+                "member_join": lambda: fake.dispatch_member_join(
+                    member, guild),
+                "member_leave": lambda: fake.dispatch_member_leave(
+                    member, guild),
+                "message_edit": lambda: fake.dispatch_message_edit(
+                    "前", "後", author=member, guild=guild),
+                "message_delete": lambda: fake.dispatch_message_delete(
+                    "消えた", author=member, guild=guild),
+                "reaction_add": lambda: fake.dispatch_reaction_add(
+                    args.emoji, member=member, guild=guild),
+                "reaction_remove": lambda: fake.dispatch_reaction_remove(
+                    args.emoji, member=member, guild=guild),
+                "voice_state": lambda: fake.dispatch_voice_state(
+                    member, after_channel=FakeChannel(
+                        name="vc", type="voice"), guild=guild),
+                "channel_create": lambda: fake.dispatch_channel_create(
+                    guild=guild),
+                "channel_delete": lambda: fake.dispatch_channel_delete(
+                    guild=guild),
+                "role_create": lambda: fake.dispatch_role_create(
+                    guild=guild),
+                "role_delete": lambda: fake.dispatch_role_delete(
+                    guild=guild),
+                "guild_join": lambda: fake.dispatch_guild_join(guild),
+                "guild_leave": lambda: fake.dispatch_guild_leave(guild),
+            }
+            if args.event not in dispatchers:
+                raise SabaError(
+                    "--event は " + "、".join(dispatchers)
+                    + " のどれかです。")
+            _print_actions(args.event, dispatchers[args.event]())
         return 0
 
     token = os.environ.get("DISCORD_TOKEN", "")
@@ -198,6 +258,10 @@ def build_parser() -> argparse.ArgumentParser:
                      help="dry-runで送信するモーダルID")
     run.add_argument("--field", action="append", default=None,
                      help="dry-runのモーダル項目（key=value、複数可）")
+    run.add_argument("--event", default=None,
+                     help="dry-runで流す追加イベント名")
+    run.add_argument("--emoji", default="📌",
+                     help="dry-runのリアクション絵文字")
     return parser
 
 

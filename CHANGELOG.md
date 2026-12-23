@@ -1,5 +1,30 @@
 # 📝 更新履歴
 
+## v0.3.0 - 2026-12-23
+
+第3段階（サーバー管理）。
+
+- 追加イベント: member_join / member_leave / member_update、
+  message_edit / message_delete、reaction_add / reaction_remove、
+  voice_state、channel_create / channel_delete / channel_update、
+  role_create / role_delete / role_update、guild_join / guild_leave
+  （必須intentを実行前に検査）
+- 権限宣言 `permission` と `guild_only`。危険な操作は対応する
+  権限宣言が無いと検査エラー。コマンドは実行者とBot双方の
+  権限を確認し、実接続では default_permissions にも反映
+- 管理操作: kick / ban / unban / timeout / remove_timeout、
+  add_role / remove_role / delete_role、delete_channel /
+  rename_channel / set_topic、pin / unpin / delete_message /
+  add_reaction / remove_reaction / clear_reactions、send_dm
+- 組み込み呼び出し: guild.channel / guild.role / guild.member、
+  find_channel / find_role、create_role / create_channel、
+  member.has_role。`none` と `exists` で「無い」場合を扱える
+- オプション型に role / user を追加。member / channel オプションは
+  文脈変数を対象として上書きできる
+- 偽Discordの追加イベント投入APIと管理操作の状態反映、
+  CLI dry-run の `--event` / `--emoji`
+- サンプル `examples/moderation.saba`
+
 ## v0.2.0 - 2026-12-23
 
 第2段階（画面部品）。

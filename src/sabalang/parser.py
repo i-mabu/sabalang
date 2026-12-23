@@ -33,10 +33,11 @@ RESERVED = {
     "contains",
     "embed", "buttons", "button", "select", "modal", "field", "content",
     "title", "update", "show_modal", "disable", "pages", "page",
-    "persistent", "owner_only", "timeout", "style", "url", "emoji",
+    "persistent", "owner_only", "style", "url", "emoji",
     "disabled", "placeholder", "label", "paragraph", "short",
     "min_length", "max_length", "footer", "color", "thumbnail",
     "image", "author", "inline", "min_values", "max_values",
+    "permission", "guild_only", "none", "exists", "components",
 }
 
 
@@ -149,11 +150,41 @@ class Parser:
         if str(event.value) in {"button", "select", "modal"}:
             target = self.expect_new_name("部品ID")
             target_id = str(target.value)
-        body = self.parse_block()
+        permissions, guild_only, body = self.parse_declared_block()
         return ast.Handler(
             event=str(event.value), body=body, line=start.line,
-            target_id=target_id,
+            target_id=target_id, permissions=permissions,
+            guild_only=guild_only,
         )
+
+    # 📌 権限宣言つきブロック
+    def parse_declared_block(self) -> tuple[list[str], bool, list[object]]:
+        self.skip_separators()
+        self.expect_symbol("{", "ブロック")
+        permissions: list[str] = []
+        guild_only = False
+        body: list[object] = []
+        self.skip_separators()
+        while not self._is_symbol("}"):
+            if self.peek().kind == "EOF":
+                raise self.error("ブロックが閉じていません。")
+            if not body and self._is_ident("permission"):
+                self.advance()
+                while True:
+                    permissions.append(
+                        str(self.expect_ident("権限名").value))
+                    if self._is_symbol(","):
+                        self.advance()
+                        continue
+                    break
+            elif not body and self._is_ident("guild_only"):
+                self.advance()
+                guild_only = True
+            else:
+                body.append(self.parse_statement())
+            self.skip_separators()
+        self.advance()
+        return permissions, guild_only, body
 
     # 📌 モーダル宣言
     def parse_modal(self) -> ast.ModalDecl:
@@ -235,7 +266,21 @@ class Parser:
         while not self._is_symbol("}"):
             if self.peek().kind == "EOF":
                 raise self.error("command 宣言が閉じていません。", start)
-            if self._is_ident("description") and not command.body:
+            if self._is_ident("permission") and not command.body:
+                self.advance()
+                while True:
+                    command.permissions.append(
+                        str(self.expect_ident("権限名").value))
+                    if self._is_symbol(","):
+                        self.advance()
+                        continue
+                    break
+                self.skip_separators()
+            elif self._is_ident("guild_only") and not command.body:
+                self.advance()
+                command.guild_only = True
+                self.skip_separators()
+            elif self._is_ident("description") and not command.body:
                 self.advance()
                 token = self.peek()
                 if token.kind != "STRING":
@@ -571,6 +616,21 @@ class Parser:
                 raise self.error("disable の後ろには buttons が必要です。")
             self.advance()
             return ast.DisableComponents(line=token.line)
+        if (token.kind == "IDENT" and token.value not in RESERVED
+                and self.pos + 1 < len(self.tokens)
+                and self.tokens[self.pos + 1].kind == "SYMBOL"
+                and self.tokens[self.pos + 1].value == "="):
+            name = self.advance()
+            self.advance()
+            return ast.Assign(name=str(name.value),
+                              value=self.parse_expression(), line=token.line)
+        if token.kind == "IDENT" and token.value in {
+                "kick", "ban", "unban", "timeout", "remove_timeout",
+                "add_role", "remove_role", "delete_role", "delete_channel",
+                "rename_channel", "set_topic", "pin", "unpin",
+                "delete_message", "add_reaction", "remove_reaction",
+                "clear_reactions", "send_dm"}:
+            return self.parse_action_statement()
         if self._is_ident("log"):
             self.advance()
             value = self.parse_expression()
@@ -586,15 +646,47 @@ class Parser:
                 value = self.parse_expression()
                 return ast.Assign(name=str(name.value), value=value, line=token.line)
             raise self.error(
-                "文の先頭では let、if、reply、send、update、show_modal、disable、log、stop、"
+                "文の先頭では let、if、reply、send、update、show_modal、disable、log、stop、管理操作、"
                 "または代入が必要です。",
                 token,
             )
         raise self.error(
-            "文の先頭では let、if、reply、send、update、show_modal、disable、log、stop、"
+            "文の先頭では let、if、reply、send、update、show_modal、disable、log、stop、管理操作、"
             "または代入が必要です。",
             token,
         )
+
+    # 📌 サーバー管理の文
+    def parse_action_statement(self) -> object:
+        start = self.advance()
+        kind = str(start.value)
+        args: list[object] = []
+        options: dict[str, object] = {}
+        payload = None
+        # 💡 操作ごとの必須引数
+        arity = {
+            "kick": 1, "ban": 1, "unban": 1, "timeout": 1,
+            "remove_timeout": 1, "add_role": 2, "remove_role": 2,
+            "delete_role": 1, "delete_channel": 1, "rename_channel": 2,
+            "set_topic": 2, "pin": 1, "unpin": 1, "delete_message": 1,
+            "add_reaction": 2, "remove_reaction": 2,
+            "clear_reactions": 1, "send_dm": 1,
+        }[kind]
+        for _ in range(arity):
+            args.append(self.parse_expression())
+        if kind == "send_dm" and self._is_symbol("{"):
+            payload = self.parse_payload()
+        elif kind == "send_dm":
+            args.append(self.parse_expression())
+        # 💡 同じ文の修飾（reason / delete_days / minutes など）
+        modifiers = {"reason", "delete_days", "minutes", "hours", "days"}
+        while self.peek().kind == "IDENT" and self.peek().value in modifiers:
+            key = str(self.advance().value)
+            if key in options:
+                raise self.error(f"{key} が重なっています。", start)
+            options[key] = self.parse_expression()
+        return ast.ActionStmt(kind=kind, args=args, line=start.line,
+                              options=options, payload=payload)
 
     # 📌 式
     def parse_expression(self) -> object:
@@ -633,6 +725,10 @@ class Parser:
                 left = ast.Binary(
                     op=str(token.value), left=left, right=right, line=token.line
                 )
+            elif self._is_ident("exists"):
+                op_token = self.advance()
+                left = ast.Unary(op="exists", operand=left,
+                                 line=op_token.line)
             elif self._is_ident("contains"):
                 self.advance()
                 right = self.parse_additive()
@@ -668,11 +764,29 @@ class Parser:
 
     def parse_postfix(self) -> object:
         expr = self.parse_primary()
-        while self._is_symbol("."):
-            dot = self.advance()
-            name = self.expect_ident("プロパティ名")
-            expr = ast.Property(target=expr, name=str(name.value), line=dot.line)
-        return expr
+        while True:
+            if self._is_symbol("."):
+                dot = self.advance()
+                name = self.expect_ident("プロパティ名")
+                expr = ast.Property(
+                    target=expr, name=str(name.value), line=dot.line)
+            elif self._is_symbol("("):
+                paren = self.advance()
+                args: list[object] = []
+                self.skip_separators()
+                if not self._is_symbol(")"):
+                    while True:
+                        args.append(self.parse_expression())
+                        self.skip_separators()
+                        if self._is_symbol(","):
+                            self.advance()
+                            self.skip_separators()
+                            continue
+                        break
+                self.expect_symbol(")", "呼び出し")
+                expr = ast.Call(func=expr, args=args, line=paren.line)
+            else:
+                return expr
 
     def parse_primary(self) -> object:
         token = self.peek()
@@ -694,6 +808,9 @@ class Parser:
             if token.value == "false":
                 self.advance()
                 return ast.Literal(value=False, line=token.line)
+            if token.value == "none":
+                self.advance()
+                return ast.Literal(value=None, line=token.line)
             if token.value in RESERVED:
                 raise self.error(f"{token.value} はここでは使えません。", token)
             self.advance()
@@ -759,10 +876,13 @@ class Parser:
     def _fix_lines(self, node: object, line: int) -> None:
         if hasattr(node, "line"):
             node.line = line  # type: ignore[attr-defined]
-        for attr in ("target", "operand", "left", "right"):
+        for attr in ("target", "operand", "left", "right", "func"):
             child = getattr(node, attr, None)
             if child is not None:
                 self._fix_lines(child, line)
+        if isinstance(node, ast.Call):
+            for arg in node.args:
+                self._fix_lines(arg, line)
         if isinstance(node, ast.StringTemplate):
             for part in node.parts:
                 if not isinstance(part, str):

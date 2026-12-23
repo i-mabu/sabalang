@@ -4,8 +4,8 @@ Discordbot専用言語。拡張子は `.saba`、コマンドは `saba` です。
 
 | 項目 | 内容 |
 |---|---|
-| バージョン | v0.2.0 |
-| 状態 | 第2段階（画面部品） |
+| バージョン | v0.3.0 |
+| 状態 | 第3段階（サーバー管理） |
 | 実装 | Python 3.11+ |
 | ライセンス | MIT |
 
@@ -97,7 +97,15 @@ on message {
 }
 ```
 
-使えるイベントは `ready`、`message`、`button`、`select`、`modal` です。
+使えるイベントは `ready`、`message`、`button`、`select`、`modal` に加え、
+第3段階で `member_join`、`member_leave`、`member_update`、
+`message_edit`、`message_delete`、`reaction_add`、`reaction_remove`、
+`voice_state`、`channel_create`、`channel_delete`、`channel_update`、
+`role_create`、`role_delete`、`role_update`、`guild_join`、
+`guild_leave` が使えます。イベントごとに必須の intent があり、
+足りないと検査エラーになります（例: `member_join` には
+`guild_members`、`reaction_add` には `guild_reactions`、
+`voice_state` には `guild_voice_states`）。
 Bot自身のメッセージは、既定で `on message` の対象になりません。
 
 文脈変数:
@@ -110,13 +118,23 @@ Bot自身のメッセージは、既定で `on message` の対象になりませ
 | `on button ID` | `interaction`, `member`, `author`, `channel`, `guild`, `bot`, `message`, `component` |
 | `on select ID` | 上記に加え `selected`, `selected_count` |
 | `on modal ID` | `interaction`, `member`, `author`, `channel`, `guild`, `bot`, フィールド名 |
+| `on member_join` など | `member`, `guild`, `bot`（更新系は `before`, `after` も） |
+| `on reaction_add` など | `reaction`, `message`, `member`, `channel`, `guild`, `bot` |
+| `on voice_state` | `member`, `before`, `after`, `channel`, `guild`, `bot` |
+| `on channel_create` など | `channel`, `guild`, `bot`（更新系は `before`, `after` も） |
+| `on role_create` など | `role`, `guild`, `bot`（更新系は `before`, `after` も） |
+| `on guild_join` など | `guild`, `bot` |
 
 主なプロパティ:
 
 - `message.content` / `message.author` / `message.channel` / `message.guild` / `message.id`
 - `member.name` / `member.display_name` / `member.mention` / `member.bot` / `member.id`
 - `channel.name` / `channel.mention` / `channel.type` / `channel.id`
-- `guild.name` / `guild.member_count` / `guild.id`
+- `guild.name` / `guild.member_count` / `guild.owner` /
+  `guild.role_count` / `guild.channel_count` / `guild.id`
+- `role.name` / `role.mention` / `role.color` / `role.position` / `role.id`
+- `reaction.emoji` / `reaction.count` / `reaction.message`
+- `before.channel` / `after.channel` / `after.self_mute`（VC状態）
 - `bot.name`
 
 存在しないプロパティは、実行前に日本語エラーになります。
@@ -143,7 +161,8 @@ command echo {
 }
 ```
 
-- オプション型: `string` / `number` / `boolean` / `member` / `channel`
+- オプション型: `string` / `number` / `boolean` / `member` / `channel` / `role` / `user`
+- `member` / `channel` オプションは、文脈変数を対象として上書きできます。実行者は `author` で取れます。
 - `required` のオプションは、任意のオプションより前に書きます。
 - `default` は固定値だけ書けます。`required` とは併用できません。
 - `min` / `max` は `number` 型だけに書けます。
@@ -291,6 +310,121 @@ command guide {
 `pages` と `content` / `embed` / `buttons` / `select` は
 同じ返信に混ぜられません。
 
+## サーバー管理（第3段階）
+
+サンプルは `examples/moderation.saba` です。
+
+```saba
+on member_join {
+  permission manage_roles
+  let channel = guild.channel("ようこそ")
+  if channel exists {
+    send channel "ようこそ、{member.mention} さん"
+  }
+  let role = guild.role("member")
+  if role exists {
+    add_role member role
+  }
+}
+
+command timeout {
+  description "メンバーをタイムアウトします"
+  permission moderate_members
+  guild_only
+
+  option member: member {
+    description "対象メンバー"
+    required
+  }
+
+  option minutes: number {
+    description "分数"
+    min 1
+    max 40320
+    required
+  }
+
+  timeout member minutes minutes reason "規約違反"
+  reply ephemeral "タイムアウトしました"
+}
+```
+
+### 権限宣言
+
+危険な操作は、対応する `permission` 宣言が無いと検査エラーに
+なります。サーバー内だけの操作には `guild_only` も必要です
+（メンバー参加などのサーバー内イベントでは不要です）。
+
+| 操作 | 必要な宣言 |
+|---|---|
+| `kick` | `permission kick_members` |
+| `ban` / `unban` | `permission ban_members` |
+| `timeout` / `remove_timeout` | `permission moderate_members` |
+| `add_role` / `remove_role` / `delete_role` / `create_role` | `permission manage_roles` |
+| `delete_channel` / `create_channel` / `rename_channel` / `set_topic` | `permission manage_channels` |
+| `pin` / `unpin` / `delete_message` / `clear_reactions` | `permission manage_messages` |
+
+- コマンドの `permission` は、実行者の必須権限にもなります。
+  実接続では Discord の default_permissions に反映され、
+  権限の無い人にはコマンドが見えません。Bot自身の権限も
+  実行時に確認し、足りなければ案内を返します。
+- `permission administrator` は全部入りですが、強すぎるため
+  警告します。必要な権限だけを宣言してください。
+- `guild_only` のコマンドは DM では使えません。
+
+### 管理操作
+
+```saba
+kick member reason "規約違反"
+ban member delete_days 1 reason "規約違反"
+unban user reason "反省"
+timeout member minutes 10 reason "荒らし"
+timeout member hours 2
+timeout member days 1
+remove_timeout member
+add_role member role
+remove_role member role
+delete_role role reason "整理"
+delete_channel channel reason "整理"
+rename_channel channel "新しい名前"
+set_topic channel "話題"
+pin message
+unpin message
+delete_message message
+add_reaction message "👍"
+remove_reaction message "👍"
+clear_reactions message
+send_dm member "秘密の連絡"
+```
+
+- `timeout` は1分〜28日。`minutes` / `hours` / `days` の
+  どれか1つを書きます。
+- `ban` の `delete_days` は0〜7の整数です。
+- `reason` は512文字以内で、監査ログに残ります。
+
+### 検索と作成
+
+```saba
+let channel = guild.channel("ようこそ")
+let role = guild.role("member")
+let member = guild.member("100000000000000001")
+let found = find_channel(guild, "雑談")
+if channel exists {
+  send channel "こんにちは"
+}
+if member.has_role(role) {
+  log "すでに付いています"
+}
+let created_role = create_role("新しい役職", "#5865F2")
+let created_channel = create_channel("雑談2")
+let voice = create_channel("通話", "voice")
+```
+
+- 見つからない対象は `none` になります。`exists` と
+  `== none` で分岐してください。`none` のプロパティを
+  読むと日本語エラーになります。
+- `create_role` / `create_channel` にも権限宣言が必要です。
+
 ## 安全側の既定値
 
 - トークンは環境変数 `DISCORD_TOKEN` のみ。値は表示しません。
@@ -302,6 +436,8 @@ command guide {
 - トークンらしき文字列は検査時に警告します。
 - `owner_only` の部品は実行した人だけが操作でき、一時部品には
   期限があります。期限切れはエラーではなく案内表示になります。
+- 危険な操作は権限宣言が必須で、実行者とBot双方の権限を
+  確認します。権限不足は日本語の案内・エラーを返します。
 - エラーは行番号付き日本語で表示します。
 
 ## CLI
@@ -316,6 +452,9 @@ saba run --dry-run bot.saba --command echo --option text=hello
 saba run --dry-run examples/panel.saba --command panel --button yes
 saba run --dry-run examples/panel.saba --command panel --select fruit=apple
 saba run --dry-run examples/panel.saba --command panel --modal feedback --field message=よい
+saba run --dry-run examples/moderation.saba --event member_join
+saba run --dry-run examples/moderation.saba --event reaction_add --emoji 📌
+saba run --dry-run examples/moderation.saba --command timeout --option member=bad --option minutes=10
 saba run bot.saba
 ```
 
@@ -337,8 +476,16 @@ assert result.replies
 部品操作の `dispatch_button(ID)`、`dispatch_select(ID, 値)`、
 `submit_modal(ID, {フィールド名: 値})`、`advance_time(秒数)`
 （期限切れ確認用）が使えます。
+第3段階では `dispatch_member_join(...)`、`dispatch_member_leave(...)`、
+`dispatch_message_edit(...)`、`dispatch_reaction_add(...)`、
+`dispatch_voice_state(...)`、`dispatch_channel_create(...)`、
+`dispatch_role_create(...)`、`dispatch_guild_join(...)` なども使えます。
+管理操作は偽オブジェクトの状態（`member.kicked`、`member.roles`、
+`channel.name` など）へ反映され、`fake.bot_permissions` で
+Botの権限不足も再現できます。
 結果の `replies` / `sends` / `logs` / `updates` / `notices` /
-`embeds` / `components` / `modals` / `actions` で内容を確認できます。
+`embeds` / `components` / `modals` / `moderations` / `actions` で
+内容を確認できます。
 
 テスト実行:
 
@@ -353,8 +500,6 @@ python -m unittest discover -s tests -v
 
 次は未実装です。
 
-- `member_join` などの追加イベント
-- ロール・チャンネル操作、kick / ban / timeout
 - 保存（Store）、定期実行
 - 音声（VC）
 - `saba new` / `saba test` / `saba doctor` などの補助コマンド

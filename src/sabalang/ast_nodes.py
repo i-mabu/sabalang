@@ -172,6 +172,22 @@ class DisableComponents:
 
 
 @dataclass
+class Call:
+    func: Any
+    args: list[Any]
+    line: int
+
+
+@dataclass
+class ActionStmt:
+    kind: str
+    args: list[Any]
+    line: int
+    options: dict[str, Any] = field(default_factory=dict)
+    payload: Any = None
+
+
+@dataclass
 class Log:
     value: Any
     line: int
@@ -196,6 +212,8 @@ class Handler:
     body: list[Any]
     line: int
     target_id: str | None = None
+    permissions: list[str] = field(default_factory=list)
+    guild_only: bool = False
 
 
 @dataclass
@@ -239,6 +257,8 @@ class Command:
     description: str = ""
     options: list[Option] = field(default_factory=list)
     body: list[Any] = field(default_factory=list)
+    permissions: list[str] = field(default_factory=list)
+    guild_only: bool = False
 
 
 @dataclass

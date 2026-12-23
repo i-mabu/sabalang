@@ -1,0 +1,129 @@
+# 📌 サーバー管理のサンプル
+bot "modbot" {
+  intents guilds, guild_members, guild_messages, message_content, guild_reactions, guild_voice_states
+}
+
+on ready {
+  log "管理Botが起動しました"
+}
+
+on member_join {
+  permission manage_roles
+  let channel = guild.channel("ようこそ")
+  if channel exists {
+    send channel "ようこそ、{member.mention} さん"
+  }
+  let role = guild.role("member")
+  if role exists {
+    add_role member role
+  }
+}
+
+on member_leave {
+  log "{member.name} が退出しました"
+}
+
+on reaction_add {
+  permission manage_messages
+  if reaction.emoji == "📌" {
+    pin message
+  }
+}
+
+on voice_state {
+  if before.channel == none and after.channel exists {
+    log "{member.name} が {after.channel.name} に入りました"
+  }
+}
+
+command timeout {
+  description "メンバーをタイムアウトします"
+  permission moderate_members
+  guild_only
+
+  option member: member {
+    description "対象メンバー"
+    required
+  }
+
+  option minutes: number {
+    description "分数"
+    min 1
+    max 40320
+    required
+  }
+
+  option reason: string {
+    description "理由"
+    default "規約違反"
+  }
+
+  timeout member minutes minutes reason reason
+  reply ephemeral "{member.mention} を {minutes} 分タイムアウトしました"
+}
+
+command kick {
+  description "メンバーをキックします"
+  permission kick_members
+  guild_only
+
+  option member: member {
+    description "対象メンバー"
+    required
+  }
+
+  kick member reason "規約違反"
+  reply ephemeral "キックしました"
+}
+
+command ban {
+  description "メンバーをBANします"
+  permission ban_members
+  guild_only
+
+  option member: member {
+    description "対象メンバー"
+    required
+  }
+
+  ban member delete_days 1 reason "規約違反"
+  reply ephemeral "BANしました"
+}
+
+command give_role {
+  description "ロールを付けます"
+  permission manage_roles
+  guild_only
+
+  option member: member {
+    description "対象メンバー"
+    required
+  }
+
+  option role: role {
+    description "ロール"
+    required
+  }
+
+  if member.has_role(role) {
+    reply ephemeral "すでに付いています"
+    stop
+  }
+  add_role member role
+  reply ephemeral "{role.name} を付けました"
+}
+
+command make_channel {
+  description "チャンネルを作ります"
+  permission manage_channels
+  guild_only
+
+  option name: string {
+    description "チャンネル名"
+    required
+  }
+
+  let created = create_channel(name)
+  send created "新しいチャンネルです"
+  reply ephemeral "{created.mention} を作りました"
+}

@@ -26,6 +26,8 @@ src/sabalang/
    - bot 宣言、intent の妥当性
    - イベント、コマンド名、description、オプション定義
    - 変数とプロパティの存在、型の整合
+   - イベントごとの必須 intent
+   - 危険な操作に対する `permission` 宣言と `guild_only`
    - `message.content` に対する `message_content` intent
    - トークンらしき文字列の警告
 4. `runtime.Runtime` が1イベント分を評価する。
@@ -34,10 +36,13 @@ src/sabalang/
 5. アダプタが実際の送信先を決める。
    - 偽Discord: 記録だけする（テスト、dry-run）。
      部品のセッション（所有者、期限、ページ位置）も保持し、
-     ボタン・選択・モーダル送信を再現する
+     ボタン・選択・モーダル送信を再現する。管理操作は
+     偽メンバー・偽ロール・偽チャンネルの状態へ反映する
    - 実Discord: discord.py で送信する。Embed は discord.Embed、
      ボタン・選択は discord.ui.View、モーダルは discord.ui.Modal
-     へ変換する。永続部品は起動時に add_view で登録する
+     へ変換する。永続部品は起動時に add_view で登録する。
+     管理操作は discord.py のメンバー・ロール・チャンネル
+     操作へ変換し、権限不足は日本語エラーへそろえる
 
 ## 設計判断
 
@@ -59,3 +64,11 @@ src/sabalang/
   復元するためラベルや選択肢を固定文字列に限る。
 - **ページ送り**: `pages` は前へ・次へボタンを自動で付け、
   ページ位置は部品セッション（実接続では View）が保持する。
+- **権限宣言**: kick / ban / timeout、ロール・チャンネル操作、
+  メッセージ管理などの危険な操作は、対応する `permission` 宣言が
+  無いと実行前にエラーになる。コマンドでは宣言が実行者の必須権限
+  （実接続では default_permissions）にもなり、Bot自身の権限も
+  実行時に確認する。`administrator` 宣言は警告する。
+- **無い値**: 検索で見つからない対象は `none` になり、
+  `exists` と `== none` で分岐できる。`none` のプロパティを
+  読むと日本語エラーになる。

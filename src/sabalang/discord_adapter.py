@@ -2,6 +2,7 @@
 """discord.py を使う実接続。任意依存として分離する。"""
 
 import inspect
+from datetime import timedelta
 from typing import Any
 
 from . import ast_nodes as ast
@@ -20,6 +21,25 @@ class _MemberView:
         self.display_name = str(getattr(raw, "display_name", self.name))
         self.mention = str(getattr(raw, "mention", f"<@{self.id}>"))
         self.bot = bool(getattr(raw, "bot", False))
+        self.roles = [_RoleView(role) for role in getattr(raw, "roles", [])]
+        top = getattr(raw, "top_role", None)
+        self.top_role = _RoleView(top) if top is not None else None
+        joined = getattr(raw, "joined_at", None)
+        self.joined_at = joined.isoformat() if joined is not None else ""
+
+
+class _RoleView:
+    def __init__(self, raw: Any) -> None:
+        self.raw = raw
+        self.id = str(getattr(raw, "id", ""))
+        self.name = str(getattr(raw, "name", ""))
+        self.mention = str(getattr(raw, "mention", f"<@&{self.id}>"))
+        color = getattr(raw, "color", None)
+        self.color = f"#{int(color):06X}" if color is not None else "#000000"
+        self.position = int(getattr(raw, "position", 0) or 0)
+        self.managed = bool(getattr(raw, "managed", False))
+        guild = getattr(raw, "guild", None)
+        self.guild = _GuildView(guild) if guild is not None else None
 
 
 class _ChannelView:
@@ -29,6 +49,9 @@ class _ChannelView:
         self.name = str(getattr(raw, "name", "DM"))
         self.mention = str(getattr(raw, "mention", f"<#{self.id}>"))
         self.type = str(getattr(raw, "type", "text"))
+        self.topic = str(getattr(raw, "topic", "") or "")
+        guild = getattr(raw, "guild", None)
+        self.guild = _GuildView(guild) if guild is not None else None
 
 
 class _GuildView:
@@ -39,6 +62,11 @@ class _GuildView:
         self.member_count = (
             int(getattr(raw, "member_count", 0) or 0) if raw is not None else 0
         )
+        owner = getattr(raw, "owner", None) if raw is not None else None
+        self.owner = _MemberView(owner) if owner is not None else None
+        self.role_count = len(getattr(raw, "roles", []) or []) if raw else 0
+        self.channel_count = (
+            len(getattr(raw, "channels", []) or []) if raw else 0)
 
 
 class _MessageView:
@@ -49,6 +77,8 @@ class _MessageView:
         self.author = _MemberView(raw.author)
         self.channel = _ChannelView(raw.channel)
         self.guild = _GuildView(getattr(raw, "guild", None))
+        self.pinned = bool(getattr(raw, "pinned", False))
+        self.jump_url = str(getattr(raw, "jump_url", ""))
 
 
 class _InteractionView:
@@ -59,6 +89,31 @@ class _InteractionView:
         self.author = self.member
         self.channel = _ChannelView(raw.channel)
         self.guild = _GuildView(getattr(raw, "guild", None))
+
+
+class _ReactionView:
+    def __init__(self, raw: Any, member: Any = None) -> None:
+        self.raw = raw
+        self.emoji = str(getattr(raw, "emoji", ""))
+        self.count = int(getattr(raw, "count", 0) or 0)
+        message = getattr(raw, "message", None)
+        self.message = _MessageView(message) if message is not None else None
+        self.member = _MemberView(member) if member is not None else None
+        self.channel = self.message.channel if self.message else None
+        self.guild = self.message.guild if self.message else None
+
+
+class _VoiceStateView:
+    def __init__(self, raw: Any) -> None:
+        self.raw = raw
+        channel = getattr(raw, "channel", None)
+        self.channel = _ChannelView(channel) if channel is not None else None
+        self.self_mute = bool(getattr(raw, "self_mute", False))
+        self.self_deaf = bool(getattr(raw, "self_deaf", False))
+        self.mute = bool(getattr(raw, "mute", False))
+        self.deaf = bool(getattr(raw, "deaf", False))
+        self.streaming = bool(getattr(raw, "self_stream", False))
+        self.video = bool(getattr(raw, "self_video", False))
 
 
 class _ComponentView:
@@ -332,10 +387,142 @@ def run_bot(program: ast.Program, token: str) -> None:
         return SabaModal()
 
 
+    # 📌 サーバー管理操作（実Discord）
+    class ModerationMixin:
+        def _guild_raw(self) -> Any:
+            return None
+
+        @staticmethod
+        def _reason(options: dict[str, Any]) -> str | None:
+            return str(options.get("reason") or "") or None
+
+        async def kick(self, member: Any, options: dict[str, Any]) -> None:
+            await _unwrap(member).kick(reason=self._reason(options))
+
+        async def ban(self, member: Any, options: dict[str, Any]) -> None:
+            guild = self._guild_raw()
+            await guild.ban(
+                _unwrap(member), reason=self._reason(options),
+                delete_message_days=int(options.get("delete_days", 0)))
+
+        async def unban(self, user: Any, options: dict[str, Any]) -> None:
+            await self._guild_raw().unban(
+                _unwrap(user), reason=self._reason(options))
+
+        async def timeout(self, member: Any,
+                          options: dict[str, Any]) -> None:
+            await _unwrap(member).timeout(
+                timedelta(minutes=float(options["duration_minutes"])),
+                reason=self._reason(options))
+
+        async def remove_timeout(self, member: Any,
+                                 options: dict[str, Any]) -> None:
+            await _unwrap(member).timeout(
+                None, reason=self._reason(options))
+
+        async def add_role(self, member: Any, role: Any,
+                           options: dict[str, Any]) -> None:
+            await _unwrap(member).add_roles(
+                _unwrap(role), reason=self._reason(options))
+
+        async def remove_role(self, member: Any, role: Any,
+                              options: dict[str, Any]) -> None:
+            await _unwrap(member).remove_roles(
+                _unwrap(role), reason=self._reason(options))
+
+        async def delete_role(self, role: Any,
+                              options: dict[str, Any]) -> None:
+            await _unwrap(role).delete(reason=self._reason(options))
+
+        async def delete_channel(self, channel: Any,
+                                 options: dict[str, Any]) -> None:
+            await _unwrap(channel).delete(reason=self._reason(options))
+
+        async def rename_channel(self, channel: Any, name: str,
+                                 options: dict[str, Any]) -> None:
+            await _unwrap(channel).edit(
+                name=name, reason=self._reason(options))
+
+        async def set_topic(self, channel: Any, topic: str,
+                            options: dict[str, Any]) -> None:
+            await _unwrap(channel).edit(
+                topic=topic, reason=self._reason(options))
+
+        async def pin(self, message: Any, options: dict[str, Any]) -> None:
+            await _unwrap(message).pin(reason=self._reason(options))
+
+        async def unpin(self, message: Any,
+                        options: dict[str, Any]) -> None:
+            await _unwrap(message).unpin(reason=self._reason(options))
+
+        async def delete_message(self, message: Any,
+                                 options: dict[str, Any]) -> None:
+            await _unwrap(message).delete()
+
+        async def add_reaction(self, message: Any, emoji: str,
+                               options: dict[str, Any]) -> None:
+            await _unwrap(message).add_reaction(emoji)
+
+        async def remove_reaction(self, message: Any, emoji: str,
+                                  options: dict[str, Any]) -> None:
+            await _unwrap(message).remove_reaction(emoji, client.user)
+
+        async def clear_reactions(self, message: Any,
+                                  options: dict[str, Any]) -> None:
+            await _unwrap(message).clear_reactions()
+
+        async def send_dm(self, member: Any, payload: Any) -> None:
+            if isinstance(payload, str):
+                payload = {"content": payload, "embeds": [],
+                           "components": []}
+            view = make_view(payload)
+            sent = await _unwrap(member).send(
+                view=view, **payload_kwargs(payload))
+            if view is not None:
+                view.message = sent
+
+        async def create_role(self, guild: Any, name: str,
+                              color: str) -> Any:
+            kwargs: dict[str, Any] = {"name": name}
+            if color:
+                kwargs["color"] = discord.Color(int(color.lstrip("#"), 16))
+            created = await _unwrap(guild).create_role(**kwargs)
+            return _RoleView(created)
+
+        async def create_channel(self, guild: Any, name: str,
+                                 channel_type: str) -> Any:
+            raw_guild = _unwrap(guild)
+            if channel_type == "voice":
+                created = await raw_guild.create_voice_channel(name)
+            elif channel_type == "category":
+                created = await raw_guild.create_category(name)
+            else:
+                created = await raw_guild.create_text_channel(name)
+            return _ChannelView(created)
+
+        def find_channel(self, guild: Any, name: str) -> Any:
+            found = discord.utils.get(
+                _unwrap(guild).channels, name=name)
+            return _ChannelView(found) if found is not None else None
+
+        def find_role(self, guild: Any, name: str) -> Any:
+            found = discord.utils.get(_unwrap(guild).roles, name=name)
+            return _RoleView(found) if found is not None else None
+
+        def find_member(self, guild: Any, member_id: str) -> Any:
+            try:
+                found = _unwrap(guild).get_member(int(member_id))
+            except (TypeError, ValueError):
+                return None
+            return _MemberView(found) if found is not None else None
+
     # 📌 送信アダプタ
-    class MessageAdapter:
+    class MessageAdapter(ModerationMixin):
         def __init__(self, message: Any) -> None:
             self.message = message
+
+        def _guild_raw(self) -> Any:
+            return getattr(self.message, "guild", None)
 
         async def reply(self, payload: Any, ephemeral: bool = False) -> None:
             if isinstance(payload, str):
@@ -361,10 +548,13 @@ def run_bot(program: ast.Program, token: str) -> None:
         def log(self, text: str) -> None:
             print(text)
 
-    class InteractionAdapter:
+    class InteractionAdapter(ModerationMixin):
         def __init__(self, interaction: Any, view: Any = None) -> None:
             self.interaction = interaction
             self.view = view
+
+        def _guild_raw(self) -> Any:
+            return getattr(self.interaction, "guild", None)
 
         async def reply(self, payload: Any, ephemeral: bool = False) -> None:
             if isinstance(payload, str):
@@ -424,8 +614,30 @@ def run_bot(program: ast.Program, token: str) -> None:
         def log(self, text: str) -> None:
             print(text)
 
-    class LogAdapter:
+    class LogAdapter(ModerationMixin):
+        def __init__(self, guild: Any = None,
+                     message: Any = None) -> None:
+            self.guild = guild
+            self.message = message
+
+        def _guild_raw(self) -> Any:
+            if self.guild is not None:
+                return _unwrap(self.guild)
+            if self.message is not None:
+                return getattr(self.message, "guild", None)
+            return None
+
         async def reply(self, payload: Any, ephemeral: bool = False) -> None:
+            if self.message is not None:
+                if isinstance(payload, str):
+                    payload = {"content": payload, "embeds": [],
+                               "components": []}
+                view = make_view(payload)
+                sent = await self.message.reply(
+                    view=view, **payload_kwargs(payload))
+                if view is not None:
+                    view.message = sent
+                return
             print(payload.get("content", "") if isinstance(payload, dict)
                   else payload)
 
@@ -444,7 +656,7 @@ def run_bot(program: ast.Program, token: str) -> None:
     # 📌 イベント
     _persistent_registered = False
 
-    def register_persistent() -> None:
+    async def register_persistent() -> None:
         nonlocal _persistent_registered
         if _persistent_registered:
             return
@@ -463,11 +675,11 @@ def run_bot(program: ast.Program, token: str) -> None:
                 for button in payload_decl.buttons:
                     if button.persistent and button.id not in seen:
                         seen.add(button.id)
-                        components.append(helper._button(button))
+                        components.append(await helper._button(button))
                 for select in payload_decl.selects:
                     if select.persistent and select.id not in seen:
                         seen.add(select.id)
-                        components.append(helper._select(select))
+                        components.append(await helper._select(select))
             for attr in ("then_body", "else_body"):
                 stack.extend(getattr(node, attr, []) or [])
         if components:
@@ -477,7 +689,7 @@ def run_bot(program: ast.Program, token: str) -> None:
 
     @client.event
     async def on_ready() -> None:
-        register_persistent()
+        await register_persistent()
         for handler in program.handlers:
             if handler.event != "ready":
                 continue
@@ -512,6 +724,184 @@ def run_bot(program: ast.Program, token: str) -> None:
             except SabaError as exc:
                 print(exc.format())
 
+    # 📌 追加イベント
+    def _bot_has_permissions(guild: Any, permissions: list[str]) -> bool:
+        if not permissions or guild is None:
+            return True
+        me = getattr(guild, "me", None)
+        perms = getattr(me, "guild_permissions", None)
+        if perms is None:
+            return True
+        if getattr(perms, "administrator", False):
+            return True
+        return all(bool(getattr(perms, name, False))
+                   for name in permissions)
+
+    async def dispatch_event(event: str, context: dict[str, Any],
+                             adapter: Any, guild: Any = None) -> None:
+        context.setdefault("bot", bot_info)
+        for handler in program.handlers:
+            if handler.event != event:
+                continue
+            if not _bot_has_permissions(guild, handler.permissions):
+                print(
+                    f"on {event}: Botに必要な権限がありません。"
+                    "Botの権限とロール順位を確認してください。")
+                continue
+            runtime = Runtime(program, adapter, context, event)
+            try:
+                await runtime.run_body(handler.body)
+            except SabaError as exc:
+                print(exc.format())
+
+    @client.event
+    async def on_member_join(member: Any) -> None:
+        view = _MemberView(member)
+        guild_view = _GuildView(member.guild)
+        await dispatch_event(
+            "member_join",
+            {"member": view, "guild": guild_view},
+            LogAdapter(guild=member.guild), member.guild)
+
+    @client.event
+    async def on_member_remove(member: Any) -> None:
+        view = _MemberView(member)
+        guild_view = _GuildView(member.guild)
+        await dispatch_event(
+            "member_leave",
+            {"member": view, "guild": guild_view},
+            LogAdapter(guild=member.guild), member.guild)
+
+    @client.event
+    async def on_member_update(before: Any, after: Any) -> None:
+        await dispatch_event(
+            "member_update",
+            {"member": _MemberView(after), "before": _MemberView(before),
+             "after": _MemberView(after),
+             "guild": _GuildView(after.guild)},
+            LogAdapter(guild=after.guild), after.guild)
+
+    @client.event
+    async def on_message_edit(before: Any, after: Any) -> None:
+        if client.user is not None and after.author.id == client.user.id:
+            return
+        view = _MessageView(after)
+        await dispatch_event(
+            "message_edit",
+            {"message": view, "before": _MessageView(before),
+             "after": view, "author": view.author, "member": view.author,
+             "channel": view.channel, "guild": view.guild},
+            MessageAdapter(after), getattr(after, "guild", None))
+
+    @client.event
+    async def on_message_delete(message: Any) -> None:
+        view = _MessageView(message)
+        await dispatch_event(
+            "message_delete",
+            {"message": view, "author": view.author, "member": view.author,
+             "channel": view.channel, "guild": view.guild},
+            LogAdapter(guild=getattr(message, "guild", None),
+                       message=message),
+            getattr(message, "guild", None))
+
+    @client.event
+    async def on_reaction_add(reaction: Any, user: Any) -> None:
+        if client.user is not None and user.id == client.user.id:
+            return
+        view = _ReactionView(reaction, user)
+        await dispatch_event(
+            "reaction_add",
+            {"reaction": view, "message": view.message,
+             "member": view.member, "author": view.member,
+             "channel": view.channel, "guild": view.guild},
+            LogAdapter(guild=getattr(reaction.message, "guild", None),
+                       message=reaction.message),
+            getattr(reaction.message, "guild", None))
+
+    @client.event
+    async def on_reaction_remove(reaction: Any, user: Any) -> None:
+        view = _ReactionView(reaction, user)
+        await dispatch_event(
+            "reaction_remove",
+            {"reaction": view, "message": view.message,
+             "member": view.member, "author": view.member,
+             "channel": view.channel, "guild": view.guild},
+            LogAdapter(guild=getattr(reaction.message, "guild", None),
+                       message=reaction.message),
+            getattr(reaction.message, "guild", None))
+
+    @client.event
+    async def on_voice_state_update(member: Any, before: Any,
+                                    after: Any) -> None:
+        after_view = _VoiceStateView(after)
+        await dispatch_event(
+            "voice_state",
+            {"member": _MemberView(member),
+             "before": _VoiceStateView(before), "after": after_view,
+             "channel": after_view.channel,
+             "guild": _GuildView(member.guild)},
+            LogAdapter(guild=member.guild), member.guild)
+
+    @client.event
+    async def on_guild_channel_create(channel: Any) -> None:
+        await dispatch_event(
+            "channel_create",
+            {"channel": _ChannelView(channel),
+             "guild": _GuildView(channel.guild)},
+            LogAdapter(guild=channel.guild), channel.guild)
+
+    @client.event
+    async def on_guild_channel_delete(channel: Any) -> None:
+        await dispatch_event(
+            "channel_delete",
+            {"channel": _ChannelView(channel),
+             "guild": _GuildView(channel.guild)},
+            LogAdapter(guild=channel.guild), channel.guild)
+
+    @client.event
+    async def on_guild_channel_update(before: Any, after: Any) -> None:
+        await dispatch_event(
+            "channel_update",
+            {"channel": _ChannelView(after),
+             "before": _ChannelView(before),
+             "after": _ChannelView(after),
+             "guild": _GuildView(after.guild)},
+            LogAdapter(guild=after.guild), after.guild)
+
+    @client.event
+    async def on_guild_role_create(role: Any) -> None:
+        await dispatch_event(
+            "role_create",
+            {"role": _RoleView(role), "guild": _GuildView(role.guild)},
+            LogAdapter(guild=role.guild), role.guild)
+
+    @client.event
+    async def on_guild_role_delete(role: Any) -> None:
+        await dispatch_event(
+            "role_delete",
+            {"role": _RoleView(role), "guild": _GuildView(role.guild)},
+            LogAdapter(guild=role.guild), role.guild)
+
+    @client.event
+    async def on_guild_role_update(before: Any, after: Any) -> None:
+        await dispatch_event(
+            "role_update",
+            {"role": _RoleView(after), "before": _RoleView(before),
+             "after": _RoleView(after), "guild": _GuildView(after.guild)},
+            LogAdapter(guild=after.guild), after.guild)
+
+    @client.event
+    async def on_guild_join(guild: Any) -> None:
+        await dispatch_event(
+            "guild_join", {"guild": _GuildView(guild)},
+            LogAdapter(guild=guild), guild)
+
+    @client.event
+    async def on_guild_remove(guild: Any) -> None:
+        await dispatch_event(
+            "guild_leave", {"guild": _GuildView(guild)},
+            LogAdapter(guild=guild), guild)
+
     # 📌 スラッシュコマンド登録
     type_map = {
         "string": str,
@@ -519,6 +909,8 @@ def run_bot(program: ast.Program, token: str) -> None:
         "boolean": bool,
         "member": discord.Member,
         "channel": discord.TextChannel,
+        "role": discord.Role,
+        "user": discord.User,
     }
 
     def make_callback(command: ast.Command) -> Any:
@@ -540,7 +932,25 @@ def run_bot(program: ast.Program, token: str) -> None:
                     value = _MemberView(value)
                 elif option.type_name == "channel" and value is not None:
                     value = _ChannelView(value)
+                elif option.type_name == "role" and value is not None:
+                    value = _RoleView(value)
+                elif option.type_name == "user" and value is not None:
+                    value = _MemberView(value)
                 context[option.name] = value
+            if command.guild_only and interaction.guild is None:
+                adapter = InteractionAdapter(interaction)
+                await adapter.reply(
+                    {"content": "このコマンドはサーバー内だけで使えます。",
+                     "embeds": [], "components": []}, ephemeral=True)
+                return
+            if not _bot_has_permissions(
+                    interaction.guild, command.permissions):
+                adapter = InteractionAdapter(interaction)
+                await adapter.reply(
+                    {"content": "Botに必要な権限がありません。"
+                                "Botの権限とロール順位を確認してください。",
+                     "embeds": [], "components": []}, ephemeral=True)
+                return
             runtime = Runtime(
                 program, InteractionAdapter(interaction), context, "command"
             )
@@ -595,6 +1005,11 @@ def run_bot(program: ast.Program, token: str) -> None:
                         param.min_value = float(option.minimum)
                     if option.maximum is not None:
                         param.max_value = float(option.maximum)
+        if command.permissions:
+            app_command.default_permissions = discord.Permissions(
+                **{name: True for name in command.permissions})
+        if command.guild_only:
+            app_command.guild_only = True
         client.tree.add_command(app_command)
 
     client.run(token)
