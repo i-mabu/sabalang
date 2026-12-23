@@ -94,6 +94,21 @@ def _permission_names(raw: Any) -> list[str]:
         return []
 
 
+# 💡 Botフォルダへの書き込み失敗（読み取り専用配置など）は、
+# 💡 捕捉できないOSErrorではなく日本語のSabaErrorにする
+# 💡 （2026-12-23実機で /frame が汎用エラーになった）
+def _write_file_or_error(relative: str, path: Path, data: bytes,
+                         what: str) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    except OSError as exc:
+        raise SabaError(
+            f"{what} で {relative} へ書き込めませんでした。"
+            "Botフォルダの書き込み権限を確認してください"
+            f"（{exc.strerror or exc}）。") from exc
+
+
 class _MemberView:
     """discord.Member / User を SabaLang のプロパティ形へそろえる。"""
 
@@ -3715,8 +3730,7 @@ def run_bot(program: ast.Program, token: str,
                 raise SabaError(
                     f"{what} が大きすぎます"
                     f"（{MAX_ATTACHMENT_SIZE}バイトまで）。")
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(data)
+            _write_file_or_error(relative, path, data, what)
             return self._local_result(relative, path, options)
 
         async def _source_bytes(self, source: Any, what: str
@@ -3871,8 +3885,8 @@ def run_bot(program: ast.Program, token: str,
                 relative = f"recordings/transcribe-{filename}"
                 relative, path = self._resolve_bot_path(
                     relative, "transcribe_file", AUDIO_FILE_EXTENSIONS)
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(data)
+                _write_file_or_error(
+                    relative, path, data, "transcribe_file")
                 try:
                     return await asyncio.to_thread(
                         SpeechToText.from_env().transcribe, path,

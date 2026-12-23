@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sabalang"
-version = "0.20.2"
+version = "0.20.3"
 description = "Discordbot専用言語 SabaLang"
 readme = "README.md"
 requires-python = ">=3.11"

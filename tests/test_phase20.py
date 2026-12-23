@@ -540,6 +540,24 @@ class RealAdapterChannelViewTest(unittest.TestCase):
         self.assertFalse(_is_unknown_interaction(OtherNotFound()))
         self.assertFalse(_is_unknown_interaction(ValueError()))
 
+    # 💡 書き込み不可の配置では捕捉可能な日本語エラーになること
+    # （2026-12-23実機で /frame が汎用エラーになった）
+    def test_write_file_or_error_is_catchable(self):
+        from sabalang.discord_adapter import _write_file_or_error
+
+        with tempfile.TemporaryDirectory() as tmp:
+            blocker = Path(tmp) / "downloads"
+            blocker.write_bytes(b"x")
+            with self.assertRaises(SabaError) as caught:
+                _write_file_or_error(
+                    "downloads/in.png", blocker / "in.png", b"data",
+                    "download_attachment")
+            self.assertIn("書き込めませんでした", str(caught.exception))
+            ok = Path(tmp) / "generated" / "out.png"
+            _write_file_or_error(
+                "generated/out.png", ok, b"data", "process_image")
+            self.assertEqual(ok.read_bytes(), b"data")
+
 
 if __name__ == "__main__":
     unittest.main()
