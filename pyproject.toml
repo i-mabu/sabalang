@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sabalang"
+version = "0.1.0"
+description = "Discordbot専用言語 SabaLang"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "i-mabu" }]
+keywords = ["discord", "bot", "language"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "License :: OSI Approved :: MIT License",
+]
+
+[project.optional-dependencies]
+discord = ["discord.py>=2.3"]
+
+[project.scripts]
+saba = "sabalang.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

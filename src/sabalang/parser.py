@@ -1,0 +1,480 @@
+# 📌 構文解析
+"""SabaLang の構文解析。"""
+
+from . import ast_nodes as ast
+from .errors import SabaError
+from .lexer import Token, tokenize
+
+# 📌 予約語
+RESERVED = {
+    "bot",
+    "intents",
+    "on",
+    "command",
+    "description",
+    "option",
+    "required",
+    "default",
+    "min",
+    "max",
+    "let",
+    "if",
+    "else",
+    "reply",
+    "send",
+    "log",
+    "stop",
+    "ephemeral",
+    "true",
+    "false",
+    "and",
+    "or",
+    "not",
+    "contains",
+}
+
+
+class Parser:
+    """トークン列から構文木を作る。"""
+
+    def __init__(self, tokens: list[Token], filename: str | None = None) -> None:
+        self.tokens = tokens
+        self.pos = 0
+        self.filename = filename
+
+    # 📌 トークン操作
+    def peek(self) -> Token:
+        return self.tokens[self.pos]
+
+    def advance(self) -> Token:
+        token = self.tokens[self.pos]
+        if token.kind != "EOF":
+            self.pos += 1
+        return token
+
+    def error(self, message: str, token: Token | None = None) -> SabaError:
+        token = token or self.peek()
+        return SabaError(message, token.line, self.filename)
+
+    def skip_separators(self) -> None:
+        while self.peek().kind == "NEWLINE" or self._is_symbol(";"):
+            self.advance()
+
+    def _is_symbol(self, value: str) -> bool:
+        token = self.peek()
+        return token.kind == "SYMBOL" and token.value == value
+
+    def _is_ident(self, value: str) -> bool:
+        token = self.peek()
+        return token.kind == "IDENT" and token.value == value
+
+    def expect_symbol(self, value: str, what: str) -> Token:
+        if not self._is_symbol(value):
+            raise self.error(f"{what}には {value} が必要です。")
+        return self.advance()
+
+    def expect_ident(self, what: str) -> Token:
+        token = self.peek()
+        if token.kind != "IDENT":
+            raise self.error(f"{what}には名前が必要です。")
+        return self.advance()
+
+    def expect_new_name(self, what: str) -> Token:
+        token = self.expect_ident(what)
+        if token.value in RESERVED:
+            raise self.error(f"{token.value} は予約語のため{what}に使えません。", token)
+        return token
+
+    # 📌 プログラム全体
+    def parse_program(self) -> ast.Program:
+        program = ast.Program(bot=None, filename=self.filename)
+        self.skip_separators()
+        while self.peek().kind != "EOF":
+            if self._is_ident("bot"):
+                if program.bot is not None:
+                    raise self.error("bot 宣言は1つだけ書けます。")
+                program.bot = self.parse_bot()
+            elif self._is_ident("on"):
+                program.handlers.append(self.parse_handler())
+            elif self._is_ident("command"):
+                program.commands.append(self.parse_command())
+            else:
+                token = self.peek()
+                raise self.error(
+                    "ここには bot、on、command のどれかが必要です。", token
+                )
+            self.skip_separators()
+        return program
+
+    def parse_bot(self) -> ast.BotDecl:
+        start = self.advance()  # 💡 bot
+        name_token = self.peek()
+        if name_token.kind != "STRING":
+            raise self.error("bot の後ろには名前の文字列が必要です。")
+        self.advance()
+        name = self._plain_string(name_token)
+        self.skip_separators()
+        self.expect_symbol("{", "bot 宣言")
+        intents: list[str] = []
+        self.skip_separators()
+        while not self._is_symbol("}"):
+            if self.peek().kind == "EOF":
+                raise self.error("bot 宣言が閉じていません。", start)
+            if not self._is_ident("intents"):
+                raise self.error("bot 宣言の中には intents だけ書けます。")
+            self.advance()
+            while True:
+                intent = self.expect_ident("intent")
+                intents.append(str(intent.value))
+                if self._is_symbol(","):
+                    self.advance()
+                    continue
+                break
+            self.skip_separators()
+        self.advance()  # 💡 }
+        return ast.BotDecl(name=name, intents=intents, line=start.line)
+
+    def parse_handler(self) -> ast.Handler:
+        start = self.advance()  # 💡 on
+        event = self.expect_ident("イベント名")
+        body = self.parse_block()
+        return ast.Handler(event=str(event.value), body=body, line=start.line)
+
+    def parse_command(self) -> ast.Command:
+        start = self.advance()  # 💡 command
+        name = self.expect_new_name("コマンド名")
+        command = ast.Command(name=str(name.value), line=start.line)
+        self.skip_separators()
+        self.expect_symbol("{", "command 宣言")
+        self.skip_separators()
+        while not self._is_symbol("}"):
+            if self.peek().kind == "EOF":
+                raise self.error("command 宣言が閉じていません。", start)
+            if self._is_ident("description") and not command.body:
+                self.advance()
+                token = self.peek()
+                if token.kind != "STRING":
+                    raise self.error("description の後ろには文字列が必要です。")
+                self.advance()
+                if command.description:
+                    raise self.error("description は1つだけ書けます。", token)
+                command.description = self._plain_string(token)
+                self.skip_separators()
+            elif self._is_ident("option") and not command.body:
+                command.options.append(self.parse_option())
+                self.skip_separators()
+            else:
+                command.body.append(self.parse_statement())
+                self.skip_separators()
+        self.advance()  # 💡 }
+        return command
+
+    def parse_option(self) -> ast.Option:
+        start = self.advance()  # 💡 option
+        name = self.expect_new_name("オプション名")
+        self.expect_symbol(":", "option 宣言")
+        type_token = self.expect_ident("オプションの型")
+        option = ast.Option(
+            name=str(name.value), type_name=str(type_token.value), line=start.line
+        )
+        self.skip_separators()
+        self.expect_symbol("{", "option 宣言")
+        self.skip_separators()
+        while not self._is_symbol("}"):
+            if self.peek().kind == "EOF":
+                raise self.error("option 宣言が閉じていません。", start)
+            if self._is_ident("description"):
+                self.advance()
+                token = self.peek()
+                if token.kind != "STRING":
+                    raise self.error("description の後ろには文字列が必要です。")
+                self.advance()
+                option.description = self._plain_string(token)
+            elif self._is_ident("required"):
+                self.advance()
+                option.required = True
+            elif self._is_ident("default"):
+                self.advance()
+                value = self.parse_expression()
+                if not isinstance(value, ast.Literal):
+                    raise self.error("default には固定の値が必要です。")
+                option.default = value.value
+                option.has_default = True
+            elif self._is_ident("min") or self._is_ident("max"):
+                key = str(self.advance().value)
+                sign = 1
+                if self._is_symbol("-"):
+                    self.advance()
+                    sign = -1
+                token = self.peek()
+                if token.kind != "NUMBER":
+                    raise self.error(f"{key} の後ろには数値が必要です。")
+                self.advance()
+                if key == "min":
+                    option.minimum = sign * token.value  # type: ignore[operator]
+                else:
+                    option.maximum = sign * token.value  # type: ignore[operator]
+            else:
+                raise self.error(
+                    "option の中には description、required、default、"
+                    "min、max だけ書けます。"
+                )
+            self.skip_separators()
+        self.advance()  # 💡 }
+        return option
+
+    def parse_block(self) -> list[object]:
+        self.skip_separators()
+        self.expect_symbol("{", "ブロック")
+        body: list[object] = []
+        self.skip_separators()
+        while not self._is_symbol("}"):
+            if self.peek().kind == "EOF":
+                raise self.error("ブロックが閉じていません。")
+            body.append(self.parse_statement())
+            self.skip_separators()
+        self.advance()  # 💡 }
+        return body
+
+    # 📌 文
+    def parse_statement(self) -> object:
+        token = self.peek()
+        if self._is_ident("let"):
+            self.advance()
+            name = self.expect_new_name("変数名")
+            self.expect_symbol("=", "let 文")
+            value = self.parse_expression()
+            return ast.Let(name=str(name.value), value=value, line=token.line)
+        if self._is_ident("if"):
+            self.advance()
+            condition = self.parse_expression()
+            then_body = self.parse_block()
+            else_body: list[object] = []
+            # 💡 else は次の行に書いてもよい
+            saved = self.pos
+            self.skip_separators()
+            if self._is_ident("else"):
+                self.advance()
+                else_body = self.parse_block()
+            else:
+                self.pos = saved
+            return ast.If(
+                condition=condition,
+                then_body=then_body,
+                else_body=else_body,
+                line=token.line,
+            )
+        if self._is_ident("reply"):
+            self.advance()
+            ephemeral = False
+            if self._is_ident("ephemeral"):
+                self.advance()
+                ephemeral = True
+            value = self.parse_expression()
+            return ast.Reply(value=value, ephemeral=ephemeral, line=token.line)
+        if self._is_ident("send"):
+            self.advance()
+            channel = self.parse_expression()
+            value = self.parse_expression()
+            return ast.Send(channel=channel, value=value, line=token.line)
+        if self._is_ident("log"):
+            self.advance()
+            value = self.parse_expression()
+            return ast.Log(value=value, line=token.line)
+        if self._is_ident("stop"):
+            self.advance()
+            return ast.Stop(line=token.line)
+        if token.kind == "IDENT" and token.value not in RESERVED:
+            # 💡 代入だけを式文として許可する
+            name = self.advance()
+            if self._is_symbol("="):
+                self.advance()
+                value = self.parse_expression()
+                return ast.Assign(name=str(name.value), value=value, line=token.line)
+            raise self.error(
+                "文の先頭では let、if、reply、send、log、stop、"
+                "または代入が必要です。",
+                token,
+            )
+        raise self.error(
+            "文の先頭では let、if、reply、send、log、stop、"
+            "または代入が必要です。",
+            token,
+        )
+
+    # 📌 式
+    def parse_expression(self) -> object:
+        return self.parse_or()
+
+    def parse_or(self) -> object:
+        left = self.parse_and()
+        while self._is_ident("or"):
+            op = self.advance()
+            right = self.parse_and()
+            left = ast.Binary(op="or", left=left, right=right, line=op.line)
+        return left
+
+    def parse_and(self) -> object:
+        left = self.parse_comparison()
+        while self._is_ident("and"):
+            op = self.advance()
+            right = self.parse_comparison()
+            left = ast.Binary(op="and", left=left, right=right, line=op.line)
+        return left
+
+    def parse_comparison(self) -> object:
+        left = self.parse_additive()
+        while True:
+            token = self.peek()
+            if token.kind == "SYMBOL" and token.value in {
+                "==",
+                "!=",
+                "<",
+                "<=",
+                ">",
+                ">=",
+            }:
+                self.advance()
+                right = self.parse_additive()
+                left = ast.Binary(
+                    op=str(token.value), left=left, right=right, line=token.line
+                )
+            elif self._is_ident("contains"):
+                self.advance()
+                right = self.parse_additive()
+                left = ast.Binary(op="contains", left=left, right=right, line=token.line)
+            else:
+                return left
+
+    def parse_additive(self) -> object:
+        left = self.parse_multiplicative()
+        while self._is_symbol("+") or self._is_symbol("-"):
+            op = self.advance()
+            right = self.parse_multiplicative()
+            left = ast.Binary(op=str(op.value), left=left, right=right, line=op.line)
+        return left
+
+    def parse_multiplicative(self) -> object:
+        left = self.parse_unary()
+        while self._is_symbol("*") or self._is_symbol("/") or self._is_symbol("%"):
+            op = self.advance()
+            right = self.parse_unary()
+            left = ast.Binary(op=str(op.value), left=left, right=right, line=op.line)
+        return left
+
+    def parse_unary(self) -> object:
+        token = self.peek()
+        if self._is_ident("not"):
+            self.advance()
+            return ast.Unary(op="not", operand=self.parse_unary(), line=token.line)
+        if self._is_symbol("-"):
+            self.advance()
+            return ast.Unary(op="-", operand=self.parse_unary(), line=token.line)
+        return self.parse_postfix()
+
+    def parse_postfix(self) -> object:
+        expr = self.parse_primary()
+        while self._is_symbol("."):
+            dot = self.advance()
+            name = self.expect_ident("プロパティ名")
+            expr = ast.Property(target=expr, name=str(name.value), line=dot.line)
+        return expr
+
+    def parse_primary(self) -> object:
+        token = self.peek()
+        if token.kind == "NUMBER":
+            self.advance()
+            return ast.Literal(value=token.value, line=token.line)
+        if token.kind == "STRING":
+            self.advance()
+            return self._string_template(token)
+        if self._is_symbol("("):
+            self.advance()
+            expr = self.parse_expression()
+            self.expect_symbol(")", "括弧")
+            return expr
+        if token.kind == "IDENT":
+            if token.value == "true":
+                self.advance()
+                return ast.Literal(value=True, line=token.line)
+            if token.value == "false":
+                self.advance()
+                return ast.Literal(value=False, line=token.line)
+            if token.value in RESERVED:
+                raise self.error(f"{token.value} はここでは使えません。", token)
+            self.advance()
+            return ast.Var(name=str(token.value), line=token.line)
+        raise self.error("値が必要です。", token)
+
+    # 📌 文字列補間
+    def _plain_string(self, token: Token) -> str:
+        text = str(token.value)
+        if "{" in text.replace("\x00{", ""):
+            raise self.error("ここでは文字列補間を使えません。", token)
+        return text.replace("\x00{", "{").replace("\x00}", "}")
+
+    def _string_template(self, token: Token) -> object:
+        text = str(token.value)
+        parts: list[object] = []
+        buf: list[str] = []
+        i = 0
+        while i < len(text):
+            ch = text[i]
+            if ch == "\x00" and i + 1 < len(text):
+                buf.append(text[i + 1])
+                i += 2
+                continue
+            if ch == "{":
+                end = text.find("}", i + 1)
+                if end < 0:
+                    raise self.error("文字列補間が閉じていません。", token)
+                inner = text[i + 1 : end].strip()
+                if not inner:
+                    raise self.error("文字列補間の中身が空です。", token)
+                if buf:
+                    parts.append("".join(buf))
+                    buf = []
+                parts.append(self._parse_inner_expression(inner, token))
+                i = end + 1
+                continue
+            if ch == "}":
+                raise self.error(
+                    "文字列の中の } は \\} と書いてください。", token
+                )
+            buf.append(ch)
+            i += 1
+        if buf:
+            parts.append("".join(buf))
+        if all(isinstance(part, str) for part in parts):
+            return ast.Literal(value="".join(parts), line=token.line)  # type: ignore[arg-type]
+        return ast.StringTemplate(parts=parts, line=token.line)
+
+    def _parse_inner_expression(self, inner: str, token: Token) -> object:
+        sub = Parser(tokenize(inner, self.filename), self.filename)
+        try:
+            expr = sub.parse_expression()
+            sub.skip_separators()
+            if sub.peek().kind != "EOF":
+                raise sub.error("文字列補間の中身が正しくありません。")
+        except SabaError as exc:
+            raise SabaError(exc.message, token.line, self.filename) from exc
+        # 💡 行番号を外側の文字列の行へそろえる
+        self._fix_lines(expr, token.line)
+        return expr
+
+    def _fix_lines(self, node: object, line: int) -> None:
+        if hasattr(node, "line"):
+            node.line = line  # type: ignore[attr-defined]
+        for attr in ("target", "operand", "left", "right"):
+            child = getattr(node, attr, None)
+            if child is not None:
+                self._fix_lines(child, line)
+        if isinstance(node, ast.StringTemplate):
+            for part in node.parts:
+                if not isinstance(part, str):
+                    self._fix_lines(part, line)
+
+
+def parse_source(source: str, filename: str | None = None) -> ast.Program:
+    """ソース文字列を構文解析する。"""
+    return Parser(tokenize(source, filename), filename).parse_program()

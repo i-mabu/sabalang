@@ -1,0 +1,33 @@
+# 📌 ping と echo のサンプル
+bot "pingbot" {
+  intents guilds
+}
+
+on ready {
+  log "ログインしました"
+}
+
+command ping {
+  description "応答速度を確認します"
+  reply "pong"
+}
+
+command echo {
+  description "入力をそのまま返します"
+
+  option text: string {
+    description "返す文章"
+    required
+  }
+
+  option quiet: boolean {
+    description "自分だけに見える形で返す"
+    default false
+  }
+
+  if quiet {
+    reply ephemeral text
+  } else {
+    reply text
+  }
+}

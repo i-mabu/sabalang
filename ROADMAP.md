@@ -1,0 +1,48 @@
+# 🗺️ ロードマップ
+
+## ✅ 第1段階: 最小Bot（v0.1.0）
+
+- 字句解析・構文解析・検査（行番号付き日本語エラー）
+- `bot` 宣言（名前、intents）
+- `on ready` / `on message`
+- スラッシュコマンド（string / number / boolean / member / channel
+  オプション、required / default / min / max）
+- `let`、代入、`if` / `else`、`reply`、`send`、`log`、`stop`
+- 文字列補間、プロパティ参照、比較、論理、contains、算術
+- `reply ephemeral`
+- CLI: `saba check`、`saba run --dry-run`、`saba run`、
+  `saba --version`、`saba --help`
+- 偽Discord環境のテスト用API
+- 安全側既定値（Bot自身のメッセージ除外、メンション無効化、
+  トークン警告、message_content intent 必須）
+
+## 📌 第2段階: 画面部品
+
+- Embed
+- ボタン
+- 選択メニュー
+- モーダル
+- ページ送り
+- 永続部品
+
+## 📌 第3段階: サーバー管理
+
+- メンバー参加・退出、リアクション、VCイベント
+- ロール・チャンネル操作
+- kick / ban / timeout
+- 権限宣言と検査の強化
+
+## 📌 第4段階: 運用
+
+- Store（SQLite）
+- 定期実行
+- 複数サーバー対応
+- Docker / systemd 例
+- エラー通知
+- `saba new` / `saba test` / `saba doctor`
+
+## 📌 第5段階: 音声
+
+- VC参加・退出
+- 音声再生
+- 読み上げ連携

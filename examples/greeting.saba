@@ -1,0 +1,27 @@
+# 📌 挨拶Botのサンプル
+bot "greetingbot" {
+  intents guilds, guild_messages, message_content
+}
+
+on ready {
+  log "挨拶Botが起動しました"
+}
+
+on message {
+  if message.author.bot {
+    stop
+  }
+
+  if message.content contains "おはよう" {
+    reply "おはようございます、{member.mention} さん"
+  }
+
+  if message.content contains "こんばんは" {
+    reply "こんばんは、{member.mention} さん"
+  }
+}
+
+command hello {
+  description "挨拶します"
+  reply "こんにちは、{member.mention} さん"
+}
