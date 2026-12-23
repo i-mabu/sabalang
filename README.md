@@ -4,8 +4,8 @@ Discordbot専用言語。拡張子は `.saba`、コマンドは `saba` です。
 
 | 項目 | 内容 |
 |---|---|
-| バージョン | v0.11.0 |
-| 状態 | 第11段階（スレッド・フォーラム・ステージ、スケジュールイベント・監査ログ・AutoMod） |
+| バージョン | v0.12.0 |
+| 状態 | 第12段階（添付・メディア、リアクション、VC・録音・文字起こし、権限上書き・権限チェック） |
 | 実装 | Python 3.11+ |
 | ライセンス | MIT |
 
@@ -23,6 +23,8 @@ SabaLang は、Discordbotを書くためだけの小さな言語です。
 pip install .
 # 実Discordへ接続する場合（discord.py 2.7 以上）
 pip install ".[discord]"
+# PNG以外の画像加工も使う場合
+pip install ".[image]"
 ```
 
 実接続の任意依存は discord.py 2.7 以上です。Components V2
@@ -334,9 +336,10 @@ command upload {
   `target.mention`、`target.id` が読めます。
 - `attachment` は添付ファイルを受け取ります。
   `file.filename`、`file.size`、`file.content_type`、
-  `file.url`、`file.width`、`file.height` が読めます。
-  この段階では受け取りの土台だけです。ダウンロードや
-  画像処理、ファイル送信は後段階で扱います。
+  `file.url`、`file.proxy_url`、`file.width`、`file.height`、
+  `file.extension`、`file.spoiler`、`file.is_image` などが
+  読めます。保存は `download_attachment`、送信は
+  `attach` で行います（第12段階）。
 - `max_size`（バイト）と `extensions`（拡張子）で受け取りを
   絞れます。制限に反すると、本文を実行せず案内を返します。
 
@@ -1432,8 +1435,8 @@ command apply {
   `file_upload` では `none` です。
 - `file_upload` は1〜10件まで、`max_size` は
   1〜25,000,000バイト、`extensions` で拡張子を絞れます。
-  受け取りだけを行い、ダウンロードや実行はしません。
-  初期値は付けられません。
+  保存する場合は `download_attachment` を使います。
+  実行はしません。初期値は付けられません。
 
 ## イベント・メンバー・ロール・チャンネル（第10段階）
 
@@ -1797,6 +1800,232 @@ command notify {
   デフォルトリアクションや並び順などの細部は今回の
   範囲に含めていません。
 
+## 添付・メディア、リアクション、VC・録音、権限（第12段階）
+
+サンプルは `examples/media.saba` です。
+
+### ファイル添付・ステッカー・動画/GIF
+
+```saba
+command card {
+  description "カードを送ります"
+  permission attach_files, embed_links, use_external_stickers
+  guild_only
+  reply {
+    content "カードです"
+    attach "assets/card.png"
+    sticker "saba"
+    video "https://example.com/movie.mp4"
+    gif "https://example.com/cat.gif"
+  }
+}
+```
+
+- `attach` は `reply` / `send` / `followup` / `send_dm` /
+  `send_webhook` の単文修飾とペイロードブロックで使えます。
+  最大10件、`permission attach_files` が必要です。対象は
+  Botフォルダ内の相対パス、`local_file(...)` /
+  `spoiler_file(...)` の戻り値（`file` 型）、受け取った
+  `attachment`、それらのリストです。URL・絶対パス・`..`・
+  実行形式の拡張子は弾き、送信できる拡張子は画像・動画・
+  音声・PDF・テキスト系・zip・log に限ります。1件の上限は
+  25,000,000バイトです。
+- `sticker` は最大3件、`permission use_external_stickers`
+  が必要です。ステッカーオブジェクト、名前、ID文字列で
+  指定します。単独送信は `send_sticker channel sticker`
+  でもできます。Webhook とメッセージ編集ではステッカーを
+  送れません。
+- `video` / `gif` は合わせて最大5件、
+  `permission embed_links` が必要です。URLは `https://`
+  だけを受け付け、本文へ足して Discord に埋め込ませます。
+  `video` は mp4 / webm / mov / m4v で終わるURL、`gif` は
+  `.gif` で終わるか Tenor / GIPHY のURLに限ります。
+- `pages` とメディア、`poll` とメディア、`layout` と
+  `sticker` / `video` / `gif` は併用できません
+  （`layout` と `attach` は併用できます）。
+- `edit_message` / `update` では `attach` で添付を
+  差し替え、`clear_attachments` で全部外せます。
+
+### 添付受け取り・ダウンロード・画像生成/加工
+
+- メッセージの添付は `message.attachments` /
+  `message.attachment_count` / `first_attachment(message)`
+  で読めます。オプションの `attachment` とモーダルの
+  `file_upload` も同じ形です。
+- `download_attachment(file, "downloads/in.png",
+  {max_size, extensions, overwrite})` で Botフォルダ内へ
+  保存します。既定の上限は10,000,000バイト、既定では
+  上書きしません。戻り値は `file` 型です。
+- `make_image("generated/card.png", {width, height, color,
+  accent, text, description, spoiler, overwrite})` で
+  カード風PNGを生成します。幅・高さは16〜4000、
+  ピクセル上限は16,000,000です。
+- `process_image(file, "generated/small.png", {width,
+  height, crop_x, crop_y, crop_width, crop_height,
+  grayscale, flip, rotate, overwrite, max_size})` で
+  拡大縮小・切り抜き・白黒・反転・回転（0/90/180/270）が
+  できます。`flip` は `"horizontal"` / `"vertical"` です。
+- `overlay_image(file, "assets/frame.png",
+  "generated/framed.png", {x, y, width, height, overwrite})`
+  で額縁のような重ね合わせができます。
+- `image_info(file)` は `filename` / `extension` /
+  `format` / `size` / `width` / `height` / `content_type`
+  のレコードを返します。
+- PNGの生成・加工・合成は標準ライブラリだけで動きます。
+  PNG以外は Pillow（`pip install ".[image]"`）がある
+  場合だけ対応し、無い場合は日本語エラーで案内します。
+  保存先は Botフォルダ内の相対パスだけ、既定では
+  上書きしません。
+
+### リアクションとカスタム絵文字
+
+- `reaction_users(message, "👍", 100)`（別名
+  `list_reaction_users`）でリアクションしたユーザーを
+  最大100件まで読めます。`reaction` オブジェクトだけを
+  渡す形も使えます。`permission read_message_history`
+  が必要です。
+- `guild_emoji("saba")` でサーバーのカスタム絵文字を
+  取得し（無ければ `none`）、`emoji_mention("saba")` で
+  メンション文字列を返します。見つからない `:saba:` 形式は
+  日本語エラーになります。
+- `add_reaction` / `remove_reaction` / `clear_reaction` /
+  `remove_user_reaction` では、Unicode絵文字、`:名前:`、
+  絵文字オブジェクトのどれでも指定できます。
+  `clear_reaction message "👍"` はその絵文字だけ、
+  `remove_user_reaction message "👍" member` はその
+  ユーザーの分だけ外します。どちらも
+  `permission manage_messages` が必要です。
+- `reaction.emoji_id` / `emoji_name` / `animated` /
+  `custom` / `me`、`message.stickers` /
+  `message.sticker_count` が読めます。
+
+### VCメンバー管理・音声受信・録音・文字起こし
+
+```saba
+bot "voicebot" {
+  intents guilds, guild_voice_states
+  voice_recording enabled
+}
+
+command record {
+  description "録音します"
+  permission connect, speak
+  guild_only
+  join_voice author.voice_channel listen
+  start_recording consent_notice "録音を開始します" max_seconds 60 language "ja" transcribe
+  stop_recording
+  leave_voice
+  reply ephemeral "録音が終わりました"
+}
+
+on recording_end {
+  log "録音: {recording.filename}"
+}
+
+on transcription {
+  log "文字起こし: {transcript.text}"
+}
+```
+
+- メンバー管理は `mute_member` / `unmute_member`
+  （`permission mute_members`）、`deafen_member` /
+  `undeafen_member`（`permission deafen_members`）、
+  `move_member member channel` / `disconnect_member member`
+  （`permission move_members`）です。`reason "..."` を
+  付けられます。`guild_voice_states` intent とサーバー内
+  文脈が必要です。`member.voice_mute` /
+  `member.voice_deaf` が読めます。
+- 音声受信・録音は既定で無効です。bot宣言で
+  `voice_recording enabled` と明示し（
+  `guild_voice_states` intent 必須）、
+  `join_voice ... listen` で参加した場合だけ音声を
+  受け取ります。通常の `join_voice` は従来どおり
+  `self_deaf` です。
+- `start_recording` には `consent_notice "告知文"`
+  （1〜500文字）が必須で、告知を送ってから録音を
+  始めます。`notice_channel channel` で告知先を
+  指定でき、省略時は実行チャンネルへ送ります。
+  `max_seconds` は1〜600（既定60）で、到達すると
+  自動で止まります。`language "ja"`、`transcribe`、
+  `keep_recording` を付けられます。`stop_recording`
+  にも `transcribe` / `keep_recording` を付けられます。
+- 録音ファイルは Botフォルダの `recordings/` へ置き、
+  `keep_recording` が無い場合は文字起こし後（または
+  停止後）に削除します。`recording.path` / `filename` /
+  `size` / `duration_seconds` / `channel` / `guild` /
+  `member_count` / `transcribed` / `deleted` が読めます。
+- `on recording_end`（`recording` / `channel` / `guild` /
+  `voice`）と `on transcription`（`transcript` /
+  `member` / `channel` / `guild` / `voice`）が使えます。
+  `voice.recording` / `voice.transcribing` /
+  `voice.listening` も読めます。
+- 文字起こしは読み上げ連携と対になる環境変数で
+  差し替えます。設定値は表示しません。
+  - `SABA_STT_URL`: Whisper互換HTTPエンジン。
+    `/v1/audio/transcriptions` へ multipart で送ります。
+  - `SABA_STT_MODEL`: モデル名（既定 `whisper-1`）。
+  - `SABA_STT_COMMAND`: 外部コマンド。`{input}` が必須で
+    `{language}` も置換します。シェルは使わず、標準出力の
+    文章を受け取ります。
+  - 未設定の場合は日本語エラーで案内します。
+- `transcribe_file("recordings/voice.wav", {language:
+  "ja"})` で音声ファイル（mp3 / wav / ogg / opus / m4a /
+  flac / webm）を文字起こしできます。戻り値は
+  `transcript` 型で `text` / `language` /
+  `duration_seconds` が読めます。
+- 実接続の音声受信は、discord.py 本体に受信 sink が
+  無いため、受信対応クライアントが入っている場合だけ
+  開始できます。無い場合は録音開始時に日本語エラーで
+  案内します。構文・告知・イベントの流れは偽Discord
+  （`saba test` / dry-run）で検証できます。URL再生と
+  Go Live（画面共有）は対象外のままです。
+
+### チャンネル権限上書きと権限チェック
+
+- `edit_channel_overwrite channel role allow send_messages
+  deny attach_files neutral embed_links reason "..."` で
+  既存の上書きを部分編集できます。`neutral` は継承へ
+  戻す指定です。`allow` / `deny` / `neutral` のどれかが
+  必要で、同じ権限の重複指定は検査で弾きます。
+  `permission manage_roles` が必要です。対象はロール・
+  メンバー・mentionable です。
+- `sync_channel_permissions channel` でカテゴリの
+  権限へ同期します。`lock_channel channel` は
+  `@everyone` の送信（ボイス系では接続）を拒否し、
+  `unlock_channel channel` は許可ではなく中立へ戻します。
+- `list_channel_overwrites(channel)` と
+  `channel_overwrite(channel, role)` で上書きを読めます。
+  各要素は `target_id` / `target_type` / `target_name` /
+  `allow` / `deny` のレコードです。`channel.overwrites`
+  でも読めます。
+- 権限チェックは次の組み込みとメソッドが使えます。
+  `administrator` は全権限を含むものとして扱い、
+  チャンネルを指定すると上書きを反映します。
+  - `has_permission(member, "manage_messages")` /
+    `has_permission(member, "send_messages", channel)`
+  - `has_any_permission(member, ["manage_messages",
+    "administrator"])`
+  - `has_all_permissions(member, ["send_messages",
+    "attach_files"])`
+  - `member_permissions(member)` /
+    `member_permissions(member, channel)` /
+    `bot_permissions()` / `bot_permissions(channel)`
+  - `has_role(member, role)` / `has_role(member, "運営")` /
+    `has_any_role(member, ["運営", "モデレーター"])` /
+    `has_all_roles(member, [...])`
+  - `is_owner(member)` / `is_administrator(member)`
+  - メソッド形式: `member.has_role(...)` /
+    `member.has_any_role(...)` / `member.has_all_roles(...)` /
+    `member.has_permission(...)` /
+    `member.has_any_permission(...)` /
+    `member.has_all_permissions(...)` /
+    `member.permissions()` / `member.permissions(channel)` /
+    `role.has_permission(...)` /
+    `channel.permissions_for(member)`
+  - `member.permissions` プロパティでも権限名リストが
+    読めます。知らない権限名は検査・実行の両方で
+    日本語エラーになります。
+
 ## 安全側の既定値
 
 - トークンは環境変数 `DISCORD_TOKEN` のみ。値は表示しません。
@@ -1810,7 +2039,7 @@ command notify {
   `read_message_history`、投票には `send_polls` の
   権限宣言が必要です。
 - モーダルのファイルアップロードは件数・サイズ・拡張子で
-  絞れ、受け取りだけを行います。
+  絞れます。保存は `download_attachment` で明示します。
 - `message.content` は `message_content` intent の明示が必要です。
 - トークンらしき文字列は検査時に警告します。
 - `owner_only` の部品は実行した人だけが操作でき、一時部品には
@@ -1823,13 +2052,20 @@ command notify {
   再実行しません。
 - エラーは行番号付き日本語で表示します。
 - エラー通知はメンション無効で、同じ通知は60秒に1回までです。
-- 音声は `self_deaf` で参加し、再生はBotフォルダ内の
-  音声ファイルだけです。URL再生はできません。
+- 音声は既定で `self_deaf` で参加し、再生はBotフォルダ内の
+  音声ファイルだけです。URL再生はできません。音声受信・
+  録音は `voice_recording enabled` の明示opt-inと
+  `join_voice ... listen`、`consent_notice` の告知が
+  そろった場合だけ有効で、録音ファイルは既定で削除します。
 - 読み上げエンジンの設定値は表示せず、外部コマンドは
   シェルを使わずに実行します。
 - `saba new` はトークンを生成せず、`.env` を `.gitignore` へ入れます。
-- 添付ファイルは受け取りだけです。`max_size` と `extensions` で
-  絞れ、ダウンロードや実行はしません。
+- 添付ファイルは Botフォルダ内の相対パスだけを扱い、
+  URL・絶対パス・`..`・実行形式の拡張子を弾きます。
+  送信は拡張子を限定し1件25,000,000バイトまで、
+  ダウンロードは既定10,000,000バイトまでで、既定では
+  上書きしません。受け取ったファイルを実行することは
+  ありません。
 - `permission` 宣言のあるコマンドは、サーバー外では実行できません。
   クールダウンは権限・文脈の確認を通った実行だけを数えます。
 - メンバー検索・一覧は件数必須で上限があり、特権intent
@@ -1846,6 +2082,10 @@ command notify {
 - 絵文字・ステッカー・サウンドボード・サーバー画像の素材は
   Botフォルダ内の相対パスだけで、URL・絶対パス・`..` は
   受け付けません。実接続ではサイズ上限も確認します。
+- 動画・GIFの埋め込みURLは `https://` だけを受け付け、
+  拡張子（または Tenor / GIPHY）で絞ります。
+- 文字起こしエンジンの設定値は表示せず、外部コマンドは
+  シェルを使わずに実行します。
 - サーバー設定では owner譲渡・vanity URL・コミュニティ化・
   発見可能化など波及の大きい項目を露出していません。
 
@@ -1866,6 +2106,8 @@ saba run --dry-run examples/moderation.saba --event reaction_add --emoji 📌
 saba run --dry-run examples/community.saba --event presence_update
 saba run --dry-run examples/community.saba --command webhook_demo
 saba run --dry-run examples/threads.saba --command thread_demo
+saba run --dry-run examples/media.saba --command media_card
+saba test examples/media.saba
 saba test examples/threads.saba
 saba run --dry-run examples/moderation.saba --command timeout --option member=bad --option minutes=10
 saba run --dry-run examples/points.saba --message "おはよう" --command points --schedule morning
@@ -1944,6 +2186,19 @@ Botの権限不足も再現できます。
 `fake.set_clock(日時)` と `fake.advance_time(秒数)` で
 時刻を進めて発火を確認できます。`advance_time` は
 定時実行の結果も返します。
+メディアまわりでは、送信添付が `result.attachments`、
+ステッカーが `result.stickers` に記録され、送信メッセージの
+`attachments` / `stickers` へも反映されます。仮想ファイルは
+`fake.add_file(パス, bytes)` で用意し、
+`fake.file_bytes(パス)` で中身を確認できます。ダウンロード・
+画像生成/加工・合成・録音ファイルも仮想ファイルとして
+再現します。リアクションしたユーザーは
+`dispatch_reaction_add` で記録され、`reaction_users` で
+読めます。録音は `stop_recording` の後に
+`fake.finish_recording(guild)` を呼ぶと
+`on recording_end`（文字起こし指定時は
+`on transcription` も）が流れます。VCメンバー管理と
+権限上書き・ロックは偽オブジェクトの状態へ反映されます。
 結果の `replies` / `sends` / `logs` / `updates` / `notices` /
 `embeds` / `components` / `modals` / `moderations` / `voice_actions` /
 `store_writes` /
@@ -1961,8 +2216,11 @@ python -m unittest discover -s tests -v
 
 ## 未実装範囲
 
-第1〜11段階の範囲は実装済みです。次の段階は未定です。
-添付ファイルの送信・画像処理は後段階で扱います。
+第1〜12段階の範囲は実装済みです。次の段階は未定です。
+URL再生と Go Live（画面共有）は意図的に対象外です。
+実接続の音声受信は受信対応クライアントがある場合だけ
+開始でき、discord.py 本体だけでは録音開始時に
+日本語エラーで案内します。
 Components V2 とモーダル内ファイルアップロードは
 discord.py 2.7 以上で可能な範囲を実装済みです。
 

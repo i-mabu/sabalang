@@ -29,6 +29,13 @@ from .commands import (
     THREAD_AUTO_ARCHIVE_MINUTES,
 )
 from .errors import SabaError
+from .media import (
+    MAX_ATTACHMENT_SIZE,
+    SEND_EXTENSIONS,
+    LocalFile,
+    extension_of,
+    validate_relative_path,
+)
 from .store import MemoryStore, StoreScopeView
 
 # 📌 メンション無効化
@@ -38,6 +45,7 @@ _ROLE_MENTION = re.compile(r"<@&(\d+)>")
 VOICE_ACTIONS = {
     "join_voice", "leave_voice", "play", "speak",
     "pause_playback", "resume_playback", "stop_playback",
+    "start_recording", "stop_recording",
 }
 AUDIO_EXTENSIONS = {".mp3", ".wav", ".ogg", ".opus", ".m4a", ".flac",
                     ".webm"}
@@ -154,6 +162,16 @@ class ExecutionResult:
                 if a.payload and a.payload.get("poll")]
 
     @property
+    def attachments(self) -> list[dict[str, Any]]:
+        return [item for a in self.actions if a.payload
+                for item in a.payload.get("attachments", [])]
+
+    @property
+    def stickers(self) -> list[Any]:
+        return [item for a in self.actions if a.payload
+                for item in a.payload.get("stickers", [])]
+
+    @property
     def layouts(self) -> list[dict[str, Any]]:
         return [a.payload["layout"] for a in self.actions
                 if a.payload and a.payload.get("layout")]
@@ -219,6 +237,13 @@ class ExecutionResult:
             "create_scheduled_event", "fetch_audit_logs",
             "create_automod_rule", "create_emoji",
             "create_sticker", "create_soundboard_sound",
+            "mute_member", "unmute_member", "deafen_member",
+            "undeafen_member", "move_member", "disconnect_member",
+            "remove_user_reaction", "clear_reaction",
+            "edit_channel_overwrite", "sync_channel_permissions",
+            "lock_channel", "unlock_channel", "send_sticker",
+            "download_attachment", "make_image", "process_image",
+            "overlay_image", "transcribe_file", "reaction_users",
         }
         return [a for a in self.actions if a.kind in kinds]
 
@@ -263,6 +288,18 @@ class VoiceView:
     @property
     def current(self) -> str:
         return str(self._status().get("current", "") or "")
+
+    @property
+    def recording(self) -> bool:
+        return bool(self._status().get("recording"))
+
+    @property
+    def transcribing(self) -> bool:
+        return bool(self._status().get("transcribing"))
+
+    @property
+    def listening(self) -> bool:
+        return bool(self._status().get("listening"))
 
 
 class _StopSignal(Exception):
@@ -589,6 +626,131 @@ class Runtime:
                 allowed["user_ids"].append(target_id)
         return allowed, sanitize_allowed
 
+    async def _resolve_emoji(self, value: Any, line: int) -> str:
+        """絵文字指定を Discord へ渡せる文字列へそろえる。"""
+        if value is None:
+            raise self.error("絵文字がありません。", line)
+        mention = str(getattr(value, "mention", "") or "")
+        if mention.startswith("<"):
+            return mention
+        text = to_text(value).strip()
+        if not text:
+            raise self.error("絵文字が空です。", line)
+        guild = self.env.get("guild") or self.context.get("guild")
+        resolver = getattr(self.adapter, "resolve_emoji", None)
+        if resolver is not None and guild is not None:
+            outcome = resolver(guild, text)
+            if inspect.isawaitable(outcome):
+                outcome = await outcome
+            return str(outcome)
+        # 💡 :name: 形式はサーバーの絵文字から引く
+        name = text.strip(":")
+        emojis = getattr(guild, "emojis", None) or []
+        for emoji in emojis:
+            if str(getattr(emoji, "name", "")) == name:
+                return str(getattr(emoji, "mention", text))
+        if text.startswith(":") and text.endswith(":"):
+            raise self.error(
+                f"カスタム絵文字 {name} が見つかりません。"
+                "list_emojis で確認してください。", line)
+        return text
+
+    def _attachment_entry(self, value: Any, line: int) -> dict[str, Any]:
+        if isinstance(value, LocalFile):
+            path = validate_relative_path(
+                value.path, "attach", SEND_EXTENSIONS, line)
+            if value.size > MAX_ATTACHMENT_SIZE:
+                raise self.error(
+                    "添付ファイルが大きすぎます"
+                    f"（{MAX_ATTACHMENT_SIZE}バイトまで）。", line)
+            return {"kind": "local", "path": path,
+                    "filename": value.filename, "size": value.size,
+                    "spoiler": bool(value.spoiler),
+                    "description": value.description,
+                    "source": value}
+        if isinstance(value, str):
+            path = validate_relative_path(
+                value, "attach", SEND_EXTENSIONS, line)
+            return {"kind": "local", "path": path,
+                    "filename": path.rsplit("/", 1)[-1], "size": 0,
+                    "spoiler": False, "description": "",
+                    "source": None}
+        filename = str(getattr(value, "filename", "") or "")
+        if filename:
+            suffix = extension_of(filename)
+            if suffix not in SEND_EXTENSIONS:
+                raise self.error(
+                    f"attach できないファイルです（{suffix}）。", line)
+            size = int(getattr(value, "size", 0) or 0)
+            if size > MAX_ATTACHMENT_SIZE:
+                raise self.error(
+                    "添付ファイルが大きすぎます"
+                    f"（{MAX_ATTACHMENT_SIZE}バイトまで）。", line)
+            return {"kind": "attachment", "path": "",
+                    "filename": filename, "size": size,
+                    "spoiler": bool(getattr(value, "spoiler", False)),
+                    "description": str(
+                        getattr(value, "description", "") or ""),
+                    "source": value}
+        raise self.error(
+            "attach の後ろにはファイルのパス、file、attachment が"
+            "必要です。", line)
+
+    async def _media_parts(
+            self, attachment_exprs: list[Any], sticker_exprs: list[Any],
+            media_url_exprs: list[Any], line: int
+    ) -> tuple[list[dict[str, Any]], list[Any], list[str]]:
+        attachments: list[dict[str, Any]] = []
+        for expr in attachment_exprs:
+            value = await self.eval_expr(expr)
+            values = value if isinstance(value, list) else [value]
+            for item in values:
+                if item is None:
+                    raise self.error(
+                        "attach するファイルがありません。", line)
+                attachments.append(self._attachment_entry(item, line))
+        if len(attachments) > 10:
+            raise self.error("attach は10件までです。", line)
+        stickers: list[Any] = []
+        guild = self.env.get("guild") or self.context.get("guild")
+        for expr in sticker_exprs:
+            value = await self.eval_expr(expr)
+            if value is None:
+                raise self.error("sticker がありません。", line)
+            resolver = getattr(self.adapter, "resolve_sticker", None)
+            if resolver is not None and guild is not None:
+                outcome = resolver(guild, value)
+                if inspect.isawaitable(outcome):
+                    outcome = await outcome
+                value = outcome
+            stickers.append(value)
+        if len(stickers) > 3:
+            raise self.error("sticker は3件までです。", line)
+        urls: list[str] = []
+        for kind, expr in media_url_exprs:
+            url = to_text(await self.eval_expr(expr)).strip()
+            if not url.startswith("https://"):
+                raise self.error(
+                    f"{kind} のURLは https:// で始めてください。",
+                    line)
+            path = url.split("?", 1)[0].split("#", 1)[0].lower()
+            if kind == "video" and not path.endswith(
+                    (".mp4", ".webm", ".mov", ".m4v")):
+                raise self.error(
+                    "video のURLは mp4、webm、mov、m4v のどれかで"
+                    "終わるものにしてください。", line)
+            if kind == "gif" and not (
+                    path.endswith(".gif") or "tenor.com" in url
+                    or "giphy.com" in url):
+                raise self.error(
+                    "gif のURLは .gif で終わるか、Tenor / GIPHY の"
+                    "URLにしてください。", line)
+            urls.append(url)
+        if len(urls) > 5:
+            raise self.error(
+                "video / gif は合わせて5件までです。", line)
+        return attachments, stickers, urls
+
     async def _payload(self, decl: Any, value: Any, line: int,
                        options: dict[str, Any] | None = None
                        ) -> dict[str, Any]:
@@ -606,9 +768,18 @@ class Runtime:
                 if reference is None:
                     raise self.error(
                         "reply_to のメッセージがありません。", line)
+            attachments, stickers, urls = await self._media_parts(
+                list(options.get("attachments", [])),
+                list(options.get("stickers", [])),
+                list(options.get("media_urls", [])), line)
+            if urls:
+                text = (text + "\n" if text else "") + "\n".join(urls)
+                self._check_length(text, 2000, "本文", line)
             return {"content": text, "embeds": [], "components": [],
                     "timeout": None, "owner_only": False, "pages": [],
                     "layout": None, "poll": None,
+                    "attachments": attachments, "stickers": stickers,
+                    "media_urls": urls, "clear_attachments": False,
                     "allowed_mentions": allowed, "reference": reference}
         allowed, sanitize_allowed = await self._allowed_mentions(
             list(decl.allow_mentions), list(decl.allow_targets), line)
@@ -646,6 +817,12 @@ class Runtime:
                  for sel in decl.selects])
             if decl.poll is not None:
                 poll = await self._poll(decl.poll, sanitize_allowed)
+        attachments, stickers, urls = await self._media_parts(
+            list(decl.attachments), list(decl.stickers),
+            list(decl.media_urls), line)
+        if urls:
+            content = ((content + "\n" if content else "")
+                       + "\n".join(urls))
         self._check_length(content, 2000, "本文", line)
         # 💡 Embed 合計は全件で6000文字まで
         embed_total = sum(self._embed_total(e) for e in embeds)
@@ -656,6 +833,9 @@ class Runtime:
                 "components": components, "timeout": decl.timeout,
                 "owner_only": decl.owner_only, "pages": pages,
                 "page_index": 0, "layout": layout, "poll": poll,
+                "attachments": attachments, "stickers": stickers,
+                "media_urls": urls,
+                "clear_attachments": bool(decl.clear_attachments),
                 "allowed_mentions": allowed, "reference": reference}
 
     @staticmethod
@@ -1433,7 +1613,8 @@ class Runtime:
                 send_options = {
                     key: stmt.options[key]
                     for key in ("allow_mentions", "allow_targets",
-                                "reference")
+                                "reference", "attachments",
+                                "stickers", "media_urls")
                     if key in stmt.options}
                 payload = await self._payload(
                     None, stmt.args[1], stmt.line, send_options)
@@ -1539,8 +1720,7 @@ class Runtime:
                 raise self.error(
                     "clear_channel_overwrite の対象がありません。",
                     stmt.line)
-        elif stmt.kind in {"rename_channel", "set_topic",
-                           "add_reaction", "remove_reaction"}:
+        elif stmt.kind in {"rename_channel", "set_topic"}:
             text = sanitize_mentions(to_text(args[1]))
             limit = 100 if stmt.kind == "rename_channel" else 1024
             if stmt.kind == "set_topic":
@@ -1681,6 +1861,72 @@ class Runtime:
                         "volume は0〜1にしてください。", stmt.line)
                 options["volume"] = float(volume)
             text = str(options.get("name", ""))
+        elif stmt.kind in {"add_reaction", "remove_reaction",
+                           "clear_reaction", "remove_user_reaction"}:
+            emoji_index = 1
+            args[emoji_index] = await self._resolve_emoji(
+                args[emoji_index], stmt.line)
+            text = args[emoji_index]
+            if stmt.kind == "remove_user_reaction" and (
+                    len(args) < 3 or args[2] is None):
+                raise self.error(
+                    "remove_user_reaction の対象メンバーが"
+                    "ありません。", stmt.line)
+        elif stmt.kind == "edit_channel_overwrite":
+            if len(args) < 2 or args[1] is None:
+                raise self.error(
+                    "edit_channel_overwrite の対象がありません。",
+                    stmt.line)
+            for key in ("allow", "deny", "neutral"):
+                options[key] = self._validate_permission_names(
+                    options.get(key, []), stmt.line, key)
+            overlap = sorted(
+                (set(options["allow"]) & set(options["deny"]))
+                | (set(options["allow"]) & set(options["neutral"]))
+                | (set(options["deny"]) & set(options["neutral"])))
+            if overlap:
+                raise self.error(
+                    "allow、deny、neutral に同じ権限は書けません: "
+                    + "、".join(overlap), stmt.line)
+            if not (options["allow"] or options["deny"]
+                    or options["neutral"]):
+                raise self.error(
+                    "edit_channel_overwrite には allow、deny、"
+                    "neutral のどれかが必要です。", stmt.line)
+        elif stmt.kind == "send_sticker":
+            if len(args) < 2 or args[1] is None:
+                raise self.error(
+                    "send_sticker のステッカーがありません。",
+                    stmt.line)
+            guild = self.env.get("guild") or self.context.get("guild")
+            resolver = getattr(self.adapter, "resolve_sticker", None)
+            if resolver is not None and guild is not None:
+                outcome = resolver(guild, args[1])
+                if inspect.isawaitable(outcome):
+                    outcome = await outcome
+                args[1] = outcome
+            text = to_text(args[1])
+        elif stmt.kind in {"mute_member", "unmute_member",
+                           "deafen_member", "undeafen_member",
+                           "disconnect_member"}:
+            text = str(getattr(target, "name", "") or "")
+        elif stmt.kind == "move_member":
+            if len(args) < 2:
+                raise self.error(
+                    "move_member の移動先がありません。", stmt.line)
+            channel = args[1]
+            if channel is not None:
+                channel_type = str(
+                    getattr(channel, "type", "") or "")
+                is_voice = bool(
+                    getattr(channel, "voice", False)) or (
+                    channel_type in {"voice", "stage_voice"})
+                if not is_voice:
+                    raise self.error(
+                        "move_member の移動先はボイスチャンネルに"
+                        "してください（none で切断します）。",
+                        stmt.line)
+                text = str(getattr(channel, "name", "") or "")
         elif stmt.kind == "play_soundboard_sound":
             if len(args) < 2 or args[1] is None or (
                     isinstance(args[1], str) and not args[1].strip()):
@@ -1741,12 +1987,91 @@ class Runtime:
                     "member.voice_channel や voice_channel 型の"
                     "オプションを使ってください。", stmt.line)
             target = channel
+            options["listen"] = bool(options.get("listen", False))
             text = str(getattr(channel, "name", "") or "")
             self.result.actions.append(Action(
                 kind=stmt.kind, text=text, target=target,
                 details={**options, "guild": guild}))
             await self._call_adapter(
                 "join_voice", channel, guild, options, line=stmt.line)
+            return
+        if stmt.kind in {"start_recording", "stop_recording"}:
+            if stmt.kind == "start_recording":
+                if not view.connected:
+                    raise self.error(
+                        "まだVCに参加していません。先に join_voice "
+                        "listen で参加してください。", stmt.line)
+                if view.recording:
+                    raise self.error(
+                        "すでに録音中です。stop_recording で止めて"
+                        "ください。", stmt.line)
+                notice = sanitize_mentions(
+                    to_text(options.get("consent_notice", "")).strip())
+                if not 1 <= len(notice) <= 500:
+                    raise self.error(
+                        "consent_notice は1〜500文字にしてください。",
+                        stmt.line)
+                max_seconds = options.get("max_seconds", 60)
+                if (not self._is_number(max_seconds)
+                        or not float(max_seconds).is_integer()
+                        or not 1 <= max_seconds <= 600):
+                    raise self.error(
+                        "max_seconds は1〜600の整数にしてください。",
+                        stmt.line)
+                options["max_seconds"] = int(max_seconds)
+                options["consent_notice"] = notice
+                options["language"] = to_text(
+                    options.get("language", "")).strip()
+                options["transcribe"] = bool(
+                    options.get("transcribe", False))
+                options["keep_recording"] = bool(
+                    options.get("keep_recording", False))
+                notice_channel = options.pop("notice_channel", None)
+                if notice_channel is None:
+                    notice_channel = self.env.get("channel")
+                if notice_channel is None:
+                    raise self.error(
+                        "録音の告知先チャンネルがありません。"
+                        "notice_channel で指定してください。",
+                        stmt.line)
+                # 💡 告知してから録音を始める（プライバシー配慮）
+                notice_payload = {
+                    "content": notice, "embeds": [], "components": [],
+                    "timeout": None, "owner_only": False, "pages": [],
+                    "layout": None, "poll": None, "attachments": [],
+                    "stickers": [], "media_urls": [],
+                    "clear_attachments": False,
+                    "allowed_mentions": {
+                        "users": False, "roles": False,
+                        "everyone": False, "replied_user": False,
+                        "user_ids": [], "role_ids": []},
+                    "reference": None}
+                self.result.actions.append(Action(
+                    kind="send", text=notice, channel=notice_channel,
+                    payload=notice_payload,
+                    details={"recording_notice": True}))
+                await self._call_adapter(
+                    "send", notice_channel, notice_payload,
+                    line=stmt.line)
+                self.result.actions.append(Action(
+                    kind=stmt.kind, text=notice, target=target,
+                    details={**options, "guild": guild}))
+                await self._call_adapter(
+                    "start_recording", guild, options, line=stmt.line)
+                return
+            options["transcribe"] = bool(
+                options.get("transcribe", False))
+            options["keep_recording"] = bool(
+                options.get("keep_recording", False))
+            action = Action(
+                kind=stmt.kind, target=target,
+                details={**options, "guild": guild})
+            self.result.actions.append(action)
+            recording = await self._call_adapter(
+                "stop_recording", guild, options, line=stmt.line)
+            if recording is not None:
+                action.details["recording"] = recording
+                action.text = to_text(recording)
             return
         if stmt.kind in {"play", "speak"}:
             if not view.connected:
@@ -2157,6 +2482,359 @@ class Runtime:
         if name in {"fetch_message", "fetch_messages",
                     "search_messages", "purge_messages"}:
             return await self._message_builtin(name, args, line)
+        if name in {
+                "local_file", "spoiler_file", "download_attachment",
+                "make_image", "process_image", "overlay_image",
+                "image_info", "transcribe_file", "reaction_users",
+                "list_reaction_users", "guild_emoji", "emoji_mention",
+                "has_permission", "has_any_permission",
+                "has_all_permissions", "member_permissions",
+                "bot_permissions", "has_role", "has_any_role",
+                "has_all_roles", "is_owner", "is_administrator",
+                "list_channel_overwrites", "channel_overwrite",
+                "first_attachment"}:
+            return await self._media_builtin(name, args, line)
+        raise self.error(f"{name} は呼び出せません。", line)
+
+    # 📌 メディア・リアクション・権限チェックの組み込み
+    def _options_record(self, name: str, args: list[Any], index: int,
+                        allowed: set[str], line: int) -> dict[str, Any]:
+        if len(args) <= index or args[index] is None:
+            return {}
+        value = args[index]
+        if not isinstance(value, dict):
+            raise self.error(
+                f"{name} のオプションはレコードにしてください。", line)
+        for key in value:
+            if key not in allowed:
+                raise self.error(
+                    f"{name} に {key} は書けません。使えるのは "
+                    + "、".join(sorted(allowed)) + " です。", line)
+        return dict(value)
+
+    def _permission_name_list(self, name: str, value: Any,
+                              line: int) -> list[str]:
+        if isinstance(value, str):
+            names = [value]
+        elif isinstance(value, list):
+            names = [to_text(item).strip() for item in value]
+        else:
+            raise self.error(
+                f"{name} の権限名は文字列かリストにしてください。",
+                line)
+        for item in names:
+            if item not in PERMISSION_NAMES:
+                raise self.error(
+                    f"知らない権限 {item} です。使えるのは "
+                    + "、".join(PERMISSION_NAMES) + " です。", line)
+        return names
+
+    async def _permission_names_for(self, member: Any,
+                                    channel: Any = None,
+                                    line: int = 1) -> list[str]:
+        if member is None:
+            raise self.error("権限を確認する対象がありません。", line)
+        finder = getattr(self.adapter, "permission_names_for", None)
+        if finder is not None:
+            outcome = finder(member, channel)
+            if inspect.isawaitable(outcome):
+                outcome = await outcome
+            if outcome is not None:
+                names = [str(item) for item in outcome]
+                if "administrator" in names:
+                    return sorted(PERMISSION_NAMES)
+                return names
+        # 💡 アダプタが無い場合は属性から組み立てる
+        names: set[str] = set()
+        own = getattr(member, "permissions", None) or []
+        names.update(str(item) for item in own)
+        roles = getattr(member, "roles", None) or []
+        for role in roles:
+            names.update(
+                str(item)
+                for item in (getattr(role, "permissions", None) or []))
+        if "administrator" in names:
+            return sorted(PERMISSION_NAMES)
+        if channel is not None:
+            guild = self.env.get("guild") or self.context.get("guild")
+            guild_id = str(getattr(guild, "id", "") or "")
+            role_ids = {str(getattr(role, "id", "") or "")
+                        for role in roles}
+            member_id = str(getattr(member, "id", "") or "")
+            overwrites = getattr(channel, "overwrites", None) or []
+            entries = [item for item in overwrites
+                       if isinstance(item, dict)]
+
+            def apply(entry: dict[str, Any]) -> None:
+                for item in entry.get("deny", []):
+                    names.discard(str(item))
+                for item in entry.get("allow", []):
+                    names.add(str(item))
+
+            for entry in entries:
+                if str(entry.get("target_id", "")) == guild_id:
+                    apply(entry)
+            role_allow: set[str] = set()
+            role_deny: set[str] = set()
+            for entry in entries:
+                if str(entry.get("target_id", "")) in role_ids:
+                    role_allow.update(
+                        str(item) for item in entry.get("allow", []))
+                    role_deny.update(
+                        str(item) for item in entry.get("deny", []))
+            names.difference_update(role_deny)
+            names.update(role_allow)
+            for entry in entries:
+                if str(entry.get("target_id", "")) == member_id:
+                    apply(entry)
+            if "administrator" in names:
+                return sorted(PERMISSION_NAMES)
+        return sorted(names & set(PERMISSION_NAMES))
+
+    def _member_has_role(self, member: Any, wanted: Any) -> bool:
+        roles = getattr(member, "roles", None) or []
+        wanted_id = str(getattr(wanted, "id", "") or "")
+        wanted_name = (to_text(wanted).strip()
+                       if isinstance(wanted, str)
+                       else str(getattr(wanted, "name", "") or ""))
+        for role in roles:
+            if wanted_id and str(
+                    getattr(role, "id", "") or "") == wanted_id:
+                return True
+            if wanted_name and str(
+                    getattr(role, "name", "") or "") == wanted_name:
+                return True
+        return False
+
+    async def _media_builtin(self, name: str, args: list[Any],
+                             line: int) -> Any:
+        guild = self.env.get("guild") or self.context.get("guild")
+        if name in {"local_file", "spoiler_file"}:
+            self._require_args(name, args, {1, 2}, line)
+            options = self._options_record(
+                name, args, 1,
+                {"filename", "description", "spoiler", "max_size"},
+                line)
+            path = validate_relative_path(
+                to_text(args[0]), name, SEND_EXTENSIONS, line)
+            finder = getattr(self.adapter, "local_file", None)
+            if finder is not None:
+                outcome = finder(path, options)
+                if inspect.isawaitable(outcome):
+                    outcome = await outcome
+                result = outcome
+            else:
+                result = LocalFile(path=path)
+            if isinstance(result, LocalFile):
+                if name == "spoiler_file" or options.get("spoiler"):
+                    result.spoiler = True
+                    if not result.filename.startswith("SPOILER_"):
+                        result.filename = "SPOILER_" + result.filename
+                if options.get("filename"):
+                    result.filename = to_text(
+                        options["filename"]).strip()
+                if options.get("description") is not None:
+                    result.description = to_text(
+                        options["description"])[:1024]
+                max_size = options.get("max_size")
+                if max_size is not None and result.size > int(
+                        max_size):
+                    raise self.error(
+                        "ファイルが大きすぎます"
+                        f"（{int(max_size)}バイトまで）。", line)
+            self.result.actions.append(Action(
+                kind=name, text=to_text(result), target=result))
+            return result
+        if name in {"download_attachment", "make_image",
+                    "process_image", "overlay_image", "image_info",
+                    "transcribe_file"}:
+            allowed = {
+                "download_attachment": {"max_size", "extensions",
+                                        "overwrite"},
+                "make_image": {"width", "height", "color", "accent",
+                               "text", "description", "spoiler",
+                               "overwrite"},
+                "process_image": {"width", "height", "crop_x",
+                                  "crop_y", "crop_width",
+                                  "crop_height", "grayscale", "flip",
+                                  "rotate", "description", "spoiler",
+                                  "overwrite", "max_size"},
+                "overlay_image": {"x", "y", "width", "height",
+                                  "description", "spoiler",
+                                  "overwrite", "max_size"},
+                "image_info": set(),
+                "transcribe_file": {"language"},
+            }[name]
+            counts = {
+                "download_attachment": {2, 3}, "make_image": {1, 2},
+                "process_image": {2, 3}, "overlay_image": {3, 4},
+                "image_info": {1}, "transcribe_file": {1, 2},
+            }[name]
+            self._require_args(name, args, counts, line)
+            option_index = {
+                "download_attachment": 2, "make_image": 1,
+                "process_image": 2, "overlay_image": 3,
+                "image_info": 1, "transcribe_file": 1,
+            }[name]
+            options = self._options_record(
+                name, args, option_index, allowed, line)
+            func = getattr(self.adapter, name, None)
+            if func is None:
+                raise self.error(
+                    f"{name} はこの実行環境では使えません。", line)
+            call_args = list(args[:option_index]) + [options]
+            outcome = func(*call_args)
+            if inspect.isawaitable(outcome):
+                outcome = await outcome
+            self.result.actions.append(Action(
+                kind=name, text=to_text(outcome), target=outcome,
+                details=dict(options)))
+            return outcome
+        if name in {"reaction_users", "list_reaction_users"}:
+            self._require_args(name, args, {1, 2, 3}, line)
+            target = args[0]
+            if target is None:
+                raise self.error(
+                    f"{name} の対象がありません。", line)
+            message = target
+            emoji: Any = None
+            limit = 100
+            rest = list(args[1:])
+            if hasattr(target, "emoji") and hasattr(target, "message"):
+                message = getattr(target, "message")
+                emoji = getattr(target, "emoji")
+            elif rest:
+                emoji = rest.pop(0)
+            if rest:
+                limit = self._require_int(name, rest[0], line)
+            if not 1 <= limit <= 100:
+                raise self.error(
+                    f"{name} の件数は1〜100にしてください。", line)
+            if emoji is None:
+                raise self.error(
+                    f"{name} には絵文字が必要です。", line)
+            emoji_text = await self._resolve_emoji(emoji, line)
+            func = getattr(self.adapter, "reaction_users", None)
+            if func is not None:
+                outcome = func(message, emoji_text, limit)
+                if inspect.isawaitable(outcome):
+                    outcome = await outcome
+                users = list(outcome or [])
+            else:
+                table = getattr(message, "reaction_users", None) or {}
+                users = list(table.get(emoji_text, []))[:limit]
+            self.result.actions.append(Action(
+                kind="reaction_users", text=str(len(users)),
+                target=message,
+                details={"emoji": emoji_text, "limit": limit,
+                         "count": len(users)}))
+            return users
+        if name == "guild_emoji":
+            self._require_args(name, args, {1}, line)
+            wanted = to_text(args[0]).strip().strip(":")
+            finder = getattr(self.adapter, "find_emoji", None)
+            if finder is not None and guild is not None:
+                outcome = finder(guild, wanted)
+                if inspect.isawaitable(outcome):
+                    outcome = await outcome
+                return outcome
+            for emoji in getattr(guild, "emojis", None) or []:
+                if wanted in {str(getattr(emoji, "id", "")),
+                              str(getattr(emoji, "name", ""))}:
+                    return emoji
+            return None
+        if name == "emoji_mention":
+            self._require_args(name, args, {1}, line)
+            return await self._resolve_emoji(args[0], line)
+        if name == "first_attachment":
+            self._require_args(name, args, {1}, line)
+            attachments = getattr(args[0], "attachments", None) or []
+            return attachments[0] if attachments else None
+        if name in {"has_permission", "has_any_permission",
+                    "has_all_permissions", "member_permissions"}:
+            self._require_args(name, args, {1, 2, 3}, line)
+            member = args[0]
+            channel = None
+            names: list[str] = []
+            if name == "member_permissions":
+                if len(args) > 1:
+                    channel = args[1]
+            else:
+                if len(args) < 2:
+                    raise self.error(
+                        f"{name} には権限名が必要です。", line)
+                names = self._permission_name_list(name, args[1], line)
+                if len(args) > 2:
+                    channel = args[2]
+            owned = set(await self._permission_names_for(
+                member, channel, line))
+            if name == "member_permissions":
+                return sorted(owned)
+            if name == "has_all_permissions":
+                return all(item in owned for item in names)
+            return any(item in owned for item in names)
+        if name == "bot_permissions":
+            self._require_args(name, args, {0, 1}, line)
+            channel = args[0] if args else None
+            bot_member = getattr(self.adapter, "bot_member", None)
+            if bot_member is None and guild is not None:
+                bot_member = getattr(guild, "me", None)
+            if bot_member is None:
+                # 💡 偽環境などでは宣言済み権限の確認に使えるよう
+                # 空ではなく全権限を返さず、空リストにする
+                return []
+            return await self._permission_names_for(
+                bot_member, channel, line)
+        if name in {"has_role", "has_any_role", "has_all_roles"}:
+            self._require_args(name, args, {2}, line)
+            member, wanted = args
+            if member is None:
+                raise self.error(f"{name} の対象がありません。", line)
+            if name == "has_role":
+                return self._member_has_role(member, wanted)
+            if not isinstance(wanted, list):
+                raise self.error(
+                    f"{name} の2番目はリストにしてください。", line)
+            results = [self._member_has_role(member, item)
+                       for item in wanted]
+            return all(results) if name == "has_all_roles" else any(
+                results)
+        if name == "is_owner":
+            self._require_args(name, args, {1}, line)
+            owner = getattr(guild, "owner", None)
+            return bool(owner is not None and args[0] is not None
+                        and str(getattr(owner, "id", ""))
+                        == str(getattr(args[0], "id", "")))
+        if name == "is_administrator":
+            self._require_args(name, args, {1}, line)
+            owned = await self._permission_names_for(args[0], None, line)
+            return "administrator" in owned or len(owned) >= len(
+                PERMISSION_NAMES)
+        if name in {"list_channel_overwrites", "channel_overwrite"}:
+            self._require_args(
+                name, args, {1} if name.startswith("list") else {2},
+                line)
+            channel = args[0]
+            if channel is None:
+                raise self.error(f"{name} のチャンネルがありません。",
+                                 line)
+            func = getattr(self.adapter, "channel_overwrites", None)
+            if func is not None:
+                outcome = func(channel)
+                if inspect.isawaitable(outcome):
+                    outcome = await outcome
+                entries = list(outcome or [])
+            else:
+                entries = [dict(item) for item in (
+                    getattr(channel, "overwrites", None) or [])
+                    if isinstance(item, dict)]
+            if name == "list_channel_overwrites":
+                return entries
+            wanted_id = str(getattr(args[1], "id", "") or "")
+            for entry in entries:
+                if str(entry.get("target_id", "")) == wanted_id:
+                    return entry
+            return None
         raise self.error(f"{name} は呼び出せません。", line)
 
     async def _message_builtin(self, name: str, args: list[Any],
@@ -2422,15 +3100,43 @@ class Runtime:
                 wanted_id = str(getattr(args[0], "id", args[0]))
                 return any(str(getattr(m, "id", m)) == wanted_id
                            for m in members)
-            if method == "has_role":
-                roles = getattr(target, "roles", None)
-                if roles is None:
-                    raw = getattr(target, "raw", target)
-                    roles = getattr(raw, "roles", [])
+            if method in {"has_role", "has_any_role",
+                          "has_all_roles"}:
+                if method == "has_role":
+                    return self._member_has_role(target, args[0])
                 wanted = args[0]
-                wanted_id = str(getattr(wanted, "id", wanted))
-                return any(str(getattr(role, "id", role)) == wanted_id
-                           for role in roles)
+                if not isinstance(wanted, list):
+                    raise self.error(
+                        f"{method} の引数はリストにしてください。",
+                        expr.line)
+                results = [self._member_has_role(target, item)
+                           for item in wanted]
+                return (all(results) if method == "has_all_roles"
+                        else any(results))
+            if method in {"has_permission", "has_any_permission",
+                          "has_all_permissions", "permissions"}:
+                channel = None
+                names: list[str] = []
+                if method == "permissions":
+                    channel = args[0] if args else None
+                else:
+                    if not args:
+                        raise self.error(
+                            f"{method} には権限名が必要です。",
+                            expr.line)
+                    names = self._permission_name_list(
+                        method, args[0], expr.line)
+                    channel = args[1] if len(args) > 1 else None
+                owned = set(await self._permission_names_for(
+                    target, channel, expr.line))
+                if method == "permissions":
+                    return sorted(owned)
+                if method == "has_all_permissions":
+                    return all(item in owned for item in names)
+                return any(item in owned for item in names)
+            if method == "permissions_for":
+                return await self._permission_names_for(
+                    args[0], target, expr.line)
             raise self.error(
                 f"メソッド {method} はありません。", expr.line)
         raise self.error("この形の呼び出しは使えません。", expr.line)
@@ -3252,7 +3958,12 @@ class Runtime:
         if isinstance(target, dict):
             if name in target:
                 return target[name]
+            if name in {"count", "length"}:
+                return len(target)
             raise self.error(f"プロパティ {name} がありません。", line)
+        if isinstance(target, (list, tuple, set, str)) and name in {
+                "count", "length"}:
+            return len(target)
         if hasattr(target, name):
             return getattr(target, name)
         raise self.error(f"プロパティ {name} がありません。", line)

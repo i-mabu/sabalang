@@ -41,11 +41,13 @@ from .ops import (
     run_doctor,
     run_tests,
 )
+from .media import LocalFile
 from .parser import parse_source
+from .stt import Recording, SpeechToText, Transcript
 from .store import MemoryStore, SqliteStore
 from .tts import TextToSpeech
 
-__version__ = "0.11.0"
+__version__ = "0.12.0"
 
 __all__ = [
     "CheckResult",
@@ -76,7 +78,11 @@ __all__ = [
     "FakeUser",
     "FakeVoiceState",
     "FakeWebhook",
+    "LocalFile",
     "MemoryStore",
+    "Recording",
+    "SpeechToText",
+    "Transcript",
     "SabaError",
     "SqliteStore",
     "TextToSpeech",

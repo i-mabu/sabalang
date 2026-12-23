@@ -1,5 +1,104 @@
 # 📝 更新履歴
 
+## v0.12.0 - 2026-12-23
+
+第12段階（添付・メディア、リアクション、VC・録音・
+文字起こし、権限上書き・権限チェック）。
+対応範囲表「12. ファイル・メディア」「13. リアクション・
+絵文字」「14. ボイス・音声」「15. 権限・intent」の
+未対応・一部対応をまとめて実装した（#7）。
+URL再生と Go Live（画面共有）は対象外のまま。
+
+- 添付送信: `reply` / `send` / `followup` / `send_dm` /
+  `send_webhook` の単文修飾とペイロードブロックで
+  `attach`（最大10件、`permission attach_files` 必須）。
+  対象は Botフォルダ内相対パス、`local_file` /
+  `spoiler_file`（新しい `file` 型）、受け取った
+  `attachment`、それらのリスト。URL・絶対パス・`..`・
+  実行形式拡張子を弾き、送信可能拡張子を画像・動画・
+  音声・PDF・テキスト系・zip・log に限定、1件
+  25,000,000バイトまで。`edit_message` / `update` の
+  差し替えと `clear_attachments` に対応
+- ステッカー・動画/GIF: `sticker`（最大3件、
+  `permission use_external_stickers`）と単独送信
+  `send_sticker`。Webhook・編集では不可。`video` / `gif`
+  は合わせて最大5件、`permission embed_links` 必須、
+  `https://` と拡張子（Tenor / GIPHY 含む）で制限し
+  本文へ足して埋め込ませる。`pages` / `poll` と
+  メディア、`layout` と `sticker` / `video` / `gif` の
+  併用は検査で弾く
+- 添付受け取り・ダウンロード: `message.attachments` /
+  `attachment_count` / `first_attachment`、添付
+  プロパティ拡充（`proxy_url` / `extension` / `spoiler` /
+  `is_image` など）。`download_attachment` は
+  Botフォルダ内へ保存し、既定上限10,000,000バイト、
+  既定で上書きしない
+- 画像生成・加工連携: `make_image`（カード風PNG生成）/
+  `process_image`（拡大縮小・切り抜き・白黒・反転・
+  回転）/ `overlay_image`（額縁合成）/ `image_info`。
+  PNGは標準ライブラリだけで処理し、PNG以外は Pillow
+  （任意依存 `sabalang[image]`）がある場合だけ対応する。
+  保存先は Botフォルダ内相対パスだけ、既定で上書きせず、
+  ピクセル上限16,000,000
+- リアクション・カスタム絵文字: `reaction_users`
+  （別名 `list_reaction_users`、最大100件、
+  `permission read_message_history` 必須、reaction
+  オブジェクト指定も可）、`clear_reaction` /
+  `remove_user_reaction`（`permission manage_messages`）、
+  `guild_emoji` / `emoji_mention`、リアクション操作での
+  絵文字オブジェクト・`:名前:` 指定、`reaction` の
+  `emoji_id` / `emoji_name` / `animated` / `custom` /
+  `me` と `message.stickers` / `sticker_count`
+- VCメンバー管理: `mute_member` / `unmute_member`
+  （`mute_members`）、`deafen_member` / `undeafen_member`
+  （`deafen_members`）、`move_member` /
+  `disconnect_member`（`move_members`）。`reason` 対応、
+  `guild_voice_states` intent とサーバー内文脈が必須。
+  `member.voice_mute` / `voice_deaf` を追加
+- 音声受信・録音・文字起こし: bot宣言の
+  `voice_recording enabled` 明示opt-in（既定無効、
+  `guild_voice_states` 必須）、`join_voice ... listen`
+  （通常参加は従来どおり `self_deaf`）、
+  `start_recording` の `consent_notice` 告知必須
+  （告知してから開始、`notice_channel` 指定可）、
+  `max_seconds` 1〜600（既定60、到達で自動停止）、
+  `language` / `transcribe` / `keep_recording`、
+  `stop_recording`、`on recording_end` /
+  `on transcription`、`voice.recording` /
+  `transcribing` / `listening`、新しい `recording` /
+  `transcript` 型。録音ファイルは `recordings/` へ置き
+  既定で削除する。文字起こしは `SABA_STT_URL`
+  （Whisper互換HTTP）/ `SABA_STT_MODEL` /
+  `SABA_STT_COMMAND`（シェル不使用）で差し替え、
+  `transcribe_file` でも使える。設定値は表示しない。
+  実接続の受信は対応クライアントがある場合だけ開始でき、
+  discord.py 本体だけでは録音開始時に日本語エラーで
+  案内する（偽Discordでは流れを検証できる）
+- 権限上書き・権限チェック: `edit_channel_overwrite`
+  （allow / deny / neutral の部分編集、重複指定は検査で
+  弾く）、`sync_channel_permissions`、`lock_channel` /
+  `unlock_channel`（解除は中立へ戻す）、
+  `list_channel_overwrites` / `channel_overwrite` /
+  `channel.overwrites`。組み込み `has_permission` /
+  `has_any_permission` / `has_all_permissions` /
+  `member_permissions` / `bot_permissions` / `has_role` /
+  `has_any_role` / `has_all_roles` / `is_owner` /
+  `is_administrator` とメソッド形式
+  （`member.has_permission`、`channel.permissions_for`
+  など）。`administrator` は全権限として扱い、
+  チャンネル指定で上書きを反映する
+- 偽Discord・CLI・運用: 仮想ファイルシステム
+  （`fake.add_file` / `fake.file_bytes`）、送信添付・
+  ステッカーの記録（`result.attachments` /
+  `result.stickers`）、リアクションしたユーザーの保持、
+  VC管理・権限上書き・ロックの状態反映、録音・
+  文字起こしの仮想再現と `fake.finish_recording`。
+  `saba test` / dry-run の仮権限と表示、`saba doctor` の
+  録音opt-in・文字起こしエンジン・Pillow診断を追加
+- サンプル `examples/media.saba`（+ `media.test.json`）と
+  テスト `tests/test_phase12.py` を追加。バージョンを
+  v0.12.0 へ追随し、任意依存 `image` を追加した
+
 ## v0.11.0 - 2026-12-23
 
 第11段階（スレッド・フォーラム・ステージ、

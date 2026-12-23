@@ -202,3 +202,59 @@
   （`create_expressions`、`manage_expressions` など）
 - サンプル `examples/threads.saba`
 
+
+## ✅ 第12段階: 添付・メディア、リアクション、VC・録音・文字起こし、権限（v0.12.0）
+
+対応範囲表「12. ファイル・メディア」「13. リアクション・
+絵文字」「14. ボイス・音声」「15. 権限・intent」の
+未対応・一部対応への対応。URL再生と Go Live は対象外。
+
+- 添付送信: `attach`（単文修飾とペイロード、最大10件、
+  `permission attach_files`）、`local_file` /
+  `spoiler_file`、編集時の差し替えと `clear_attachments`。
+  Botフォルダ内相対パスだけ、拡張子限定、1件
+  25,000,000バイトまで
+- ステッカー送信: `sticker`（最大3件）と `send_sticker`
+  （`permission use_external_stickers`）。Webhook・編集では不可
+- 埋め込み動画・GIF: `video` / `gif`（合わせて最大5件、
+  `permission embed_links`、`https://` と拡張子で制限）
+- 添付受け取り: `message.attachments` /
+  `first_attachment`、プロパティ拡充、
+  `download_attachment`（既定上限10,000,000バイト、
+  既定で上書きしない）
+- 画像生成・加工: `make_image` / `process_image` /
+  `overlay_image` / `image_info`。PNGは標準ライブラリだけで
+  処理し、PNG以外は Pillow（任意依存 `image`）がある場合だけ
+- リアクション: `reaction_users`（別名
+  `list_reaction_users`、最大100件、
+  `permission read_message_history`）、
+  `clear_reaction` / `remove_user_reaction`、
+  `guild_emoji` / `emoji_mention`、絵文字オブジェクト指定、
+  `reaction` / `message.stickers` プロパティ拡充
+- VCメンバー管理: `mute_member` / `unmute_member` /
+  `deafen_member` / `undeafen_member` / `move_member` /
+  `disconnect_member`（権限宣言と intent 必須）
+- 音声受信・録音・文字起こし: bot宣言の
+  `voice_recording enabled` 明示opt-in、
+  `join_voice ... listen`、`consent_notice` 告知必須、
+  `max_seconds` 1〜600、`on recording_end` /
+  `on transcription`、`transcribe_file`、文字起こし
+  エンジン連携（`SABA_STT_URL` / `SABA_STT_MODEL` /
+  `SABA_STT_COMMAND`）。録音ファイルは既定で削除する。
+  実接続の受信は対応クライアントがある場合だけ開始でき、
+  discord.py 本体だけでは日本語エラーで案内する
+- 権限上書き・権限チェック: `edit_channel_overwrite`
+  （allow / deny / neutral の部分編集）、
+  `sync_channel_permissions`、`lock_channel` /
+  `unlock_channel`（解除は中立へ戻す）、
+  `list_channel_overwrites` / `channel_overwrite`、
+  `has_permission` / `has_any_permission` /
+  `has_all_permissions` / `member_permissions` /
+  `bot_permissions` / `has_role` / `has_any_role` /
+  `has_all_roles` / `is_owner` / `is_administrator` と
+  メソッド形式。`administrator` は全権限として扱い、
+  チャンネル指定で上書きを反映する
+- 新しい型 `file` / `recording` / `transcript`、偽Discordの
+  仮想ファイル・リアクション保持・録音イベント、
+  `saba doctor` の録音・文字起こし・Pillow診断
+- サンプル `examples/media.saba`

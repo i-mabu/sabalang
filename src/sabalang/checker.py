@@ -29,6 +29,7 @@ from .commands import (
     resolve_commands,
 )
 from .errors import SabaError
+from .media import SEND_EXTENSIONS, validate_relative_path
 from .scheduling import load_timezone, parse_daily_time
 
 # 📌 既知の intent
@@ -102,6 +103,9 @@ _MEMBER_PROPS = {
     "premium_since": "string",
     "timed_out_until": "string",
     "is_on_mobile": "boolean",
+    "voice_mute": "boolean",
+    "voice_deaf": "boolean",
+    "permissions": "list",
 }
 _CHANNEL_PROPS = {
     "id": "string",
@@ -157,6 +161,8 @@ PROPERTIES: dict[str, dict[str, str]] = {
         "tts": "boolean",
         "webhook_id": "string",
         "poll": "poll",
+        "stickers": "list",
+        "sticker_count": "number",
     },
     "poll": {
         "question": "string",
@@ -248,6 +254,11 @@ PROPERTIES: dict[str, dict[str, str]] = {
     },
     "reaction": {
         "emoji": "string",
+        "emoji_id": "string",
+        "emoji_name": "string",
+        "animated": "boolean",
+        "custom": "boolean",
+        "me": "boolean",
         "count": "number",
         "message": "message",
         "member": "member",
@@ -262,6 +273,8 @@ PROPERTIES: dict[str, dict[str, str]] = {
         "deaf": "boolean",
         "streaming": "boolean",
         "video": "boolean",
+        "suppress": "boolean",
+        "requested_to_speak_at": "string",
     },
     "mentionable": {
         "id": "string",
@@ -279,6 +292,50 @@ PROPERTIES: dict[str, dict[str, str]] = {
         "width": "number",
         "height": "number",
         "description": "string",
+        "proxy_url": "string",
+        "extension": "string",
+        "spoiler": "boolean",
+        "ephemeral": "boolean",
+        "duration_seconds": "number",
+        "is_image": "boolean",
+        "is_video": "boolean",
+        "is_audio": "boolean",
+        "is_gif": "boolean",
+    },
+    "file": {
+        "path": "string",
+        "filename": "string",
+        "size": "number",
+        "content_type": "string",
+        "extension": "string",
+        "spoiler": "boolean",
+        "description": "string",
+        "width": "number",
+        "height": "number",
+        "is_image": "boolean",
+        "is_video": "boolean",
+        "is_audio": "boolean",
+        "is_gif": "boolean",
+    },
+    "recording": {
+        "path": "string",
+        "filename": "string",
+        "size": "number",
+        "duration_seconds": "number",
+        "channel": "channel",
+        "guild": "guild",
+        "member_count": "number",
+        "transcribed": "boolean",
+        "deleted": "boolean",
+    },
+    "transcript": {
+        "text": "string",
+        "language": "string",
+        "duration_seconds": "number",
+        "member": "member",
+        "channel": "channel",
+        "guild": "guild",
+        "recording": "recording",
     },
     "interaction": {
         "id": "string",
@@ -305,6 +362,9 @@ PROPERTIES: dict[str, dict[str, str]] = {
         "channel": "channel",
         "queue_count": "number",
         "current": "string",
+        "recording": "boolean",
+        "transcribing": "boolean",
+        "listening": "boolean",
     },
     "track": {
         "title": "string",
@@ -608,6 +668,13 @@ CONTEXTS: dict[str, dict[str, str]] = {
     "audit_log_create": {
         "entry": "audit_log_entry", "member": "member",
         "author": "member", "guild": "guild", "bot": "bot"},
+    "transcription": {
+        "transcript": "transcript", "member": "member",
+        "author": "member", "channel": "channel", "guild": "guild",
+        "bot": "bot"},
+    "recording_end": {
+        "recording": "recording", "channel": "channel",
+        "guild": "guild", "bot": "bot"},
     "disconnect": {"bot": "bot", "disconnect_count": "number"},
     "reconnect": {"bot": "bot", "reconnect_count": "number"},
 }
@@ -695,6 +762,21 @@ ACTION_PERMISSIONS = {
     "edit_soundboard_sound": "manage_expressions",
     "delete_soundboard_sound": "manage_expressions",
     "play_soundboard_sound": "use_soundboard",
+    "mute_member": "mute_members",
+    "unmute_member": "mute_members",
+    "deafen_member": "deafen_members",
+    "undeafen_member": "deafen_members",
+    "move_member": "move_members",
+    "disconnect_member": "move_members",
+    "remove_user_reaction": "manage_messages",
+    "clear_reaction": "manage_messages",
+    "edit_channel_overwrite": "manage_roles",
+    "sync_channel_permissions": "manage_roles",
+    "lock_channel": "manage_roles",
+    "unlock_channel": "manage_roles",
+    "send_sticker": "use_external_stickers",
+    "start_recording": "connect",
+    "stop_recording": "connect",
     "join_voice": "connect",
     "leave_voice": "connect",
     "play": "speak",
@@ -743,6 +825,8 @@ EVENT_INTENTS = {
     "automod_rule_delete": "auto_moderation_configuration",
     "automod_execution": "auto_moderation_execution",
     "audit_log_create": "guild_moderation",
+    "transcription": "guild_voice_states",
+    "recording_end": "guild_voice_states",
 }
 # 📌 サーバー内が保証される文脈
 GUILD_CONTEXTS = {
@@ -760,12 +844,14 @@ GUILD_CONTEXTS = {
     "scheduled_event_end", "automod_rule_create",
     "automod_rule_update", "automod_rule_delete",
     "automod_execution", "audit_log_create",
+    "transcription", "recording_end",
 }
 
 # 📌 音声操作と再生できる拡張子
 VOICE_ACTIONS = {
     "join_voice", "leave_voice", "play", "speak",
     "pause_playback", "resume_playback", "stop_playback",
+    "start_recording", "stop_recording",
 }
 AUDIO_EXTENSIONS = {".mp3", ".wav", ".ogg", ".opus", ".m4a", ".flac",
                     ".webm"}
@@ -809,6 +895,9 @@ _TYPE_NAMES_JA = {
     "forum_tag": "フォーラムタグ",
     "stage_instance": "ステージ",
     "soundboard_sound": "サウンドボード音声",
+    "file": "ファイル",
+    "recording": "録音",
+    "transcript": "文字起こし",
     "none": "値なし",
     "unknown": "不明",
     "list": "リスト",
@@ -1048,6 +1137,16 @@ class Checker:
             "create_sticker", "list_stickers", "find_sticker",
             "create_soundboard_sound", "list_soundboard_sounds",
             "find_soundboard_sound",
+            "local_file", "spoiler_file", "download_attachment",
+            "make_image", "process_image", "overlay_image",
+            "image_info", "transcribe_file", "reaction_users",
+            "list_reaction_users", "guild_emoji", "emoji_mention",
+            "has_permission", "has_any_permission",
+            "has_all_permissions", "member_permissions",
+            "bot_permissions", "has_role", "has_any_role",
+            "has_all_roles", "is_owner", "is_administrator",
+            "list_channel_overwrites", "channel_overwrite",
+            "first_attachment",
         }
         for decl in self.program.functions:
             if decl.name in self.function_decls:
@@ -1091,7 +1190,8 @@ class Checker:
                         "sticker", "presence", "scheduled_event",
                         "automod_rule", "automod_execution",
                         "audit_log_entry", "webhook", "forum_tag",
-                        "stage_instance", "soundboard_sound"}:
+                        "stage_instance", "soundboard_sound",
+                        "file", "recording", "transcript"}:
                     raise self.error(
                         f"知らない引数の型 {type_name} です。",
                         decl.line)
@@ -1384,6 +1484,11 @@ class Checker:
             self._check_presence_values(
                 bot.presence_status, bot.presence_activity,
                 bot.presence_text, bot.presence_url, bot.line)
+        if bot.voice_recording and (
+                "guild_voice_states" not in bot.intents):
+            raise self.error(
+                "voice_recording enabled には intents に "
+                "guild_voice_states が必要です。", bot.line)
         if bot.sync_mode == "guilds" and not bot.sync_guild_ids:
             raise self.error(
                 "command_sync guilds にはサーバーIDが必要です。",
@@ -2111,7 +2216,7 @@ class Checker:
                     stmt.line)
             self._check_send_options(
                 stmt.options, scope, context, permissions, guild_only,
-                stmt.line, allow_reference=False)
+                stmt.line, allow_reference=False, allow_sticker=False)
             if stmt.payload is not None:
                 if stmt.options:
                     raise self.error(
@@ -2119,7 +2224,8 @@ class Checker:
                         "ブロックの中へ書いてください。", stmt.line)
                 self._check_payload(
                     stmt.payload, scope, context, permissions, guild_only,
-                    allow_poll=False, allow_reference=False)
+                    allow_poll=False, allow_reference=False,
+                    allow_sticker=False, allow_clear=True)
             else:
                 self._check_expr(stmt.value, scope, context, permissions, guild_only)
         elif isinstance(stmt, ast.Typing):
@@ -2162,7 +2268,7 @@ class Checker:
                     stmt.line)
             self._check_send_options(
                 stmt.options, scope, context, permissions, guild_only,
-                stmt.line, allow_reference=False)
+                stmt.line, allow_reference=False, allow_sticker=False)
             if stmt.payload is not None:
                 if stmt.options:
                     raise self.error(
@@ -2170,7 +2276,8 @@ class Checker:
                         "ブロックの中へ書いてください。", stmt.line)
                 self._check_payload(
                     stmt.payload, scope, context, permissions, guild_only,
-                    allow_poll=False, allow_reference=False)
+                    allow_poll=False, allow_reference=False,
+                    allow_sticker=False, allow_clear=True)
             else:
                 self._check_expr(stmt.value, scope, context, permissions, guild_only)
         elif isinstance(stmt, ast.ShowModal):
@@ -2367,6 +2474,32 @@ class Checker:
                     "play_soundboard_sound には permission speak"
                     "（ボイスチャンネルでの発言）の宣言も"
                     "必要です。", stmt.line)
+        if stmt.kind in {
+                "mute_member", "unmute_member", "deafen_member",
+                "undeafen_member", "move_member", "disconnect_member"}:
+            self._require_voice_intent(stmt.line, stmt.kind)
+        if stmt.kind == "join_voice" and "listen" in stmt.options:
+            if not (self.program.bot is not None
+                    and self.program.bot.voice_recording):
+                raise self.error(
+                    "join_voice listen には bot 宣言の "
+                    "voice_recording enabled が必要です。"
+                    "音声受信は明示opt-inのときだけ有効になります。",
+                    stmt.line)
+        if stmt.kind == "start_recording":
+            if not (self.program.bot is not None
+                    and self.program.bot.voice_recording):
+                raise self.error(
+                    "start_recording には bot 宣言の "
+                    "voice_recording enabled が必要です。"
+                    "録音は既定で無効です。", stmt.line)
+            if "consent_notice" not in stmt.options:
+                raise self.error(
+                    "start_recording には consent_notice が必要です"
+                    "（例: start_recording consent_notice "
+                    "\"録音を開始します\" max_seconds 60）。"
+                    "参加者への告知なしに録音はできません。",
+                    stmt.line)
         if stmt.kind in VOICE_ACTIONS:
             self._require_voice_intent(stmt.line, stmt.kind)
             if context not in GUILD_CONTEXTS and not guild_only:
@@ -2468,6 +2601,19 @@ class Checker:
             "edit_soundboard_sound": ["soundboard_sound"],
             "delete_soundboard_sound": ["soundboard_sound"],
             "play_soundboard_sound": ["channel", "soundboard_sound"],
+            "mute_member": ["member"], "unmute_member": ["member"],
+            "deafen_member": ["member"],
+            "undeafen_member": ["member"],
+            "move_member": ["member", "channel"],
+            "disconnect_member": ["member"],
+            "remove_user_reaction": ["message", "string", "member"],
+            "clear_reaction": ["message", "string"],
+            "edit_channel_overwrite": ["channel", "role"],
+            "sync_channel_permissions": ["channel"],
+            "lock_channel": ["channel"],
+            "unlock_channel": ["channel"],
+            "send_sticker": ["channel", "sticker"],
+            "start_recording": [], "stop_recording": [],
         }[stmt.kind]
         for expr, expected in zip(stmt.args, arg_types):
             actual = self._check_expr(expr, scope, context, permissions,
@@ -2481,8 +2627,22 @@ class Checker:
                 allowed.add("thread")
             if expected == "role" and stmt.kind in {
                     "set_channel_overwrite",
-                    "clear_channel_overwrite"}:
+                    "clear_channel_overwrite",
+                    "edit_channel_overwrite"}:
                 allowed.update({"member", "user", "mentionable"})
+            if expected == "string" and stmt.kind in {
+                    "add_reaction", "remove_reaction",
+                    "clear_reaction", "remove_user_reaction"}:
+                allowed.add("emoji")
+            if expected == "sticker":
+                allowed.add("string")
+            if expected == "channel" and stmt.kind == "move_member":
+                allowed.add("none")
+            if expected == "member" and stmt.kind in {
+                    "mute_member", "unmute_member", "deafen_member",
+                    "undeafen_member", "move_member",
+                    "disconnect_member", "remove_user_reaction"}:
+                allowed.add("user")
             if expected == "invite":
                 allowed.add("string")
             if expected == "thread":
@@ -2503,19 +2663,25 @@ class Checker:
         if stmt.kind in {"send_dm", "send_webhook"}:
             self._check_send_options(
                 {k: v for k, v in stmt.options.items()
-                 if k in {"allow_mentions", "allow_targets", "reference"}},
+                 if k in {"allow_mentions", "allow_targets", "reference",
+                          "attachments", "stickers", "media_urls"}},
                 scope, context, permissions, guild_only, stmt.line,
-                allow_reference=True)
+                allow_reference=True,
+                allow_sticker=stmt.kind != "send_webhook")
             if stmt.payload is not None:
-                self._check_payload(stmt.payload, scope, context,
-                                    permissions, guild_only)
+                self._check_payload(
+                    stmt.payload, scope, context, permissions,
+                    guild_only,
+                    allow_sticker=stmt.kind != "send_webhook")
             elif len(stmt.args) > 1:
                 self._check_text_expr(
                     stmt.args[1], scope, context,
                     f"{stmt.kind} の本文", permissions, guild_only)
             stmt_options = {k: v for k, v in stmt.options.items()
                             if k not in {"allow_mentions",
-                                         "allow_targets", "reference"}}
+                                         "allow_targets", "reference",
+                                         "attachments", "stickers",
+                                         "media_urls"}}
         else:
             stmt_options = stmt.options
         allowed_options = {
@@ -2591,6 +2757,20 @@ class Checker:
                                       "reason"},
             "delete_soundboard_sound": {"reason"},
             "play_soundboard_sound": {"reason"},
+            "join_voice": {"listen", "reason"},
+            "mute_member": {"reason"}, "unmute_member": {"reason"},
+            "deafen_member": {"reason"},
+            "undeafen_member": {"reason"},
+            "move_member": {"reason"},
+            "disconnect_member": {"reason"},
+            "edit_channel_overwrite": {
+                "allow", "deny", "neutral", "reason"},
+            "sync_channel_permissions": {"reason"},
+            "lock_channel": {"reason"}, "unlock_channel": {"reason"},
+            "start_recording": {
+                "consent_notice", "notice_channel", "max_seconds",
+                "language", "transcribe", "keep_recording"},
+            "stop_recording": {"transcribe", "keep_recording"},
         }.get(stmt.kind, set())
         if stmt.kind in {
                 "edit_role", "edit_channel", "edit_webhook",
@@ -2630,9 +2810,10 @@ class Checker:
                         str(expr.value)) > 512:
                     raise self.error(
                         "reason は512文字以内にしてください。", stmt.line)
-            elif key in {"loop", "clear_icon", "clear_banner"}:
+            elif key in {"loop", "clear_icon", "clear_banner",
+                         "listen", "transcribe", "keep_recording"}:
                 continue
-            elif key in {"permissions", "allow", "deny"}:
+            elif key in {"permissions", "allow", "deny", "neutral"}:
                 self._check_permission_list(
                     expr, scope, context, permissions, guild_only,
                     stmt.line, key)
@@ -2643,7 +2824,8 @@ class Checker:
                          "trigger_type", "icon", "banner",
                          "preferred_locale", "verification_level",
                          "default_notifications",
-                         "explicit_content_filter", "emoji"}:
+                         "explicit_content_filter", "emoji",
+                         "consent_notice", "language"}:
                 self._check_text_expr(expr, scope, context, key,
                                       permissions, guild_only)
                 if isinstance(expr, ast.Literal):
@@ -2732,7 +2914,7 @@ class Checker:
                 self._check_string_list_literal(key, expr, stmt.line)
             elif key in {"channel", "alert_channel", "afk_channel",
                          "system_channel", "rules_channel",
-                         "public_updates_channel"}:
+                         "public_updates_channel", "notice_channel"}:
                 value_type = self._check_expr(
                     expr, scope, context, permissions, guild_only)
                 if value_type not in {"channel", "thread", "none",
@@ -2813,12 +2995,30 @@ class Checker:
                         raise self.error(
                             "afk_timeout は60、300、900、1800、"
                             "3600のどれかにしてください。", stmt.line)
+                    if key == "max_seconds" and not (
+                            float(value).is_integer()
+                            and 1 <= value <= 600):
+                        raise self.error(
+                            "max_seconds は1〜600の整数に"
+                            "してください。", stmt.line)
                     if (key == "volume"
                             and stmt.kind == "edit_soundboard_sound"
                             and not 0 <= value <= 1):
                         raise self.error(
                             "サウンドボードの volume は0〜1に"
                             "してください。", stmt.line)
+        if stmt.kind == "start_recording":
+            notice = stmt.options.get("consent_notice")
+            if isinstance(notice, ast.Literal) and not (
+                    1 <= len(str(notice.value).strip()) <= 500):
+                raise self.error(
+                    "consent_notice は1〜500文字にしてください。",
+                    stmt.line)
+        if stmt.kind == "edit_channel_overwrite" and not (
+                {"allow", "deny", "neutral"} & set(stmt_options)):
+            raise self.error(
+                "edit_channel_overwrite には allow、deny、neutral の"
+                "どれかが必要です。", stmt.line)
         if stmt.kind == "set_nickname" and len(stmt.args) > 1:
             expr = stmt.args[1]
             if isinstance(expr, ast.Literal) and len(
@@ -2943,11 +3143,97 @@ class Checker:
                 "play できるのは mp3、wav、ogg、opus、m4a、flac、"
                 "webm ファイルです。", line)
 
+    # 📌 メディア送信の検査
+    def _require_declared(self, permission: str,
+                          permissions: frozenset, line: int,
+                          what: str) -> None:
+        if (permission not in permissions
+                and "administrator" not in permissions):
+            raise self.error(
+                f"{what} には permission {permission}"
+                f"（{PERMISSIONS[permission]}）の宣言が必要です。",
+                line)
+
+    def _check_media_send(self, attachments: list, stickers: list,
+                          media_urls: list, scope: dict[str, str],
+                          context: str, permissions: frozenset,
+                          guild_only: bool, line: int, *,
+                          allow_sticker: bool = True) -> None:
+        if len(attachments) > 10:
+            raise self.error("attach は10件までです。", line)
+        if attachments:
+            self._require_declared(
+                "attach_files", permissions, line, "attach")
+        for expr in attachments:
+            value_type = self._check_expr(
+                expr, scope, context, permissions, guild_only)
+            if value_type not in {
+                    "string", "file", "attachment", "list", "unknown"}:
+                raise self.error(
+                    "attach の後ろにはファイルのパス、file、"
+                    "attachment が必要です"
+                    "（例: attach \"assets/cat.png\"）。", line)
+            if isinstance(expr, ast.Literal) and isinstance(
+                    expr.value, str):
+                try:
+                    validate_relative_path(
+                        expr.value, "attach", SEND_EXTENSIONS)
+                except Exception as exc:
+                    raise self.error(str(exc), line) from exc
+        if len(stickers) > 3:
+            raise self.error("sticker は3件までです。", line)
+        if stickers:
+            if not allow_sticker:
+                raise self.error(
+                    "この送信では sticker を使えません。"
+                    "reply / send で送ってください。", line)
+            self._require_declared(
+                "use_external_stickers", permissions, line, "sticker")
+        for expr in stickers:
+            value_type = self._check_expr(
+                expr, scope, context, permissions, guild_only)
+            if value_type not in {"sticker", "string", "unknown"}:
+                raise self.error(
+                    "sticker の後ろにはステッカーか名前・IDが"
+                    "必要です。", line)
+        if len(media_urls) > 5:
+            raise self.error("video / gif は合わせて5件までです。", line)
+        if media_urls:
+            self._require_declared(
+                "embed_links", permissions, line, "video / gif")
+        for kind, expr in media_urls:
+            value_type = self._check_expr(
+                expr, scope, context, permissions, guild_only)
+            if value_type not in {"string", "unknown"}:
+                raise self.error(
+                    f"{kind} の後ろにはURLの文字列が必要です。", line)
+            if isinstance(expr, ast.Literal) and isinstance(
+                    expr.value, str):
+                self._check_media_url(kind, expr.value, line)
+
+    def _check_media_url(self, kind: str, url: str, line: int) -> None:
+        if not url.startswith("https://"):
+            raise self.error(
+                f"{kind} のURLは https:// で始めてください。", line)
+        path = url.split("?", 1)[0].split("#", 1)[0].lower()
+        if kind == "video" and not path.endswith(
+                (".mp4", ".webm", ".mov", ".m4v")):
+            raise self.error(
+                "video のURLは mp4、webm、mov、m4v のどれかで"
+                "終わるものにしてください。", line)
+        if kind == "gif" and not (
+                path.endswith(".gif")
+                or "tenor.com" in url or "giphy.com" in url):
+            raise self.error(
+                "gif のURLは .gif で終わるか、Tenor / GIPHY の"
+                "URLにしてください。", line)
+
     # 📌 送信オプションの検査
     def _check_send_options(self, options: dict, scope: dict[str, str],
                             context: str, permissions: frozenset,
                             guild_only: bool, line: int, *,
-                            allow_reference: bool) -> None:
+                            allow_reference: bool,
+                            allow_sticker: bool = True) -> None:
         for kind in options.get("allow_mentions", []):
             if kind not in MENTION_KINDS:
                 raise self.error(
@@ -2973,6 +3259,12 @@ class Checker:
             if reference_type not in {"message", "unknown"}:
                 raise self.error(
                     "reply_to の後ろにはメッセージが必要です。", line)
+        self._check_media_send(
+            list(options.get("attachments", [])),
+            list(options.get("stickers", [])),
+            list(options.get("media_urls", [])),
+            scope, context, permissions, guild_only, line,
+            allow_sticker=allow_sticker)
 
     # 📌 一括削除の検査
     def _check_purge(self, channel_expr: object, options: dict,
@@ -3040,7 +3332,9 @@ class Checker:
                        guild_only: bool = False, *,
                        ephemeral: bool = False,
                        allow_poll: bool = True,
-                       allow_reference: bool = True) -> None:
+                       allow_reference: bool = True,
+                       allow_sticker: bool = True,
+                       allow_clear: bool = False) -> None:
         if payload.content is not None:
             self._check_text_expr(payload.content, scope, context, "content", permissions, guild_only)
         if len(payload.embeds) > 10:
@@ -3070,6 +3364,34 @@ class Checker:
                     "書いてください。", payload.line)
             self._check_layout(payload.layout, scope, context,
                                permissions, guild_only)
+        if payload.pages and (payload.attachments or payload.stickers
+                              or payload.media_urls):
+            raise self.error(
+                "pages と attach / sticker / video / gif は同じ返信に"
+                "書けません。", payload.line)
+        if payload.layout is not None and (
+                payload.stickers or payload.media_urls):
+            raise self.error(
+                "layout と sticker / video / gif は同じ返信に"
+                "書けません。attach は書けます。", payload.line)
+        if payload.poll is not None and (
+                payload.attachments or payload.stickers
+                or payload.media_urls):
+            raise self.error(
+                "poll と attach / sticker / video / gif は同じ返信に"
+                "書けません。", payload.line)
+        if payload.clear_attachments and not allow_clear:
+            raise self.error(
+                "clear_attachments は edit_message と update でだけ"
+                "書けます。", payload.line)
+        if payload.clear_attachments and payload.attachments:
+            raise self.error(
+                "clear_attachments と attach は同時に書けません。",
+                payload.line)
+        self._check_media_send(
+            payload.attachments, payload.stickers, payload.media_urls,
+            scope, context, permissions, guild_only, payload.line,
+            allow_sticker=allow_sticker)
         if payload.poll is not None:
             if not allow_poll:
                 raise self.error(
@@ -3123,7 +3445,9 @@ class Checker:
         if (payload.content is None and not payload.embeds
                 and not payload.pages and not payload.buttons
                 and not payload.selects and payload.layout is None
-                and payload.poll is None):
+                and payload.poll is None and not payload.attachments
+                and not payload.stickers and not payload.media_urls
+                and not payload.clear_attachments):
             raise self.error("返信ブロックが空です。", payload.line)
 
     def _check_button(self, button: ast.ButtonDecl,
@@ -3856,18 +4180,75 @@ class Checker:
                         "role.has_member の引数はメンバーに"
                         "してください。", expr.line)
                 return "boolean"
-            if target_type == "member" and method == "has_role":
-                require({1}, "member.has_role")
+            if target_type in {"member", "user"} and method in {
+                    "has_role", "has_any_role", "has_all_roles"}:
+                require({1}, f"member.{method}")
                 types = arg_types()
-                if types[0] not in {"role", "unknown"}:
+                allowed = ({"role", "string", "unknown"}
+                           if method == "has_role"
+                           else {"list", "unknown"})
+                if types[0] not in allowed:
                     raise self.error(
-                        "member.has_role の引数はロールにしてください。",
+                        f"member.{method} の引数が正しくありません。",
                         expr.line)
                 return "boolean"
+            if target_type in {"member", "user", "role"} and method in {
+                    "has_permission", "has_any_permission",
+                    "has_all_permissions", "permissions"}:
+                if method == "permissions":
+                    require({0, 1}, f"{target_type}.permissions")
+                elif method == "has_permission":
+                    require({1, 2}, f"{target_type}.has_permission")
+                else:
+                    require({1, 2}, f"{target_type}.{method}")
+                types = arg_types()
+                if method != "permissions" and types:
+                    wanted = ({"string", "unknown"}
+                              if method == "has_permission"
+                              else {"list", "unknown"})
+                    if types[0] not in wanted:
+                        raise self.error(
+                            f"{method} の引数が正しくありません。",
+                            expr.line)
+                    self._check_permission_name_literal(expr)
+                if len(types) > 1 and types[1] not in {
+                        "channel", "thread", "unknown"}:
+                    raise self.error(
+                        f"{method} の2番目はチャンネルにしてください。",
+                        expr.line)
+                return "list" if method == "permissions" else "boolean"
+            if target_type in {"channel", "thread"} and method == (
+                    "permissions_for"):
+                require({1}, "channel.permissions_for")
+                types = arg_types()
+                if types[0] not in {"member", "user", "role",
+                                    "unknown"}:
+                    raise self.error(
+                        "channel.permissions_for の引数はメンバーか"
+                        "ロールにしてください。", expr.line)
+                return "list"
             raise self.error(
                 f"{_TYPE_NAMES_JA.get(target_type, target_type)}に"
                 f"メソッド {method} はありません。", expr.line)
         raise self.error("この形の呼び出しは使えません。", expr.line)
+
+    def _check_permission_name_literal(self, expr: ast.Call) -> None:
+        if not expr.args:
+            return
+        first = expr.args[0]
+        names: list[str] = []
+        if isinstance(first, ast.Literal) and isinstance(
+                first.value, str):
+            names = [first.value]
+        elif isinstance(first, ast.ListLiteral):
+            names = [str(item.value) for item in first.items
+                     if isinstance(item, ast.Literal)
+                     and isinstance(item.value, str)]
+        for name in names:
+            if name not in PERMISSIONS:
+                raise self.error(
+                    f"知らない権限 {name} です。使えるのは "
+                    + "、".join(PERMISSIONS) + " です。", expr.line)
 
     # 📌 メンバー・ロール・チャンネル系組み込みの検査
     def _check_community_builtin(
@@ -4752,7 +5133,278 @@ class Checker:
                     "search_messages", "purge_messages"}:
             return self._check_message_builtin(
                 name, expr, scope, context, permissions, guild_only)
+        if name in {
+                "local_file", "spoiler_file", "download_attachment",
+                "make_image", "process_image", "overlay_image",
+                "image_info", "transcribe_file", "reaction_users",
+                "list_reaction_users", "guild_emoji", "emoji_mention",
+                "has_permission", "has_any_permission",
+                "has_all_permissions", "member_permissions",
+                "bot_permissions", "has_role", "has_any_role",
+                "has_all_roles", "is_owner", "is_administrator",
+                "list_channel_overwrites", "channel_overwrite",
+                "first_attachment"}:
+            return self._check_media_builtin(
+                name, expr, scope, context, permissions, guild_only)
         return None
+
+    # 📌 メディア・リアクション・権限チェック組み込みの検査
+    def _check_media_builtin(
+            self, name: str, expr: ast.Call, scope: dict[str, str],
+            context: str, permissions: frozenset,
+            guild_only: bool) -> str:
+        def types() -> list[str]:
+            return [self._check_expr(arg, scope, context, permissions,
+                                     guild_only) for arg in expr.args]
+
+        def require(counts: set[int], shape: str) -> None:
+            if len(expr.args) not in counts:
+                raise self.error(
+                    f"{name} は {shape} の形で書いてください。",
+                    expr.line)
+
+        def check_record(index: int, allowed: set[str]) -> None:
+            if len(expr.args) <= index:
+                return
+            arg = expr.args[index]
+            if not isinstance(arg, ast.RecordLiteral):
+                raise self.error(
+                    f"{name} のオプションはレコードにしてください。",
+                    expr.line)
+            for key, _value in arg.items:
+                if key not in allowed:
+                    raise self.error(
+                        f"{name} に {key} は書けません。使えるのは "
+                        + "、".join(sorted(allowed)) + " です。",
+                        expr.line)
+
+        def check_path_literal(index: int, extensions: set[str],
+                               what: str) -> None:
+            if len(expr.args) <= index:
+                return
+            arg = expr.args[index]
+            if isinstance(arg, ast.Literal) and isinstance(
+                    arg.value, str):
+                try:
+                    validate_relative_path(arg.value, what, extensions)
+                except Exception as exc:
+                    raise self.error(str(exc), expr.line) from exc
+
+        image_exts = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
+        if name in {"local_file", "spoiler_file"}:
+            require({1, 2}, f'{name}("assets/cat.png")')
+            found = types()
+            if found[0] not in {"string", "unknown"}:
+                raise self.error(
+                    f"{name} の1番目はパスの文字列にしてください。",
+                    expr.line)
+            check_path_literal(0, SEND_EXTENSIONS, name)
+            check_record(1, {"filename", "description", "spoiler",
+                             "max_size"})
+            return "file"
+        if name == "download_attachment":
+            require({2, 3},
+                    'download_attachment(file, "downloads/cat.png")')
+            found = types()
+            if found[0] not in {"attachment", "unknown"}:
+                raise self.error(
+                    "download_attachment の1番目は attachment に"
+                    "してください。", expr.line)
+            if found[1] not in {"string", "unknown"}:
+                raise self.error(
+                    "download_attachment の2番目は保存先のパスに"
+                    "してください。", expr.line)
+            check_path_literal(1, SEND_EXTENSIONS, name)
+            check_record(2, {"max_size", "extensions", "overwrite"})
+            return "file"
+        if name == "make_image":
+            require({1, 2}, 'make_image("generated/card.png", '
+                            '{width: 800, height: 450, text: "hello"})')
+            found = types()
+            if found[0] not in {"string", "unknown"}:
+                raise self.error(
+                    "make_image の1番目は出力先のパスにしてください。",
+                    expr.line)
+            check_path_literal(0, {".png"}, name)
+            check_record(1, {"width", "height", "color", "accent",
+                             "text", "description", "spoiler",
+                             "overwrite"})
+            return "file"
+        if name == "process_image":
+            require({2, 3},
+                    'process_image(file, "generated/small.png", '
+                    '{width: 400})')
+            found = types()
+            if found[0] not in {"attachment", "file", "string",
+                                "unknown"}:
+                raise self.error(
+                    "process_image の1番目は画像にしてください。",
+                    expr.line)
+            if found[1] not in {"string", "unknown"}:
+                raise self.error(
+                    "process_image の2番目は出力先のパスに"
+                    "してください。", expr.line)
+            check_path_literal(1, image_exts, name)
+            check_record(2, {"width", "height", "crop_x", "crop_y",
+                             "crop_width", "crop_height", "grayscale",
+                             "flip", "rotate", "description",
+                             "spoiler", "overwrite", "max_size"})
+            return "file"
+        if name == "overlay_image":
+            require({3, 4},
+                    'overlay_image(file, "assets/frame.png", '
+                    '"generated/framed.png")')
+            found = types()
+            if found[0] not in {"attachment", "file", "string",
+                                "unknown"} or found[1] not in {
+                    "attachment", "file", "string", "unknown"}:
+                raise self.error(
+                    "overlay_image の1・2番目は画像にしてください。",
+                    expr.line)
+            if found[2] not in {"string", "unknown"}:
+                raise self.error(
+                    "overlay_image の3番目は出力先のパスに"
+                    "してください。", expr.line)
+            check_path_literal(2, image_exts, name)
+            check_record(3, {"x", "y", "width", "height",
+                             "description", "spoiler", "overwrite",
+                             "max_size"})
+            return "file"
+        if name == "image_info":
+            require({1}, "image_info(file)")
+            found = types()
+            if found[0] not in {"attachment", "file", "string",
+                                "unknown"}:
+                raise self.error(
+                    "image_info の引数は画像にしてください。", expr.line)
+            return "record"
+        if name == "transcribe_file":
+            require({1, 2},
+                    'transcribe_file("recordings/voice.wav", '
+                    '{language: "ja"})')
+            found = types()
+            if found[0] not in {"string", "file", "attachment",
+                                "unknown"}:
+                raise self.error(
+                    "transcribe_file の1番目は音声ファイルに"
+                    "してください。", expr.line)
+            check_record(1, {"language"})
+            return "transcript"
+        if name in {"reaction_users", "list_reaction_users"}:
+            require({1, 2, 3},
+                    'reaction_users(message, "👍", 100)')
+            self._require_declared(
+                "read_message_history", permissions, expr.line, name)
+            found = types()
+            if found[0] not in {"message", "reaction", "unknown"}:
+                raise self.error(
+                    f"{name} の1番目はメッセージかリアクションに"
+                    "してください。", expr.line)
+            if len(found) > 1 and found[0] != "reaction" and (
+                    found[1] not in {"string", "emoji", "unknown"}):
+                raise self.error(
+                    f"{name} の2番目は絵文字にしてください。",
+                    expr.line)
+            return "list"
+        if name == "guild_emoji":
+            require({1}, 'guild_emoji("saba")')
+            found = types()
+            if found[0] not in {"string", "unknown"}:
+                raise self.error(
+                    "guild_emoji の引数は絵文字名にしてください。",
+                    expr.line)
+            return "emoji"
+        if name == "emoji_mention":
+            require({1}, 'emoji_mention("saba")')
+            types()
+            return "string"
+        if name == "first_attachment":
+            require({1}, "first_attachment(message)")
+            found = types()
+            if found[0] not in {"message", "unknown"}:
+                raise self.error(
+                    "first_attachment の引数はメッセージに"
+                    "してください。", expr.line)
+            return "attachment"
+        if name in {"has_permission", "has_any_permission",
+                    "has_all_permissions", "member_permissions"}:
+            require({1, 2, 3}, f"{name}(member, ...)")
+            found = types()
+            if found[0] not in {"member", "user", "role", "unknown"}:
+                raise self.error(
+                    f"{name} の1番目はメンバーかロールに"
+                    "してください。", expr.line)
+            if name != "member_permissions" and len(found) < 2:
+                raise self.error(
+                    f"{name} には権限名が必要です。", expr.line)
+            if len(found) > 1:
+                wanted = ({"string", "unknown"}
+                          if name == "has_permission"
+                          else {"list", "channel", "thread", "unknown"})
+                if found[1] not in wanted:
+                    raise self.error(
+                        f"{name} の2番目が正しくありません。",
+                        expr.line)
+                if name in {"has_permission", "has_any_permission",
+                            "has_all_permissions"}:
+                    shifted = ast.Call(
+                        func=expr.func, args=expr.args[1:],
+                        line=expr.line)
+                    self._check_permission_name_literal(shifted)
+            return ("list" if name == "member_permissions"
+                    else "boolean")
+        if name == "bot_permissions":
+            require({0, 1}, "bot_permissions()")
+            found = types()
+            if found and found[0] not in {"channel", "thread",
+                                          "unknown"}:
+                raise self.error(
+                    "bot_permissions の引数はチャンネルに"
+                    "してください。", expr.line)
+            return "list"
+        if name in {"has_role", "has_any_role", "has_all_roles"}:
+            require({2}, f"{name}(member, role)")
+            found = types()
+            if found[0] not in {"member", "user", "unknown"}:
+                raise self.error(
+                    f"{name} の1番目はメンバーにしてください。",
+                    expr.line)
+            wanted = ({"role", "string", "unknown"}
+                      if name == "has_role" else {"list", "unknown"})
+            if found[1] not in wanted:
+                raise self.error(
+                    f"{name} の2番目が正しくありません。", expr.line)
+            return "boolean"
+        if name in {"is_owner", "is_administrator"}:
+            require({1}, f"{name}(member)")
+            found = types()
+            if found[0] not in {"member", "user", "unknown"}:
+                raise self.error(
+                    f"{name} の引数はメンバーにしてください。",
+                    expr.line)
+            return "boolean"
+        if name == "list_channel_overwrites":
+            require({1}, "list_channel_overwrites(channel)")
+            found = types()
+            if found[0] not in {"channel", "thread", "unknown"}:
+                raise self.error(
+                    "list_channel_overwrites の引数はチャンネルに"
+                    "してください。", expr.line)
+            return "list"
+        if name == "channel_overwrite":
+            require({2}, "channel_overwrite(channel, role)")
+            found = types()
+            if found[0] not in {"channel", "thread", "unknown"}:
+                raise self.error(
+                    "channel_overwrite の1番目はチャンネルに"
+                    "してください。", expr.line)
+            if found[1] not in {"role", "member", "user",
+                                "mentionable", "unknown"}:
+                raise self.error(
+                    "channel_overwrite の2番目はロールかメンバーに"
+                    "してください。", expr.line)
+            return "record"
+        raise self.error(f"{name} は呼び出せません。", expr.line)
 
     # 📌 メッセージ履歴・一括削除の組み込み検査
     def _check_message_builtin(self, name: str, expr: ast.Call,

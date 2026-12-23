@@ -1,0 +1,1 @@
+{"expect":{"command:media_card":["カードを作りました","card-framed.png","https://example.com/movie.mp4"],"command:media_permissions":["上書き 1 件"],"command:media_reactions":["付けたのは 1 人"],"command:media_sticker":["絵文字","saba"],"command:media_transcribe":["文字起こし"],"command:media_upload":["受け取りました","upload.png"],"command:media_voice":["録音を開始します","VC管理と録音が終わりました"]}}

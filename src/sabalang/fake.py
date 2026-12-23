@@ -3,6 +3,7 @@
 
 import asyncio
 import random
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -20,7 +21,25 @@ from .commands import (
     sync_plan,
     usage_text,
 )
+from .commands import PERMISSION_NAMES
 from .errors import SabaError
+from .media import (
+    AUDIO_FILE_EXTENSIONS,
+    DEFAULT_DOWNLOAD_SIZE,
+    IMAGE_EXTENSIONS,
+    MAX_ATTACHMENT_SIZE,
+    SEND_EXTENSIONS,
+    VIDEO_EXTENSIONS,
+    LocalFile,
+    extension_of,
+    guess_content_type,
+    image_info as media_image_info,
+    make_image_bytes,
+    overlay_image_bytes,
+    process_image_bytes,
+    validate_relative_path,
+)
+from .stt import Recording, Transcript
 from .parser import parse_source
 from .runtime import Action, ExecutionResult, Runtime, sanitize_mentions
 from .scheduling import advance_due, next_run
@@ -95,6 +114,8 @@ class FakeMember:
     dm_channel: Any = None
     suppress: bool = True
     speaker: bool = False
+    voice_mute: bool = False
+    voice_deaf: bool = False
 
     def __post_init__(self) -> None:
         if not self.global_name:
@@ -159,7 +180,7 @@ class FakeUser(FakeMember):
 
 @dataclass
 class FakeAttachment:
-    # 💡 attachment オプション用。受け取りの土台だけを持つ
+    # 💡 attachment オプションと送信添付の両方を表す
     id: str = "700000000000000001"
     filename: str = "file.png"
     size: int = 1024
@@ -168,6 +189,40 @@ class FakeAttachment:
     width: int = 0
     height: int = 0
     description: str = ""
+    proxy_url: str = ""
+    spoiler: bool = False
+    ephemeral: bool = False
+    duration_seconds: float = 0.0
+    # 💡 偽環境だけが持つ仮想の中身（実接続では保持しない）
+    data: bytes = field(default=b"", repr=False)
+
+    def __post_init__(self) -> None:
+        if not self.proxy_url:
+            self.proxy_url = self.url
+        if self.filename.startswith("SPOILER_"):
+            self.spoiler = True
+        if self.data and not self.size:
+            self.size = len(self.data)
+
+    @property
+    def extension(self) -> str:
+        return extension_of(self.filename).lstrip(".")
+
+    @property
+    def is_image(self) -> bool:
+        return extension_of(self.filename) in IMAGE_EXTENSIONS
+
+    @property
+    def is_video(self) -> bool:
+        return extension_of(self.filename) in VIDEO_EXTENSIONS
+
+    @property
+    def is_audio(self) -> bool:
+        return extension_of(self.filename) in AUDIO_FILE_EXTENSIONS
+
+    @property
+    def is_gif(self) -> bool:
+        return extension_of(self.filename) == ".gif"
 
     def __str__(self) -> str:
         return self.filename
@@ -663,6 +718,9 @@ class FakeMessage:
     layout: dict[str, Any] | None = None
     components: list[dict[str, Any]] = field(default_factory=list)
     crossposted: bool = False
+    stickers: list[Any] = field(default_factory=list)
+    # 💡 絵文字ごとのリアクションしたユーザー
+    reaction_users: dict[str, list[Any]] = field(default_factory=dict)
 
     @property
     def jump_url(self) -> str:
@@ -694,6 +752,10 @@ class FakeMessage:
         return len(self.reactions)
 
     @property
+    def sticker_count(self) -> int:
+        return len(self.stickers)
+
+    @property
     def mention_count(self) -> int:
         return len(self.mentions)
 
@@ -706,6 +768,22 @@ class FakeReaction:
     member: FakeMember = field(default_factory=FakeMember)
     channel: FakeChannel = field(default_factory=FakeChannel)
     guild: FakeGuild = field(default_factory=FakeGuild)
+    emoji_id: str = ""
+    emoji_name: str = ""
+    animated: bool = False
+    custom: bool = False
+    me: bool = False
+
+    def __post_init__(self) -> None:
+        match = re.fullmatch(
+            r"<(a)?:([A-Za-z0-9_]+):(\d+)>", self.emoji or "")
+        if match:
+            self.animated = bool(match.group(1))
+            self.emoji_name = self.emoji_name or match.group(2)
+            self.emoji_id = self.emoji_id or match.group(3)
+            self.custom = True
+        elif not self.emoji_name:
+            self.emoji_name = self.emoji
 
 
 @dataclass
@@ -717,6 +795,8 @@ class FakeVoiceState:
     deaf: bool = False
     streaming: bool = False
     video: bool = False
+    suppress: bool = False
+    requested_to_speak_at: str = ""
 
 
 @dataclass
@@ -767,7 +847,11 @@ class _RecordingAdapter:
         self.current_author: Any = None
         self.bot_member = FakeMember(
             id="100000000000000000", name="sabalang",
-            display_name="SabaLang", bot=True)
+            display_name="SabaLang", bot=True,
+            permissions=set(PERMISSION_NAMES))
+        # 💡 Botフォルダ内の仮想ファイル（パス→中身）
+        self.files: dict[str, bytes] = {}
+        self._next_recording = 0
         self._next_message_id = 400000000000000100
         # 💡 インタラクションの応答状態（defer / followup の確認用）
         self.deferred = False
@@ -837,9 +921,37 @@ class _RecordingAdapter:
             poll=poll,
             layout=payload.get("layout"),
             components=list(payload.get("components", [])),
+            attachments=self._fake_attachments(payload),
+            stickers=list(payload.get("stickers", [])),
         )
         payload["message"] = message
         return self.register_message(message)
+
+    def _fake_attachments(self, payload: dict[str, Any]
+                          ) -> list[FakeAttachment]:
+        result: list[FakeAttachment] = []
+        for entry in payload.get("attachments", []) or []:
+            source = entry.get("source")
+            data = b""
+            if isinstance(source, LocalFile):
+                data = source.data or self.files.get(source.path, b"")
+            elif isinstance(source, FakeAttachment):
+                data = source.data
+            elif entry.get("path"):
+                data = self.files.get(str(entry["path"]), b"")
+            filename = str(entry.get("filename", "file"))
+            result.append(FakeAttachment(
+                id=str(700000000000000100 + len(result)
+                       + self._next_message_id % 1000),
+                filename=filename,
+                size=int(entry.get("size", 0) or len(data)),
+                content_type=guess_content_type(filename),
+                url=("https://cdn.discordapp.com/attachments/"
+                     f"example/{filename}"),
+                description=str(entry.get("description", "") or ""),
+                spoiler=bool(entry.get("spoiler")),
+                data=data))
+        return result
 
     def _payload_action(self, kind: str, payload: Any,
                         channel: Any = None,
@@ -895,6 +1007,10 @@ class _RecordingAdapter:
         message.embeds = list(payload.get("embeds", []))
         message.layout = payload.get("layout")
         message.components = list(payload.get("components", []))
+        if payload.get("clear_attachments"):
+            message.attachments = []
+        elif payload.get("attachments"):
+            message.attachments = self._fake_attachments(payload)
         message.edited_at = "2026-01-01T00:00:01+00:00"
         payload["message"] = message
 
@@ -1061,17 +1177,92 @@ class _RecordingAdapter:
                      options: dict[str, Any]) -> None:
         if emoji not in message.reactions:
             message.reactions.append(emoji)
+        users = message.reaction_users.setdefault(emoji, [])
+        if all(user.id != self.bot_member.id for user in users):
+            users.append(self.bot_member)
         self._record("add_reaction", message, options, text=emoji)
 
     def remove_reaction(self, message: Any, emoji: str,
                         options: dict[str, Any]) -> None:
-        if emoji in message.reactions:
+        users = message.reaction_users.get(emoji, [])
+        message.reaction_users[emoji] = [
+            user for user in users if user.id != self.bot_member.id]
+        if not message.reaction_users[emoji] and (
+                emoji in message.reactions):
             message.reactions.remove(emoji)
         self._record("remove_reaction", message, options, text=emoji)
 
     def clear_reactions(self, message: Any, options: dict[str, Any]) -> None:
         message.reactions.clear()
+        message.reaction_users.clear()
         self._record("clear_reactions", message, options)
+
+    def remove_user_reaction(self, message: Any, emoji: str,
+                             member: Any,
+                             options: dict[str, Any]) -> None:
+        users = message.reaction_users.get(emoji, [])
+        message.reaction_users[emoji] = [
+            user for user in users
+            if str(getattr(user, "id", "")) != str(
+                getattr(member, "id", ""))]
+        if not message.reaction_users[emoji] and (
+                emoji in message.reactions):
+            message.reactions.remove(emoji)
+        self._record("remove_user_reaction", message, options,
+                     text=emoji)
+
+    def clear_reaction(self, message: Any, emoji: str,
+                       options: dict[str, Any]) -> None:
+        if emoji in message.reactions:
+            message.reactions.remove(emoji)
+        message.reaction_users.pop(emoji, None)
+        self._record("clear_reaction", message, options, text=emoji)
+
+    def reaction_users(self, message: Any, emoji: str,
+                       limit: int) -> list[Any]:
+        users = getattr(message, "reaction_users", {}).get(emoji, [])
+        return list(users)[:limit]
+
+    def resolve_emoji(self, guild: Any, text: str) -> str:
+        if text.startswith("<"):
+            return text
+        name = text.strip(":")
+        for emoji in getattr(guild, "emojis", []) or []:
+            if not getattr(emoji, "deleted", False) and name in {
+                    str(getattr(emoji, "id", "")),
+                    str(getattr(emoji, "name", ""))}:
+                return str(getattr(emoji, "mention", text))
+        if text.startswith(":") and text.endswith(":"):
+            raise SabaError(
+                f"カスタム絵文字 {name} が見つかりません。"
+                "list_emojis で確認してください。")
+        return text
+
+    def resolve_sticker(self, guild: Any, value: Any) -> Any:
+        if not isinstance(value, str):
+            return value
+        for sticker in getattr(guild, "stickers", []) or []:
+            if not getattr(sticker, "deleted", False) and value in {
+                    str(getattr(sticker, "id", "")),
+                    str(getattr(sticker, "name", ""))}:
+                return sticker
+        raise SabaError(
+            f"ステッカー {value} が見つかりません。"
+            "list_stickers で確認してください。")
+
+    def send_sticker(self, channel: Any, sticker: Any,
+                     options: dict[str, Any]) -> None:
+        payload: dict[str, Any] = {
+            "content": "", "embeds": [], "components": [],
+            "attachments": [], "stickers": [sticker],
+            "media_urls": []}
+        self.actions.append(Action(
+            kind="send_sticker",
+            text=str(getattr(sticker, "name", sticker)),
+            channel=channel, target=channel, payload=payload,
+            reason=str(options.get("reason", "")),
+            details=dict(options)))
+        self._sent_message(payload, channel)
 
     def send_dm(self, member: Any, payload: Any) -> None:
         if isinstance(payload, str):
@@ -1160,6 +1351,319 @@ class _RecordingAdapter:
             item for item in channel.overwrites
             if item.get("target_id") != target_id]
         self._record("clear_channel_overwrite", channel, options)
+
+    def channel_overwrites(self, channel: Any
+                           ) -> list[dict[str, Any]]:
+        return [dict(item) for item in (
+            getattr(channel, "overwrites", None) or [])]
+
+    def _overwrite_entry(self, channel: Any, target: Any
+                         ) -> dict[str, Any]:
+        target_id = str(getattr(target, "id", "") or "")
+        for entry in channel.overwrites:
+            if entry.get("target_id") == target_id:
+                return entry
+        kind = str(getattr(target, "kind", "") or "")
+        if not kind:
+            mention = str(getattr(target, "mention", "") or "")
+            kind = "role" if mention.startswith("<@&") else "member"
+        entry = {"target_id": target_id, "target_type": kind,
+                 "target_name": str(
+                     getattr(target, "name", "") or ""),
+                 "allow": [], "deny": []}
+        channel.overwrites.append(entry)
+        return entry
+
+    def edit_channel_overwrite(self, channel: Any, target: Any,
+                               options: dict[str, Any]) -> None:
+        entry = self._overwrite_entry(channel, target)
+        allow = set(entry.get("allow", []))
+        deny = set(entry.get("deny", []))
+        for name in options.get("allow", []):
+            allow.add(name)
+            deny.discard(name)
+        for name in options.get("deny", []):
+            deny.add(name)
+            allow.discard(name)
+        for name in options.get("neutral", []):
+            allow.discard(name)
+            deny.discard(name)
+        entry["allow"] = sorted(allow)
+        entry["deny"] = sorted(deny)
+        self._record("edit_channel_overwrite", channel, options,
+                     text=entry["target_name"])
+
+    def sync_channel_permissions(self, channel: Any,
+                                 options: dict[str, Any]) -> None:
+        category = getattr(channel, "category", None) or getattr(
+            channel, "parent", None)
+        if category is None:
+            raise SabaError(
+                "カテゴリに属していないチャンネルは同期できません。")
+        channel.overwrites = [
+            {"target_id": item.get("target_id", ""),
+             "target_type": item.get("target_type", ""),
+             "target_name": item.get("target_name", ""),
+             "allow": list(item.get("allow", [])),
+             "deny": list(item.get("deny", []))}
+            for item in getattr(category, "overwrites", []) or []]
+        self._record("sync_channel_permissions", channel, options)
+
+    def _everyone_role(self, channel: Any) -> FakeRole:
+        guild = getattr(channel, "guild", None) or self.current_guild
+        guild_id = str(getattr(guild, "id", "") or "")
+        for role in getattr(guild, "roles", []) or []:
+            if getattr(role, "is_default", False) or (
+                    guild_id and str(role.id) == guild_id):
+                return role
+        return FakeRole(id=guild_id or "300000000000000001",
+                        name="@everyone", is_default=True,
+                        guild=guild)
+
+    def lock_channel(self, channel: Any,
+                     options: dict[str, Any]) -> None:
+        permission = ("connect" if getattr(channel, "voice", False)
+                      else "send_messages")
+        self.edit_channel_overwrite(
+            channel, self._everyone_role(channel),
+            {"allow": [], "deny": [permission], "neutral": []})
+        self._record("lock_channel", channel, options,
+                     text=permission)
+
+    def unlock_channel(self, channel: Any,
+                       options: dict[str, Any]) -> None:
+        permission = ("connect" if getattr(channel, "voice", False)
+                      else "send_messages")
+        self.edit_channel_overwrite(
+            channel, self._everyone_role(channel),
+            {"allow": [], "deny": [], "neutral": [permission]})
+        self._record("unlock_channel", channel, options,
+                     text=permission)
+
+    def permission_names_for(self, member: Any,
+                             channel: Any = None) -> list[str]:
+        names: set[str] = set(
+            str(item) for item in (
+                getattr(member, "permissions", None) or []))
+        roles = list(getattr(member, "roles", None) or [])
+        guild = (getattr(member, "guild", None)
+                 or getattr(channel, "guild", None)
+                 or self.current_guild)
+        # 💡 @everyone の権限は全員に付く
+        if guild is not None:
+            everyone = self._everyone_role(
+                channel or FakeChannel(guild=guild))
+            names.update(str(item) for item in everyone.permissions)
+        for role in roles:
+            names.update(str(item) for item in (
+                getattr(role, "permissions", None) or []))
+        if "administrator" in names:
+            return sorted(PERMISSION_NAMES)
+        if channel is not None:
+            guild_id = str(getattr(guild, "id", "") or "")
+            role_ids = {str(getattr(role, "id", "") or "")
+                        for role in roles}
+            member_id = str(getattr(member, "id", "") or "")
+            entries = [item for item in (
+                getattr(channel, "overwrites", None) or [])
+                if isinstance(item, dict)]
+
+            def apply(entry: dict[str, Any]) -> None:
+                for item in entry.get("deny", []):
+                    names.discard(str(item))
+                for item in entry.get("allow", []):
+                    names.add(str(item))
+
+            for entry in entries:
+                if str(entry.get("target_id", "")) == guild_id:
+                    apply(entry)
+            role_allow: set[str] = set()
+            role_deny: set[str] = set()
+            for entry in entries:
+                if str(entry.get("target_id", "")) in role_ids:
+                    role_allow.update(
+                        str(item) for item in entry.get("allow", []))
+                    role_deny.update(
+                        str(item) for item in entry.get("deny", []))
+            names.difference_update(role_deny)
+            names.update(role_allow)
+            for entry in entries:
+                if str(entry.get("target_id", "")) == member_id:
+                    apply(entry)
+            if "administrator" in names:
+                return sorted(PERMISSION_NAMES)
+        return sorted(names & set(PERMISSION_NAMES))
+
+    # 📌 仮想ファイルとメディア処理
+    def _synthetic_bytes(self, path: str) -> bytes:
+        suffix = extension_of(path)
+        if suffix == ".png":
+            return make_image_bytes(64, 64)
+        if suffix in {".txt", ".md", ".csv", ".json", ".log"}:
+            return f"SabaLang fake file: {path}\n".encode()
+        return b"SabaLang fake file\n"
+
+    def _store_file(self, path: str, data: bytes, options: dict[str, Any],
+                    what: str) -> LocalFile:
+        if path in self.files and not options.get("overwrite"):
+            raise SabaError(
+                f"{path} はすでにあります。overwrite: true で"
+                "上書きできます。")
+        if len(data) > MAX_ATTACHMENT_SIZE:
+            raise SabaError(
+                f"{what} が大きすぎます"
+                f"（{MAX_ATTACHMENT_SIZE}バイトまで）。")
+        self.files[path] = data
+        result = LocalFile(
+            path=path, size=len(data),
+            content_type=guess_content_type(path),
+            spoiler=bool(options.get("spoiler")),
+            description=str(options.get("description", "") or ""),
+            data=data)
+        if result.spoiler and not result.filename.startswith(
+                "SPOILER_"):
+            result.filename = "SPOILER_" + result.filename
+        return result
+
+    def _source_bytes(self, source: Any, what: str
+                      ) -> tuple[bytes, str]:
+        if isinstance(source, LocalFile):
+            data = source.data or self.files.get(source.path)
+            if data is None:
+                data = self._synthetic_bytes(source.path)
+                self.files[source.path] = data
+            return data, source.filename
+        if isinstance(source, FakeAttachment):
+            data = source.data or self._synthetic_bytes(
+                source.filename)
+            return data, source.filename
+        if isinstance(source, str):
+            path = validate_relative_path(source, what)
+            data = self.files.get(path)
+            if data is None:
+                data = self._synthetic_bytes(path)
+                self.files[path] = data
+            return data, path.rsplit("/", 1)[-1]
+        raise SabaError(f"{what} の対象が分かりません。")
+
+    def local_file(self, path: str,
+                   options: dict[str, Any]) -> LocalFile:
+        path = validate_relative_path(path, "local_file",
+                                      SEND_EXTENSIONS)
+        data = self.files.get(path)
+        if data is None:
+            data = self._synthetic_bytes(path)
+            self.files[path] = data
+        result = LocalFile(
+            path=path, size=len(data),
+            content_type=guess_content_type(path), data=data)
+        if extension_of(path) == ".png":
+            info = media_image_info(data, result.filename)
+            result.width = int(info["width"])
+            result.height = int(info["height"])
+        return result
+
+    def download_attachment(self, source: Any, dest: str,
+                            options: dict[str, Any]) -> LocalFile:
+        dest = validate_relative_path(dest, "download_attachment",
+                                      SEND_EXTENSIONS)
+        extensions = options.get("extensions")
+        if extensions:
+            allowed = {
+                "." + str(item).lstrip(".").lower()
+                for item in extensions}
+            if extension_of(dest) not in allowed:
+                raise SabaError(
+                    "保存先の拡張子が extensions に入っていません。")
+        data, _ = self._source_bytes(source, "download_attachment")
+        declared = int(getattr(source, "size", 0) or 0)
+        max_size = int(options.get("max_size")
+                       or DEFAULT_DOWNLOAD_SIZE)
+        if max(len(data), declared) > max_size:
+            raise SabaError(
+                f"添付ファイルが大きすぎます（{max_size}バイトまで）。")
+        return self._store_file(dest, data, options,
+                                "download_attachment")
+
+    def make_image(self, dest: str,
+                   options: dict[str, Any]) -> LocalFile:
+        dest = validate_relative_path(dest, "make_image", {".png"})
+        data = make_image_bytes(
+            int(options.get("width", 800)),
+            int(options.get("height", 450)),
+            color=str(options.get("color", "#5865F2") or "#5865F2"),
+            accent=str(options.get("accent", "") or ""),
+            text=str(options.get("text", "") or ""))
+        result = self._store_file(dest, data, options, "make_image")
+        result.width = int(options.get("width", 800))
+        result.height = int(options.get("height", 450))
+        return result
+
+    def process_image(self, source: Any, dest: str,
+                      options: dict[str, Any]) -> LocalFile:
+        dest = validate_relative_path(dest, "process_image",
+                                      IMAGE_EXTENSIONS)
+        data, filename = self._source_bytes(source, "process_image")
+        max_size = options.get("max_size")
+        if max_size is not None and len(data) > int(max_size):
+            raise SabaError(
+                f"画像が大きすぎます（{int(max_size)}バイトまで）。")
+        output, width, height = process_image_bytes(
+            data, filename, dest.rsplit("/", 1)[-1], options)
+        result = self._store_file(dest, output, options,
+                                  "process_image")
+        result.width = width
+        result.height = height
+        return result
+
+    def overlay_image(self, source: Any, overlay: Any, dest: str,
+                      options: dict[str, Any]) -> LocalFile:
+        dest = validate_relative_path(dest, "overlay_image",
+                                      IMAGE_EXTENSIONS)
+        data, filename = self._source_bytes(source, "overlay_image")
+        over, over_name = self._source_bytes(overlay, "overlay_image")
+        max_size = options.get("max_size")
+        if max_size is not None and max(len(data), len(over)) > int(
+                max_size):
+            raise SabaError(
+                f"画像が大きすぎます（{int(max_size)}バイトまで）。")
+        output, width, height = overlay_image_bytes(
+            data, filename, over, over_name,
+            dest.rsplit("/", 1)[-1], options)
+        result = self._store_file(dest, output, options,
+                                  "overlay_image")
+        result.width = width
+        result.height = height
+        return result
+
+    def image_info(self, source: Any,
+                   options: dict[str, Any]) -> dict[str, Any]:
+        data, filename = self._source_bytes(source, "image_info")
+        info = media_image_info(data, filename)
+        width = int(getattr(source, "width", 0) or 0)
+        height = int(getattr(source, "height", 0) or 0)
+        if width and height and not getattr(source, "data", b""):
+            info["width"] = width
+            info["height"] = height
+        return info
+
+    def transcribe_file(self, source: Any,
+                        options: dict[str, Any]) -> Transcript:
+        if isinstance(source, str):
+            path = validate_relative_path(
+                source, "transcribe_file", AUDIO_FILE_EXTENSIONS)
+            filename = path.rsplit("/", 1)[-1]
+        else:
+            filename = str(getattr(source, "filename", "") or "")
+            if extension_of(filename) not in AUDIO_FILE_EXTENSIONS:
+                raise SabaError(
+                    "transcribe_file できるのは音声ファイルだけです"
+                    "（mp3、wav、ogg、opus、m4a、flac、webm）。")
+        # 💡 偽環境では決定的な文章を返す
+        return Transcript(
+            text="（偽Discordの文字起こし）",
+            language=str(options.get("language", "") or ""),
+            channel=self.current_channel, guild=self.current_guild)
 
     def _dm_channel(self, member: Any) -> FakeChannel:
         member_id = str(getattr(member, "id", "") or "")
@@ -1319,7 +1823,9 @@ class _RecordingAdapter:
             guild=getattr(webhook, "guild", None) or FakeGuild(),
             id=str(self._next_message_id),
             webhook_id=str(getattr(webhook, "id", "") or ""),
-            embeds=list(payload.get("embeds", [])))
+            embeds=list(payload.get("embeds", [])),
+            attachments=self._fake_attachments(payload),
+            stickers=list(payload.get("stickers", [])))
         payload["message"] = message
         self.register_message(message)
 
@@ -1329,7 +1835,9 @@ class _RecordingAdapter:
         state = self.voice_states.get(guild_id)
         if state is None:
             state = {"guild": guild, "channel": None, "current": None,
-                     "queue": [], "paused": False}
+                     "queue": [], "paused": False,
+                     "listening": False, "recording": None,
+                     "transcribing": False}
             self.voice_states[guild_id] = state
         state["guild"] = guild
         return state
@@ -1338,7 +1846,9 @@ class _RecordingAdapter:
         if guild is None or not str(getattr(guild, "id", "") or ""):
             return {"connected": False, "playing": False,
                     "paused": False, "channel": None,
-                    "queue_count": 0, "current": ""}
+                    "queue_count": 0, "current": "",
+                    "recording": False, "transcribing": False,
+                    "listening": False}
         state = self._voice_state(guild)
         current = state["current"]
         return {
@@ -1348,12 +1858,16 @@ class _RecordingAdapter:
             "channel": state["channel"],
             "queue_count": len(state["queue"]),
             "current": current["title"] if current else "",
+            "recording": state.get("recording") is not None,
+            "transcribing": bool(state.get("transcribing")),
+            "listening": bool(state.get("listening")),
         }
 
     def join_voice(self, channel: Any, guild: Any,
                    options: dict[str, Any]) -> None:
         state = self._voice_state(guild)
         state["channel"] = channel
+        state["listening"] = bool(options.get("listen", False))
         self._record("join_voice", channel, options,
                      text=getattr(channel, "name", ""))
 
@@ -1363,7 +1877,90 @@ class _RecordingAdapter:
         state["current"] = None
         state["queue"] = []
         state["paused"] = False
+        state["listening"] = False
+        state["recording"] = None
+        state["transcribing"] = False
         self._record("leave_voice", guild, options)
+
+    # 📌 VCメンバー管理と録音
+    def mute_member(self, member: Any,
+                    options: dict[str, Any]) -> None:
+        member.voice_mute = True
+        self._record("mute_member", member, options)
+
+    def unmute_member(self, member: Any,
+                      options: dict[str, Any]) -> None:
+        member.voice_mute = False
+        self._record("unmute_member", member, options)
+
+    def deafen_member(self, member: Any,
+                      options: dict[str, Any]) -> None:
+        member.voice_deaf = True
+        self._record("deafen_member", member, options)
+
+    def undeafen_member(self, member: Any,
+                        options: dict[str, Any]) -> None:
+        member.voice_deaf = False
+        self._record("undeafen_member", member, options)
+
+    def move_member(self, member: Any, channel: Any,
+                    options: dict[str, Any]) -> None:
+        member.voice_channel = channel
+        self._record("move_member", member, options,
+                     text=str(getattr(channel, "name", "") or ""))
+
+    def disconnect_member(self, member: Any,
+                          options: dict[str, Any]) -> None:
+        member.voice_channel = None
+        self._record("disconnect_member", member, options)
+
+    def start_recording(self, guild: Any,
+                        options: dict[str, Any]) -> None:
+        state = self._voice_state(guild)
+        if state["channel"] is None:
+            raise SabaError("まだVCに参加していません。")
+        if not state.get("listening"):
+            raise SabaError(
+                "音声を受け取る参加になっていません。"
+                "join_voice listen で参加してください。")
+        if state.get("recording") is not None:
+            raise SabaError("すでに録音中です。")
+        state["recording"] = dict(options)
+        self._record("start_recording", guild, options,
+                     text=str(options.get("consent_notice", "")))
+
+    def stop_recording(self, guild: Any,
+                       options: dict[str, Any]) -> Recording:
+        state = self._voice_state(guild)
+        started = state.get("recording")
+        if started is None:
+            raise SabaError("録音中ではありません。")
+        state["recording"] = None
+        transcribe = bool(options.get("transcribe")
+                          or started.get("transcribe"))
+        keep = bool(options.get("keep_recording")
+                    or started.get("keep_recording"))
+        self._next_recording += 1
+        path = f"recordings/recording-{self._next_recording}.wav"
+        data = b"RIFF" + b"\x00" * 40
+        if keep:
+            self.files[path] = data
+        recording = Recording(
+            path=path, size=len(data), duration_seconds=1.0,
+            channel=state["channel"], guild=guild,
+            member_count=len(getattr(
+                state["channel"], "members", []) or []),
+            transcribed=transcribe, deleted=not keep)
+        state["last_recording"] = recording
+        state["last_transcript"] = (
+            Transcript(
+                text="（偽Discordの文字起こし）",
+                language=str(started.get("language", "") or ""),
+                duration_seconds=1.0, channel=state["channel"],
+                guild=guild, recording=recording)
+            if transcribe else None)
+        self._record("stop_recording", guild, options, text=path)
+        return recording
 
     def _enqueue(self, guild: Any, track: dict[str, Any]) -> None:
         state = self._voice_state(guild)
@@ -2140,7 +2737,7 @@ class FakeDiscord:
         self.now = 0.0
         self.cooldowns = CooldownTracker()
         # 💡 偽Botの権限。既定は全部あり、テストで絞れる
-        self.bot_permissions: set[str] | None = None
+        self._bot_permissions: set[str] | None = None
         # 💡 store は既定でメモリ内。store_path で永続化を再現できる
         if store is not None:
             self.store = store
@@ -2156,6 +2753,25 @@ class FakeDiscord:
         self._next_due: dict[str, datetime] = {
             decl.name: next_run(self.clock, decl)
             for decl in program.schedules}
+
+    @property
+    def bot_permissions(self) -> set[str] | None:
+        return self._bot_permissions
+
+    @bot_permissions.setter
+    def bot_permissions(self, value: set[str] | None) -> None:
+        self._bot_permissions = value
+        self.adapter.bot_member.permissions = (
+            set(PERMISSION_NAMES) if value is None else set(value))
+
+    def add_file(self, path: str, data: bytes) -> None:
+        """Botフォルダ内の仮想ファイルを用意する。"""
+        self.adapter.files[
+            validate_relative_path(path, "add_file")] = data
+
+    def file_bytes(self, path: str) -> bytes | None:
+        """仮想ファイルの中身を返す。無ければ None。"""
+        return self.adapter.files.get(path)
 
     def close(self) -> None:
         self.store.close()
@@ -2406,13 +3022,24 @@ class FakeDiscord:
         guild = guild or FakeGuild()
         message = message or FakeMessage(
             content="対象", author=member, guild=guild)
-        if event == "reaction_add" and emoji not in message.reactions:
-            message.reactions.append(emoji)
-        if event == "reaction_remove" and emoji in message.reactions:
-            message.reactions.remove(emoji)
+        users = message.reaction_users.setdefault(emoji, [])
+        if event == "reaction_add":
+            if emoji not in message.reactions:
+                message.reactions.append(emoji)
+            if all(user.id != member.id for user in users):
+                users.append(member)
+        if event == "reaction_remove":
+            users = [user for user in users if user.id != member.id]
+            message.reaction_users[emoji] = users
+            if not users and emoji in message.reactions:
+                message.reactions.remove(emoji)
         reaction = FakeReaction(
-            emoji=emoji, message=message, member=member,
-            channel=message.channel, guild=guild)
+            emoji=emoji,
+            count=len(message.reaction_users.get(emoji, [])),
+            message=message, member=member,
+            channel=message.channel, guild=guild,
+            me=any(user.id == self.adapter.bot_member.id
+                   for user in message.reaction_users.get(emoji, [])))
         return self.dispatch_event(
             event,
             {"reaction": reaction, "message": message, "member": member,
@@ -2462,6 +3089,56 @@ class FakeDiscord:
              "track": FakeTrack(title=track["title"],
                                 kind=track["kind"])},
             guild=target_guild)
+
+    def finish_recording(self, guild: FakeGuild | None = None
+                         ) -> ExecutionResult:
+        """録音を終えたことにし、終了・文字起こしイベントを流す。
+
+        stop_recording の後に呼ぶ。文字起こし指定があった場合は
+        on transcription も流す。
+        """
+        state = None
+        if guild is not None:
+            state = self.adapter._voice_state(guild)
+        else:
+            state = next(
+                (st for st in self.adapter.voice_states.values()
+                 if st.get("last_recording") is not None), None)
+        if state is None or state.get("last_recording") is None:
+            return ExecutionResult()
+        recording = state["last_recording"]
+        transcript = state.get("last_transcript")
+        state["last_recording"] = None
+        state["last_transcript"] = None
+        target_guild = guild or state["guild"]
+        merged = self.dispatch_event(
+            "recording_end",
+            {"recording": recording, "channel": recording.channel,
+             "guild": target_guild}, guild=target_guild)
+        if transcript is not None:
+            extra = self.dispatch_event(
+                "transcription",
+                {"transcript": transcript,
+                 "channel": recording.channel,
+                 "guild": target_guild}, guild=target_guild)
+            merged.actions.extend(extra.actions)
+            merged.stopped = merged.stopped or extra.stopped
+        return merged
+
+    def dispatch_transcription(
+            self, text: str = "（偽Discordの文字起こし）", *,
+            member: FakeMember | None = None,
+            channel: FakeChannel | None = None,
+            guild: FakeGuild | None = None) -> ExecutionResult:
+        guild = guild or FakeGuild()
+        channel = channel or FakeChannel(guild=guild)
+        transcript = Transcript(
+            text=text, member=member, channel=channel, guild=guild)
+        return self.dispatch_event(
+            "transcription",
+            {"transcript": transcript, "member": member,
+             "author": member, "channel": channel, "guild": guild},
+            member=member, guild=guild)
 
     def dispatch_channel_create(self, channel: FakeChannel | None = None,
                                 guild: FakeGuild | None = None

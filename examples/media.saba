@@ -1,0 +1,136 @@
+# 📌 添付・メディア・リアクション・録音・権限のサンプル
+# 💡 ファイルはBotフォルダ内の相対パスだけを使います。
+# 💡 録音は voice_recording enabled と参加者への告知が必須です。
+bot "mediabot" {
+  intents guilds, guild_members, guild_messages, message_content, guild_reactions, guild_emojis_and_stickers, guild_voice_states
+  voice_recording enabled
+}
+
+on message {
+  if message.attachment_count > 0 {
+    let file = first_attachment(message)
+    if file exists {
+      log "添付を受け取りました: {file.filename}（{file.size}バイト）"
+    }
+  }
+}
+
+on recording_end {
+  log "録音が終わりました: {recording.filename}"
+}
+
+on transcription {
+  log "文字起こし: {transcript.text}"
+}
+
+command media_card {
+  description "画像を生成・加工して添付送信します"
+  permission attach_files, embed_links
+  guild_only
+  let card = make_image("generated/card.png", {width: 800, height: 450, color: "#5865F2", text: "SabaLang", overwrite: true})
+  let small = process_image(card, "generated/card-small.png", {width: 400, overwrite: true})
+  let frame = local_file("assets/frame.png")
+  let framed = overlay_image(small, frame, "generated/card-framed.png", {width: 400, height: 225, overwrite: true})
+  let info = image_info(framed)
+  reply {
+    content "カードを作りました（{info.width}×{info.height}）"
+    attach framed
+    video "https://example.com/movie.mp4"
+    gif "https://example.com/cat.gif"
+  }
+}
+
+command media_upload {
+  description "添付を受け取って保存し、送り返します"
+  permission attach_files
+  guild_only
+
+  option file: attachment {
+    description "画像ファイル"
+    required
+    extensions png, jpg
+    max_size 10000000
+  }
+
+  let saved = download_attachment(file, "downloads/upload.png", {max_size: 10000000, extensions: ["png", "jpg"], overwrite: true})
+  reply "受け取りました: {file.filename}" attach saved
+}
+
+command media_sticker {
+  description "カスタム絵文字とステッカーを送ります"
+  permission create_expressions, use_external_stickers
+  guild_only
+  let my_emoji = create_emoji("saba", "assets/saba.png")
+  let sticker = create_sticker("saba", "assets/saba.png", {emoji: "📌", description: "さばのステッカー"})
+  let mention = emoji_mention(my_emoji)
+  reply "絵文字 {mention} とステッカーを送ります" sticker sticker
+  send_sticker channel sticker
+}
+
+command media_reactions {
+  description "リアクションしたユーザーを数えます"
+  permission read_message_history, manage_messages, create_expressions
+  guild_only
+  send channel "リアクション対象"
+  let messages = fetch_messages(channel, 1)
+  let target = messages[0]
+  add_reaction target "👍"
+  let users = reaction_users(target, "👍", 100)
+  let my_emoji = create_emoji("saba", "assets/saba.png")
+  add_reaction target my_emoji
+  clear_reaction target "👍"
+  reply ephemeral "👍 を付けたのは {count(users)} 人でした"
+}
+
+command media_voice {
+  description "VCメンバー管理と録音・文字起こしをします"
+  permission connect, speak, mute_members, deafen_members, move_members
+  guild_only
+
+  option member: member {
+    description "対象メンバー"
+    required
+  }
+
+  join_voice author.voice_channel listen
+  start_recording consent_notice "録音を開始します。発言は文字起こしに使われます。" max_seconds 60 language "ja" transcribe
+  stop_recording
+  mute_member member reason "サンプル"
+  unmute_member member
+  deafen_member member
+  undeafen_member member
+  move_member member author.voice_channel
+  disconnect_member member
+  leave_voice
+  reply ephemeral "VC管理と録音が終わりました"
+}
+
+command media_transcribe {
+  description "音声ファイルを文字起こしします"
+  permission connect
+  guild_only
+  let transcript = transcribe_file("recordings/sample.wav", {language: "ja"})
+  reply ephemeral "文字起こし: {transcript.text}"
+}
+
+command media_permissions {
+  description "権限上書きと権限チェックをします"
+  permission manage_roles, manage_channels
+  guild_only
+
+  option role: role {
+    description "対象ロール"
+    required
+  }
+
+  let category = create_channel("メディア", "category")
+  let room = create_channel("部屋", "text", {category: category})
+  edit_channel_overwrite category role deny attach_files allow send_messages
+  sync_channel_permissions room
+  let overwrites = list_channel_overwrites(room)
+  let can_attach = has_permission(author, "attach_files", room)
+  let has_role = has_any_role(author, ["運営", role])
+  lock_channel room reason "サンプル"
+  unlock_channel room reason "サンプル"
+  reply ephemeral "上書き {count(overwrites)} 件 / 添付可否 {can_attach} / ロール {has_role}"
+}

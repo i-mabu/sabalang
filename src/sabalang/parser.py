@@ -187,6 +187,15 @@ class Parser:
                 decl.presence_activity = activity
                 decl.presence_text = text
                 decl.presence_url = url
+            elif self._is_ident("voice_recording"):
+                self.advance()
+                mode = str(self.expect_ident(
+                    "voice_recording の有効・無効").value)
+                if mode not in {"enabled", "disabled"}:
+                    raise self.error(
+                        "voice_recording は enabled か disabled です。",
+                        start)
+                decl.voice_recording = mode == "enabled"
             elif self._is_ident("command_sync"):
                 self.advance()
                 mode = str(self.expect_ident("command_sync の方式").value)
@@ -201,7 +210,7 @@ class Parser:
             else:
                 raise self.error(
                     "bot 宣言の中には intents、prefix、presence、"
-                    "command_sync だけ書けます。")
+                    "voice_recording、command_sync だけ書けます。")
             self.skip_separators()
         self.advance()  # 💡 }
         return decl
@@ -959,7 +968,8 @@ class Parser:
         """単文送信の後ろに付く修飾を読む。"""
         options: dict[str, object] = {}
         while self.peek().kind == "IDENT" and self.peek().value in {
-                "allow_mentions", "allow_mention", "reply_to"}:
+                "allow_mentions", "allow_mention", "reply_to",
+                "attach", "sticker", "video", "gif"}:
             key = str(self.peek().value)
             if key == "allow_mentions":
                 options.setdefault("allow_mentions", []).extend(  # type: ignore[attr-defined]
@@ -968,6 +978,18 @@ class Parser:
                 self.advance()
                 options.setdefault("allow_targets", []).append(  # type: ignore[attr-defined]
                     self.parse_unary())
+            elif key == "attach":
+                self.advance()
+                options.setdefault("attachments", []).append(
+                    self.parse_unary())
+            elif key == "sticker":
+                self.advance()
+                options.setdefault("stickers", []).append(
+                    self.parse_unary())
+            elif key in {"video", "gif"}:
+                self.advance()
+                options.setdefault("media_urls", []).append(
+                    (key, self.parse_unary()))
             else:
                 self.advance()
                 if "reference" in options:
@@ -1011,6 +1033,19 @@ class Parser:
                 if payload.reference is not None:
                     raise self.error("reply_to は1つだけ書けます。", start)
                 payload.reference = self.parse_expression()
+            elif self._is_ident("attach"):
+                self.advance()
+                payload.attachments.append(self.parse_expression())
+            elif self._is_ident("sticker"):
+                self.advance()
+                payload.stickers.append(self.parse_expression())
+            elif self._is_ident("video") or self._is_ident("gif"):
+                kind = str(self.advance().value)
+                payload.media_urls.append(
+                    (kind, self.parse_expression()))
+            elif self._is_ident("clear_attachments"):
+                self.advance()
+                payload.clear_attachments = True
             elif self._is_ident("timeout"):
                 self.advance()
                 token = self.peek()
@@ -1024,7 +1059,8 @@ class Parser:
             else:
                 raise self.error(
                     "返信ブロックには content、embed、buttons、select、"
-                    "pages、layout、poll、allow_mentions、allow_mention、"
+                    "pages、layout、poll、attach、sticker、video、gif、"
+                    "clear_attachments、allow_mentions、allow_mention、"
                     "reply_to、timeout、owner_only だけ書けます。")
             self.skip_separators()
         self.advance()
@@ -1621,7 +1657,13 @@ class Parser:
                 "edit_guild", "edit_emoji", "delete_emoji",
                 "edit_sticker", "delete_sticker",
                 "edit_soundboard_sound", "delete_soundboard_sound",
-                "play_soundboard_sound", "send_soundboard_sound"}:
+                "play_soundboard_sound", "send_soundboard_sound",
+                "mute_member", "unmute_member", "deafen_member",
+                "undeafen_member", "move_member", "disconnect_member",
+                "remove_user_reaction", "clear_reaction",
+                "edit_channel_overwrite", "sync_channel_permissions",
+                "lock_channel", "unlock_channel", "send_sticker",
+                "start_recording", "stop_recording"}:
             return self.parse_action_statement()
         if self._is_ident("return"):
             self.advance()
@@ -1734,6 +1776,15 @@ class Parser:
             "delete_soundboard_sound": 1,
             "play_soundboard_sound": 2,
             "send_soundboard_sound": 2,
+            "mute_member": 1, "unmute_member": 1,
+            "deafen_member": 1, "undeafen_member": 1,
+            "move_member": 2, "disconnect_member": 1,
+            "remove_user_reaction": 3, "clear_reaction": 2,
+            "edit_channel_overwrite": 2,
+            "sync_channel_permissions": 1,
+            "lock_channel": 1, "unlock_channel": 1,
+            "send_sticker": 2,
+            "start_recording": 0, "stop_recording": 0,
         }[kind]
         # 💡 修飾語と衝突しないよう、対象は単独の式として読む操作
         unary_first = kind in {
@@ -1745,7 +1796,8 @@ class Parser:
             "add_thread_member", "remove_thread_member",
             "add_thread_tags", "remove_thread_tags",
             "set_thread_tags", "play_soundboard_sound",
-            "send_soundboard_sound"}
+            "send_soundboard_sound", "edit_channel_overwrite",
+            "send_sticker", "move_member"}
         for index in range(arity):
             if kind in {"add_thread_tags", "remove_thread_tags",
                         "set_thread_tags"} and index == 0:
@@ -1790,16 +1842,20 @@ class Parser:
             "explicit_content_filter", "premium_progress_bar",
             "clear_icon", "clear_banner",
             "roles", "emoji", "volume",
+            "listen", "consent_notice", "notice_channel",
+            "max_seconds", "language", "transcribe",
+            "keep_recording", "neutral",
         }
         while self.peek().kind == "IDENT" and self.peek().value in modifiers:
             key_token = self.advance()
             key = str(key_token.value)
             if key in options:
                 raise self.error(f"{key} が重なっています。", start)
-            if key in {"loop", "clear_icon", "clear_banner"}:
+            if key in {"loop", "clear_icon", "clear_banner",
+                       "listen", "transcribe", "keep_recording"}:
                 # 💡 値なしの旗
                 options[key] = ast.Literal(value=True, line=key_token.line)
-            elif key in {"permissions", "allow", "deny"}:
+            elif key in {"permissions", "allow", "deny", "neutral"}:
                 options[key] = self._parse_permission_list(key_token)
             elif key in {"category", "position", "slowmode", "hoist",
                          "mentionable", "nsfw", "archived", "locked",
@@ -1811,7 +1867,8 @@ class Parser:
                          "exempt_roles", "exempt_channels",
                          "afk_channel", "afk_timeout", "system_channel",
                          "rules_channel", "public_updates_channel",
-                         "premium_progress_bar", "roles", "volume"}:
+                         "premium_progress_bar", "roles", "volume",
+                         "notice_channel", "max_seconds"}:
                 options[key] = self.parse_unary()
             else:
                 options[key] = self.parse_additive()

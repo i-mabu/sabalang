@@ -354,6 +354,14 @@ def _result_text(result: Any) -> str:
         for embed in action.embeds:
             parts.append(str(embed.get("title", "")))
             parts.append(str(embed.get("description", "")))
+        payload = getattr(action, "payload", None) or {}
+        for entry in payload.get("attachments", []) or []:
+            parts.append(str(entry.get("filename", "")))
+            parts.append(str(entry.get("path", "")))
+        for sticker in payload.get("stickers", []) or []:
+            parts.append(str(getattr(sticker, "name", sticker)))
+        for url in payload.get("media_urls", []) or []:
+            parts.append(str(url))
     return "\n".join(parts)
 
 
@@ -437,7 +445,10 @@ def run_tests(path_text: str = ".") -> TestReport:
                     "create_private_threads",
                     "send_messages_in_threads", "manage_events",
                     "create_expressions", "manage_expressions",
-                    "use_soundboard", "mute_members"},
+                    "use_soundboard", "mute_members", "deafen_members",
+                    "move_members", "attach_files", "embed_links",
+                    "use_external_stickers", "use_external_emojis",
+                    "send_messages", "view_channel", "add_reactions"},
             voice_channel=FakeChannel(
                 id="200000000000000003", name="vc", type="voice"))
         guild = FakeGuild(
@@ -700,6 +711,38 @@ def run_doctor(path_text: str = "bot.saba",
                     "PyNaCl", "warn",
                     "入っていません。VC接続には "
                     "pip install 'sabalang[discord]' が必要です"))
+        if program.bot is not None and program.bot.voice_recording:
+            checks.append(DoctorCheck(
+                "音声録音", "warn",
+                "voice_recording enabled です。録音は参加者への"
+                "告知（consent_notice）なしでは開始できません。"
+                "実接続の受信には対応クライアントが必要です"))
+        if voice_kinds & {"transcribe_file", "start_recording"}:
+            if environ.get("SABA_STT_COMMAND") or environ.get(
+                    "SABA_STT_URL"):
+                checks.append(DoctorCheck(
+                    "文字起こしエンジン", "ok",
+                    "設定されています（値は表示しません）"))
+            else:
+                checks.append(DoctorCheck(
+                    "文字起こしエンジン", "warn",
+                    "文字起こしを使いますが未設定です。"
+                    "Whisper互換エンジンなら SABA_STT_URL、"
+                    "外部コマンドなら SABA_STT_COMMAND を"
+                    "設定してください"))
+        if voice_kinds & {"process_image", "overlay_image",
+                          "make_image"}:
+            try:
+                import PIL  # noqa: F401
+                checks.append(DoctorCheck(
+                    "Pillow", "ok",
+                    "入っています（PNG以外の画像処理に使います）"))
+            except ImportError:
+                checks.append(DoctorCheck(
+                    "Pillow", "warn",
+                    "入っていません。PNGの生成・加工は標準"
+                    "ライブラリで動きますが、PNG以外には "
+                    "pip install 'sabalang[image]' が必要です"))
         if "speak" in voice_kinds:
             if environ.get("SABA_TTS_COMMAND") or environ.get(
                     "SABA_TTS_URL"):
@@ -732,13 +775,27 @@ def _program_action_kinds(program: Any) -> set[str]:
     bodies.extend(d.body for d in program.schedules)
     kinds: set[str] = set()
     stack: list[Any] = [stmt for body in bodies for stmt in body]
+    seen: set[int] = set()
     while stack:
         node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
         kind = getattr(node, "kind", None)
         if isinstance(kind, str):
             kinds.add(kind)
-        for attr in ("then_body", "else_body"):
-            stack.extend(getattr(node, attr, []) or [])
+        func = getattr(node, "func", None)
+        func_name = getattr(func, "name", None)
+        if isinstance(func_name, str):
+            kinds.add(func_name)
+        values = vars(node).values() if hasattr(node, "__dict__") else []
+        for value in values:
+            if isinstance(value, list):
+                stack.extend(value)
+            elif isinstance(value, dict):
+                stack.extend(value.values())
+            elif hasattr(value, "__dict__"):
+                stack.append(value)
     return kinds
 
 

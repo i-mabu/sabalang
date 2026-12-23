@@ -32,7 +32,24 @@ from .ops import (
     format_error_notice,
     reconnect_guidance,
 )
+from .media import (
+    AUDIO_FILE_EXTENSIONS,
+    DEFAULT_DOWNLOAD_SIZE,
+    IMAGE_EXTENSIONS,
+    MAX_ATTACHMENT_SIZE,
+    SEND_EXTENSIONS,
+    VIDEO_EXTENSIONS,
+    LocalFile,
+    extension_of,
+    guess_content_type,
+    image_info as media_image_info,
+    make_image_bytes,
+    overlay_image_bytes,
+    process_image_bytes,
+    validate_relative_path,
+)
 from .runtime import VOICE_QUEUE_LIMIT, Runtime
+from .stt import Recording, SpeechToText, Transcript
 from .scheduling import next_run
 from .tts import TextToSpeech
 from .store import MemoryStore, SqliteStore
@@ -55,7 +72,7 @@ def _activity_text(raw: Any) -> str:
 def _permission_names(raw: Any) -> list[str]:
     permissions = getattr(raw, "permissions", None)
     if permissions is None:
-        return []
+        permissions = raw
     try:
         return [name for name, enabled in permissions if enabled]
     except TypeError:
@@ -108,6 +125,13 @@ class _MemberView:
         is_mobile = getattr(raw, "is_on_mobile", None)
         self.is_on_mobile = bool(is_mobile()) if callable(
             is_mobile) else False
+        guild_permissions = getattr(raw, "guild_permissions", None)
+        self.permissions = _permission_names(
+            guild_permissions if guild_permissions is not None else raw)
+        self.voice_mute = bool(getattr(voice, "mute", False))
+        self.voice_deaf = bool(getattr(voice, "deaf", False))
+        self.suppress = bool(getattr(voice, "suppress", False))
+        self.speaker = not self.suppress if voice is not None else False
 
     @property
     def guild(self) -> Any:
@@ -196,6 +220,26 @@ class _ChannelView:
     def guild(self) -> Any:
         raw_guild = getattr(self.raw, "guild", None)
         return _GuildView(raw_guild) if raw_guild is not None else None
+
+    @property
+    def overwrites(self) -> list[dict[str, Any]]:
+        entries: list[dict[str, Any]] = []
+        raw_overwrites = getattr(self.raw, "overwrites", None) or {}
+        items = (raw_overwrites.items()
+                 if hasattr(raw_overwrites, "items") else [])
+        for target, overwrite in items:
+            allow, deny = overwrite.pair()
+            entries.append({
+                "target_id": str(getattr(target, "id", "") or ""),
+                "target_type": (
+                    "role" if hasattr(target, "mention")
+                    and str(getattr(target, "mention", ""))
+                    .startswith("<@&") else "member"),
+                "target_name": str(getattr(target, "name", "") or ""),
+                "allow": _permission_names(allow),
+                "deny": _permission_names(deny),
+            })
+        return entries
 
     @property
     def category(self) -> Any:
@@ -858,11 +902,24 @@ class _MessageView:
              "url": str(getattr(e, "url", "") or "")}
             for e in getattr(raw, "embeds", []) or []]
         self.embed_count = len(self.embeds)
-        self.reactions = [
-            {"emoji": str(getattr(r, "emoji", "")),
-             "count": int(getattr(r, "count", 0) or 0)}
-            for r in getattr(raw, "reactions", []) or []]
+        self.reactions = []
+        for reaction in getattr(raw, "reactions", []) or []:
+            emoji = getattr(reaction, "emoji", "")
+            self.reactions.append({
+                "emoji": str(emoji),
+                "emoji_id": str(getattr(emoji, "id", "") or ""),
+                "emoji_name": str(
+                    getattr(emoji, "name", "") or str(emoji)),
+                "animated": bool(getattr(emoji, "animated", False)),
+                "custom": bool(getattr(emoji, "id", None)),
+                "me": bool(getattr(reaction, "me", False)),
+                "count": int(getattr(reaction, "count", 0) or 0),
+            })
         self.reaction_count = len(self.reactions)
+        self.stickers = [
+            _StickerView(item)
+            for item in getattr(raw, "stickers", []) or []]
+        self.sticker_count = len(self.stickers)
         self.mentions = [
             _MemberView(item)
             for item in getattr(raw, "mentions", []) or []]
@@ -903,7 +960,14 @@ class _InteractionView:
 class _ReactionView:
     def __init__(self, raw: Any, member: Any = None) -> None:
         self.raw = raw
-        self.emoji = str(getattr(raw, "emoji", ""))
+        emoji = getattr(raw, "emoji", "")
+        self.emoji = str(emoji)
+        self.emoji_id = str(getattr(emoji, "id", "") or "")
+        self.emoji_name = str(
+            getattr(emoji, "name", "") or self.emoji)
+        self.animated = bool(getattr(emoji, "animated", False))
+        self.custom = bool(getattr(emoji, "id", None))
+        self.me = bool(getattr(raw, "me", False))
         self.count = int(getattr(raw, "count", 0) or 0)
         message = getattr(raw, "message", None)
         self.message = _MessageView(message) if message is not None else None
@@ -923,6 +987,9 @@ class _VoiceStateView:
         self.deaf = bool(getattr(raw, "deaf", False))
         self.streaming = bool(getattr(raw, "self_stream", False))
         self.video = bool(getattr(raw, "self_video", False))
+        self.suppress = bool(getattr(raw, "suppress", False))
+        requested = getattr(raw, "requested_to_speak_at", None)
+        self.requested_to_speak_at = _iso(requested)
 
 
 class _ComponentView:
@@ -944,7 +1011,7 @@ class _MentionableView:
 
 
 class _AttachmentView:
-    # 💡 attachment オプション。ダウンロードはしない受け取りの土台
+    # 💡 attachment オプションとメッセージ添付
     def __init__(self, raw: Any) -> None:
         self.raw = raw
         self.id = str(getattr(raw, "id", ""))
@@ -952,9 +1019,23 @@ class _AttachmentView:
         self.size = int(getattr(raw, "size", 0) or 0)
         self.content_type = str(getattr(raw, "content_type", "") or "")
         self.url = str(getattr(raw, "url", "") or "")
+        self.proxy_url = str(getattr(raw, "proxy_url", "") or self.url)
         self.width = int(getattr(raw, "width", 0) or 0)
         self.height = int(getattr(raw, "height", 0) or 0)
         self.description = str(getattr(raw, "description", "") or "")
+        self.spoiler = bool(
+            getattr(raw, "is_spoiler", lambda: False)()
+            if callable(getattr(raw, "is_spoiler", None))
+            else self.filename.startswith("SPOILER_"))
+        self.ephemeral = bool(getattr(raw, "ephemeral", False))
+        self.duration_seconds = float(
+            getattr(raw, "duration", 0) or 0)
+        suffix = extension_of(self.filename)
+        self.extension = suffix.lstrip(".")
+        self.is_image = suffix in IMAGE_EXTENSIONS
+        self.is_video = suffix in VIDEO_EXTENSIONS
+        self.is_audio = suffix in AUDIO_FILE_EXTENSIONS
+        self.is_gif = suffix == ".gif"
 
     def __str__(self) -> str:
         return self.filename
@@ -1110,10 +1191,69 @@ def run_bot(program: ast.Program, token: str,
                             emoji=answer.get("emoji") or None)
         return poll
 
-    def payload_kwargs(payload: dict[str, Any], *,
-                       reference: bool = False) -> dict[str, Any]:
+    async def build_files(payload: dict[str, Any]) -> list[Any]:
+        """添付指定を discord.File へ変換する（上限と場所を検査）。"""
+        import io
+        files: list[Any] = []
+        for entry in payload.get("attachments", []) or []:
+            filename = str(entry.get("filename", "file"))
+            description = str(entry.get("description", "") or "") or None
+            spoiler = bool(entry.get("spoiler"))
+            if entry.get("kind") == "attachment":
+                source = entry.get("source")
+                raw = _unwrap(source)
+                size = int(getattr(raw, "size", 0) or 0)
+                if size > MAX_ATTACHMENT_SIZE:
+                    raise SabaError(
+                        "添付ファイルが大きすぎます"
+                        f"（{MAX_ATTACHMENT_SIZE}バイトまで）。")
+                data = await raw.read()
+                if len(data) > MAX_ATTACHMENT_SIZE:
+                    raise SabaError(
+                        "添付ファイルが大きすぎます"
+                        f"（{MAX_ATTACHMENT_SIZE}バイトまで）。")
+                files.append(discord.File(
+                    io.BytesIO(data), filename=filename,
+                    description=description, spoiler=spoiler))
+                continue
+            relative = validate_relative_path(
+                str(entry.get("path", "")), "attach", SEND_EXTENSIONS)
+            path = (audio_base / relative).resolve()
+            if not path.is_relative_to(audio_base):
+                raise SabaError(
+                    "attach のパスはBotフォルダ内の相対パスに"
+                    "してください。")
+            if not path.is_file():
+                raise SabaError(
+                    f"ファイル {relative} が見つかりません。"
+                    "Botフォルダからの相対パスを確認してください。")
+            if path.stat().st_size > MAX_ATTACHMENT_SIZE:
+                raise SabaError(
+                    f"ファイル {relative} が大きすぎます"
+                    f"（{MAX_ATTACHMENT_SIZE}バイトまで）。")
+            files.append(discord.File(
+                path, filename=filename, description=description,
+                spoiler=spoiler))
+        return files
+
+    def build_stickers(payload: dict[str, Any]) -> list[Any]:
+        stickers: list[Any] = []
+        for sticker in payload.get("stickers", []) or []:
+            if isinstance(sticker, str):
+                raise SabaError(
+                    f"ステッカー {sticker} が見つかりません。"
+                    "list_stickers で確認してください。")
+            stickers.append(_unwrap(sticker))
+        return stickers
+
+    async def payload_kwargs(payload: dict[str, Any], *,
+                             reference: bool = False
+                             ) -> dict[str, Any]:
         kwargs: dict[str, Any] = {
             "allowed_mentions": build_allowed_mentions(payload)}
+        files = await build_files(payload)
+        if files:
+            kwargs["files"] = files
         if payload.get("layout"):
             # 💡 Components V2 は content / embeds と併用できない
             return kwargs
@@ -1122,6 +1262,9 @@ def run_bot(program: ast.Program, token: str,
         embeds = [build_embed(e) for e in payload.get("embeds", [])]
         if embeds:
             kwargs["embeds"] = embeds
+        stickers = build_stickers(payload)
+        if stickers:
+            kwargs["stickers"] = stickers
         if payload.get("poll"):
             kwargs["poll"] = build_poll(payload["poll"])
         if reference and payload.get("reference") is not None:
@@ -1130,9 +1273,13 @@ def run_bot(program: ast.Program, token: str,
             kwargs["mention_author"] = bool(allowed.get("replied_user"))
         return kwargs
 
-    def edit_kwargs(payload: dict[str, Any]) -> dict[str, Any]:
+    async def edit_kwargs(payload: dict[str, Any]) -> dict[str, Any]:
         kwargs: dict[str, Any] = {
             "allowed_mentions": build_allowed_mentions(payload)}
+        if payload.get("clear_attachments"):
+            kwargs["attachments"] = []
+        elif payload.get("attachments"):
+            kwargs["attachments"] = await build_files(payload)
         if payload.get("layout"):
             kwargs["content"] = None
             kwargs["embeds"] = []
@@ -1394,7 +1541,7 @@ def run_bot(program: ast.Program, token: str,
                 self.page_index, len(pages))
             new_view = SabaView(new_payload, self.owner_id)
             new_view.message = interaction.message
-            kwargs = edit_kwargs(new_payload)
+            kwargs = await edit_kwargs(new_payload)
             await interaction.response.edit_message(
                 view=new_view, **kwargs)
 
@@ -1595,12 +1742,15 @@ def run_bot(program: ast.Program, token: str,
         def __init__(self) -> None:
             self.states: dict[int, dict[str, Any]] = {}
             self.on_track_end: Any = None
+            self.on_recording_end: Any = None
             self.loop: Any = None
 
         def _state(self, guild_id: int) -> dict[str, Any]:
             state = self.states.get(guild_id)
             if state is None:
-                state = {"queue": deque(), "current": None}
+                state = {"queue": deque(), "current": None,
+                         "listening": False, "recording": None,
+                         "transcribing": False}
                 self.states[guild_id] = state
             return state
 
@@ -1620,7 +1770,9 @@ def run_bot(program: ast.Program, token: str,
             if not guild_id:
                 return {"connected": False, "playing": False,
                         "paused": False, "channel": None,
-                        "queue_count": 0, "current": ""}
+                        "queue_count": 0, "current": "",
+                        "recording": False, "transcribing": False,
+                        "listening": False}
             state = self._state(guild_id)
             voice_client = self._voice_client(guild_id)
             connected = bool(
@@ -1635,6 +1787,9 @@ def run_bot(program: ast.Program, token: str,
                 if connected else None,
                 "queue_count": len(state["queue"]),
                 "current": current["title"] if current else "",
+                "recording": state.get("recording") is not None,
+                "transcribing": bool(state.get("transcribing")),
+                "listening": bool(state.get("listening") and connected),
             }
 
         async def join_voice(self, channel: Any, guild: Any,
@@ -1643,14 +1798,22 @@ def run_bot(program: ast.Program, token: str,
             self.loop = asyncio.get_running_loop()
             raw_channel = _unwrap(channel)
             guild_id = self._guild_id(guild)
+            state = self._state(guild_id)
+            listen = bool(options.get("listen", False))
             voice_client = self._voice_client(guild_id)
             try:
                 if voice_client is not None and voice_client.is_connected():
+                    if bool(state.get("listening")) != listen:
+                        raise SabaError(
+                            "音声の受け取り有無は参加時に決まります。"
+                            "leave_voice してから参加し直してください。")
                     if int(voice_client.channel.id) != int(raw_channel.id):
                         await voice_client.move_to(raw_channel)
                     return
-                # 💡 音声を受け取らない安全側既定値
-                await raw_channel.connect(self_deaf=True, reconnect=True)
+                # 💡 既定は音声を受け取らない。listen のときだけ受ける
+                await raw_channel.connect(
+                    self_deaf=not listen, reconnect=True)
+                state["listening"] = listen
             except RuntimeError as exc:
                 raise SabaError(
                     "音声接続に必要な PyNaCl が入っていません。"
@@ -1669,6 +1832,9 @@ def run_bot(program: ast.Program, token: str,
             current = state["current"]
             state["current"] = None
             state["queue"].clear()
+            state["listening"] = False
+            state["recording"] = None
+            state["transcribing"] = False
             voice_client = self._voice_client(guild_id)
             if voice_client is not None:
                 if not voice_client.is_playing():
@@ -1793,6 +1959,128 @@ def run_bot(program: ast.Program, token: str,
             if track and track.get("cleanup"):
                 Path(track["path"]).unlink(missing_ok=True)
 
+        async def start_recording(self, guild: Any,
+                                  options: dict[str, Any]) -> None:
+            """告知済みの録音を開始する。
+
+            discord.py 本体には音声受信 sink が無いため、受信に
+            対応したクライアント（start_recording を持つもの）が
+            入っている場合だけ開始し、無ければ日本語で案内する。
+            偽Discordでは常に対象の流れを検証できる。
+            """
+            guild_id = self._guild_id(guild)
+            state = self._state(guild_id)
+            voice_client = self._voice_client(guild_id)
+            if voice_client is None or not voice_client.is_connected():
+                raise SabaError(
+                    "まだVCに参加していません。先に join_voice "
+                    "listen で参加してください。")
+            if not state.get("listening"):
+                raise SabaError(
+                    "音声を受け取る参加になっていません。"
+                    "join_voice listen で参加してください。")
+            if state.get("recording") is not None:
+                raise SabaError("すでに録音中です。")
+            start = getattr(voice_client, "start_recording", None)
+            sinks = getattr(discord, "sinks", None)
+            wave_sink = getattr(sinks, "WaveSink", None)
+            if not callable(start) or wave_sink is None:
+                raise SabaError(
+                    "この実行環境では音声受信に対応していません。"
+                    "discord.py 本体には受信 sink が無いため、"
+                    "受信対応クライアントが必要です。"
+                    "構文と告知の流れは saba test / dry-run の"
+                    "偽Discordで確認できます。")
+            recordings = audio_base / "recordings"
+            recordings.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now(timezone.utc).strftime(
+                "%Y%m%d%H%M%S")
+            path = recordings / f"recording-{guild_id}-{stamp}.wav"
+            sink = wave_sink(str(path))
+            started = {**options, "path": path,
+                       "channel": _ChannelView(voice_client.channel),
+                       "guild": guild, "timer": None}
+            state["recording"] = started
+            try:
+                outcome = start(sink, self._recording_finished)
+                if inspect.isawaitable(outcome):
+                    await outcome
+            except Exception:
+                state["recording"] = None
+                raise
+            max_seconds = int(options.get("max_seconds", 60))
+            started["timer"] = asyncio.create_task(
+                self._recording_timeout(guild, max_seconds))
+
+        async def _recording_timeout(self, guild: Any,
+                                     max_seconds: int) -> None:
+            await asyncio.sleep(max_seconds)
+            state = self._state(self._guild_id(guild))
+            if state.get("recording") is not None:
+                try:
+                    await self.stop_recording(guild, {})
+                except SabaError as exc:
+                    await report_error("録音", exc)
+
+        def _recording_finished(self, *args: Any) -> None:
+            # 💡 sink 側の完了通知。停止処理は stop_recording が行う
+            return None
+
+        async def stop_recording(self, guild: Any,
+                                 options: dict[str, Any]) -> Recording:
+            guild_id = self._guild_id(guild)
+            state = self._state(guild_id)
+            started = state.get("recording")
+            if started is None:
+                raise SabaError("録音中ではありません。")
+            state["recording"] = None
+            timer = started.get("timer")
+            if timer is not None and not timer.done():
+                timer.cancel()
+            voice_client = self._voice_client(guild_id)
+            stop = getattr(voice_client, "stop_recording", None)
+            if callable(stop):
+                outcome = stop()
+                if inspect.isawaitable(outcome):
+                    await outcome
+            path: Path = started["path"]
+            # 💡 sink の書き出し完了を少し待つ
+            for _ in range(20):
+                if path.is_file() and path.stat().st_size > 0:
+                    break
+                await asyncio.sleep(0.1)
+            transcribe = bool(options.get("transcribe")
+                              or started.get("transcribe"))
+            keep = bool(options.get("keep_recording")
+                        or started.get("keep_recording"))
+            relative = str(path.relative_to(audio_base))
+            recording = Recording(
+                path=relative,
+                size=path.stat().st_size if path.is_file() else 0,
+                channel=started.get("channel"), guild=guild,
+                transcribed=transcribe, deleted=not keep)
+            transcript: Transcript | None = None
+            if transcribe:
+                if not path.is_file():
+                    raise SabaError(
+                        "録音ファイルが見つかりませんでした。")
+                state["transcribing"] = True
+                try:
+                    transcript = await asyncio.to_thread(
+                        SpeechToText.from_env().transcribe, path,
+                        str(started.get("language", "") or ""))
+                    transcript.channel = recording.channel
+                    transcript.guild = guild
+                    transcript.recording = recording
+                finally:
+                    state["transcribing"] = False
+            if not keep:
+                path.unlink(missing_ok=True)
+            if self.on_recording_end is not None:
+                await self.on_recording_end(
+                    _unwrap(guild), recording, transcript)
+            return recording
+
         async def pause_playback(self, guild: Any,
                                  options: dict[str, Any]) -> None:
             voice_client = self._voice_client(self._guild_id(guild))
@@ -1903,7 +2191,7 @@ def run_bot(program: ast.Program, token: str,
                            "components": []}
             view = make_view(payload)
             sent = await _unwrap(message).edit(
-                view=view, **edit_kwargs(payload))
+                view=view, **await edit_kwargs(payload))
             if view is not None:
                 view.message = sent
             payload["message"] = _MessageView(sent)
@@ -2000,7 +2288,7 @@ def run_bot(program: ast.Program, token: str,
                            "components": []}
             view = make_view(payload)
             sent = await _unwrap(member).send(
-                view=view, **payload_kwargs(payload, reference=True))
+                view=view, **await payload_kwargs(payload, reference=True))
             if view is not None:
                 view.message = sent
             payload["message"] = _MessageView(sent)
@@ -2175,8 +2463,11 @@ def run_bot(program: ast.Program, token: str,
             if isinstance(payload, str):
                 payload = {"content": payload, "embeds": [],
                            "components": []}
+            if payload.get("stickers"):
+                raise SabaError(
+                    "Webhook ではステッカーを送れません。")
             view = make_view(payload)
-            kwargs = payload_kwargs(payload)
+            kwargs = await payload_kwargs(payload)
             if payload.get("username"):
                 kwargs["username"] = payload["username"]
             if payload.get("avatar_url"):
@@ -2973,6 +3264,387 @@ def run_bot(program: ast.Program, token: str,
                 raw_sound = _unwrap(sound)
             await _unwrap(channel).send_sound(raw_sound)
 
+        # 📌 メディア・リアクション・権限（実Discord）
+        @property
+        def bot_member(self) -> Any:
+            guild = self._guild_raw()
+            me = getattr(guild, "me", None) if guild else None
+            return _MemberView(me) if me is not None else None
+
+        def _resolve_bot_path(self, relative: str, what: str,
+                              extensions: Any = None) -> tuple[str, Path]:
+            relative = validate_relative_path(
+                relative, what, extensions)
+            path = (audio_base / relative).resolve()
+            if not path.is_relative_to(audio_base):
+                raise SabaError(
+                    f"{what} のパスはBotフォルダ内の相対パスに"
+                    "してください。")
+            return relative, path
+
+        def _local_result(self, relative: str, path: Path,
+                          options: dict[str, Any]) -> LocalFile:
+            result = LocalFile(
+                path=relative, size=path.stat().st_size,
+                content_type=guess_content_type(relative),
+                spoiler=bool(options.get("spoiler")),
+                description=str(options.get("description", "") or ""))
+            if extension_of(relative) == ".png":
+                info = media_image_info(
+                    path.read_bytes(), result.filename)
+                result.width = int(info["width"])
+                result.height = int(info["height"])
+            return result
+
+        def _write_bot_file(self, relative: str, path: Path,
+                            data: bytes, options: dict[str, Any],
+                            what: str) -> LocalFile:
+            if path.exists() and not options.get("overwrite"):
+                raise SabaError(
+                    f"{relative} はすでにあります。"
+                    "overwrite: true で上書きできます。")
+            if len(data) > MAX_ATTACHMENT_SIZE:
+                raise SabaError(
+                    f"{what} が大きすぎます"
+                    f"（{MAX_ATTACHMENT_SIZE}バイトまで）。")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            return self._local_result(relative, path, options)
+
+        async def _source_bytes(self, source: Any, what: str
+                                ) -> tuple[bytes, str]:
+            if isinstance(source, LocalFile):
+                relative, path = self._resolve_bot_path(
+                    source.path, what, SEND_EXTENSIONS)
+                if not path.is_file():
+                    raise SabaError(
+                        f"ファイル {relative} が見つかりません。")
+                if path.stat().st_size > MAX_ATTACHMENT_SIZE:
+                    raise SabaError(
+                        f"ファイル {relative} が大きすぎます"
+                        f"（{MAX_ATTACHMENT_SIZE}バイトまで）。")
+                return path.read_bytes(), source.filename
+            if isinstance(source, str):
+                relative, path = self._resolve_bot_path(source, what)
+                if not path.is_file():
+                    raise SabaError(
+                        f"ファイル {relative} が見つかりません。")
+                return path.read_bytes(), path.name
+            raw = _unwrap(source)
+            filename = str(getattr(raw, "filename", "") or "")
+            if filename and hasattr(raw, "read"):
+                if int(getattr(raw, "size", 0) or 0) > (
+                        MAX_ATTACHMENT_SIZE):
+                    raise SabaError(
+                        "添付ファイルが大きすぎます"
+                        f"（{MAX_ATTACHMENT_SIZE}バイトまで）。")
+                return await raw.read(), filename
+            raise SabaError(f"{what} の対象が分かりません。")
+
+        def local_file(self, path: str,
+                       options: dict[str, Any]) -> LocalFile:
+            relative, resolved = self._resolve_bot_path(
+                path, "local_file", SEND_EXTENSIONS)
+            if not resolved.is_file():
+                raise SabaError(
+                    f"ファイル {relative} が見つかりません。"
+                    "Botフォルダからの相対パスを確認してください。")
+            if resolved.stat().st_size > MAX_ATTACHMENT_SIZE:
+                raise SabaError(
+                    f"ファイル {relative} が大きすぎます"
+                    f"（{MAX_ATTACHMENT_SIZE}バイトまで）。")
+            return self._local_result(relative, resolved, options)
+
+        async def download_attachment(
+                self, source: Any, dest: str,
+                options: dict[str, Any]) -> LocalFile:
+            relative, path = self._resolve_bot_path(
+                dest, "download_attachment", SEND_EXTENSIONS)
+            extensions = options.get("extensions")
+            if extensions:
+                allowed = {
+                    "." + str(item).lstrip(".").lower()
+                    for item in extensions}
+                if extension_of(relative) not in allowed:
+                    raise SabaError(
+                        "保存先の拡張子が extensions に"
+                        "入っていません。")
+            data, _ = await self._source_bytes(
+                source, "download_attachment")
+            max_size = int(options.get("max_size")
+                           or DEFAULT_DOWNLOAD_SIZE)
+            if len(data) > max_size:
+                raise SabaError(
+                    f"添付ファイルが大きすぎます"
+                    f"（{max_size}バイトまで）。")
+            return self._write_bot_file(
+                relative, path, data, options, "download_attachment")
+
+        def make_image(self, dest: str,
+                       options: dict[str, Any]) -> LocalFile:
+            relative, path = self._resolve_bot_path(
+                dest, "make_image", {".png"})
+            data = make_image_bytes(
+                int(options.get("width", 800)),
+                int(options.get("height", 450)),
+                color=str(options.get("color", "#5865F2") or "#5865F2"),
+                accent=str(options.get("accent", "") or ""),
+                text=str(options.get("text", "") or ""))
+            result = self._write_bot_file(
+                relative, path, data, options, "make_image")
+            result.width = int(options.get("width", 800))
+            result.height = int(options.get("height", 450))
+            return result
+
+        async def process_image(self, source: Any, dest: str,
+                                options: dict[str, Any]) -> LocalFile:
+            relative, path = self._resolve_bot_path(
+                dest, "process_image", IMAGE_EXTENSIONS)
+            data, filename = await self._source_bytes(
+                source, "process_image")
+            max_size = options.get("max_size")
+            if max_size is not None and len(data) > int(max_size):
+                raise SabaError(
+                    f"画像が大きすぎます（{int(max_size)}バイトまで）。")
+            output, width, height = process_image_bytes(
+                data, filename, path.name, options)
+            result = self._write_bot_file(
+                relative, path, output, options, "process_image")
+            result.width = width
+            result.height = height
+            return result
+
+        async def overlay_image(self, source: Any, overlay: Any,
+                                dest: str,
+                                options: dict[str, Any]) -> LocalFile:
+            relative, path = self._resolve_bot_path(
+                dest, "overlay_image", IMAGE_EXTENSIONS)
+            data, filename = await self._source_bytes(
+                source, "overlay_image")
+            over, over_name = await self._source_bytes(
+                overlay, "overlay_image")
+            max_size = options.get("max_size")
+            if max_size is not None and max(
+                    len(data), len(over)) > int(max_size):
+                raise SabaError(
+                    f"画像が大きすぎます（{int(max_size)}バイトまで）。")
+            output, width, height = overlay_image_bytes(
+                data, filename, over, over_name, path.name, options)
+            result = self._write_bot_file(
+                relative, path, output, options, "overlay_image")
+            result.width = width
+            result.height = height
+            return result
+
+        async def image_info(self, source: Any,
+                             options: dict[str, Any]) -> dict[str, Any]:
+            data, filename = await self._source_bytes(
+                source, "image_info")
+            return media_image_info(data, filename)
+
+        async def transcribe_file(self, source: Any,
+                                  options: dict[str, Any]) -> Transcript:
+            if isinstance(source, str):
+                relative, path = self._resolve_bot_path(
+                    source, "transcribe_file", AUDIO_FILE_EXTENSIONS)
+            elif isinstance(source, LocalFile):
+                relative, path = self._resolve_bot_path(
+                    source.path, "transcribe_file",
+                    AUDIO_FILE_EXTENSIONS)
+            else:
+                # 💡 添付は一時的に保存せず、Botフォルダへ置いてから
+                filename = str(getattr(source, "filename", "") or "")
+                if extension_of(filename) not in AUDIO_FILE_EXTENSIONS:
+                    raise SabaError(
+                        "transcribe_file できるのは音声ファイルだけです"
+                        "（mp3、wav、ogg、opus、m4a、flac、webm）。")
+                data, _ = await self._source_bytes(
+                    source, "transcribe_file")
+                relative = f"recordings/transcribe-{filename}"
+                relative, path = self._resolve_bot_path(
+                    relative, "transcribe_file", AUDIO_FILE_EXTENSIONS)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+                try:
+                    return await asyncio.to_thread(
+                        SpeechToText.from_env().transcribe, path,
+                        str(options.get("language", "") or ""))
+                finally:
+                    path.unlink(missing_ok=True)
+            if not path.is_file():
+                raise SabaError(
+                    f"ファイル {relative} が見つかりません。")
+            return await asyncio.to_thread(
+                SpeechToText.from_env().transcribe, path,
+                str(options.get("language", "") or ""))
+
+        def resolve_emoji(self, guild: Any, text: str) -> str:
+            if text.startswith("<"):
+                return text
+            name = text.strip(":")
+            raw_guild = _unwrap(guild)
+            for emoji in getattr(raw_guild, "emojis", []) or []:
+                if name in {str(getattr(emoji, "id", "")),
+                            str(getattr(emoji, "name", ""))}:
+                    return str(emoji)
+            if text.startswith(":") and text.endswith(":"):
+                raise SabaError(
+                    f"カスタム絵文字 {name} が見つかりません。"
+                    "list_emojis で確認してください。")
+            return text
+
+        def resolve_sticker(self, guild: Any, value: Any) -> Any:
+            if not isinstance(value, str):
+                return value
+            raw_guild = _unwrap(guild)
+            for sticker in getattr(raw_guild, "stickers", []) or []:
+                if value in {str(getattr(sticker, "id", "")),
+                             str(getattr(sticker, "name", ""))}:
+                    return _StickerView(sticker)
+            raise SabaError(
+                f"ステッカー {value} が見つかりません。"
+                "list_stickers で確認してください。")
+
+        async def send_sticker(self, channel: Any, sticker: Any,
+                               options: dict[str, Any]) -> None:
+            await _unwrap(channel).send(
+                stickers=[_unwrap(sticker)],
+                allowed_mentions=discord.AllowedMentions.none())
+
+        async def remove_user_reaction(
+                self, message: Any, emoji: str, member: Any,
+                options: dict[str, Any]) -> None:
+            await _unwrap(message).remove_reaction(
+                emoji, _unwrap(member))
+
+        async def clear_reaction(self, message: Any, emoji: str,
+                                 options: dict[str, Any]) -> None:
+            await _unwrap(message).clear_reaction(emoji)
+
+        async def reaction_users(self, message: Any, emoji: str,
+                                 limit: int) -> list[Any]:
+            raw_message = _unwrap(message)
+            for reaction in getattr(raw_message, "reactions", []) or []:
+                if str(getattr(reaction, "emoji", "")) != emoji:
+                    continue
+                users: list[Any] = []
+                async for user in reaction.users(limit=limit):
+                    users.append(_MemberView(user))
+                return users
+            return []
+
+        async def mute_member(self, member: Any,
+                              options: dict[str, Any]) -> None:
+            await _unwrap(member).edit(
+                mute=True, reason=self._reason(options))
+
+        async def unmute_member(self, member: Any,
+                                options: dict[str, Any]) -> None:
+            await _unwrap(member).edit(
+                mute=False, reason=self._reason(options))
+
+        async def deafen_member(self, member: Any,
+                                options: dict[str, Any]) -> None:
+            await _unwrap(member).edit(
+                deafen=True, reason=self._reason(options))
+
+        async def undeafen_member(self, member: Any,
+                                  options: dict[str, Any]) -> None:
+            await _unwrap(member).edit(
+                deafen=False, reason=self._reason(options))
+
+        async def move_member(self, member: Any, channel: Any,
+                              options: dict[str, Any]) -> None:
+            await _unwrap(member).edit(
+                voice_channel=(_unwrap(channel)
+                               if channel is not None else None),
+                reason=self._reason(options))
+
+        async def disconnect_member(self, member: Any,
+                                    options: dict[str, Any]) -> None:
+            await _unwrap(member).edit(
+                voice_channel=None, reason=self._reason(options))
+
+        def channel_overwrites(self, channel: Any
+                               ) -> list[dict[str, Any]]:
+            view = channel if hasattr(channel, "overwrites") else (
+                _ChannelView(_unwrap(channel)))
+            return list(view.overwrites)
+
+        async def edit_channel_overwrite(
+                self, channel: Any, target: Any,
+                options: dict[str, Any]) -> None:
+            raw_channel = _unwrap(channel)
+            raw_target = _unwrap(target)
+            current = raw_channel.overwrites.get(raw_target)
+            overwrite = (discord.PermissionOverwrite.from_pair(
+                *current.pair()) if current is not None
+                else discord.PermissionOverwrite())
+            for name in options.get("allow", []):
+                setattr(overwrite, name, True)
+            for name in options.get("deny", []):
+                setattr(overwrite, name, False)
+            for name in options.get("neutral", []):
+                setattr(overwrite, name, None)
+            await raw_channel.set_permissions(
+                raw_target, overwrite=overwrite,
+                reason=self._reason(options))
+
+        async def sync_channel_permissions(
+                self, channel: Any, options: dict[str, Any]) -> None:
+            raw_channel = _unwrap(channel)
+            if getattr(raw_channel, "category", None) is None:
+                raise SabaError(
+                    "カテゴリに属していないチャンネルは"
+                    "同期できません。")
+            await raw_channel.edit(
+                sync_permissions=True, reason=self._reason(options))
+
+        async def _lock_like(self, channel: Any,
+                             options: dict[str, Any],
+                             lock: bool) -> None:
+            raw_channel = _unwrap(channel)
+            guild = getattr(raw_channel, "guild", None)
+            everyone = getattr(guild, "default_role", None)
+            if everyone is None:
+                raise SabaError("サーバーが分かりません。")
+            channel_type = str(
+                getattr(getattr(raw_channel, "type", None), "name", "")
+                or "")
+            permission = ("connect" if channel_type in {
+                "voice", "stage_voice"} else "send_messages")
+            await self.edit_channel_overwrite(
+                channel,
+                _RoleView(everyone),
+                {"allow": [],
+                 "deny": [permission] if lock else [],
+                 "neutral": [] if lock else [permission],
+                 "reason": options.get("reason", "")})
+
+        async def lock_channel(self, channel: Any,
+                               options: dict[str, Any]) -> None:
+            await self._lock_like(channel, options, True)
+
+        async def unlock_channel(self, channel: Any,
+                                 options: dict[str, Any]) -> None:
+            await self._lock_like(channel, options, False)
+
+        def permission_names_for(self, member: Any,
+                                 channel: Any = None) -> list[str]:
+            raw_member = _unwrap(member)
+            if channel is not None:
+                raw_channel = _unwrap(channel)
+                permissions_for = getattr(
+                    raw_channel, "permissions_for", None)
+                if callable(permissions_for):
+                    return _permission_names(
+                        permissions_for(raw_member))
+            guild_permissions = getattr(
+                raw_member, "guild_permissions", None)
+            if guild_permissions is not None:
+                return _permission_names(guild_permissions)
+            return _permission_names(raw_member)
+
         # 📌 音声操作（共有マネージャへ委ねる）
         def voice_status(self, guild: Any) -> dict[str, Any]:
             return voice_manager.voice_status(guild)
@@ -3004,6 +3676,14 @@ def run_bot(program: ast.Program, token: str,
         async def stop_playback(self, guild: Any,
                                 options: dict[str, Any]) -> None:
             await voice_manager.stop_playback(guild, options)
+
+        async def start_recording(self, guild: Any,
+                                  options: dict[str, Any]) -> None:
+            await voice_manager.start_recording(guild, options)
+
+        async def stop_recording(self, guild: Any,
+                                 options: dict[str, Any]) -> Any:
+            return await voice_manager.stop_recording(guild, options)
 
         @staticmethod
         def _find(items: Any, wanted: str) -> Any:
@@ -3044,13 +3724,13 @@ def run_bot(program: ast.Program, token: str,
             view = make_view(payload, self.message.author.id)
             if payload.get("reference") is not None:
                 sent = await self.message.channel.send(
-                    view=view, **payload_kwargs(payload, reference=True))
+                    view=view, **await payload_kwargs(payload, reference=True))
             else:
                 allowed = payload.get("allowed_mentions") or {}
                 sent = await self.message.reply(
                     view=view, mention_author=bool(
                         allowed.get("replied_user")),
-                    **payload_kwargs(payload))
+                    **await payload_kwargs(payload))
             if view is not None:
                 view.message = sent
             payload["message"] = _MessageView(sent)
@@ -3060,7 +3740,7 @@ def run_bot(program: ast.Program, token: str,
                 payload = {"content": payload, "embeds": [], "components": []}
             view = make_view(payload, self.message.author.id)
             sent = await _unwrap(channel).send(
-                view=view, **payload_kwargs(payload, reference=True))
+                view=view, **await payload_kwargs(payload, reference=True))
             if view is not None:
                 view.message = sent
             payload["message"] = _MessageView(sent)
@@ -3112,7 +3792,7 @@ def run_bot(program: ast.Program, token: str,
             view = make_view(payload, self.interaction.user.id)
             sent = await self.interaction.followup.send(
                 ephemeral=ephemeral, view=view, wait=True,
-                **payload_kwargs(payload))
+                **await payload_kwargs(payload))
             if view is not None:
                 view.message = sent
             payload["message"] = _MessageView(sent)
@@ -3128,11 +3808,11 @@ def run_bot(program: ast.Program, token: str,
             if self.interaction.response.is_done():
                 sent = await self.interaction.followup.send(
                     ephemeral=ephemeral, view=view,
-                    wait=True, **payload_kwargs(payload))
+                    wait=True, **await payload_kwargs(payload))
             else:
                 await self.interaction.response.send_message(
                     ephemeral=ephemeral, view=view,
-                    **payload_kwargs(payload))
+                    **await payload_kwargs(payload))
                 sent = await self.interaction.original_response()
             if view is not None:
                 view.message = sent
@@ -3143,7 +3823,7 @@ def run_bot(program: ast.Program, token: str,
                 payload = {"content": payload, "embeds": [], "components": []}
             view = make_view(payload, self.interaction.user.id)
             sent = await _unwrap(channel).send(
-                view=view, **payload_kwargs(payload, reference=True))
+                view=view, **await payload_kwargs(payload, reference=True))
             if view is not None:
                 view.message = sent
             payload["message"] = _MessageView(sent)
@@ -3152,7 +3832,7 @@ def run_bot(program: ast.Program, token: str,
             if isinstance(payload, str):
                 payload = {"content": payload, "embeds": [], "components": []}
             view = make_view(payload, self.interaction.user.id)
-            kwargs = edit_kwargs(payload)
+            kwargs = await edit_kwargs(payload)
             if self.interaction.response.is_done():
                 message = getattr(self.interaction, "message", None)
                 if message is not None:
@@ -3208,10 +3888,10 @@ def run_bot(program: ast.Program, token: str,
                 if payload.get("reference") is not None:
                     sent = await self.message.channel.send(
                         view=view,
-                        **payload_kwargs(payload, reference=True))
+                        **await payload_kwargs(payload, reference=True))
                 else:
                     sent = await self.message.reply(
-                        view=view, **payload_kwargs(payload))
+                        view=view, **await payload_kwargs(payload))
                 if view is not None:
                     view.message = sent
                 payload["message"] = _MessageView(sent)
@@ -3224,7 +3904,7 @@ def run_bot(program: ast.Program, token: str,
                 payload = {"content": payload, "embeds": [], "components": []}
             view = make_view(payload)
             sent = await _unwrap(channel).send(
-                view=view, **payload_kwargs(payload, reference=True))
+                view=view, **await payload_kwargs(payload, reference=True))
             if view is not None:
                 view.message = sent
             payload["message"] = _MessageView(sent)
@@ -3368,6 +4048,24 @@ def run_bot(program: ast.Program, token: str,
             LogAdapter(guild=guild), guild)
 
     voice_manager.on_track_end = _dispatch_playback_end
+
+    async def _dispatch_recording_end(
+            guild: Any, recording: Recording,
+            transcript: Transcript | None) -> None:
+        guild_view = _GuildView(guild)
+        await dispatch_event(
+            "recording_end",
+            {"guild": guild_view, "recording": recording,
+             "channel": recording.channel},
+            LogAdapter(guild=guild), guild)
+        if transcript is not None:
+            await dispatch_event(
+                "transcription",
+                {"guild": guild_view, "transcript": transcript,
+                 "channel": recording.channel},
+                LogAdapter(guild=guild), guild)
+
+    voice_manager.on_recording_end = _dispatch_recording_end
 
     async def apply_declared_presence() -> None:
         if bot_decl.presence_status:

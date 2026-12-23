@@ -206,6 +206,14 @@ class PayloadDecl:
     allow_targets: list[Any] = field(default_factory=list)
     # 💡 返信参照にするメッセージの式
     reference: Any = None
+    # 💡 添付するファイル（パス文字列・file・attachment の式）
+    attachments: list[Any] = field(default_factory=list)
+    # 💡 送信するステッカー（対象・名前・IDの式）
+    stickers: list[Any] = field(default_factory=list)
+    # 💡 埋め込み動画・GIFのURL式（本文へ足して埋め込ませる）
+    media_urls: list[tuple[str, Any]] = field(default_factory=list)
+    # 💡 編集時に既存の添付を消す
+    clear_attachments: bool = False
 
 
 @dataclass
@@ -367,6 +375,8 @@ class BotDecl:
     presence_activity: str = ""
     presence_text: str = ""
     presence_url: str = ""
+    # 💡 音声受信・録音の明示opt-in（既定は無効）
+    voice_recording: bool = False
 
 
 @dataclass

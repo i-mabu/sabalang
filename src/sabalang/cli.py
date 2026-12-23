@@ -74,6 +74,14 @@ def _print_actions(label: str, result) -> None:
             title = embed.get("title", "")
             description = embed.get("description", "")
             print(f"[{label}:embed] {title} {description}".rstrip())
+        payload = getattr(action, "payload", None) or {}
+        for entry in payload.get("attachments", []) or []:
+            print(f"[{label}:attach] {entry.get('filename', '')}")
+        for sticker in payload.get("stickers", []) or []:
+            print(f"[{label}:sticker] "
+                  f"{getattr(sticker, 'name', sticker)}")
+        for url in payload.get("media_urls", []) or []:
+            print(f"[{label}:media] {url}")
         if action.poll is not None:
             print(f"[{label}:poll] {action.poll['question']}")
         if action.layout is not None:
@@ -197,7 +205,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
                     "create_private_threads",
                     "send_messages_in_threads", "manage_events",
                     "create_expressions", "manage_expressions",
-                    "use_soundboard", "mute_members"},
+                    "use_soundboard", "mute_members", "deafen_members",
+                    "move_members", "attach_files", "embed_links",
+                    "use_external_stickers", "use_external_emojis",
+                    "send_messages", "view_channel", "add_reactions"},
                     voice_channel=FakeChannel(
                         id="200000000000000003", name="vc", type="voice")),
                 guild=FakeGuild(channels=[
@@ -274,7 +285,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
                     "create_private_threads",
                     "send_messages_in_threads", "manage_events",
                     "create_expressions", "manage_expressions",
-                    "use_soundboard", "mute_members"},
+                    "use_soundboard", "mute_members", "deafen_members",
+                    "move_members", "attach_files", "embed_links",
+                    "use_external_stickers", "use_external_emojis",
+                    "send_messages", "view_channel", "add_reactions"},
                 voice_channel=FakeChannel(
                     id="200000000000000003", name="vc", type="voice"))
             dispatchers = {
