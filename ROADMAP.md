@@ -366,3 +366,27 @@ store が分かれてポイントが連動しなかった問題への対応。
   偽Discordは同じ `shared_store=` / `shared_store_path=` の
   注入で複数Bot連携を再現できる
 - サンプル `examples/shared-points.saba` を追加
+
+## ✅ 第17段階: localhost HTTP・文字起こし実接続（v0.17.0）
+
+nightcalm 試作で挙がったP0不足機能の第3段階（#8）。
+localhostのllamaへ接続できず `/ai` が書けないことと、
+whisper実接続が無く `/transcribe` が未実装案内のみだった
+ことへの対応。
+
+- `allow_local "127.0.0.1:11434"`: ループバックの
+  ホスト:ポート完全一致だけを明示opt-inで許可。
+  ワイルドカード不可、その宛先だけ平文HTTP可。
+  許可外ポート・プライベートLAN・メタデータ宛先は
+  opt-in しても拒否。リダイレクト先も再検査し、
+  `localhost` の解決先がループバック以外なら接続しない
+- 文字起こし: `SABA_STT_URL` 設定時だけ Whisper互換
+  エンジンへ実接続。OpenAI互換
+  `/v1/audio/transcriptions` と whisper.cpp `/inference`
+  （`SABA_STT_FORMAT=whisper`、URL末尾で自動判定）の
+  両形式、`SABA_STT_API_KEY` / `SABA_STT_TIMEOUT`、
+  `transcribe_file` の `prompt` に対応。リダイレクト
+  不追従、メタデータ宛先拒否、サイズ・タイムアウト上限、
+  エラーは日本語で status のみ案内
+- サンプル `examples/local-ai.saba` を追加し CI 対象へ。
+  検証はモックサーバーまでで、実whisper・実Discordは未実施

@@ -7,6 +7,10 @@
 - 接続先IPがプライベート・ループバック等なら送らない（SSRF対策）。
   名前解決したIPへ直接つなぎ、TLSのホスト名検証は元の名前で行う
   ため、解決後の差し替え（DNSリバインディング）も防ぐ
+- 例外は http { allow_local "127.0.0.1:11434" } の明示opt-inだけ。
+  ループバックのホスト:ポート完全一致（ワイルドカード不可）で、
+  その宛先に限って平文httpも使える。プライベートLANやクラウド
+  メタデータ等の危険先は opt-in しても送らない
 - タイムアウト・応答サイズ・リダイレクト回数に上限がある
 - URLへの認証情報埋め込みと、危険なヘッダーは受け付けない
 """
@@ -73,10 +77,79 @@ def _is_public_ip(text: str) -> bool:
     return bool(address.is_global)
 
 
+# 📌 ローカル許可（allow_local）
+def parse_allow_local(entry: str) -> tuple[str, int] | None:
+    """allow_local の1件を (ホスト, ポート) にする。不正なら None。
+
+    書けるのはループバックだけ: "127.0.0.1:11434"、
+    "localhost:8080"、"[::1]:9000"。ポート必須、ワイルドカードや
+    プライベートLAN・メタデータ宛先は書けない。
+    """
+    text = str(entry).strip().lower()
+    if not text or "*" in text or "/" in text or "@" in text:
+        return None
+    if text.startswith("["):
+        closing = text.find("]")
+        if closing < 0 or text[closing + 1:closing + 2] != ":":
+            return None
+        host = text[1:closing]
+        port_text = text[closing + 2:]
+    else:
+        host, separator, port_text = text.rpartition(":")
+        if not separator:
+            return None
+    if not port_text.isdigit():
+        return None
+    port = int(port_text)
+    if not 1 <= port <= 65535:
+        return None
+    host = host.rstrip(".")
+    if host == "localhost":
+        return (host, port)
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return None
+    if not address.is_loopback:
+        return None
+    return (address.compressed, port)
+
+
+def valid_allow_local(entry: str) -> bool:
+    """allow_local に書ける指定かどうか。"""
+    return parse_allow_local(entry) is not None
+
+
+def local_allowed(host: str, port: int,
+                  entries: list[str]) -> bool:
+    """ホスト:ポートが allow_local に完全一致するかどうか。"""
+    lowered = host.strip().lower().rstrip(".")
+    try:
+        lowered = ipaddress.ip_address(lowered).compressed
+    except ValueError:
+        pass
+    for entry in entries or []:
+        parsed = parse_allow_local(entry)
+        if parsed is not None and parsed == (lowered, port):
+            return True
+    return False
+
+
+def _is_local_host(host: str) -> bool:
+    """localhost かループバックIPかどうか。"""
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return bool(ipaddress.ip_address(host).is_loopback)
+    except ValueError:
+        return False
+
+
 def validate_url(url: str, allow_hosts: list[str],
                  allow_http: bool = False,
                  line: int | None = None,
-                 filename: str | None = None) -> Any:
+                 filename: str | None = None,
+                 allow_local: list[str] | None = None) -> Any:
     """URLの形と送信先を検査し、分解結果を返す。"""
     def fail(message: str) -> SabaError:
         return SabaError(message, line, filename)
@@ -89,24 +162,42 @@ def validate_url(url: str, allow_hosts: list[str],
     scheme = parts.scheme.lower()
     if scheme not in {"https", "http"}:
         raise fail("http のURLは https:// で始めてください。")
-    if scheme == "http" and not allow_http:
-        raise fail(
-            "http:// は既定で使えません。bot 宣言の http に "
-            "allow_http を書いた場合だけ使えます。")
     if parts.username or parts.password:
         raise fail("http のURLに認証情報を埋め込めません。")
     host = (parts.hostname or "").lower().rstrip(".")
     if not host:
         raise fail("http のURLにホストがありません。")
-    if host in {"localhost"} or host.endswith(
-            (".localhost", ".local", ".internal", ".home", ".lan")):
+    try:
+        port = parts.port
+    except ValueError:
+        raise fail("http のURLのポートが正しくありません。") from None
+    expected_port = 443 if scheme == "https" else 80
+    effective_port = port if port is not None else expected_port
+    # 💡 ローカル宛先は allow_local の完全一致だけが例外。
+    # 💡 その宛先に限って平文httpも使える（allow_http 不要）
+    if _is_local_host(host):
+        if local_allowed(host, effective_port, allow_local or []):
+            return parts
+        raise fail(
+            "http の送信先にローカルなホストは使えません。"
+            "同一マシンのサービスへつなぐ場合は、bot 宣言の "
+            "http に allow_local \"127.0.0.1:11434\" のように"
+            "ホスト:ポートを明示してください"
+            "（許可したポート以外へは送れません）。")
+    if scheme == "http" and not allow_http:
+        raise fail(
+            "http:// は既定で使えません。bot 宣言の http に "
+            "allow_http を書いた場合だけ使えます。")
+    if host.endswith((".local", ".internal", ".home", ".lan")):
         raise fail("http の送信先にローカルなホストは使えません。")
-    # 💡 IP直接指定は公開アドレスでも許可一覧の対象にしない
+    # 💡 IP直接指定は公開アドレスでも許可一覧の対象にしない。
+    # 💡 プライベート・メタデータ宛先は allow_local でも開かない
     try:
         ipaddress.ip_address(host)
         raise fail(
             "http の送信先はIPアドレスではなく、許可した"
-            "ホスト名で書いてください。")
+            "ホスト名で書いてください。同一マシンへは "
+            "allow_local でループバックを指定してください。")
     except ValueError:
         pass
     if not _HOST_NAME.match(host):
@@ -119,11 +210,6 @@ def validate_url(url: str, allow_hosts: list[str],
         raise fail(
             f"http の送信先 {host} は許可されていません。"
             "bot 宣言の http allow へ追加してください。")
-    try:
-        port = parts.port
-    except ValueError:
-        raise fail("http のURLのポートが正しくありません。") from None
-    expected_port = 443 if scheme == "https" else 80
     if port is not None and port != expected_port:
         raise fail(
             f"http のポートは {expected_port} だけ使えます。")
@@ -152,6 +238,53 @@ def _resolve_public(host: str, port: int,
                 "アドレスのため送りませんでした（SSRF対策）。",
                 line, filename)
         entry = (family, address)
+        if entry not in found:
+            found.append(entry)
+    if not found:
+        raise SabaError(
+            f"http の送信先 {host} を解決できませんでした。",
+            line, filename)
+    return found
+
+
+def _resolve_local(host: str, port: int,
+                   resolver: Callable[..., Any] | None,
+                   line: int | None,
+                   filename: str | None) -> list[tuple[int, str]]:
+    """ローカル宛先を解決し、ループバックIPだけを返す。
+
+    localhost が外部アドレスへ解決されるような差し替えが
+    あっても、ループバック以外へはつながない。
+    """
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        address = None
+    if address is not None:
+        family = (socket.AF_INET6 if address.version == 6
+                  else socket.AF_INET)
+        return [(family, address.compressed)]
+    lookup = resolver or socket.getaddrinfo
+    try:
+        infos = lookup(host, port, type=socket.SOCK_STREAM)
+    except (OSError, UnicodeError) as exc:
+        raise SabaError(
+            f"http の送信先 {host} を解決できませんでした。",
+            line, filename) from exc
+    found: list[tuple[int, str]] = []
+    for info in infos or []:
+        family = info[0]
+        text = str(info[4][0])
+        try:
+            resolved = ipaddress.ip_address(text)
+        except ValueError:
+            resolved = None
+        if resolved is None or not resolved.is_loopback:
+            raise SabaError(
+                "http の送信先がループバック以外へ解決された"
+                "ため送りませんでした（SSRF対策）。",
+                line, filename)
+        entry = (family, text)
         if entry not in found:
             found.append(entry)
     if not found:
@@ -237,7 +370,9 @@ def prepare_request(method: str, url: str,
                     default_timeout: float = DEFAULT_TIMEOUT,
                     default_max_bytes: int = DEFAULT_MAX_BYTES,
                     line: int | None = None,
-                    filename: str | None = None) -> dict[str, Any]:
+                    filename: str | None = None,
+                    allow_local: list[str] | None = None,
+                    ) -> dict[str, Any]:
     """送信前の検査を済ませたリクエスト記述を返す。"""
     opts = dict(options or {})
     allowed_keys = {
@@ -255,7 +390,8 @@ def prepare_request(method: str, url: str,
         raise SabaError(
             "http のメソッドは GET、POST、PUT、PATCH、DELETE、"
             "HEAD のどれかです。", line, filename)
-    parts = validate_url(url, allow_hosts, allow_http, line, filename)
+    parts = validate_url(url, allow_hosts, allow_http, line, filename,
+                         allow_local=allow_local)
     timeout = opts.get("timeout", default_timeout)
     if (not isinstance(timeout, (int, float))
             or isinstance(timeout, bool)
@@ -273,7 +409,7 @@ def prepare_request(method: str, url: str,
             "してください。", line, filename)
     headers = _clean_headers(opts.get("headers"), line, filename)
     headers.update(_env_headers(opts, line, filename))
-    headers.setdefault("User-Agent", "SabaLang/0.15.0")
+    headers.setdefault("User-Agent", "SabaLang/0.17.0")
     headers.setdefault("Accept", "application/json, text/plain, */*")
     body: bytes | None = None
     if "json" in opts and "body" in opts:
@@ -331,6 +467,8 @@ def prepare_request(method: str, url: str,
         "timeout": float(timeout),
         "max_bytes": int(max_bytes),
         "follow_redirects": bool(opts.get("follow_redirects", False)),
+        "local": _is_local_host(
+            (parts.hostname or "").lower().rstrip(".")),
     }
 
 
@@ -360,12 +498,13 @@ def _send_once(request: dict[str, Any], deadline: float,
                connector: Callable[..., Any] | None,
                line: int | None,
                filename: str | None) -> tuple[int, dict[str, str], bytes]:
-    """解決済み公開IPへ直接つないで1回送る。"""
+    """解決済みIPへ直接つないで1回送る（公開／許可済みローカル）。"""
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise SabaError(
             "http の通信がタイムアウトしました。", line, filename)
-    addresses = _resolve_public(
+    resolve = _resolve_local if request.get("local") else _resolve_public
+    addresses = resolve(
         request["host"], request["port"], resolver, line, filename)
     last_error: Exception | None = None
     for family, address in addresses:
@@ -377,6 +516,7 @@ def _send_once(request: dict[str, Any], deadline: float,
                     request["scheme"], request["host"])
             else:
                 raw = socket.socket(family, socket.SOCK_STREAM)
+                sock = raw
                 raw.settimeout(remaining)
                 raw.connect((address, request["port"]))
                 if request["scheme"] == "https":
@@ -391,7 +531,14 @@ def _send_once(request: dict[str, Any], deadline: float,
                 timeout=max(deadline - time.monotonic(), 0.1))
             connection.sock = sock
             headers = dict(request["headers"])
-            headers["Host"] = request["host"]
+            # 💡 非標準ポート（ローカル等）は Host へポートも付ける
+            host_header = request["host"]
+            if ":" in host_header and not host_header.startswith("["):
+                host_header = f"[{host_header}]"
+            default_port = 443 if request["scheme"] == "https" else 80
+            if request["port"] != default_port:
+                host_header = f"{host_header}:{request['port']}"
+            headers["Host"] = host_header
             headers["Connection"] = "close"
             if request["body"] is not None:
                 headers["Content-Length"] = str(len(request["body"]))
@@ -451,11 +598,13 @@ def perform_request(method: str, url: str,
                     filename: str | None = None,
                     resolver: Callable[..., Any] | None = None,
                     connector: Callable[..., Any] | None = None,
+                    allow_local: list[str] | None = None,
                     ) -> dict[str, Any]:
     """検査して送信し、応答レコードを返す（同期。呼び出し側で逃がす）。"""
     request = prepare_request(
         method, url, options, allow_hosts, allow_http,
-        default_timeout, default_max_bytes, line, filename)
+        default_timeout, default_max_bytes, line, filename,
+        allow_local=allow_local)
     deadline = time.monotonic() + request["timeout"]
     current = request
     for redirect_count in range(MAX_REDIRECTS + 1):
@@ -493,6 +642,6 @@ def perform_request(method: str, url: str,
         current = prepare_request(
             next_method, next_url, next_options, allow_hosts,
             allow_http, default_timeout, default_max_bytes,
-            line, filename)
+            line, filename, allow_local=allow_local)
     raise SabaError(  # pragma: no cover - 上の上限で止まる
         "http のリダイレクトが多すぎます。", line, filename)

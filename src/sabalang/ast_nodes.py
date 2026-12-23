@@ -426,6 +426,8 @@ class BotDecl:
     log_format: str = "text"
     # 💡 外部HTTP通信の許可先（空なら外部HTTPは使えない）
     http_allow_hosts: list[str] = field(default_factory=list)
+    # 💡 同一マシン宛ての許可（"127.0.0.1:11434" 完全一致のみ）
+    http_allow_local: list[str] = field(default_factory=list)
     http_allow_http: bool = False
     http_timeout: float = 5.0
     http_max_bytes: int = 262144

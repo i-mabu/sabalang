@@ -386,7 +386,11 @@ class Parser:
         while not self._is_symbol("}"):
             if self.peek().kind == "EOF":
                 raise self.error("http 宣言が閉じていません。", start)
-            if self._is_ident("allow"):
+            if self._is_ident("allow_local"):
+                self.advance()
+                decl.http_allow_local.extend(
+                    self._parse_string_list("http allow_local"))
+            elif self._is_ident("allow"):
                 self.advance()
                 decl.http_allow_hosts.extend(
                     self._parse_string_list("http allow"))
@@ -414,8 +418,8 @@ class Parser:
                 decl.http_max_bytes = int(token.value)
             else:
                 raise self.error(
-                    "http の中には allow、allow_http、timeout、"
-                    "max_bytes だけ書けます。")
+                    "http の中には allow、allow_local、allow_http、"
+                    "timeout、max_bytes だけ書けます。")
             self.skip_separators()
         self.advance()  # 💡 }
 

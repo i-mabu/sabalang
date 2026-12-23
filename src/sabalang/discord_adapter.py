@@ -3805,7 +3805,8 @@ def run_bot(program: ast.Program, token: str,
                 try:
                     return await asyncio.to_thread(
                         SpeechToText.from_env().transcribe, path,
-                        str(options.get("language", "") or ""))
+                        str(options.get("language", "") or ""),
+                        str(options.get("prompt", "") or ""))
                 finally:
                     path.unlink(missing_ok=True)
             if not path.is_file():
@@ -3813,7 +3814,8 @@ def run_bot(program: ast.Program, token: str,
                     f"ファイル {relative} が見つかりません。")
             return await asyncio.to_thread(
                 SpeechToText.from_env().transcribe, path,
-                str(options.get("language", "") or ""))
+                str(options.get("language", "") or ""),
+                str(options.get("prompt", "") or ""))
 
         def resolve_emoji(self, guild: Any, text: str) -> str:
             if text.startswith("<"):

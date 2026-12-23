@@ -750,15 +750,23 @@ def run_doctor(path_text: str = "bot.saba",
             checks.append(DoctorCheck(
                 "SABA_LOG_FORMAT", "error",
                 "text か json にしてください"))
-        if program.bot.http_allow_hosts:
+        if program.bot.http_allow_hosts or \
+                program.bot.http_allow_local:
+            local_text = (
+                "、ローカル許可: "
+                + "、".join(program.bot.http_allow_local)
+                if program.bot.http_allow_local else "")
             checks.append(DoctorCheck(
                 "外部HTTP", "ok",
                 "許可先: "
-                + "、".join(program.bot.http_allow_hosts)
+                + ("、".join(program.bot.http_allow_hosts)
+                   or "（公開ホストなし）")
+                + local_text
                 + f"（timeout {program.bot.http_timeout}秒、"
                 + f"応答上限 {program.bot.http_max_bytes}バイト、"
                 + ("http可" if program.bot.http_allow_http
-                   else "httpsのみ") + "）"))
+                   else "httpsのみ（allow_local宛てはhttp可）")
+                + "）"))
         # 💡 環境変数とBotオーナーは名前と設定有無だけ出す
         for env_name in program.bot.env_allow:
             if environ.get(env_name):
@@ -875,7 +883,27 @@ def run_doctor(path_text: str = "bot.saba",
                 "告知（consent_notice）なしでは開始できません。"
                 "実接続の受信には対応クライアントが必要です"))
         if voice_kinds & {"transcribe_file", "start_recording"}:
-            if environ.get("SABA_STT_COMMAND") or environ.get(
+            stt_format = str(
+                environ.get("SABA_STT_FORMAT", "") or "").strip()
+            stt_timeout = str(
+                environ.get("SABA_STT_TIMEOUT", "") or "").strip()
+            timeout_ok = True
+            if stt_timeout:
+                try:
+                    timeout_ok = 1 <= float(stt_timeout) <= 600
+                except ValueError:
+                    timeout_ok = False
+            if stt_format.lower() not in {"", "openai", "whisper"}:
+                checks.append(DoctorCheck(
+                    "文字起こしエンジン", "error",
+                    "SABA_STT_FORMAT は openai か whisper に"
+                    "してください"))
+            elif not timeout_ok:
+                checks.append(DoctorCheck(
+                    "文字起こしエンジン", "error",
+                    "SABA_STT_TIMEOUT は1〜600秒の数値に"
+                    "してください"))
+            elif environ.get("SABA_STT_COMMAND") or environ.get(
                     "SABA_STT_URL"):
                 checks.append(DoctorCheck(
                     "文字起こしエンジン", "ok",

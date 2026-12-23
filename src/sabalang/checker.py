@@ -33,7 +33,11 @@ from .commands import (
 )
 from .env_config import env_name_problem, owner_configured
 from .errors import SabaError
-from .http_client import host_allowed, valid_allow_host
+from .http_client import (
+    parse_allow_local,
+    valid_allow_host,
+    validate_url,
+)
 from .logbook import LOG_FORMATS, normalize_level
 from .media import SEND_EXTENSIONS, validate_relative_path
 from .scheduling import load_timezone, parse_daily_time
@@ -1721,6 +1725,25 @@ class Checker:
                     f"http allow {host} が重なっています。",
                     bot.line)
             seen_hosts.add(lowered)
+        if len(bot.http_allow_local) > 50:
+            raise self.error(
+                "http allow_local は50件までです。", bot.line)
+        seen_local: set[tuple[str, int]] = set()
+        for entry in bot.http_allow_local:
+            parsed_local = parse_allow_local(entry)
+            if parsed_local is None:
+                raise self.error(
+                    f"http allow_local の指定 {entry} が正しく"
+                    "ありません。ループバックのホスト:ポートを"
+                    '書いてください（例: allow_local '
+                    '"127.0.0.1:11434"）。ワイルドカードや'
+                    "プライベートLAN・メタデータ宛先は"
+                    "書けません。", bot.line)
+            if parsed_local in seen_local:
+                raise self.error(
+                    f"http allow_local {entry} が重なっています。",
+                    bot.line)
+            seen_local.add(parsed_local)
         if not 0.1 <= bot.http_timeout <= 30:
             raise self.error(
                 "http timeout は0.1〜30秒にしてください。",
@@ -5963,10 +5986,13 @@ class Checker:
 
         bot = self.program.bot
         allow_hosts = list(bot.http_allow_hosts) if bot else []
-        if not allow_hosts:
+        allow_local = list(bot.http_allow_local) if bot else []
+        if not allow_hosts and not allow_local:
             raise self.error(
                 "外部HTTPを使うには、bot 宣言に http { allow "
-                "\"api.example.com\" } のように許可先が必要です。",
+                "\"api.example.com\" } のように許可先が必要です。"
+                "同一マシン宛ては allow_local "
+                "\"127.0.0.1:11434\" と書きます。",
                 expr.line)
         if name == "http_request":
             require({2, 3})
@@ -5993,30 +6019,14 @@ class Checker:
         url_arg = expr.args[url_index]
         if isinstance(url_arg, ast.Literal) and isinstance(
                 url_arg.value, str):
-            from urllib.parse import urlsplit
-
-            parts = urlsplit(url_arg.value)
-            scheme = parts.scheme.lower()
-            if scheme not in {"https", "http"}:
-                raise self.error(
-                    "http のURLは https:// で始めてください。",
-                    expr.line)
-            if scheme == "http" and not (
-                    bot and bot.http_allow_http):
-                raise self.error(
-                    "http:// は既定で使えません。bot 宣言の http "
-                    "に allow_http を書いた場合だけ使えます。",
-                    expr.line)
-            host = (parts.hostname or "").lower()
-            if not host or not host_allowed(host, allow_hosts):
-                raise self.error(
-                    f"http の送信先 {host or '(なし)'} は許可"
-                    "されていません。bot 宣言の http allow へ"
-                    "追加してください。", expr.line)
-            if parts.username or parts.password:
-                raise self.error(
-                    "http のURLに認証情報を埋め込めません。",
-                    expr.line)
+            # 💡 実行時と同じ検査（allow_local・SSRF含む）を先に行う
+            try:
+                validate_url(
+                    url_arg.value, allow_hosts,
+                    bool(bot and bot.http_allow_http),
+                    allow_local=allow_local)
+            except SabaError as exc:
+                raise self.error(exc.message, expr.line) from exc
         # 💡 オプションの固定値は上限も検査する
         for arg in expr.args:
             if not isinstance(arg, ast.RecordLiteral):
@@ -6178,7 +6188,7 @@ class Checker:
                 raise self.error(
                     "transcribe_file の1番目は音声ファイルに"
                     "してください。", expr.line)
-            check_record(1, {"language"})
+            check_record(1, {"language", "prompt"})
             return "transcript"
         if name in {"reaction_users", "list_reaction_users"}:
             require({1, 2, 3},

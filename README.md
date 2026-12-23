@@ -4,8 +4,8 @@ Discordbot専用言語。拡張子は `.saba`、コマンドは `saba` です。
 
 | 項目 | 内容 |
 |---|---|
-| バージョン | v0.16.0 |
-| 状態 | 第16段階（Bot間DB共有・共有store） |
+| バージョン | v0.17.0 |
+| 状態 | 第17段階（localhost HTTP・文字起こし実接続） |
 | 実装 | Python 3.11+ |
 | ライセンス | MIT |
 
@@ -2056,19 +2056,34 @@ on transcription {
   `voice.recording` / `voice.transcribing` /
   `voice.listening` も読めます。
 - 文字起こしは読み上げ連携と対になる環境変数で
-  差し替えます。設定値は表示しません。
-  - `SABA_STT_URL`: Whisper互換HTTPエンジン。
+  差し替えます。環境変数を設定した場合だけエンジンへ
+  つなぐ明示opt-inで、設定値は表示しません。
+  - `SABA_STT_URL`: Whisper互換HTTPエンジン
+    （例: `http://127.0.0.1:9000`）。既定はOpenAI互換の
     `/v1/audio/transcriptions` へ multipart で送ります。
-  - `SABA_STT_MODEL`: モデル名（既定 `whisper-1`）。
+  - `SABA_STT_FORMAT`: `openai`（既定）か `whisper`。
+    `whisper` は whisper.cpp サーバーの `/inference` へ
+    送ります。URL自体がどちらの末尾でも自動判定します。
+  - `SABA_STT_MODEL`: モデル名（既定 `whisper-1`、
+    OpenAI互換のみ）。`SABA_STT_API_KEY`: 認証が要る
+    エンジン向けの Bearer キー（表示しません）。
+    `SABA_STT_TIMEOUT`: 秒数（既定120、1〜600）。
   - `SABA_STT_COMMAND`: 外部コマンド。`{input}` が必須で
     `{language}` も置換します。シェルは使わず、標準出力の
-    文章を受け取ります。
-  - 未設定の場合は日本語エラーで案内します。
+    文章を受け取ります。URLと両方設定時はコマンド優先です。
+  - 未設定の場合は日本語エラーで案内し、どこへも送りません。
+  - リダイレクトは追わず、URLへの認証情報埋め込みと
+    クラウドメタデータ・リンクローカル宛先は拒否します。
+    音声は25,000,000バイトまで、応答にも上限があります。
+    エンジンがエラーを返した場合は status だけを案内し、
+    応答本文やキーは出しません。
 - `transcribe_file("recordings/voice.wav", {language:
-  "ja"})` で音声ファイル（mp3 / wav / ogg / opus / m4a /
-  flac / webm）を文字起こしできます。戻り値は
-  `transcript` 型で `text` / `language` /
-  `duration_seconds` が読めます。
+  "ja", prompt: "会議の録音です"})` で音声ファイル
+  （mp3 / wav / ogg / opus / m4a / flac / webm）を
+  文字起こしできます。`prompt` は任意で、固有名詞などの
+  ヒントを渡せます。戻り値は `transcript` 型で `text` /
+  `language` / `duration_seconds` が読めます
+  （エンジンが返した言語・秒数を反映します）。
 - 実接続の音声受信は、discord.py 本体に受信 sink が
   無いため、任意依存 `pip install ".[voice-recv]"`
   （discord-ext-voice-recv）が入っている場合に
@@ -2347,6 +2362,17 @@ command demo {
   URL内認証情報・非標準ポートを拒否し、DNS解決先が
   内部アドレスなら接続しません。解決済みIPへ直接つなぎ、
   TLSのホスト名検証は元の名前で行います
+- 同一マシンのサービス（llama / Ollama等）へは
+  `allow_local "127.0.0.1:11434"` の明示opt-inでつなげます
+  （サンプルは `examples/local-ai.saba`）。書けるのは
+  ループバックのホスト:ポート完全一致だけ
+  （`localhost:8080`、`[::1]:9000` も可）で、
+  ワイルドカードは不可です。その宛先に限って平文HTTPも
+  使え（`allow_http` 不要）、許可していないポート・
+  プライベートLAN・クラウドメタデータ宛先は
+  opt-in しても拒否します。リダイレクト先も同じ検査を
+  通し、`localhost` がループバック以外へ解決された
+  場合は接続しません
 - タイムアウトは既定5秒（0.1〜30秒）、応答は既定
   262,144バイト（1,024〜1,048,576バイト）まで。
   リクエスト本文は65,536バイトまで
@@ -2507,6 +2533,54 @@ command whoami {
   部品の `owner_only` は「その部品を出した人だけ操作可」の
   意味で、どちらも従来どおりです。Botオーナーとは別物です。
 
+## ローカル連携（第17段階）
+
+サンプルは `examples/local-ai.saba` です。nightcalm 試作で
+挙がったP0不足機能の第3段階として、同一マシンのHTTP
+サービスと文字起こしエンジンへの実接続を追加しました（#8）。
+どちらも明示opt-inで、既定の拒否・未設定時の案内は
+従来どおりです。
+
+### localhostへのHTTP（allow_local）
+
+```saba
+bot "localaibot" {
+  intents guilds
+  http {
+    allow_local "127.0.0.1:11434"
+    timeout 30
+  }
+}
+
+command ai {
+  description "同一マシンのAIへ聞きます"
+  option text: string {
+    description "質問"
+    required
+  }
+  let response = http_post("http://127.0.0.1:11434/api/chat", {model: "local-model", stream: false, messages: [{role: "user", content: text}]})
+  reply response.json.message.content
+}
+```
+
+- `allow_local` はループバックのホスト:ポート完全一致
+  だけを許可します。許可外ポート、プライベートLAN、
+  クラウドメタデータ宛先は拒否したままです。
+- 公開ホスト向けの `allow` と併用でき、タイムアウト・
+  応答サイズ・リダイレクト検査は従来どおり効きます。
+- dry-run / `saba test` / 偽Discordは実通信せず、
+  `fake.add_http_response` のスタブで検証できます。
+
+### 文字起こしの実接続
+
+`SABA_STT_URL` を設定すると、`transcribe_file` と録音後の
+文字起こしが Whisper互換エンジンへ実際に送ります。
+OpenAI互換（`/v1/audio/transcriptions`）と whisper.cpp
+（`/inference`、`SABA_STT_FORMAT=whisper`）の両形式に
+対応し、詳細は「VCメンバー管理・音声受信・録音・
+文字起こし」の節を参照してください。実whisper・実Discord
+での確認は未実施で、検証はモックサーバーまでです。
+
 ## 安全側の既定値
 
 - トークンは環境変数 `DISCORD_TOKEN` のみ。値は表示しません。
@@ -2579,6 +2653,11 @@ command whoami {
 - 外部HTTPは許可ホスト明示・HTTPS既定・SSRF検査・
   タイムアウト・応答サイズ上限が必須で、認証情報は
   環境変数経由だけです。リダイレクトは既定で追いません。
+  localhost宛ては `allow_local` のホスト:ポート完全一致
+  opt-in の場合だけで、LAN・メタデータ宛先は開きません。
+- 文字起こしは `SABA_STT_URL` / `SABA_STT_COMMAND` の
+  明示設定時だけエンジンへつなぎ、リダイレクトを追わず、
+  メタデータ宛先を拒否します。APIキーは表示しません。
 - `import` は入口配下の `.saba` だけを読み、ホットリロードは
   検査を通った版だけを採用します。
 - ログはトークンらしき値を伏せます。`while` は10,000回までです。
@@ -2604,6 +2683,7 @@ saba run --dry-run examples/media.saba --command media_card
 saba test examples/media.saba
 saba test examples/threads.saba
 saba run --dry-run examples/settings.saba --command settings
+saba run --dry-run examples/local-ai.saba --command ai --option text=こんにちは
 saba run --dry-run examples/moderation.saba --command timeout --option member=bad --option minutes=10
 saba run --dry-run examples/points.saba --message "おはよう" --command points --schedule morning
 saba run --dry-run examples/points.saba --store /tmp/points.db --command points
@@ -2727,7 +2807,8 @@ python -m unittest discover -s tests -v
 
 第1〜13段階、最終段階（v0.14.0）、第15段階（v0.15.0:
 Bot権限だけの宣言・環境変数・Botオーナー確認、#8）、
-第16段階（v0.16.0: Bot間DB共有・共有store、#8）の
+第16段階（v0.16.0: Bot間DB共有・共有store、#8）、
+第17段階（v0.17.0: localhost HTTP・文字起こし実接続、#8）の
 範囲は実装済みです。
 対応範囲表140件のうち、意図的に対応しない7件を除く
 133件が対応済みです。

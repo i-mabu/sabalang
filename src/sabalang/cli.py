@@ -166,10 +166,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
         print(
             f"logging: level={args.log_level or program.bot.log_level}"
             f" format={args.log_format or program.bot.log_format}")
-        if program.bot.http_allow_hosts:
+        if program.bot.http_allow_hosts or \
+                program.bot.http_allow_local:
             print(
                 "http allow: "
                 + ", ".join(program.bot.http_allow_hosts)
+                + (" allow_local: "
+                   + ", ".join(program.bot.http_allow_local)
+                   if program.bot.http_allow_local else "")
                 + f" timeout={program.bot.http_timeout}"
                 + f" max_bytes={program.bot.http_max_bytes}")
         if program.bot.env_allow:

@@ -1,0 +1,43 @@
+# 📌 同一マシンのAI・文字起こし連携のサンプル
+# 実接続では、llama / Ollama のようなローカルHTTPサービスと、
+# Whisper互換エンジン（環境変数 SABA_STT_URL）へつなぎます。
+# dry-run / saba test では実通信せず、応答なし・偽の文字起こしで
+# 流れだけ確認できます。
+
+bot "localaibot" {
+  intents guilds, guild_voice_states
+  http {
+    # 💡 同一マシン宛てはホスト:ポート完全一致の明示opt-inだけ。
+    # 💡 許可していないポートや外部・メタデータ宛先へは送れません
+    allow_local "127.0.0.1:11434"
+    timeout 30
+    max_bytes 262144
+  }
+}
+
+command ai {
+  description "同一マシンのAIへ聞きます"
+  option text: string {
+    description "質問"
+    required
+  }
+  try {
+    let response = http_post("http://127.0.0.1:11434/api/chat", {model: "local-model", stream: false, messages: [{role: "user", content: text}]})
+    if response.ok {
+      reply response.json.message.content
+    } else {
+      reply "ローカルAIから応答がありませんでした（status {response.status}）"
+    }
+  } catch error {
+    log error error.message
+    reply "ローカルAIへ接続できませんでした"
+  }
+}
+
+command transcribe_demo {
+  description "音声ファイルを文字起こしします（SABA_STT_URL で実接続）"
+  permission connect
+  guild_only
+  let transcript = transcribe_file("recordings/sample.wav", {language: "ja", prompt: "会議の録音です"})
+  reply ephemeral "文字起こし: {transcript.text}"
+}

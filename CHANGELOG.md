@@ -1,5 +1,43 @@
 # 📝 更新履歴
 
+## v0.17.0 - 2026-12-23
+
+第17段階（localhost HTTP・文字起こし実接続）。nightcalm 試作で
+挙がったP0不足機能の第3段階を実装した（#8）。既存の `.saba` は
+そのまま動き、既定の拒否・未設定時の案内も変わらない。
+
+- localhost HTTP: bot宣言の `http { allow_local
+  "127.0.0.1:11434" }` 明示opt-inで、同一マシンの
+  サービス（llama / Ollama等）へ `http_get` / `http_post`
+  等からつなげる。書けるのはループバックのホスト:ポート
+  完全一致だけ（`localhost:8080`、`[::1]:9000` も可）で
+  ワイルドカード不可。その宛先に限って平文HTTPも使え、
+  許可外ポート・プライベートLAN・クラウドメタデータ
+  宛先は opt-in しても拒否する。リダイレクト先も同じ
+  検査を通し、`localhost` がループバック以外へ解決
+  された場合は接続しない。タイムアウト・応答サイズ上限は
+  従来どおり。dry-run / 偽Discordは実通信しない
+- 文字起こし実接続: `SABA_STT_URL` 設定時に
+  `transcribe_file` と録音後の文字起こしが Whisper互換
+  エンジンへ multipart で実際に送る。OpenAI互換
+  （`/v1/audio/transcriptions`、既定）と whisper.cpp
+  （`/inference`、`SABA_STT_FORMAT=whisper`）の両形式に
+  対応し、URL末尾でも自動判定する。`SABA_STT_API_KEY`
+  （Bearer、表示しない）、`SABA_STT_TIMEOUT`（既定120秒、
+  1〜600）を追加し、`transcribe_file` へ `prompt`
+  オプションを追加した。応答の言語・秒数・segments を
+  `transcript` へ反映する。リダイレクトは追わず、
+  URL内認証情報とメタデータ・リンクローカル宛先は
+  拒否し、音声・応答サイズに上限がある。エラーは
+  status だけを日本語で案内し、本文やキーは出さない。
+  未設定時は従来どおり日本語エラーで案内する。
+  `saba doctor` は形式・タイムアウトの設定も診断する
+- サンプル `examples/local-ai.saba`（期待値JSON付き）を
+  追加し、CI の check / dry-run 対象へ入れた。
+  バージョン表記を v0.17.0 へ追随した。
+  実whisper・実Discordでの確認は未実施（モックサーバー
+  までの検証）
+
 ## v0.16.0 - 2026-12-23
 
 第16段階（Bot間DB共有・共有store）。nightcalm 試作で挙がった

@@ -3083,6 +3083,7 @@ class Runtime:
                             line: int) -> Any:
         bot = self.program.bot
         allow_hosts = list(bot.http_allow_hosts) if bot else []
+        allow_local = list(bot.http_allow_local) if bot else []
         allow_http = bool(bot.http_allow_http) if bot else False
         default_timeout = bot.http_timeout if bot else 5.0
         default_max = bot.http_max_bytes if bot else 262144
@@ -3134,7 +3135,7 @@ class Runtime:
         prepared = prepare_request(
             method, url, options, allow_hosts, allow_http,
             default_timeout, default_max, line,
-            self._current_filename)
+            self._current_filename, allow_local=allow_local)
         handler = getattr(self.adapter, "http_request", None)
         if handler is not None:
             outcome = handler(prepared)
@@ -3148,7 +3149,7 @@ class Runtime:
             result = await asyncio.to_thread(
                 perform_request, method, url, options, allow_hosts,
                 allow_http, default_timeout, default_max, line,
-                self._current_filename)
+                self._current_filename, allow_local=allow_local)
         self.result.actions.append(Action(
             kind="http_request", text=url,
             details={"method": method, "url": url,
@@ -3726,7 +3727,7 @@ class Runtime:
                                   "description", "spoiler",
                                   "overwrite", "max_size"},
                 "image_info": set(),
-                "transcribe_file": {"language"},
+                "transcribe_file": {"language", "prompt"},
             }[name]
             counts = {
                 "download_attachment": {2, 3}, "make_image": {1, 2},
