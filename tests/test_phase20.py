@@ -558,6 +558,72 @@ class RealAdapterChannelViewTest(unittest.TestCase):
                 "generated/out.png", ok, b"data", "process_image")
             self.assertEqual(ok.read_bytes(), b"data")
 
+    # 💡 intent名がdiscord.pyの属性名へ対応すること
+    # （2026-12-24監査: 12個が黙って無効になっていた）
+    def test_intent_mapping(self):
+        from types import SimpleNamespace
+
+        from sabalang.checker import KNOWN_INTENTS
+        from sabalang.discord_adapter import INTENT_MAP, _apply_intents
+
+        self.assertEqual(set(INTENT_MAP), KNOWN_INTENTS)
+        fake = SimpleNamespace(
+            **{attr: False for attr in INTENT_MAP.values()})
+        _apply_intents(fake, sorted(KNOWN_INTENTS))
+        self.assertTrue(all(vars(fake).values()))
+        with self.assertRaises(SabaError):
+            _apply_intents(fake, ["unknown_intent"])
+
+    # 💡 部品の行数容量とID重複を検査で弾くこと
+    def test_component_rows_and_duplicate_ids(self):
+        def source(buttons, selects):
+            button_lines = "\n".join(
+                f'      button b{i} "B{i}"' for i in range(buttons))
+            select_lines = "\n".join(
+                f'    select s{i} "S{i}" {{\n'
+                f'      option "a" "A"\n    }}'
+                for i in range(selects))
+            handlers = "\n".join(
+                [f'on button b{i} {{ reply ephemeral "b" }}'
+                 for i in range(buttons)]
+                + [f'on select s{i} {{ reply ephemeral "s" }}'
+                   for i in range(selects)])
+            return HEADER + handlers + f'''
+command c {{
+  description "c"
+  reply {{
+    content "x"
+    buttons {{
+{button_lines}
+    }}
+{select_lines}
+  }}
+}}
+'''
+        # 💡 select5件+button1件は6行で不可
+        with self.assertRaises(SabaError):
+            check_program(parse_source(source(1, 5)))
+        # 💡 select4件+button5件は5行で可
+        check_program(parse_source(source(5, 4)))
+        duplicate = HEADER + '''
+on button same { reply ephemeral "b" }
+on select same { reply ephemeral "s" }
+command c {
+  description "c"
+  reply {
+    content "x"
+    buttons {
+      button same "B"
+    }
+    select same "S" {
+      option "a" "A"
+    }
+  }
+}
+'''
+        with self.assertRaises(SabaError):
+            check_program(parse_source(duplicate))
+
 
 if __name__ == "__main__":
     unittest.main()

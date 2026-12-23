@@ -94,6 +94,45 @@ def _permission_names(raw: Any) -> list[str]:
         return []
 
 
+# 📌 intent名の対応表
+# 💡 SabaLangのintent名はDiscord APIの名称で、discord.pyの属性名と
+# 💡 食い違うものがある。対応表なしだと黙って無効になる
+# 💡 （2026-12-24監査で発見）
+INTENT_MAP = {
+    "guilds": "guilds",
+    "guild_members": "members",
+    "guild_moderation": "moderation",
+    "guild_emojis_and_stickers": "emojis_and_stickers",
+    "guild_integrations": "integrations",
+    "guild_webhooks": "webhooks",
+    "guild_invites": "invites",
+    "guild_voice_states": "voice_states",
+    "guild_presences": "presences",
+    "guild_messages": "guild_messages",
+    "guild_reactions": "guild_reactions",
+    "guild_typing": "guild_typing",
+    "direct_messages": "dm_messages",
+    "direct_reactions": "dm_reactions",
+    "direct_typing": "dm_typing",
+    "message_content": "message_content",
+    "guild_scheduled_events": "guild_scheduled_events",
+    "auto_moderation_configuration": "auto_moderation_configuration",
+    "auto_moderation_execution": "auto_moderation_execution",
+    "guild_polls": "guild_polls",
+    "direct_polls": "dm_polls",
+}
+
+
+def _apply_intents(intents: Any, names: Any) -> None:
+    for name in names:
+        attr = INTENT_MAP.get(name)
+        if attr is None or not hasattr(intents, attr):
+            raise SabaError(
+                f"intent {name} は実接続で使えません。"
+                "bot宣言のintentsを確認してください。")
+        setattr(intents, attr, True)
+
+
 # 💡 Botフォルダへの書き込み失敗（読み取り専用配置など）は、
 # 💡 捕捉できないOSErrorではなく日本語のSabaErrorにする
 # 💡 （2026-12-23実機で /frame が汎用エラーになった）
@@ -106,6 +145,18 @@ def _write_file_or_error(relative: str, path: Path, data: bytes,
         raise SabaError(
             f"{what} で {relative} へ書き込めませんでした。"
             "Botフォルダの書き込み権限を確認してください"
+            f"（{exc.strerror or exc}）。") from exc
+
+
+# 💡 読み込み失敗も捕捉可能な日本語エラーにする
+def _read_file_or_error(relative: str, path: Path,
+                        what: str) -> bytes:
+    try:
+        return path.read_bytes()
+    except OSError as exc:
+        raise SabaError(
+            f"{what} で {relative} を読み込めませんでした。"
+            "ファイルの有無と読み取り権限を確認してください"
             f"（{exc.strerror or exc}）。") from exc
 
 
@@ -300,7 +351,7 @@ class _ChannelView:
 
     @property
     def default_layout(self) -> str:
-        value = getattr(self.raw, "default_forum_layout", "")
+        value = getattr(self.raw, "default_layout", "")
         return str(getattr(value, "name", value) or "not_set")
 
     @property
@@ -1233,9 +1284,7 @@ def run_bot(program: ast.Program, token: str,
         ) from exc
 
     intents = discord.Intents.none()
-    for name in bot_decl.intents:
-        if hasattr(intents, name):
-            setattr(intents, name, True)
+    _apply_intents(intents, bot_decl.intents)
 
     # 💡 シャーディング（環境変数で配置ごとに上書きできる）
     shard_mode = bot_decl.shard_mode
@@ -2230,7 +2279,13 @@ def run_bot(program: ast.Program, token: str,
                     "構文と告知の流れは saba test / dry-run の"
                     "偽Discordで確認できます。")
             recordings = audio_base / "recordings"
-            recordings.mkdir(parents=True, exist_ok=True)
+            try:
+                recordings.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                raise SabaError(
+                    "録音の保存先 recordings を作れませんでした。"
+                    "Botフォルダの書き込み権限を確認してください"
+                    f"（{exc.strerror or exc}）。") from exc
             stamp = datetime.now(timezone.utc).strftime(
                 "%Y%m%d%H%M%S")
             path = recordings / f"recording-{guild_id}-{stamp}.wav"
@@ -2636,7 +2691,7 @@ def run_bot(program: ast.Program, token: str,
                     discord.ForumOrderType,
                     options["default_sort_order"])
             if "default_layout" in options:
-                kwargs["default_forum_layout"] = getattr(
+                kwargs["default_layout"] = getattr(
                     discord.ForumLayoutType,
                     options["default_layout"])
             if "require_tag" in options:
@@ -2842,7 +2897,7 @@ def run_bot(program: ast.Program, token: str,
                         discord.ForumOrderType,
                         options["default_sort_order"])
                 if "default_layout" in options:
-                    kwargs["default_forum_layout"] = getattr(
+                    kwargs["default_layout"] = getattr(
                         discord.ForumLayoutType,
                         options["default_layout"])
                 if "require_tag" in options:
@@ -2854,18 +2909,12 @@ def run_bot(program: ast.Program, token: str,
                         discord.PartialEmoji.from_str(emoji)
                         if isinstance(emoji, str) and emoji
                         else None)
+                # 💡 mediaはcreate_forum(media=True)で作る
+                # 💡 （create_media_channelはdiscord.pyに無い）
                 if channel_type == "media":
-                    create_media = getattr(
-                        raw_guild, "create_media_channel", None)
-                    if create_media is None:
-                        raise SabaError(
-                            "この discord.py では media チャンネル"
-                            "を作成できません。discord.py 2.7 以上へ"
-                            "更新してください。")
-                    created = await create_media(name, **kwargs)
-                else:
-                    created = await raw_guild.create_forum(
-                        name, **kwargs)
+                    kwargs["media"] = True
+                created = await raw_guild.create_forum(
+                    name, **kwargs)
             else:
                 if "topic" in options:
                     kwargs["topic"] = options["topic"]
@@ -2898,7 +2947,7 @@ def run_bot(program: ast.Program, token: str,
                 raise SabaError(
                     f"ファイル {source} が大きすぎます"
                     f"（{max_bytes}バイトまで）。")
-            return path.read_bytes()
+            return _read_file_or_error(source, path, "素材ファイル")
 
         def _resolve_tags(self, channel: Any,
                           tags: list[Any]) -> list[Any]:
@@ -3011,9 +3060,8 @@ def run_bot(program: ast.Program, token: str,
                     if isinstance(emoji, str) and emoji else None)
             if callable(edit):
                 await edit(**kwargs)
-            elif parent is not None and hasattr(
-                    parent, "edit_tags"):
-                # 💡 古い discord.py ではタグ一覧の編集で代用する
+            elif parent is not None:
+                # 💡 ForumTag.editは無いためタグ一覧の編集で代用する
                 current = list(
                     getattr(parent, "available_tags", []) or [])
                 updated = []
@@ -3034,8 +3082,9 @@ def run_bot(program: ast.Program, token: str,
                             id=int(getattr(item, "id", 0) or 0)))
                     else:
                         updated.append(item)
-                await parent.edit_tags(
-                    updated, reason=self._reason(options))
+                await parent.edit(
+                    available_tags=updated,
+                    reason=self._reason(options))
             else:
                 raise SabaError(
                     "この discord.py ではフォーラムタグを"
@@ -3050,15 +3099,15 @@ def run_bot(program: ast.Program, token: str,
             delete = getattr(raw_tag, "delete", None)
             if callable(delete):
                 await delete(reason=self._reason(options))
-            elif parent is not None and hasattr(
-                    parent, "edit_tags"):
+            elif parent is not None:
                 current = [
                     item for item in
                     getattr(parent, "available_tags", []) or []
                     if int(getattr(item, "id", 0) or 0) != int(
                         getattr(raw_tag, "id", 0) or 0)]
-                await parent.edit_tags(
-                    current, reason=self._reason(options))
+                await parent.edit(
+                    available_tags=current,
+                    reason=self._reason(options))
             else:
                 raise SabaError(
                     "この discord.py ではフォーラムタグを"
@@ -3714,7 +3763,8 @@ def run_bot(program: ast.Program, token: str,
                 description=str(options.get("description", "") or ""))
             if extension_of(relative) == ".png":
                 info = media_image_info(
-                    path.read_bytes(), result.filename)
+                    _read_file_or_error(relative, path, "local_file"),
+                    result.filename)
                 result.width = int(info["width"])
                 result.height = int(info["height"])
             return result
@@ -3745,13 +3795,19 @@ def run_bot(program: ast.Program, token: str,
                     raise SabaError(
                         f"ファイル {relative} が大きすぎます"
                         f"（{MAX_ATTACHMENT_SIZE}バイトまで）。")
-                return path.read_bytes(), source.filename
+                return (_read_file_or_error(relative, path, what),
+                        source.filename)
             if isinstance(source, str):
                 relative, path = self._resolve_bot_path(source, what)
                 if not path.is_file():
                     raise SabaError(
                         f"ファイル {relative} が見つかりません。")
-                return path.read_bytes(), path.name
+                if path.stat().st_size > MAX_ATTACHMENT_SIZE:
+                    raise SabaError(
+                        f"ファイル {relative} が大きすぎます"
+                        f"（{MAX_ATTACHMENT_SIZE}バイトまで）。")
+                return (_read_file_or_error(relative, path, what),
+                        path.name)
             raw = _unwrap(source)
             filename = str(getattr(raw, "filename", "") or "")
             if filename and hasattr(raw, "read"):
@@ -4262,6 +4318,9 @@ def run_bot(program: ast.Program, token: str,
         async def defer(self, ephemeral: bool = False,
                         thinking: bool = False) -> None:
             async with self._response_lock:
+                if self._auto_deferred:
+                    # 💡 自動defer済みなら明示deferは成功扱いにする
+                    return
                 if self.interaction.response.is_done():
                     raise SabaError(
                         "defer は最初の応答として1回だけ使えます。")
@@ -4379,7 +4438,8 @@ def run_bot(program: ast.Program, token: str,
                             view=view, **kwargs)
                 finally:
                     self._responding = False
-            self._auto_deferred = False
+            # 💡 自動deferの「考え中」を孤児にしない
+            await self._cleanup_auto_defer()
             if view is not None:
                 view.message = getattr(self.interaction, "message", None)
 
@@ -5164,8 +5224,9 @@ def run_bot(program: ast.Program, token: str,
             shared_store=shared_store_backend)
             try:
                 await runtime.run_body(handler.body)
-            except SabaError as exc:
-                await report_error(f"on message", exc)
+            except Exception as exc:
+                # 💡 1つのハンドラの失敗で後続を止めない
+                await report_error("on message", exc)
 
     # 📌 追加イベント
     def _bot_has_permissions(guild: Any, permissions: list[str]) -> bool:
@@ -5205,7 +5266,7 @@ def run_bot(program: ast.Program, token: str,
             shared_store=shared_store_backend)
             try:
                 await runtime.run_body(handler.body)
-            except SabaError as exc:
+            except Exception as exc:
                 await report_error(f"on {event}", exc)
 
     @client.event

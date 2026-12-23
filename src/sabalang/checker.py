@@ -4168,17 +4168,25 @@ class Checker:
             allow_reference=allow_reference)
         if payload.timeout is not None and not 1 <= payload.timeout <= 86400:
             raise self.error("timeout は1〜86400秒にしてください。", payload.line)
-        seen_buttons: set[str] = set()
+        # 💡 buttonとselectでIDを共有し、行数容量も検査する
+        # 💡 （selectは1行占有、buttonは5件で1行、最大5行。
+        # 💡 超えると実接続でView生成が失敗する）
+        seen_components: set[str] = set()
         for button in payload.buttons:
             self._check_button(button, scope, context, permissions,
-                               guild_only, seen_buttons)
-        seen_selects: set[str] = set()
+                               guild_only, seen_components)
         for select in payload.selects:
             self._check_select(select, scope, context, permissions,
-                               guild_only, seen_selects)
+                               guild_only, seen_components)
         if len(payload.buttons) + len(payload.selects) > 25:
             raise self.error(
                 "button と select は合わせて25件までです。", payload.line)
+        rows = len(payload.selects) + (
+            (len(payload.buttons) + 4) // 5 if payload.buttons else 0)
+        if rows > 5:
+            raise self.error(
+                "button と select は合わせて5行までです"
+                "（selectは1行、buttonは5件で1行）。", payload.line)
         if payload.pages:
             if len(payload.pages) > 25:
                 raise self.error("page は25件までです。", payload.line)

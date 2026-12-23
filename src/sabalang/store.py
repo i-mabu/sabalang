@@ -607,6 +607,10 @@ class SqliteStore:
                         "store が他のBotに使われていて書き込め"
                         "ませんでした。少し待ってからもう一度"
                         f"試してください。（{self.path}）") from exc
+            except sqlite3.DatabaseError as exc:
+                raise SabaError(
+                    "store への書き込みに失敗しました。"
+                    f"（{self.path}）") from exc
             time.sleep(delay)
             delay = min(delay * 2, 0.5)
         raise AssertionError("到達しません")
@@ -628,6 +632,10 @@ class SqliteStore:
                         "store が他のBotに使われていて読み取れ"
                         "ませんでした。少し待ってからもう一度"
                         f"試してください。（{self.path}）") from exc
+            except sqlite3.DatabaseError as exc:
+                raise SabaError(
+                    "store の読み取りに失敗しました。"
+                    f"（{self.path}）") from exc
             time.sleep(delay)
             delay = min(delay * 2, 0.5)
         raise AssertionError("到達しません")

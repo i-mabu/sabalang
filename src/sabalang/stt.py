@@ -414,7 +414,7 @@ class SpeechToText:
                     "Content-Type": content_type,
                     "Content-Length": str(len(body)),
                     "Accept": "application/json",
-                    "User-Agent": "SabaLang/0.20.3",
+                    "User-Agent": "SabaLang/0.20.4",
                 }
                 if self._api_key:
                     headers["Authorization"] = (
