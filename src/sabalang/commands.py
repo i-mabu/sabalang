@@ -132,6 +132,16 @@ GUILD_NOTIFICATION_LEVELS = {"all_messages", "only_mentions"}
 GUILD_CONTENT_FILTERS = {
     "disabled", "no_role", "all_members",
 }
+# 💡 システムチャンネルの通知フラグ（抑制する通知の名前）
+SYSTEM_CHANNEL_FLAGS = {
+    "join_notifications", "premium_subscriptions",
+    "guild_reminder_notifications", "join_notification_replies",
+    "role_subscription_purchase_notifications",
+    "role_subscription_purchase_notification_replies",
+}
+# 📌 フォーラムの既定並び順・レイアウト
+FORUM_SORT_ORDERS = {"latest_activity", "creation_date"}
+FORUM_LAYOUTS = {"not_set", "list_view", "gallery_view"}
 
 # 📌 プレゼンスの状態とアクティビティ種別
 PRESENCE_STATUSES = {"online", "idle", "dnd", "invisible", "offline"}

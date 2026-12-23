@@ -22,6 +22,8 @@ from .commands import (
     AUTOMOD_TRIGGER_TYPES,
     GUILD_CONTENT_FILTERS,
     GUILD_NOTIFICATION_LEVELS,
+    FORUM_LAYOUTS,
+    FORUM_SORT_ORDERS,
     GUILD_VERIFICATION_LEVELS,
     LOCALES,
     PERMISSION_NAMES,
@@ -29,6 +31,7 @@ from .commands import (
     SCHEDULED_EVENT_ENTITY_TYPES,
     SCHEDULED_EVENT_PRIVACY_LEVELS,
     STAGE_PRIVACY_LEVELS,
+    SYSTEM_CHANNEL_FLAGS,
     THREAD_AUTO_ARCHIVE_MINUTES,
 )
 from .errors import SabaError
@@ -242,6 +245,7 @@ class ExecutionResult:
             "end_scheduled_event", "cancel_scheduled_event",
             "edit_automod_rule", "delete_automod_rule",
             "edit_guild", "edit_emoji", "delete_emoji",
+            "edit_forum_tag", "delete_forum_tag",
             "edit_sticker", "delete_sticker",
             "edit_soundboard_sound", "delete_soundboard_sound",
             "play_soundboard_sound", "create_thread",
@@ -1901,12 +1905,22 @@ class Runtime:
                         "してください。", stmt.line)
                 options["slowmode_delay"] = int(
                     options.pop("slowmode"))
-            for key in ("hoist", "mentionable", "nsfw"):
+            for key in ("hoist", "mentionable", "nsfw",
+                        "require_tag"):
                 if key in options and not isinstance(
                         options[key], bool):
                     raise self.error(
                         f"{key} は true か false にしてください。",
                         stmt.line)
+            self._option_enum(options, "default_sort_order",
+                              stmt.line, FORUM_SORT_ORDERS)
+            self._option_enum(options, "default_layout",
+                              stmt.line, FORUM_LAYOUTS)
+            self._option_text(options, "default_reaction_emoji",
+                              stmt.line, 100)
+            if "default_thread_slowmode" in options:
+                self._option_int(options, "default_thread_slowmode",
+                                 stmt.line, 0, 21600)
             if "permissions" in options:
                 options["permissions"] = self._validate_permission_names(
                     options["permissions"], stmt.line, "permissions")
@@ -1997,6 +2011,14 @@ class Runtime:
                 raise self.error(
                     "end_at は start_at より後にしてください。",
                     stmt.line)
+            if "image" in options and options["image"] is not None:
+                options["image"] = self._validate_asset_path(
+                    options["image"], stmt.line, "image",
+                    {".png", ".jpg", ".jpeg", ".gif", ".webp"})
+            if "image" in options and options.get("clear_image"):
+                raise self.error(
+                    "image と clear_image は同時に書けません。",
+                    stmt.line)
             text = str(options.get("name", ""))
         elif stmt.kind == "edit_automod_rule":
             self._option_text(options, "name", stmt.line, 100, 1)
@@ -2051,19 +2073,32 @@ class Runtime:
                 options["afk_timeout"] = int(value)
             self._option_bool(
                 options, "premium_progress_bar", stmt.line)
-            for key in ("icon", "banner"):
+            for key in ("icon", "banner", "splash",
+                        "discovery_splash"):
                 if key in options and options[key] is not None:
                     options[key] = self._validate_asset_path(
                         options[key], stmt.line, key,
                         {".png", ".jpg", ".jpeg", ".gif", ".webp"})
-            if "icon" in options and options.get("clear_icon"):
-                raise self.error(
-                    "icon と clear_icon は同時に書けません。",
-                    stmt.line)
-            if "banner" in options and options.get("clear_banner"):
-                raise self.error(
-                    "banner と clear_banner は同時に書けません。",
-                    stmt.line)
+            for key, clear_key in (("icon", "clear_icon"),
+                                   ("banner", "clear_banner"),
+                                   ("splash", "clear_splash"),
+                                   ("discovery_splash",
+                                    "clear_discovery_splash")):
+                if key in options and options.get(clear_key):
+                    raise self.error(
+                        f"{key} と {clear_key} は同時に"
+                        "書けません。", stmt.line)
+            if "system_channel_flags" in options:
+                options["system_channel_flags"] = (
+                    self._string_list(
+                        options["system_channel_flags"], stmt.line,
+                        "system_channel_flags", 10, 60,
+                        SYSTEM_CHANNEL_FLAGS))
+            text = str(options.get("name", ""))
+        elif stmt.kind == "edit_forum_tag":
+            self._option_text(options, "name", stmt.line, 20, 1)
+            self._option_text(options, "emoji", stmt.line, 100)
+            self._option_bool(options, "moderated", stmt.line)
             text = str(options.get("name", ""))
         elif stmt.kind in {"edit_emoji", "edit_sticker",
                            "edit_soundboard_sound"}:
@@ -4515,7 +4550,8 @@ class Runtime:
             options = self._record_options(
                 name, args, 1, line,
                 {"start_at", "end_at", "channel", "location",
-                 "description", "entity_type", "privacy", "reason"})
+                 "description", "entity_type", "privacy", "image",
+                 "reason"})
             if "start_at" not in options:
                 raise self.error(
                     "create_scheduled_event には start_at が"
@@ -4535,6 +4571,10 @@ class Runtime:
                               SCHEDULED_EVENT_ENTITY_TYPES)
             self._option_enum(options, "privacy", line,
                               SCHEDULED_EVENT_PRIVACY_LEVELS)
+            if "image" in options and options["image"] is not None:
+                options["image"] = self._validate_asset_path(
+                    options["image"], line, "image",
+                    {".png", ".jpg", ".jpeg", ".gif", ".webp"})
             entity_type = options.get("entity_type", "")
             channel = options.get("channel")
             if not entity_type:
@@ -4806,12 +4846,17 @@ class Runtime:
         if name == "create_channel":
             channel_type = extra or "text"
             if channel_type not in {"text", "voice", "category",
-                                    "news", "stage_voice", "forum"}:
+                                    "news", "stage_voice", "forum",
+                                    "media"}:
                 raise self.error(
                     "チャンネルの種類は text、voice、category、"
-                    "news、stage_voice、forum のどれかです。", line)
+                    "news、stage_voice、forum、media の"
+                    "どれかです。", line)
             allowed = {"category", "topic", "position", "slowmode",
-                       "nsfw", "reason", "bitrate", "user_limit"}
+                       "nsfw", "reason", "bitrate", "user_limit",
+                       "default_sort_order", "default_layout",
+                       "require_tag", "default_thread_slowmode",
+                       "default_reaction_emoji"}
             self._reject_unknown_options(name, options, allowed, line)
             if "category" in options:
                 options["category"] = await self._resolve_category(
@@ -4843,6 +4888,24 @@ class Runtime:
                     options["nsfw"], bool):
                 raise self.error(
                     "nsfw は true か false にしてください。", line)
+            self._option_enum(options, "default_sort_order", line,
+                              FORUM_SORT_ORDERS)
+            self._option_enum(options, "default_layout", line,
+                              FORUM_LAYOUTS)
+            self._option_bool(options, "require_tag", line)
+            self._option_text(options, "default_reaction_emoji",
+                              line, 100)
+            if "default_thread_slowmode" in options:
+                self._option_int(options, "default_thread_slowmode",
+                                 line, 0, 21600)
+            forum_keys = {"default_sort_order", "default_layout",
+                          "require_tag", "default_thread_slowmode",
+                          "default_reaction_emoji"}
+            if forum_keys & set(options) and channel_type not in {
+                    "forum", "media"}:
+                raise self.error(
+                    "フォーラム設定は forum / media チャンネル"
+                    "だけに書けます。", line)
             created = await self._call_adapter(
                 "create_channel", guild, label, channel_type, options,
                 line=line)

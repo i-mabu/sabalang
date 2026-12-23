@@ -4,8 +4,8 @@ Discordbot専用言語。拡張子は `.saba`、コマンドは `saba` です。
 
 | 項目 | 内容 |
 |---|---|
-| バージョン | v0.13.0 |
-| 状態 | 第13段階（リマインダー、シャーディング、ロギング、ホットリロード・import、文字列・辞書・日時・例外・外部HTTP・while） |
+| バージョン | v0.14.0 |
+| 状態 | 最終段階（対応範囲表の残件: カバー画像、サーバー設定、フォーラム細部、音声受信の任意依存、CI修正） |
 | 実装 | Python 3.11+ |
 | ライセンス | MIT |
 
@@ -23,6 +23,8 @@ SabaLang は、Discordbotを書くためだけの小さな言語です。
 pip install .
 # 実Discordへ接続する場合（discord.py 2.7 以上）
 pip install ".[discord]"
+# 音声受信・録音を実接続で使う場合
+pip install ".[voice-recv]"
 # PNG以外の画像加工も使う場合
 pip install ".[image]"
 ```
@@ -1678,7 +1680,16 @@ command notify {
   タグオブジェクトのリストで最大5件です。
 - `create_forum_tag(channel, 名前, {emoji, moderated, reason})`
   （`permission manage_channels`）と
-  `list_forum_tags(channel)` でタグを管理します。
+  `list_forum_tags(channel)`、操作文
+  `edit_forum_tag tag name "相談" emoji "📌" moderated true` /
+  `delete_forum_tag tag` でタグを管理します。
+  フォーラム／メディアチャンネルの作成・編集では
+  `default_sort_order`（`latest_activity` / `creation_date`）、
+  `default_layout`（`not_set` / `list_view` / `gallery_view`）、
+  `require_tag`、`default_thread_slowmode`（0〜21600秒）、
+  `default_reaction_emoji` も指定できます。チャンネル種類には
+  `media` もあります（実接続は discord.py 2.7 以上）。
+  チャンネルの同名プロパティで現在値も読めます。
   スレッドの `applied_tags` / `tag_names`、
   チャンネルの `available_tags` も参照できます。
 - `list_threads(guild)` / `list_threads(channel, 件数)`（1〜100）と
@@ -1715,7 +1726,7 @@ command notify {
 ### スケジュールイベント・監査ログ・AutoMod
 
 - `create_scheduled_event(名前, {start_at, end_at, channel,
-  location, description, entity_type, privacy, reason})`
+  location, description, entity_type, privacy, image, reason})`
   （`permission manage_events`）でイベントを作ります。
   日時はタイムゾーン付き ISO 8601
   （例: `"2027-01-01T19:00:00+09:00"`）が必須です。
@@ -1727,7 +1738,12 @@ command notify {
   `find_scheduled_event(guild, 名前かID)` と、操作文
   `edit_scheduled_event` / `delete_scheduled_event` /
   `start_scheduled_event` / `end_scheduled_event` /
-  `cancel_scheduled_event` が使えます。
+  `cancel_scheduled_event` が使えます。カバー画像は作成時の
+  `image: "assets/cover.png"`（Botフォルダ内相対パス、
+  png/jpg/jpeg/gif/webp）と
+  `edit_scheduled_event event image "assets/cover.png"` /
+  `clear_image` で設定・解除でき、`event.cover_url` で
+  読めます。`image` と `clear_image` は同時指定できません。
 - `fetch_audit_logs(guild, 件数, {action, user, before, after,
   oldest_first})`（`permission view_audit_log`）で監査ログを
   取得します。件数は必須で1〜100、`action` は discord.py の
@@ -1756,15 +1772,29 @@ command notify {
 
 - `edit_guild guild name "..." description "..."
   icon "assets/icon.png" banner "assets/banner.png"
-  clear_icon clear_banner afk_channel channel afk_timeout 秒数
+  splash "assets/splash.png"
+  discovery_splash "assets/discovery.png"
+  clear_icon clear_banner clear_splash clear_discovery_splash
+  system_channel_flags ["join_notifications"]
+  afk_channel channel afk_timeout 秒数
   system_channel channel rules_channel channel
   public_updates_channel channel preferred_locale "ja"
   verification_level "low" default_notifications "only_mentions"
   explicit_content_filter "all_members"
   premium_progress_bar true reason "..."`
   （`permission manage_guild`）でサーバー設定を変更します。
-  `icon` と `clear_icon`、`banner` と `clear_banner` は
-  同時指定できません。owner譲渡、vanity URL、コミュニティ化、
+  `icon` と `clear_icon` のように、画像と対応する
+  `clear_*` は同時指定できません。
+  `system_channel_flags` は抑制するシステム通知の名前
+  （`join_notifications`、`premium_subscriptions`、
+  `guild_reminder_notifications`、
+  `join_notification_replies`、
+  `role_subscription_purchase_notifications`、
+  `role_subscription_purchase_notification_replies`）の
+  リストです。`guild.splash_url` /
+  `guild.discovery_splash_url` /
+  `guild.system_channel_flags` でも読めます。
+  owner譲渡、vanity URL、コミュニティ化、
   発見可能化など波及の大きい項目は意図的に露出していません。
 - `create_emoji(名前, パス, {roles, reason})` /
   `list_emojis(guild)` / `find_emoji(guild, 名前かID)` /
@@ -1800,9 +1830,11 @@ command notify {
   プロパティが使えます。権限名には `create_expressions`、
   `manage_expressions`、`use_external_sounds`、
   `pin_messages` なども追加しました。
-- スケジュールイベントのカバー画像、フォーラムの
-  デフォルトリアクションや並び順などの細部は今回の
-  範囲に含めていません。
+- 最終段階（v0.14.0）で、カバー画像、サーバー設定の
+  残り（splash / discovery_splash / system_channel_flags）、
+  フォーラム細部（タグ編集・削除、並び順・レイアウト・
+  タグ必須・既定スローモード・既定リアクション、
+  media チャンネル）を追加しました。
 
 ## 添付・メディア、リアクション、VC・録音、権限（第12段階）
 
@@ -1978,11 +2010,15 @@ on transcription {
   `transcript` 型で `text` / `language` /
   `duration_seconds` が読めます。
 - 実接続の音声受信は、discord.py 本体に受信 sink が
-  無いため、受信対応クライアントが入っている場合だけ
-  開始できます。無い場合は録音開始時に日本語エラーで
-  案内します。構文・告知・イベントの流れは偽Discord
-  （`saba test` / dry-run）で検証できます。URL再生と
-  Go Live（画面共有）は対象外のままです。
+  無いため、任意依存 `pip install ".[voice-recv]"`
+  （discord-ext-voice-recv）が入っている場合に
+  `join_voice ... listen` で受信対応クライアントへ接続し、
+  `start_recording` / `stop_recording` で録音できます。
+  入っていない場合は録音開始時に日本語エラーで案内します。
+  構文・告知・イベントの流れは偽Discord
+  （`saba test` / dry-run）で検証できます。実接続での
+  受信は未検証です。URL再生と Go Live（画面共有）は
+  対象外のままです。
 
 ### チャンネル権限上書きと権限チェック
 
@@ -2474,13 +2510,15 @@ python -m unittest discover -s tests -v
 
 ## 未実装範囲
 
-第1〜13段階の範囲は実装済みです。次の段階は未定です。
+第1〜13段階と最終段階（v0.14.0）の範囲は実装済みです。
+対応範囲表140件のうち、意図的に対応しない7件を除く
+133件が対応済みです。次の段階は未定です。
 任意ファイル読み書き、非同期の直接記述、クラスは
 意図的に対象外です。
 URL再生と Go Live（画面共有）は意図的に対象外です。
-実接続の音声受信は受信対応クライアントがある場合だけ
-開始でき、discord.py 本体だけでは録音開始時に
-日本語エラーで案内します。
+実接続の音声受信は任意依存 `sabalang[voice-recv]` が
+ある場合に開始でき、discord.py 本体だけでは録音開始時に
+日本語エラーで案内します。実接続での受信は未検証です。
 Components V2 とモーダル内ファイルアップロードは
 discord.py 2.7 以上で可能な範囲を実装済みです。
 

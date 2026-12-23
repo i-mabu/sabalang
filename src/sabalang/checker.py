@@ -16,6 +16,8 @@ from .commands import (
     GUILD_NOTIFICATION_LEVELS,
     GUILD_VERIFICATION_LEVELS,
     CONTEXT_NAMES,
+    FORUM_LAYOUTS,
+    FORUM_SORT_ORDERS,
     COOLDOWN_SCOPES,
     INSTALL_NAMES,
     LOCALES,
@@ -24,6 +26,7 @@ from .commands import (
     SCHEDULED_EVENT_ENTITY_TYPES,
     SCHEDULED_EVENT_PRIVACY_LEVELS,
     STAGE_PRIVACY_LEVELS,
+    SYSTEM_CHANNEL_FLAGS,
     THREAD_AUTO_ARCHIVE_MINUTES,
     is_guild_id,
     resolve_commands,
@@ -130,6 +133,11 @@ _CHANNEL_PROPS = {
     "parent": "channel",
     "available_tags": "list",
     "applied_tags": "list",
+    "default_sort_order": "string",
+    "default_layout": "string",
+    "require_tag": "boolean",
+    "default_thread_slowmode": "number",
+    "default_reaction_emoji": "string",
     "stage_instance": "stage_instance",
 }
 PROPERTIES: dict[str, dict[str, str]] = {
@@ -200,6 +208,9 @@ PROPERTIES: dict[str, dict[str, str]] = {
         "description": "string",
         "icon_url": "string",
         "banner_url": "string",
+        "splash_url": "string",
+        "discovery_splash_url": "string",
+        "system_channel_flags": "list",
         "created_at": "string",
         "member_count": "number",
         "owner": "member",
@@ -739,6 +750,8 @@ ACTION_PERMISSIONS = {
     "create_private_thread": "create_private_threads",
     "create_forum_post": "create_public_threads",
     "create_forum_tag": "manage_channels",
+    "edit_forum_tag": "manage_channels",
+    "delete_forum_tag": "manage_channels",
     "crosspost": "manage_messages",
     "start_stage": "manage_channels",
     "edit_stage": "manage_channels",
@@ -2919,6 +2932,8 @@ class Checker:
             "delete_automod_rule": ["automod_rule"],
             "edit_guild": ["guild"],
             "edit_emoji": ["emoji"], "delete_emoji": ["emoji"],
+            "edit_forum_tag": ["forum_tag"],
+            "delete_forum_tag": ["forum_tag"],
             "edit_sticker": ["sticker"],
             "delete_sticker": ["sticker"],
             "edit_soundboard_sound": ["soundboard_sound"],
@@ -3022,7 +3037,10 @@ class Checker:
             "edit_role": {"name", "color", "position", "hoist",
                           "mentionable", "permissions", "reason"},
             "edit_channel": {"name", "topic", "category", "position",
-                             "slowmode", "nsfw", "reason"},
+                             "slowmode", "nsfw", "reason",
+                             "default_sort_order", "default_layout",
+                             "require_tag", "default_thread_slowmode",
+                             "default_reaction_emoji"},
             "set_channel_overwrite": {"allow", "deny", "reason"},
             "clear_channel_overwrite": {"reason"},
             "delete_invite": {"reason"},
@@ -3050,7 +3068,7 @@ class Checker:
             "edit_scheduled_event": {
                 "name", "description", "channel", "location",
                 "start_at", "end_at", "entity_type", "privacy",
-                "reason"},
+                "image", "clear_image", "reason"},
             "delete_scheduled_event": {"reason"},
             "start_scheduled_event": {"reason"},
             "end_scheduled_event": {"reason"},
@@ -3065,7 +3083,10 @@ class Checker:
             "delete_automod_rule": {"reason"},
             "edit_guild": {
                 "name", "description", "icon", "banner",
-                "clear_icon", "clear_banner", "afk_channel",
+                "clear_icon", "clear_banner",
+                "splash", "discovery_splash",
+                "clear_splash", "clear_discovery_splash",
+                "system_channel_flags", "afk_channel",
                 "afk_timeout", "system_channel", "rules_channel",
                 "public_updates_channel", "preferred_locale",
                 "verification_level", "default_notifications",
@@ -3079,6 +3100,9 @@ class Checker:
             "edit_soundboard_sound": {"name", "volume", "emoji",
                                       "reason"},
             "delete_soundboard_sound": {"reason"},
+            "edit_forum_tag": {"name", "emoji", "moderated",
+                               "reason"},
+            "delete_forum_tag": {"reason"},
             "play_soundboard_sound": {"reason"},
             "join_voice": {"listen", "reason"},
             "mute_member": {"reason"}, "unmute_member": {"reason"},
@@ -3099,16 +3123,26 @@ class Checker:
                 "edit_role", "edit_channel", "edit_webhook",
                 "edit_thread", "edit_stage", "edit_scheduled_event",
                 "edit_automod_rule", "edit_guild", "edit_emoji",
-                "edit_sticker", "edit_soundboard_sound"}:
+                "edit_sticker", "edit_soundboard_sound",
+                "edit_forum_tag"}:
             changed = set(stmt_options) - {"reason"}
             if not changed:
                 raise self.error(
                     f"{stmt.kind} には変更する項目が必要です"
                     "（例: edit_role role name \"新しい名前\"）。",
                     stmt.line)
+        if stmt.kind == "edit_scheduled_event":
+            if "image" in stmt_options and (
+                    "clear_image" in stmt_options):
+                raise self.error(
+                    "image と clear_image は同時に指定できません。",
+                    stmt.line)
         if stmt.kind == "edit_guild":
             for key, clear_key in (("icon", "clear_icon"),
-                                   ("banner", "clear_banner")):
+                                   ("banner", "clear_banner"),
+                                   ("splash", "clear_splash"),
+                                   ("discovery_splash",
+                                    "clear_discovery_splash")):
                 if key in stmt_options and clear_key in stmt_options:
                     raise self.error(
                         f"{key} と {clear_key} は同時に指定できません。",
@@ -3134,8 +3168,26 @@ class Checker:
                     raise self.error(
                         "reason は512文字以内にしてください。", stmt.line)
             elif key in {"loop", "clear_icon", "clear_banner",
+                         "clear_image", "clear_splash",
+                         "clear_discovery_splash",
                          "listen", "transcribe", "keep_recording"}:
                 continue
+            elif key == "system_channel_flags":
+                self._check_string_list_literal(
+                    key, expr, stmt.line)
+                if isinstance(expr, ast.ListLiteral):
+                    for item in expr.items:
+                        if isinstance(item, ast.Literal) and (
+                                str(item.value)
+                                not in SYSTEM_CHANNEL_FLAGS):
+                            raise self.error(
+                                "system_channel_flags は "
+                                + "、".join(
+                                    sorted(SYSTEM_CHANNEL_FLAGS))
+                                + " のどれかにしてください。",
+                                stmt.line)
+                self._check_expr(expr, scope, context,
+                                 permissions, guild_only)
             elif key in {"permissions", "allow", "deny", "neutral"}:
                 self._check_permission_list(
                     expr, scope, context, permissions, guild_only,
@@ -3148,7 +3200,10 @@ class Checker:
                          "preferred_locale", "verification_level",
                          "default_notifications",
                          "explicit_content_filter", "emoji",
-                         "consent_notice", "language"}:
+                         "consent_notice", "language",
+                         "image", "splash", "discovery_splash",
+                         "default_sort_order", "default_layout",
+                         "default_reaction_emoji"}:
                 self._check_text_expr(expr, scope, context, key,
                                       permissions, guild_only)
                 if isinstance(expr, ast.Literal):
@@ -3187,6 +3242,8 @@ class Checker:
                             GUILD_NOTIFICATION_LEVELS,
                         "explicit_content_filter":
                             GUILD_CONTENT_FILTERS,
+                        "default_sort_order": FORUM_SORT_ORDERS,
+                        "default_layout": FORUM_LAYOUTS,
                     }.get(key)
                     if enum_values is not None and (
                             text not in enum_values):
@@ -3196,7 +3253,8 @@ class Checker:
                             + " のどれかにしてください。", stmt.line)
                     if key in {"start_at", "end_at"}:
                         self._check_datetime_text(text, stmt.line, key)
-                    if key in {"icon", "banner"}:
+                    if key in {"icon", "banner", "image", "splash",
+                               "discovery_splash"}:
                         self._check_asset_path(
                             text, stmt.line, key,
                             {".png", ".jpg", ".jpeg", ".gif", ".webp"})
@@ -3248,7 +3306,8 @@ class Checker:
             elif key in {"hoist", "mentionable", "nsfw", "archived",
                          "locked", "invitable", "pinned", "enabled",
                          "mention_raid_protection",
-                         "premium_progress_bar"}:
+                         "premium_progress_bar", "require_tag",
+                         "moderated"}:
                 value_type = self._check_expr(
                     expr, scope, context, permissions, guild_only)
                 if value_type not in {"boolean", "unknown"}:
@@ -3290,6 +3349,12 @@ class Checker:
                         raise self.error(
                             "position は0〜1000の整数にしてください。",
                             stmt.line)
+                    if key == "default_thread_slowmode" and not (
+                            float(value).is_integer()
+                            and 0 <= value <= 21600):
+                        raise self.error(
+                            "default_thread_slowmode は0〜21600秒の"
+                            "整数にしてください。", stmt.line)
                     if key == "slowmode" and not (
                             float(value).is_integer()
                             and 0 <= value <= 21600):
@@ -5012,7 +5077,8 @@ class Checker:
                     "してください。", expr.line)
             check_record(expr.args[1], {
                 "start_at", "end_at", "channel", "location",
-                "description", "entity_type", "privacy", "reason"})
+                "description", "entity_type", "privacy", "image",
+                "reason"})
             record = expr.args[1]
             if isinstance(record, ast.RecordLiteral):
                 keys = {key for key, _value in record.items}
@@ -5046,6 +5112,11 @@ class Checker:
                         raise self.error(
                             "location は100文字以内にしてください。",
                             expr.line)
+                    if key == "image":
+                        self._check_asset_path(
+                            text, expr.line, key,
+                            {".png", ".jpg", ".jpeg", ".gif",
+                             ".webp"})
             return "scheduled_event"
         if name == "list_scheduled_events":
             require({1}, "(guild)")
@@ -5270,10 +5341,11 @@ class Checker:
             elif name == "create_channel" and isinstance(
                     second, ast.Literal) and second.value not in {
                     "text", "voice", "category", "news",
-                    "stage_voice", "forum"}:
+                    "stage_voice", "forum", "media"}:
                 raise self.error(
                     "チャンネルの種類は text、voice、category、"
-                    "news、stage_voice、forum のどれかです。",
+                    "news、stage_voice、forum、media の"
+                    "どれかです。",
                     expr.line)
             elif name == "create_role" and isinstance(
                     second, ast.Literal) and second.value and not (
@@ -5292,7 +5364,10 @@ class Checker:
             if name == "create_channel":
                 check_record(options_arg, {
                     "category", "topic", "position", "slowmode",
-                    "nsfw", "reason", "bitrate", "user_limit"})
+                    "nsfw", "reason", "bitrate", "user_limit",
+                    "default_sort_order", "default_layout",
+                    "require_tag", "default_thread_slowmode",
+                    "default_reaction_emoji"})
             else:
                 check_record(options_arg, {
                     "color", "permissions", "hoist", "mentionable",

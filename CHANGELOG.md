@@ -1,5 +1,47 @@
 # 📝 更新履歴
 
+## v0.14.0 - 2026-12-23
+
+最終段階（対応範囲表の棚卸し・残件対応・CI修正）。
+対応範囲表140件を現在の実装と突き合わせ、残っていた
+細部を実装した（#7）。意図的に対応しない7件は対象外のまま。
+これで対応済み133件・一部対応0件・未対応0件・対象外7件（合計140件。従来の集計144件は各区分+1の数え違い）。
+
+- スケジュールイベントのカバー画像: 作成時の
+  `image: "assets/cover.png"` と
+  `edit_scheduled_event event image "..." / clear_image`。
+  Botフォルダ内相対パスだけ（png/jpg/jpeg/gif/webp）、
+  URL・絶対パス・`..` は検査で弾く。`event.cover_url` で
+  読める
+- サーバー設定の残り: `edit_guild` の `splash` /
+  `discovery_splash` / `clear_splash` /
+  `clear_discovery_splash` / `system_channel_flags`
+  （抑制するシステム通知名のリスト、未知の名前は検査で
+  弾く）と `guild.splash_url` /
+  `guild.discovery_splash_url` /
+  `guild.system_channel_flags`。owner譲渡・vanity・
+  コミュニティ化・発見可能化は引き続き露出しない
+- フォーラム細部: `edit_forum_tag` / `delete_forum_tag`
+  （`permission manage_channels`）、フォーラム／メディア
+  チャンネルの作成・編集での `default_sort_order` /
+  `default_layout` / `require_tag` /
+  `default_thread_slowmode` / `default_reaction_emoji`、
+  チャンネル種類 `media`（実接続は discord.py 2.7 以上）。
+  チャンネルの同名プロパティで現在値も読める。
+  フォーラム設定を forum / media 以外へ書くと弾く
+- 音声受信の実接続: 任意依存 `sabalang[voice-recv]`
+  （discord-ext-voice-recv）を追加。入っている場合は
+  `join_voice ... listen` で受信対応クライアントへ接続し、
+  WaveSink で録音、`stop_recording` で停止する。
+  入っていない場合は従来どおり録音開始時に日本語エラーで
+  案内する。実接続での受信は未検証
+- CI修正: v0.12.0 / v0.13.0 の CI がサンプル
+  `media_permissions` の必須 `role` オプション未指定で
+  失敗していたため、CI の dry-run 実行へ
+  `--option role=運営` を追加した。再発防止テストも追加
+- サンプル `examples/threads.saba` を新機能で更新し、
+  バージョン表記を v0.14.0 へ追随した
+
 ## v0.13.0 - 2026-12-23
 
 第13段階（保存・定時実行、運用・エラー処理、言語機能）。

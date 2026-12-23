@@ -1863,6 +1863,7 @@ class Parser:
                 "cancel_scheduled_event",
                 "edit_automod_rule", "delete_automod_rule",
                 "edit_guild", "edit_emoji", "delete_emoji",
+                "edit_forum_tag", "delete_forum_tag",
                 "edit_sticker", "delete_sticker",
                 "edit_soundboard_sound", "delete_soundboard_sound",
                 "play_soundboard_sound", "send_soundboard_sound",
@@ -2092,6 +2093,7 @@ class Parser:
             "cancel_scheduled_event": 1,
             "edit_automod_rule": 1, "delete_automod_rule": 1,
             "edit_guild": 1, "edit_emoji": 1, "delete_emoji": 1,
+            "edit_forum_tag": 1, "delete_forum_tag": 1,
             "edit_sticker": 1, "delete_sticker": 1,
             "edit_soundboard_sound": 1,
             "delete_soundboard_sound": 1,
@@ -2114,6 +2116,7 @@ class Parser:
             "edit_thread", "edit_stage", "edit_scheduled_event",
             "edit_automod_rule", "edit_guild", "edit_emoji",
             "edit_sticker", "edit_soundboard_sound",
+            "edit_forum_tag",
             "add_thread_member", "remove_thread_member",
             "add_thread_tags", "remove_thread_tags",
             "set_thread_tags", "play_soundboard_sound",
@@ -2162,6 +2165,12 @@ class Parser:
             "verification_level", "default_notifications",
             "explicit_content_filter", "premium_progress_bar",
             "clear_icon", "clear_banner",
+            "image", "clear_image", "splash", "discovery_splash",
+            "clear_splash", "clear_discovery_splash",
+            "system_channel_flags", "default_sort_order",
+            "default_layout", "require_tag",
+            "default_thread_slowmode", "default_reaction_emoji",
+            "moderated",
             "roles", "emoji", "volume",
             "listen", "consent_notice", "notice_channel",
             "max_seconds", "language", "transcribe",
@@ -2173,6 +2182,8 @@ class Parser:
             if key in options:
                 raise self.error(f"{key} が重なっています。", start)
             if key in {"loop", "clear_icon", "clear_banner",
+                       "clear_image", "clear_splash",
+                       "clear_discovery_splash",
                        "listen", "transcribe", "keep_recording"}:
                 # 💡 値なしの旗
                 options[key] = ast.Literal(value=True, line=key_token.line)
@@ -2189,7 +2200,9 @@ class Parser:
                          "afk_channel", "afk_timeout", "system_channel",
                          "rules_channel", "public_updates_channel",
                          "premium_progress_bar", "roles", "volume",
-                         "notice_channel", "max_seconds"}:
+                         "notice_channel", "max_seconds",
+                         "system_channel_flags", "require_tag",
+                         "default_thread_slowmode", "moderated"}:
                 options[key] = self.parse_unary()
             else:
                 options[key] = self.parse_additive()

@@ -288,3 +288,31 @@
   環境変数経由の認証情報。偽Discordではスタブ応答で検証
 - サンプル `examples/operations.saba` と
   `examples/parts/operations_extra.saba`
+
+## ✅ 最終段階: 対応範囲表の残件と CI 修正（v0.14.0）
+
+対応範囲表140件の棚卸しで残っていた細部への対応（#7）。
+意図的に対応しない7件は対象外のまま。
+
+- スケジュールイベントのカバー画像: 作成時の
+  `image: "assets/cover.png"`、`edit_scheduled_event` の
+  `image` / `clear_image`（Botフォルダ内相対パスだけ）
+- サーバー設定の残り: `edit_guild` の `splash` /
+  `discovery_splash` / `clear_splash` /
+  `clear_discovery_splash` / `system_channel_flags` と
+  `guild.splash_url` / `guild.discovery_splash_url` /
+  `guild.system_channel_flags`。owner譲渡・vanity・
+  コミュニティ化・発見可能化は引き続き露出しない
+- フォーラム細部: `edit_forum_tag` / `delete_forum_tag`、
+  作成・編集時の `default_sort_order` / `default_layout` /
+  `require_tag` / `default_thread_slowmode` /
+  `default_reaction_emoji`、`media` チャンネル種類
+- 音声受信の実接続: 任意依存 `sabalang[voice-recv]`
+  （discord-ext-voice-recv）がある場合に
+  `join_voice ... listen` で受信対応クライアントへ接続し、
+  WaveSink で録音する。無い場合は従来どおり日本語エラー。
+  実接続での受信は未検証
+- CI修正: v0.12.0 / v0.13.0 の CI が
+  `media_permissions` の必須 `role` オプション未指定で
+  失敗していたため、CI の dry-run 実行へ
+  `--option role=運営` を追加した

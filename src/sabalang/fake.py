@@ -275,6 +275,11 @@ class FakeChannel:
     webhooks: list[Any] = field(default_factory=list)
     available_tags: list[Any] = field(default_factory=list)
     applied_tags: list[Any] = field(default_factory=list)
+    default_sort_order: str = "latest_activity"
+    default_layout: str = "not_set"
+    require_tag: bool = False
+    default_thread_slowmode: int = 0
+    default_reaction_emoji: str = ""
     stage_instance: Any = None
     threads: list[Any] = field(default_factory=list)
 
@@ -552,6 +557,9 @@ class FakeGuild:
     description: str = ""
     icon_url: str = ""
     banner_url: str = ""
+    splash_url: str = ""
+    discovery_splash_url: str = ""
+    system_channel_flags: list[str] = field(default_factory=list)
     created_at: str = "2025-01-01T00:00:00+00:00"
     premium_tier: int = 0
     boost_count: int = 0
@@ -1376,7 +1384,9 @@ class _RecordingAdapter:
     def edit_channel(self, channel: Any,
                      options: dict[str, Any]) -> None:
         for key in ("name", "topic", "position", "slowmode_delay",
-                    "nsfw"):
+                    "nsfw", "default_sort_order", "default_layout",
+                    "require_tag", "default_thread_slowmode",
+                    "default_reaction_emoji"):
             if key in options:
                 setattr(channel, key, options[key])
         if "category" in options:
@@ -2202,6 +2212,23 @@ class _RecordingAdapter:
         return [tag for tag in channel.available_tags
                 if not tag.deleted]
 
+    def edit_forum_tag(self, tag: Any,
+                       options: dict[str, Any]) -> None:
+        for key in ("name", "emoji", "moderated"):
+            if key in options:
+                setattr(tag, key, options[key])
+        self._record("edit_forum_tag", tag, options,
+                     text=str(options.get("name", "")))
+
+    def delete_forum_tag(self, tag: Any,
+                         options: dict[str, Any]) -> None:
+        tag.deleted = True
+        channel = getattr(tag, "channel", None)
+        if channel is not None and tag in channel.available_tags:
+            channel.available_tags.remove(tag)
+        self._record("delete_forum_tag", tag, options,
+                     text=tag.name)
+
     def join_thread(self, thread: Any,
                     options: dict[str, Any]) -> None:
         if self.bot_member not in thread.members:
@@ -2420,6 +2447,7 @@ class _RecordingAdapter:
             end_at=end_at.isoformat()
             if hasattr(end_at, "isoformat") else str(end_at or ""),
             entity_type=str(options.get("entity_type", "external")),
+            cover_url=str(options.get("image", "") or ""),
             privacy_level=str(options.get("privacy", "guild_only")))
         guild.scheduled_events.append(event)
         recorded = {
@@ -2447,6 +2475,10 @@ class _RecordingAdapter:
             event.entity_type = options["entity_type"]
         if "privacy" in options:
             event.privacy_level = options["privacy"]
+        if "image" in options:
+            event.cover_url = str(options["image"] or "")
+        if options.get("clear_image"):
+            event.cover_url = ""
         for key, attr in (("start_at", "start_at"),
                           ("end_at", "end_at")):
             if key in options:
@@ -2594,6 +2626,18 @@ class _RecordingAdapter:
             guild.banner_url = str(options["banner"])
         if options.get("clear_banner"):
             guild.banner_url = ""
+        if "splash" in options:
+            guild.splash_url = str(options["splash"])
+        if options.get("clear_splash"):
+            guild.splash_url = ""
+        if "discovery_splash" in options:
+            guild.discovery_splash_url = str(
+                options["discovery_splash"])
+        if options.get("clear_discovery_splash"):
+            guild.discovery_splash_url = ""
+        if "system_channel_flags" in options:
+            guild.system_channel_flags = list(
+                options["system_channel_flags"])
         recorded = {
             key: value for key, value in options.items()
             if key not in {"afk_channel", "system_channel",
@@ -2761,7 +2805,16 @@ class _RecordingAdapter:
                 "position", len(guild.channels))),
             category=category, parent=category,
             slowmode_delay=int(options.get("slowmode_delay", 0)),
-            nsfw=bool(options.get("nsfw", False)))
+            nsfw=bool(options.get("nsfw", False)),
+            default_sort_order=str(options.get(
+                "default_sort_order", "latest_activity")),
+            default_layout=str(options.get(
+                "default_layout", "not_set")),
+            require_tag=bool(options.get("require_tag", False)),
+            default_thread_slowmode=int(options.get(
+                "default_thread_slowmode", 0)),
+            default_reaction_emoji=str(options.get(
+                "default_reaction_emoji", "") or ""))
         guild.channels.append(channel)
         recorded = {k: v for k, v in options.items() if k != "category"}
         recorded["category_id"] = str(getattr(category, "id", "") or "")

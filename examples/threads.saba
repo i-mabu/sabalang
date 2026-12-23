@@ -35,10 +35,12 @@ command forum_demo {
   description "フォーラムへタグ付きで投稿します"
   permission manage_channels, create_public_threads, manage_threads
   guild_only
-  let forum = create_channel("質問フォーラム", "forum", {topic: "質問を受け付けます"})
+  let forum = create_channel("質問フォーラム", "forum", {topic: "質問を受け付けます", default_sort_order: "creation_date", default_layout: "list_view", require_tag: true, default_thread_slowmode: 30, default_reaction_emoji: "📌"})
   let tag = create_forum_tag(forum, "質問", {emoji: "📌"})
-  let post = create_forum_post(forum, "使い方を教えてください", "本文です", {tags: ["質問"]})
-  set_thread_tags post ["質問"]
+  edit_forum_tag tag name "相談" moderated true reason "整理"
+  edit_channel forum default_sort_order "latest_activity" require_tag false
+  let post = create_forum_post(forum, "使い方を教えてください", "本文です", {tags: ["相談"]})
+  set_thread_tags post ["相談"]
   let tags = list_forum_tags(forum)
   reply ephemeral "フォーラム投稿 {post.mention} を作りました（タグ {join(post.tag_names, \", \")} / {count(tags)} 件）"
 }
@@ -71,8 +73,8 @@ command event_demo {
   description "スケジュールイベントを作って開始・終了します"
   permission manage_events
   guild_only
-  let event = create_scheduled_event("集会", {start_at: "2027-01-01T19:00:00+09:00", end_at: "2027-01-01T21:00:00+09:00", location: "オンライン", description: "みんなで集まります"})
-  edit_scheduled_event event name "集会（更新）" reason "名前変更"
+  let event = create_scheduled_event("集会", {start_at: "2027-01-01T19:00:00+09:00", end_at: "2027-01-01T21:00:00+09:00", location: "オンライン", description: "みんなで集まります", image: "assets/cover.png"})
+  edit_scheduled_event event name "集会（更新）" image "assets/cover2.png" reason "名前とカバー画像変更"
   start_scheduled_event event
   end_scheduled_event event
   let events = list_scheduled_events(guild)
@@ -94,7 +96,7 @@ command audit_demo {
   permission view_audit_log, manage_guild
   guild_only
   let logs = fetch_audit_logs(guild, 10)
-  edit_guild guild description "SabaLang のテストサーバー" verification_level "low" reason "設定調整"
+  edit_guild guild description "SabaLang のテストサーバー" verification_level "low" splash "assets/splash.png" discovery_splash "assets/discovery.png" system_channel_flags ["join_notifications"] reason "設定調整"
   reply ephemeral "監査ログ {count(logs)} 件 / サーバー {guild.name}（認証レベル {guild.verification_level}）"
 }
 

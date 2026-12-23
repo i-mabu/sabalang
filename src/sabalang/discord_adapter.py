@@ -277,6 +277,32 @@ class _ChannelView:
                 or []]
 
     @property
+    def default_sort_order(self) -> str:
+        value = getattr(self.raw, "default_sort_order", "")
+        return str(getattr(value, "name", value) or
+                   "latest_activity")
+
+    @property
+    def default_layout(self) -> str:
+        value = getattr(self.raw, "default_forum_layout", "")
+        return str(getattr(value, "name", value) or "not_set")
+
+    @property
+    def require_tag(self) -> bool:
+        flags = getattr(self.raw, "flags", None)
+        return bool(getattr(flags, "require_tag", False))
+
+    @property
+    def default_thread_slowmode(self) -> int:
+        return int(getattr(
+            self.raw, "default_thread_slowmode_delay", 0) or 0)
+
+    @property
+    def default_reaction_emoji(self) -> str:
+        return str(getattr(
+            self.raw, "default_reaction_emoji", "") or "")
+
+    @property
     def stage_instance(self) -> Any:
         raw_instance = getattr(self.raw, "instance", None)
         return (_StageInstanceView(raw_instance)
@@ -326,6 +352,20 @@ class _GuildView:
         self.icon_url = _asset_url(getattr(raw, "icon", None)) if raw else ""
         self.banner_url = _asset_url(
             getattr(raw, "banner", None)) if raw else ""
+        self.splash_url = _asset_url(
+            getattr(raw, "splash", None)) if raw else ""
+        self.discovery_splash_url = _asset_url(
+            getattr(raw, "discovery_splash", None)) if raw else ""
+        flags = getattr(raw, "system_channel_flags", None) \
+            if raw else None
+        self.system_channel_flags = [
+            name for name in (
+                "join_notifications", "premium_subscriptions",
+                "guild_reminder_notifications",
+                "join_notification_replies",
+                "role_subscription_purchase_notifications",
+                "role_subscription_purchase_notification_replies")
+            if flags is not None and getattr(flags, name, False)]
         self.created_at = _iso(
             getattr(raw, "created_at", None)) if raw else ""
         self.member_count = (
@@ -1885,8 +1925,19 @@ def run_bot(program: ast.Program, token: str,
                         await voice_client.move_to(raw_channel)
                     return
                 # 💡 既定は音声を受け取らない。listen のときだけ受ける
-                await raw_channel.connect(
-                    self_deaf=not listen, reconnect=True)
+                connect_kwargs: dict[str, Any] = {
+                    "self_deaf": not listen, "reconnect": True}
+                if listen:
+                    # 💡 受信対応クライアントが入っていれば使う
+                    try:
+                        from discord.ext import voice_recv
+                    except Exception:
+                        voice_recv = None  # type: ignore[assignment]
+                    client_cls = getattr(
+                        voice_recv, "VoiceRecvClient", None)
+                    if client_cls is not None:
+                        connect_kwargs["cls"] = client_cls
+                await raw_channel.connect(**connect_kwargs)
                 state["listening"] = listen
             except RuntimeError as exc:
                 raise SabaError(
@@ -2056,13 +2107,23 @@ def run_bot(program: ast.Program, token: str,
             if state.get("recording") is not None:
                 raise SabaError("すでに録音中です。")
             start = getattr(voice_client, "start_recording", None)
+            listen = getattr(voice_client, "listen", None)
             sinks = getattr(discord, "sinks", None)
             wave_sink = getattr(sinks, "WaveSink", None)
+            if wave_sink is None:
+                # 💡 discord-ext-voice-recv の WaveSink を探す
+                try:
+                    from discord.ext import voice_recv
+                except Exception:
+                    voice_recv = None  # type: ignore[assignment]
+                wave_sink = getattr(voice_recv, "WaveSink", None)
+                if wave_sink is not None and callable(listen):
+                    start = listen
             if not callable(start) or wave_sink is None:
                 raise SabaError(
                     "この実行環境では音声受信に対応していません。"
-                    "discord.py 本体には受信 sink が無いため、"
-                    "受信対応クライアントが必要です。"
+                    "pip install 'sabalang[voice-recv]' で"
+                    "受信対応クライアントを入れてください。"
                     "構文と告知の流れは saba test / dry-run の"
                     "偽Discordで確認できます。")
             recordings = audio_base / "recordings"
@@ -2113,6 +2174,9 @@ def run_bot(program: ast.Program, token: str,
                 timer.cancel()
             voice_client = self._voice_client(guild_id)
             stop = getattr(voice_client, "stop_recording", None)
+            if not callable(stop):
+                stop = getattr(
+                    voice_client, "stop_listening", None)
             if callable(stop):
                 outcome = stop()
                 if inspect.isawaitable(outcome):
@@ -2425,6 +2489,25 @@ def run_bot(program: ast.Program, token: str,
             for key in ("name", "topic", "position", "nsfw"):
                 if key in options:
                     kwargs[key] = options[key]
+            if "default_sort_order" in options:
+                kwargs["default_sort_order"] = getattr(
+                    discord.ForumOrderType,
+                    options["default_sort_order"])
+            if "default_layout" in options:
+                kwargs["default_forum_layout"] = getattr(
+                    discord.ForumLayoutType,
+                    options["default_layout"])
+            if "require_tag" in options:
+                kwargs["require_tag"] = bool(
+                    options["require_tag"])
+            if "default_thread_slowmode" in options:
+                kwargs["default_thread_slowmode_delay"] = int(
+                    options["default_thread_slowmode"])
+            if "default_reaction_emoji" in options:
+                emoji = options["default_reaction_emoji"]
+                kwargs["default_reaction_emoji"] = (
+                    discord.PartialEmoji.from_str(emoji)
+                    if isinstance(emoji, str) and emoji else None)
             if "slowmode_delay" in options:
                 kwargs["slowmode_delay"] = int(
                     options["slowmode_delay"])
@@ -2600,15 +2683,46 @@ def run_bot(program: ast.Program, token: str,
                     name, **kwargs)
             elif channel_type == "category":
                 created = await raw_guild.create_category(name, **kwargs)
-            elif channel_type == "forum":
+            elif channel_type in {"forum", "media"}:
                 if "topic" in options:
                     kwargs["topic"] = options["topic"]
                 if "slowmode_delay" in options:
                     kwargs["default_thread_slowmode_delay"] = int(
                         options["slowmode_delay"])
+                if "default_thread_slowmode" in options:
+                    kwargs["default_thread_slowmode_delay"] = int(
+                        options["default_thread_slowmode"])
                 if "nsfw" in options:
                     kwargs["nsfw"] = bool(options["nsfw"])
-                created = await raw_guild.create_forum(name, **kwargs)
+                if "default_sort_order" in options:
+                    kwargs["default_sort_order"] = getattr(
+                        discord.ForumOrderType,
+                        options["default_sort_order"])
+                if "default_layout" in options:
+                    kwargs["default_forum_layout"] = getattr(
+                        discord.ForumLayoutType,
+                        options["default_layout"])
+                if "require_tag" in options:
+                    kwargs["require_tag"] = bool(
+                        options["require_tag"])
+                if "default_reaction_emoji" in options:
+                    emoji = options["default_reaction_emoji"]
+                    kwargs["default_reaction_emoji"] = (
+                        discord.PartialEmoji.from_str(emoji)
+                        if isinstance(emoji, str) and emoji
+                        else None)
+                if channel_type == "media":
+                    create_media = getattr(
+                        raw_guild, "create_media_channel", None)
+                    if create_media is None:
+                        raise SabaError(
+                            "この discord.py では media チャンネル"
+                            "を作成できません。discord.py 2.7 以上へ"
+                            "更新してください。")
+                    created = await create_media(name, **kwargs)
+                else:
+                    created = await raw_guild.create_forum(
+                        name, **kwargs)
             else:
                 if "topic" in options:
                     kwargs["topic"] = options["topic"]
@@ -2735,6 +2849,78 @@ def run_bot(program: ast.Program, token: str,
             raw_channel = _unwrap(channel)
             return [_ForumTagView(tag, raw_channel) for tag in
                     getattr(raw_channel, "available_tags", []) or []]
+
+        async def edit_forum_tag(self, tag: Any,
+                                 options: dict[str, Any]) -> None:
+            raw_tag = _unwrap(tag)
+            parent = getattr(tag, "_channel", None)
+            edit = getattr(raw_tag, "edit", None)
+            kwargs: dict[str, Any] = {
+                "reason": self._reason(options)}
+            if "name" in options:
+                kwargs["name"] = options["name"]
+            if "moderated" in options:
+                kwargs["moderated"] = bool(options["moderated"])
+            if "emoji" in options:
+                emoji = options["emoji"]
+                kwargs["emoji"] = (
+                    discord.PartialEmoji.from_str(emoji)
+                    if isinstance(emoji, str) and emoji else None)
+            if callable(edit):
+                await edit(**kwargs)
+            elif parent is not None and hasattr(
+                    parent, "edit_tags"):
+                # 💡 古い discord.py ではタグ一覧の編集で代用する
+                current = list(
+                    getattr(parent, "available_tags", []) or [])
+                updated = []
+                for item in current:
+                    if int(getattr(item, "id", 0) or 0) == int(
+                            getattr(raw_tag, "id", 0) or 0):
+                        updated.append(discord.ForumTag(
+                            name=kwargs.get(
+                                "name",
+                                str(getattr(item, "name", ""))),
+                            emoji=kwargs.get(
+                                "emoji",
+                                getattr(item, "emoji", None)),
+                            moderated=kwargs.get(
+                                "moderated",
+                                bool(getattr(
+                                    item, "moderated", False))),
+                            id=int(getattr(item, "id", 0) or 0)))
+                    else:
+                        updated.append(item)
+                await parent.edit_tags(
+                    updated, reason=self._reason(options))
+            else:
+                raise SabaError(
+                    "この discord.py ではフォーラムタグを"
+                    "編集できません。discord.py 2.7 以上へ"
+                    "更新してください。")
+
+        async def delete_forum_tag(
+                self, tag: Any,
+                options: dict[str, Any]) -> None:
+            raw_tag = _unwrap(tag)
+            parent = getattr(tag, "_channel", None)
+            delete = getattr(raw_tag, "delete", None)
+            if callable(delete):
+                await delete(reason=self._reason(options))
+            elif parent is not None and hasattr(
+                    parent, "edit_tags"):
+                current = [
+                    item for item in
+                    getattr(parent, "available_tags", []) or []
+                    if int(getattr(item, "id", 0) or 0) != int(
+                        getattr(raw_tag, "id", 0) or 0)]
+                await parent.edit_tags(
+                    current, reason=self._reason(options))
+            else:
+                raise SabaError(
+                    "この discord.py ではフォーラムタグを"
+                    "削除できません。discord.py 2.7 以上へ"
+                    "更新してください。")
 
         async def join_thread(self, thread: Any,
                               options: dict[str, Any]) -> None:
@@ -2908,6 +3094,11 @@ def run_bot(program: ast.Program, token: str,
             if "privacy" in options:
                 kwargs["privacy_level"] = (
                     discord.PrivacyLevel.guild_only)
+            if "image" in options and options["image"]:
+                kwargs["image"] = self._read_asset(
+                    options["image"], 10_000_000)
+            if options.get("clear_image"):
+                kwargs["image"] = None
             kwargs["reason"] = self._reason(options)
             return kwargs
 
@@ -3186,6 +3377,21 @@ def run_bot(program: ast.Program, token: str,
                     options["banner"], 10_000_000)
             if options.get("clear_banner"):
                 kwargs["banner"] = None
+            if "splash" in options:
+                kwargs["splash"] = self._read_asset(
+                    options["splash"], 10_000_000)
+            if options.get("clear_splash"):
+                kwargs["splash"] = None
+            if "discovery_splash" in options:
+                kwargs["discovery_splash"] = self._read_asset(
+                    options["discovery_splash"], 10_000_000)
+            if options.get("clear_discovery_splash"):
+                kwargs["discovery_splash"] = None
+            if "system_channel_flags" in options:
+                kwargs["system_channel_flags"] = (
+                    discord.SystemChannelFlags(
+                        **{name: True for name in
+                           options["system_channel_flags"]}))
             await _unwrap(guild).edit(**kwargs)
 
         async def create_emoji(self, guild: Any, name: str,

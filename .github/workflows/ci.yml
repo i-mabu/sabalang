@@ -55,7 +55,7 @@ jobs:
           saba run --dry-run examples/community.saba --command webhook_demo
           saba run --dry-run examples/threads.saba --command thread_demo
           saba run --dry-run examples/media.saba --command media_card
-          saba run --dry-run examples/media.saba --command media_permissions
+          saba run --dry-run examples/media.saba --command media_permissions --option role=運営
           saba run --dry-run examples/operations.saba --command text_demo --option text=hello
           saba run --dry-run examples/operations.saba --command extra_demo
           saba test examples
