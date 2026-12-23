@@ -443,6 +443,27 @@ class BotDecl:
     owner_ids: list[str] = field(default_factory=list)
     # 💡 BotオーナーのユーザーIDを持つ環境変数名（空なら未指定）
     owner_env: str = ""
+    # 💡 speak の文字数上限と超過時の扱い（error / truncate / split）
+    speech_max_chars: int = 200
+    speech_on_exceed: str = "error"
+    # 💡 実行ログの自動出力（明示opt-in。既定は無効）
+    execution_log: bool = False
+    # 💡 外部コマンド連携の許可リスト（明示opt-in。既定は空）
+    external_commands: list["ExternalCommandDecl"] = field(
+        default_factory=list)
+
+
+# 📌 外部コマンド宣言
+@dataclass
+class ExternalCommandDecl:
+    # 💡 name はコードから呼ぶ名前、command は実行ファイルの場所。
+    # シェルは使わず、引数はリストで渡す
+    name: str
+    command: str
+    line: int
+    timeout_seconds: float = 10.0
+    max_output_bytes: int = 65536
+    max_input_bytes: int = 65536
 
 
 @dataclass
@@ -560,6 +581,10 @@ class Command:
     # 💡 プレフィックスコマンド用（別名と接頭辞の上書き）
     aliases: list[str] = field(default_factory=list)
     prefix: str | None = None
+    # 💡 実行できるチャンネルの制限（空なら制限なし）。
+    # channel_env の環境変数が設定されていればそちらで上書きする
+    channel_ids: list[str] = field(default_factory=list)
+    channel_env: str = ""
 
     @property
     def qualified_name(self) -> str:
@@ -600,6 +625,9 @@ class CommandGroup:
     description_localizations: dict[str, str] = field(
         default_factory=dict)
     path: tuple[str, ...] = ()
+    # 💡 配下へ伝わるチャンネル制限
+    channel_ids: list[str] = field(default_factory=list)
+    channel_env: str = ""
 
     @property
     def qualified_name(self) -> str:

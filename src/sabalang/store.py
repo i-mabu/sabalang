@@ -17,6 +17,10 @@ from .errors import SabaError
 
 # 📌 上限
 MAX_STRING_LENGTH = 4000
+# 💡 dict 型の上限（項目数・入れ子の深さ・JSON化した長さ）
+MAX_DICT_ENTRIES = 1000
+MAX_DICT_DEPTH = 8
+MAX_DICT_TEXT_LENGTH = 65536
 
 # 📌 共有store
 # 💡 複数Bot（複数プロセス）で同じSQLiteを指すための環境変数名。
@@ -64,27 +68,87 @@ def has_shared_store(program: ast.Program) -> bool:
     return bool(shared_store_items(program))
 
 
+# 💡 Bot専用storeの内部領域を使う組み込み
+_PRIVATE_STORE_BUILTINS = frozenset({
+    "session_set", "session_get", "session_exists",
+    "session_delete", "session_keys", "invite_join",
+    "invite_leave", "invite_snapshot", "invite_stats",
+    "invite_stats_for",
+})
+
+
+def _uses_private_store_builtin(node: Any) -> bool:
+    """AST のどこかで内部領域の組み込みを使っているか。"""
+    if isinstance(node, ast.Call) and isinstance(
+            node.func, ast.Var) and (
+            node.func.name in _PRIVATE_STORE_BUILTINS):
+        return True
+    if isinstance(node, (list, tuple)):
+        return any(_uses_private_store_builtin(item)
+                   for item in node)
+    fields = getattr(node, "__dataclass_fields__", None)
+    if fields:
+        return any(_uses_private_store_builtin(
+            getattr(node, name, None)) for name in fields)
+    return False
+
+
 def needs_private_store(program: ast.Program) -> bool:
     """Bot専用の保存先が要るかどうか。
 
     共有でない項目・履歴・リマインダーはBot専用側へ入る。
+    セッション状態と招待記録も内部領域へ入るため、
+    store宣言が無くても専用側が要る。
     共有履歴と env override だけなら専用側は要らない。
     """
     if program.reminders:
         return True
     if any(not decl.shared for decl in program.histories):
         return True
-    return any(not decl.is_shared(field_decl)
-               for decl in program.stores
-               for field_decl in decl.fields)
+    if any(not decl.is_shared(field_decl)
+           for decl in program.stores
+           for field_decl in decl.fields):
+        return True
+    return _uses_private_store_builtin(program)
 
 
 def _default_text(value: Any) -> str:
-    if isinstance(value, str):
+    if isinstance(value, (str, dict, list)):
         return json.dumps(value, ensure_ascii=False)
     if isinstance(value, bool):
         return "true" if value else "false"
     return str(value)
+
+
+def _validate_json_value(value: Any, depth: int) -> bool:
+    """辞書へ入れられる値かどうか（JSONで保存できる形だけ）。"""
+    if depth > MAX_DICT_DEPTH:
+        return False
+    if value is None or isinstance(value, bool):
+        return True
+    if isinstance(value, str):
+        return len(value) <= MAX_STRING_LENGTH
+    if isinstance(value, (int, float)):
+        return math.isfinite(float(value))
+    if isinstance(value, list):
+        return len(value) <= MAX_DICT_ENTRIES and all(
+            _validate_json_value(item, depth + 1) for item in value)
+    if isinstance(value, dict):
+        return len(value) <= MAX_DICT_ENTRIES and all(
+            isinstance(key, str) and 0 < len(key) <= 200
+            and _validate_json_value(item, depth + 1)
+            for key, item in value.items())
+    return False
+
+
+def copy_store_value(value: Any) -> Any:
+    """辞書・リストを複製する（呼び出し側の変更で保存値を壊さない）。"""
+    if isinstance(value, dict):
+        return {key: copy_store_value(item)
+                for key, item in value.items()}
+    if isinstance(value, list):
+        return [copy_store_value(item) for item in value]
+    return value
 
 
 def _schema_mismatch(scope: str, field_decl: ast.StoreField,
@@ -130,13 +194,32 @@ def validate_store_value(field_decl: ast.StoreField, value: Any,
         "number": isinstance(value, (int, float))
         and not isinstance(value, bool),
         "boolean": isinstance(value, bool),
+        "dict": isinstance(value, dict),
     }.get(type_name, False)
     if not ok:
-        names = {"string": "文字列", "number": "数値", "boolean": "真偽値"}
+        names = {"string": "文字列", "number": "数値",
+                 "boolean": "真偽値", "dict": "辞書"}
         raise SabaError(
             f"store の項目 {field_decl.name} は"
             f"{names.get(type_name, type_name)}にしてください。",
             line, filename)
+    if type_name == "dict":
+        if not _validate_json_value(value, 0):
+            raise SabaError(
+                f"store の項目 {field_decl.name}（辞書）には、"
+                "文字列キーと、文字列・数値・真偽値・none・"
+                "リスト・辞書だけ入れられます"
+                f"（項目は{MAX_DICT_ENTRIES}件まで、入れ子は"
+                f"{MAX_DICT_DEPTH}段まで、文字列は"
+                f"{MAX_STRING_LENGTH}文字まで）。",
+                line, filename)
+        if len(json.dumps(value, ensure_ascii=False)) > \
+                MAX_DICT_TEXT_LENGTH:
+            raise SabaError(
+                f"store の項目 {field_decl.name}（辞書）が"
+                f"大きすぎます（{MAX_DICT_TEXT_LENGTH}文字分まで）。",
+                line, filename)
+        return copy_store_value(value)
     if type_name == "string" and len(value) > MAX_STRING_LENGTH:
         raise SabaError(
             f"store の項目 {field_decl.name} は"
@@ -226,7 +309,8 @@ class MemoryStore:
 
     def get(self, scope: str, scope_id: str, field_name: str) -> Any:
         with self._lock:
-            return self._data.get((scope, scope_id, field_name))
+            return copy_store_value(
+                self._data.get((scope, scope_id, field_name)))
 
     def has(self, scope: str, scope_id: str, field_name: str) -> bool:
         with self._lock:
@@ -235,7 +319,8 @@ class MemoryStore:
     def set(self, scope: str, scope_id: str, field_name: str,
             value: Any) -> None:
         with self._lock:
-            self._data[(scope, scope_id, field_name)] = value
+            self._data[(scope, scope_id, field_name)] = \
+                copy_store_value(value)
 
     def delete(self, scope: str, scope_id: str, field_name: str) -> None:
         with self._lock:
@@ -1043,7 +1128,7 @@ class StoreScopeView:
             value = backend.get(
                 self._decl.scope, self._scope_id, name)
             return validate_store_value(field_decl, value, line, filename)
-        return field_decl.default
+        return copy_store_value(field_decl.default)
 
     def set_field(self, name: str, value: Any, line: int | None = None,
                   filename: str | None = None) -> Any:
@@ -1066,7 +1151,7 @@ class StoreScopeView:
         field_decl = self._require_field(name, line, filename)
         backend = self._backend_for(field_decl, line, filename)
         backend.delete(self._decl.scope, self._scope_id, name)
-        return field_decl.default
+        return copy_store_value(field_decl.default)
 
     def __getattr__(self, name: str) -> Any:
         # 💡 宣言された項目だけを属性として読める

@@ -4,8 +4,8 @@ Discordbot専用言語。拡張子は `.saba`、コマンドは `saba` です。
 
 | 項目 | 内容 |
 |---|---|
-| バージョン | v0.19.0 |
-| 状態 | 第19段階（予約語の名前・オプション順序・型・ping） |
+| バージョン | v0.20.0 |
+| 状態 | 第20段階（状態・招待・連携） |
 | 実装 | Python 3.11+ |
 | ライセンス | MIT |
 
@@ -2870,6 +2870,78 @@ command ping {
   `fake.bot_info.ping` への代入で変えられます。
   `bot.uptime` は `advance_time(秒数)` で進みます。
 
+## 状態・招待・連携（第20段階）
+
+nightcalm 試作の残件と水無瀬組試作の言語側不足（#9）の
+第3段階です。既存の `.saba` はそのまま動き、危険機能は
+明示opt-inのときだけ有効です。サンプルは
+`examples/phase20.saba` です。
+
+- store の辞書型: `data: dict default {}` と書けます。
+  入れ子・リストも含めてそのまま保存でき、`+=` の
+  マージも使えます。項目1000件・入れ子8段・JSON化
+  65536文字までの上限があり、型検査も通ります。
+  共有store（`store shared`）でも同じです
+- send の戻り値: `let sent = send channel "本文"`、
+  `let sent = reply "本文"` のように送信メッセージを
+  受け取れます（`sent.id` 等。編集・削除・固定の対象に
+  そのまま使えます）
+- セッション状態: `session_set(キー, 値, {ttl_seconds: 秒})` /
+  `session_get(キー, 既定値)` / `session_exists(キー)` /
+  `session_delete(キー)` / `session_keys(接頭辞)`。
+  キーを `"panel:" + sent.id` のように分ければ、
+  ロールパネル・募集・ゲームを複数保持できます。
+  期限の既定は1日、`0` で期限なし、最大30日です
+- 招待追跡: `on member_join` で `invite_join()`、
+  `on member_leave` で `invite_leave()` を呼ぶと、
+  招待一覧の差分から招待者を特定して記録します
+  （特定できない場合は `known: false`）。
+  `invite_stats()` が招待者ごとの参加・退出・現在数を、
+  `invite_stats_for(member)` が1人分を返します。
+  `bot_permission manage_guild` の宣言が必要です
+- 話者一覧と辞書置換: `tts_speakers()` は
+  `SABA_TTS_URL` 設定時だけ VOICEVOX互換APIの
+  `GET /speakers` を実取得します（未設定はエラー）。
+  `replace_dict(text, {旧: 新, ...})` は最長一致で
+  置換し、置換結果は再置換しません
+- 読み上げ上限: bot宣言 `speech { max_chars 500
+  on_exceed split }` で設定できます（1〜2000、既定200。
+  `on_exceed` は `error` / `truncate` / `split`）。
+  環境変数 `SABA_TTS_MAX_CHARS` が優先します
+- チャンネル制限: コマンド／グループに
+  `only_in_channels "ID", ...` と
+  `only_in_channel_env "ENV名"` を書けます。環境変数が
+  設定されていればその一覧で上書きします（env名は
+  `env allow` への明示が必須。未設定なら安全側として
+  どこでも使えません）
+- 実行ログ: bot宣言 `execution_log enabled` のときだけ、
+  開始・終了・エラー（ID・経過・件数のみ。本文や値は
+  出しません）を自動で記録します
+- 数値整形: `round_number(x, 桁)`（四捨五入）、
+  `floor_number` / `ceil_number` / `abs_number` /
+  `clamp_number(x, 下限, 上限)` / `min_number` /
+  `max_number`、`percent(0.123)` は `"12.3%"` です。
+  カンマ区切りは既存の `format_number` です
+- ブロックスコープ: ブロック内で `let` し直した名前は
+  外側の同名変数を隠し、抜けると戻ります。同じ場所での
+  `let` 再宣言もできます。後方互換のため、ブロックで
+  初めて `let` した名前は従来どおり外でも使えます
+- 外部コマンド連携: bot宣言
+  `external_commands { allow "frame" command "/path/frame"
+  timeout 10 }` で許可したものだけ、
+  `run_external("frame", [引数], {input: "..."})` で
+  実行できます。シェルは使わず、引数はリスト渡し、
+  環境変数は最小限だけ渡し、入出力と時間に上限が
+  あります。command は空白なしの実行ファイル1つです。
+  dry-run / 偽Discordでは実実行せず、偽Discordでは
+  `fake.set_external_stub(...)` の結果だけ返します
+- 移行支援: `saba import-store bot.saba --from data.json`
+  （`.csv` / `.db` / `.sqlite` も可）で、既存データを
+  store 宣言で型検査して取り込みます。`--dry-run` は
+  検査と件数だけ、既存値は既定で見送り `--overwrite`
+  で上書き、shared 項目は `--shared-store` へ入れます。
+  SQLite は読み取り専用で開きます
+
 ## 安全側の既定値
 
 - トークンは環境変数 `DISCORD_TOKEN` のみ。値は表示しません。
@@ -3117,8 +3189,11 @@ Bot権限だけの宣言・環境変数・Botオーナー確認、#8）、
 第17段階（v0.17.0: localhost HTTP・文字起こし実接続、#8）、
 第18段階（v0.18.0: ギルド退出・共有履歴・環境変数上書き、
 #9）、第19段階（v0.19.0: 予約語の名前・オプション順序・
-integer / text_channel 型・bot.ping / bot.uptime、#9）の
-範囲は実装済みです。
+integer / text_channel 型・bot.ping / bot.uptime、#9）、
+第20段階（v0.20.0: store辞書型・セッション状態・
+sendの戻り値・招待追跡・話者一覧・辞書置換・読み上げ上限・
+チャンネル制限・実行ログ・数値整形・ブロックスコープ・
+外部コマンド連携・移行支援、#9）の範囲は実装済みです。
 対応範囲表140件のうち、意図的に対応しない7件を除く
 133件が対応済みです。
 任意ファイル読み書き、非同期の直接記述、クラスは

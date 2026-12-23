@@ -1,0 +1,102 @@
+# 📌 第20段階のサンプル
+# store の辞書型、send の戻り値、セッション状態、
+# 招待追跡、辞書置換、数値整形、ブロックスコープ、
+# チャンネル制限、実行ログ、読み上げ上限の例です。
+
+bot "phase20bot" {
+  intents guilds, guild_messages, message_content, guild_members
+  # 💡 実行ログは明示opt-inのときだけ出ます
+  execution_log enabled
+  # 💡 読み上げは500文字まで、超えたら文で分割します
+  speech {
+    max_chars 500
+    on_exceed split
+  }
+  env {
+    allow "PANEL_CHANNEL_IDS"
+  }
+  # 💡 外部コマンドは許可リストに書いたものだけ実行できます
+  external_commands {
+    allow "frame" command "/path/to/frame" timeout 10
+  }
+}
+
+# 💡 辞書型は入れ子も含めてそのまま保存できます
+store member {
+  profile: dict default {}
+  points: number default 0
+}
+
+store shared global {
+  settings: dict default {welcome: true}
+}
+
+# 💡 send の戻り値でメッセージIDを受け取り、
+# そのメッセージ単位の状態をセッションへ保持します
+command panel {
+  description "ロールパネルを出します"
+  only_in_channel_env "PANEL_CHANNEL_IDS"
+
+  let sent = send channel "ロールを選んでください"
+  session_set("panel:" + sent.id, {roles: ["red", "blue"], count: 0},
+              {ttl_seconds: 86400})
+  member_store.profile = {last_panel: sent.id}
+  reply ephemeral "パネル {sent.id} を出しました"
+}
+
+command panel_state {
+  description "保持中のパネル数を返します"
+  let keys = session_keys("panel:")
+  reply ephemeral "パネルは {count(keys)} 件です"
+}
+
+command stats {
+  description "招待の実績を返します"
+  bot_permission manage_guild
+  guild_only
+  let rows = invite_stats()
+  reply ephemeral "招待者は {count(rows)} 人です"
+}
+
+on member_join {
+  bot_permission manage_guild
+  let joined = invite_join()
+  if joined.known {
+    log "{member.name} は {joined.inviter_id} の招待で参加しました"
+  }
+}
+
+on member_leave {
+  bot_permission manage_guild
+  invite_leave()
+}
+
+command format {
+  description "整形の例を返します"
+  let text = replace_dict("ずんだもんと四国めたん",
+                          {ずんだもん: "ずんだ", ずん: "X"})
+  let rate = percent(0.123)
+  let rounded = round_number(2.5)
+  # 💡 ブロック内の let は外側の同名変数を隠し、抜けると戻ります
+  let value = 1
+  if true {
+    let value = 2
+    log "内側 {value}"
+  }
+  reply ephemeral "{text} {rate} {rounded} {value}"
+}
+
+command frame {
+  description "外部コマンド連携の例です"
+  # 💡 dry-run / テストでは実実行せずエラーになるため受け止めます
+  try {
+    let result = run_external("frame", ["--help"])
+    if result.exit_code == 0 {
+      reply ephemeral "外部コマンドが成功しました"
+    } else {
+      reply ephemeral "外部コマンドが失敗しました"
+    }
+  } catch error {
+    reply ephemeral "外部コマンドは未実行です"
+  }
+}

@@ -13,6 +13,7 @@ from . import ast_nodes as ast
 from .checker import check_program
 from .commands import (
     CooldownTracker,
+    channel_notice,
     context_notice,
     cooldown_notice,
     normalize_autocomplete,
@@ -913,6 +914,14 @@ class _RecordingAdapter:
         # 💡 外部HTTPのスタブと記録（認証情報は伏せて記録する）
         self.http_stubs: dict[tuple[str, str], dict[str, Any]] = {}
         self.http_requests: list[dict[str, Any]] = []
+        # 💡 実行ログ（execution_log enabled のときだけ入る）
+        self.execution_logs: list[str] = []
+        # 💡 話者一覧のスタブ（未設定なら未設定エラー）
+        self.tts_speakers_stub: list[dict[str, Any]] | None = None
+        # 💡 外部コマンドのスタブ（名前→結果レコード）。
+        # 偽Discordでは実コマンドを実行しない
+        self.external_stubs: dict[str, Any] = {}
+        self.external_calls: list[dict[str, Any]] = []
         self.clock_now: Any = None
 
     def set_context(self, context: dict[str, Any]) -> None:
@@ -935,7 +944,8 @@ class _RecordingAdapter:
         return message
 
     def _sent_message(self, payload: dict[str, Any], channel: Any,
-                      guild: Any = None) -> FakeMessage:
+                      guild: Any = None,
+                      register: bool = True) -> FakeMessage:
         self._next_message_id += 1
         poll = None
         if payload.get("poll"):
@@ -966,7 +976,9 @@ class _RecordingAdapter:
             stickers=list(payload.get("stickers", [])),
         )
         payload["message"] = message
-        return self.register_message(message)
+        if register:
+            return self.register_message(message)
+        return message
 
     def _fake_attachments(self, payload: dict[str, Any]
                           ) -> list[FakeAttachment]:
@@ -1006,24 +1018,26 @@ class _RecordingAdapter:
             components=payload.get("components", []), payload=payload))
         return payload
 
-    def reply(self, payload: Any, ephemeral: bool = False) -> None:
+    def reply(self, payload: Any,
+              ephemeral: bool = False) -> FakeMessage:
         payload = self._payload_action("reply", payload,
                                        ephemeral=ephemeral)
         self.responded = True
-        if not ephemeral:
-            self._sent_message(
-                payload, self.current_channel or FakeChannel())
+        return self._sent_message(
+            payload, self.current_channel or FakeChannel(),
+            register=not ephemeral)
 
-    def followup(self, payload: Any, ephemeral: bool = False) -> None:
+    def followup(self, payload: Any,
+                 ephemeral: bool = False) -> FakeMessage:
         if not (self.deferred or self.responded):
             raise SabaError(
                 "followup の前に defer か reply が必要です。")
         payload = self._payload_action("followup", payload,
                                        ephemeral=ephemeral)
         self.responded = True
-        if not ephemeral:
-            self._sent_message(
-                payload, self.current_channel or FakeChannel())
+        return self._sent_message(
+            payload, self.current_channel or FakeChannel(),
+            register=not ephemeral)
 
     def defer(self, ephemeral: bool = False,
               thinking: bool = False) -> None:
@@ -1034,9 +1048,38 @@ class _RecordingAdapter:
             kind="defer", ephemeral=ephemeral,
             details={"thinking": thinking}))
 
-    def send(self, channel: Any, payload: Any) -> None:
+    def send(self, channel: Any, payload: Any) -> FakeMessage:
         payload = self._payload_action("send", payload, channel=channel)
-        self._sent_message(payload, channel)
+        return self._sent_message(payload, channel)
+
+    def execution_log(self, text: str) -> None:
+        self.execution_logs.append(text)
+
+    def tts_speakers(self) -> list[dict[str, Any]]:
+        if self.tts_speakers_stub is None:
+            raise SabaError(
+                "読み上げエンジンが設定されていません。"
+                "話者一覧を取得するには環境変数 SABA_TTS_URL"
+                "（例: http://127.0.0.1:50021）を"
+                "設定してください。")
+        return [dict(item) for item in self.tts_speakers_stub]
+
+    def run_external(self, decl: Any, args: list[str],
+                     input_text: str,
+                     timeout_seconds: float | None) -> dict[str, Any]:
+        # 💡 偽Discordでは実コマンドを実行せず、スタブだけを返す
+        self.external_calls.append({
+            "name": decl.name, "args": list(args),
+            "input": input_text})
+        stub = self.external_stubs.get(decl.name)
+        if stub is None:
+            raise SabaError(
+                f"外部コマンド {decl.name} は dry-run / テストでは"
+                "実行しません。偽Discordの external_stubs へ"
+                "結果を用意してください。")
+        if callable(stub):
+            return dict(stub(list(args), input_text))
+        return dict(stub)
 
     def update(self, payload: Any) -> None:
         payload = self._payload_action("update", payload)
@@ -2968,6 +3011,24 @@ class FakeDiscord:
         self.adapter.bot_member.permissions = (
             set(PERMISSION_NAMES) if value is None else set(value))
 
+    @property
+    def execution_logs(self) -> list[str]:
+        """実行ログ（execution_log enabled のときだけ入る）。"""
+        return list(self.adapter.execution_logs)
+
+    def set_tts_speakers(
+            self, speakers: list[dict[str, Any]]) -> None:
+        """話者一覧のスタブを用意する（実取得はしない）。"""
+        self.adapter.tts_speakers_stub = [dict(s) for s in speakers]
+
+    def set_external_stub(self, name: str, result: Any) -> None:
+        """外部コマンドのスタブ結果を用意する（実実行はしない）。"""
+        self.adapter.external_stubs[name] = result
+
+    @property
+    def external_calls(self) -> list[dict[str, Any]]:
+        return list(self.adapter.external_calls)
+
     def add_file(self, path: str, data: bytes) -> None:
         """Botフォルダ内の仮想ファイルを用意する。"""
         self.adapter.files[
@@ -4297,6 +4358,10 @@ class FakeDiscord:
         if command.bot_owner_only and not is_bot_owner_id(
                 self.program, member.id, self._environ):
             return []
+        if channel_notice(command, self.program, self._environ,
+                          channel.id,
+                          shared_store=self.shared_store) is not None:
+            return []
         self._register_guild(guild)
         if guild.id:
             if member.guild is None:
@@ -4368,6 +4433,12 @@ class FakeDiscord:
         if notice_text is not None:
             return ExecutionResult(actions=[Action(
                 kind="notice", text=notice_text, ephemeral=True)])
+        channel_text = channel_notice(
+            command, self.program, self._environ, channel.id,
+            shared_store=self.shared_store)
+        if channel_text is not None:
+            return ExecutionResult(actions=[Action(
+                kind="notice", text=channel_text, ephemeral=True)])
         if command.permissions and context != "guild":
             return ExecutionResult(actions=[Action(
                 kind="notice",

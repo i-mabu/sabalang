@@ -196,6 +196,10 @@ def _resolve_group(group: ast.CommandGroup, path: tuple[str, ...],
             group.bot_permissions.append(permission)
     if inherited.get("bot_owner_only"):
         group.bot_owner_only = True
+    if not group.channel_ids and inherited.get("channel_ids"):
+        group.channel_ids = list(inherited["channel_ids"])
+    if not group.channel_env and inherited.get("channel_env"):
+        group.channel_env = inherited["channel_env"]
     if (group.cooldown_seconds is None
             and inherited.get("cooldown_seconds") is not None):
         group.cooldown_seconds = inherited["cooldown_seconds"]
@@ -213,6 +217,8 @@ def _resolve_group(group: ast.CommandGroup, path: tuple[str, ...],
         "cooldown_seconds": group.cooldown_seconds,
         "cooldown_scope": group.cooldown_scope,
         "cooldown_rate": group.cooldown_rate,
+        "channel_ids": list(group.channel_ids),
+        "channel_env": group.channel_env,
     }
     for command in group.commands:
         command.path = path + (command.name,)
@@ -232,6 +238,10 @@ def _resolve_group(group: ast.CommandGroup, path: tuple[str, ...],
                 command.bot_permissions.append(permission)
         if effective["bot_owner_only"]:
             command.bot_owner_only = True
+        if not command.channel_ids and effective["channel_ids"]:
+            command.channel_ids = list(effective["channel_ids"])
+        if not command.channel_env and effective["channel_env"]:
+            command.channel_env = effective["channel_env"]
         if (command.cooldown_seconds is None
                 and effective["cooldown_seconds"] is not None):
             command.cooldown_seconds = effective["cooldown_seconds"]
@@ -329,6 +339,61 @@ def context_notice(command: ast.Command, *, context: str,
     elif command.guild_only and context != "guild":
         return "このコマンドはサーバー内だけで使えます。"
     return None
+
+
+# 📌 チャンネル制限（only_in_channels / only_in_channel_env）
+CHANNEL_NOTICE = "このコマンドは決められたチャンネルでだけ使えます。"
+
+
+def channel_restriction_ids(
+        command: ast.Command, program: ast.Program,
+        environ: Any, shared_store: Any = None) -> list[str] | None:
+    """実行できるチャンネルID。制限が無ければ None。
+
+    only_in_channel_env の環境変数が設定されていれば、その
+    リストで宣言側のIDを上書きする（env override 宣言があれば
+    共有store側の上書きも当てる）。環境変数だけを指定して
+    未設定の場合は、安全側として空リスト（どこでも使えない）。
+    """
+    if not command.channel_ids and not command.channel_env:
+        return None
+    if command.channel_env:
+        from .env_config import (
+            effective_env_list, env_value, override_env_names,
+            parse_env_list)
+        raw = env_value(program, command.channel_env, environ)
+        if raw is not None and raw.strip():
+            ids = parse_env_list(raw)
+            bot = program.bot
+            if (bot is not None
+                    and command.channel_env in override_env_names(program)
+                    and shared_store is not None):
+                try:
+                    state = shared_store.get_env_override(
+                        command.channel_env)
+                except Exception:
+                    state = None
+                if state is not None:
+                    if state.get("has_set"):
+                        ids = parse_env_list(str(state.get("set", "")))
+                    ids = effective_env_list(ids, state)
+            return [item for item in ids if item.isdigit()]
+        if not command.channel_ids:
+            return []
+    return list(command.channel_ids)
+
+
+def channel_notice(command: ast.Command, program: ast.Program,
+                   environ: Any, channel_id: str,
+                   shared_store: Any = None) -> str | None:
+    """チャンネル制限で実行できない場合の案内文。"""
+    allowed = channel_restriction_ids(
+        command, program, environ, shared_store)
+    if allowed is None:
+        return None
+    if str(channel_id or "") in allowed:
+        return None
+    return CHANNEL_NOTICE
 
 
 # 📌 同期計画

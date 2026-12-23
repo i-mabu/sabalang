@@ -56,6 +56,15 @@ from .media import (
     extension_of,
     validate_relative_path,
 )
+from .extras import (
+    external_decl,
+    format_percent,
+    replace_dict as _replace_dict,
+    round_number,
+    run_external_command,
+    split_speech,
+    validate_external_args,
+)
 from .http_client import perform_request, prepare_request
 from .scheduling import load_timezone
 from .store import SHARED_STORE_ENV, MemoryStore, StoreScopeView
@@ -79,15 +88,15 @@ _URL_TEXT = re.compile(r"https?://\S+")
 _CUSTOM_EMOJI = re.compile(r"<a?:([A-Za-z0-9_]+):\d+>")
 
 
-def clean_speech_text(text: str) -> str:
+def clean_speech_text(text: str, limit: int | None = SPEECH_LIMIT) -> str:
     """読み上げ用に文章を整える。メンションやURLはそのまま読まない。"""
     text = _CUSTOM_EMOJI.sub(r"\1", text)
     text = _MENTION_MARKUP.sub("メンション", text)
     text = _URL_TEXT.sub("リンク", text)
     text = text.replace("@everyone", "全員").replace("@here", "ここにいる人")
     text = " ".join(text.split())
-    if len(text) > SPEECH_LIMIT:
-        text = text[:SPEECH_LIMIT] + "、以下省略"
+    if limit is not None and len(text) > limit:
+        text = text[:limit] + "、以下省略"
     return text
 
 
@@ -496,7 +505,37 @@ class Runtime:
                 '例: "Asia/Tokyo"', line)
         return zone, text
 
+    def _execution_log(self, phase: str, detail: str = "") -> None:
+        """実行ログ（bot宣言の execution_log enabled のときだけ）。
+
+        本文や値は出さず、文脈・対象ID・件数だけを残す。
+        """
+        bot = self.program.bot
+        if bot is None or not bot.execution_log:
+            return
+        guild = self.context.get("guild")
+        channel = self.context.get("channel")
+        member = self.context.get("author") or self.context.get("member")
+        parts = [f"execution {phase}", f"context={self.context_kind}"]
+        for label, target in (("guild", guild), ("channel", channel),
+                              ("member", member)):
+            target_id = str(getattr(target, "id", "") or "")
+            if target_id:
+                parts.append(f"{label}={target_id}")
+        if detail:
+            parts.append(detail)
+        text = " ".join(parts)
+        sink = getattr(self.adapter, "execution_log", None)
+        if callable(sink):
+            sink(text)
+        else:
+            self.result.actions.append(Action(
+                kind="execution_log", text=text))
+
     async def run_body(self, body: list[Any]) -> ExecutionResult:
+        import time as _time
+        started = _time.monotonic()
+        self._execution_log("start")
         try:
             for stmt in body:
                 await self.exec_statement(stmt)
@@ -505,7 +544,54 @@ class Runtime:
         except _ReturnSignal:
             # 💡 ハンドラ直下の return は stop と同じ扱い
             self.result.stopped = True
+        except BaseException as exc:
+            elapsed_ms = int((_time.monotonic() - started) * 1000)
+            self._execution_log(
+                "error",
+                f"elapsed_ms={elapsed_ms} "
+                f"error={type(exc).__name__}")
+            raise
+        elapsed_ms = int((_time.monotonic() - started) * 1000)
+        self._execution_log(
+            "end",
+            f"elapsed_ms={elapsed_ms} "
+            f"actions={len(self.result.actions)}"
+            + (" stopped=true" if self.result.stopped else ""))
         return self.result
+
+    # 📌 ブロックスコープ
+    @staticmethod
+    def _let_names(body: list[Any]) -> set[str]:
+        """ブロック内で let される名前（入れ子も含む）。"""
+        names: set[str] = set()
+        stack = list(body)
+        while stack:
+            stmt = stack.pop()
+            if isinstance(stmt, ast.Let):
+                names.add(stmt.name)
+            for attr in ("then_body", "else_body", "body",
+                         "catch_body", "finally_body"):
+                child = getattr(stmt, attr, None)
+                if isinstance(child, list):
+                    stack.extend(child)
+        return names
+
+    async def _exec_block(self, body: list[Any]) -> None:
+        """ブロックを実行する。
+
+        ブロック内で let し直した既存の名前は、外側の値へ戻す
+        （シャドーイング）。ブロックで初めて let した名前は
+        従来どおり外でも使える（後方互換）。代入はそのまま残る。
+        """
+        shadowed = {name: self.env[name]
+                    for name in self._let_names(body)
+                    if name in self.env}
+        try:
+            for inner in body:
+                await self.exec_statement(inner)
+        finally:
+            for name, value in shadowed.items():
+                self.env[name] = value
 
     # 📌 文の実行
     async def exec_statement(self, stmt: Any) -> None:
@@ -534,16 +620,9 @@ class Runtime:
             if not isinstance(condition, bool):
                 raise self.error("if の条件は真偽値にしてください。", stmt.line)
             body = stmt.then_body if condition else stmt.else_body
-            for inner in body:
-                await self.exec_statement(inner)
+            await self._exec_block(body)
         elif isinstance(stmt, (ast.Reply, ast.Followup)):
-            kind = "reply" if isinstance(stmt, ast.Reply) else "followup"
-            payload = await self._payload(
-                stmt.payload, stmt.value, stmt.line, stmt.options)
-            action = self._action(kind, payload, ephemeral=stmt.ephemeral)
-            self.result.actions.append(action)
-            await self._call_adapter(kind, payload, stmt.ephemeral,
-                                     line=stmt.line)
+            await self._exec_reply(stmt)
         elif isinstance(stmt, ast.Defer):
             self.result.actions.append(Action(
                 kind="defer", ephemeral=stmt.ephemeral,
@@ -551,15 +630,7 @@ class Runtime:
             await self._call_adapter(
                 "defer", stmt.ephemeral, stmt.thinking, line=stmt.line)
         elif isinstance(stmt, ast.Send):
-            channel = await self.eval_expr(stmt.channel)
-            if channel is None:
-                raise self.error("送信先のチャンネルがありません。", stmt.line)
-            payload = await self._payload(
-                stmt.payload, stmt.value, stmt.line, stmt.options)
-            action = self._action("send", payload, channel=channel)
-            self.result.actions.append(action)
-            await self._call_adapter("send", channel, payload,
-                                     line=stmt.line)
+            await self._exec_send(stmt)
         elif isinstance(stmt, ast.Update):
             payload = await self._payload(
                 stmt.payload, stmt.value, stmt.line, stmt.options)
@@ -644,8 +715,7 @@ class Runtime:
                             "条件が変わるか見直してください。",
                             stmt.line)
                     try:
-                        for inner in stmt.body:
-                            await self.exec_statement(inner)
+                        await self._exec_block(stmt.body)
                     except _ContinueSignal:
                         continue
             except _BreakSignal:
@@ -655,8 +725,7 @@ class Runtime:
         elif isinstance(stmt, ast.Try):
             try:
                 try:
-                    for inner in stmt.body:
-                        await self.exec_statement(inner)
+                    await self._exec_block(stmt.body)
                 except SabaError as exc:
                     if not stmt.has_catch:
                         raise
@@ -666,12 +735,10 @@ class Runtime:
                             "line": exc.line or stmt.line,
                             "filename": exc.filename or "",
                         }
-                    for inner in stmt.catch_body:
-                        await self.exec_statement(inner)
+                    await self._exec_block(stmt.catch_body)
             finally:
                 # 💡 finally は stop / return / break でも実行する
-                for inner in stmt.finally_body:
-                    await self.exec_statement(inner)
+                await self._exec_block(stmt.finally_body)
         elif isinstance(stmt, ast.Throw):
             value = await self.eval_expr(stmt.value)
             if isinstance(value, dict) and "message" in value:
@@ -736,8 +803,7 @@ class Runtime:
                     if stmt.value_name:
                         self.env[stmt.value_name] = value
                     try:
-                        for inner in stmt.body:
-                            await self.exec_statement(inner)
+                        await self._exec_block(stmt.body)
                     except _ContinueSignal:
                         continue
             except _BreakSignal:
@@ -778,6 +844,41 @@ class Runtime:
             raise _StopSignal()
         else:  # pragma: no cover - 内部エラー
             raise self.error("知らない文です。", getattr(stmt, "line", 1))
+
+    # 📌 送信（戻り値は送信したメッセージ）
+    async def _exec_send(self, stmt: Any) -> Any:
+        channel = await self.eval_expr(stmt.channel)
+        if channel is None:
+            raise self.error("送信先のチャンネルがありません。", stmt.line)
+        payload = await self._payload(
+            stmt.payload, stmt.value, stmt.line, stmt.options)
+        action = self._action("send", payload, channel=channel)
+        self.result.actions.append(action)
+        sent = await self._call_adapter(
+            "send", channel, payload, line=stmt.line)
+        if sent is None:
+            sent = payload.get("message")
+        if sent is not None:
+            action.target = sent
+            action.details["message_id"] = str(
+                getattr(sent, "id", "") or "")
+        return sent
+
+    async def _exec_reply(self, stmt: Any) -> Any:
+        kind = "reply" if isinstance(stmt, ast.Reply) else "followup"
+        payload = await self._payload(
+            stmt.payload, stmt.value, stmt.line, stmt.options)
+        action = self._action(kind, payload, ephemeral=stmt.ephemeral)
+        self.result.actions.append(action)
+        sent = await self._call_adapter(
+            kind, payload, stmt.ephemeral, line=stmt.line)
+        if sent is None:
+            sent = payload.get("message")
+        if sent is not None:
+            action.target = sent
+            action.details["message_id"] = str(
+                getattr(sent, "id", "") or "")
+        return sent
 
     # 📌 画面部品の評価
     def _action(self, kind: str, payload: dict[str, Any], **kwargs: Any) -> Action:
@@ -2458,7 +2559,7 @@ class Runtime:
                 options["loop"] = bool(options.get("loop", False))
             else:
                 text = sanitize_mentions(
-                    clean_speech_text(to_text(args[0])))
+                    clean_speech_text(to_text(args[0]), limit=None))
                 if not text:
                     raise self.error(
                         "speak の文章が空です。", stmt.line)
@@ -2476,6 +2577,41 @@ class Runtime:
                             "speaker は0〜10000の整数にしてください。",
                             stmt.line)
                     options["speaker"] = int(speaker)
+            if stmt.kind == "speak":
+                # 💡 上限は bot宣言 speech と環境変数
+                # SABA_TTS_MAX_CHARS（こちらが優先）で決まる。
+                # 超過時は on_exceed（error / truncate / split）
+                limit = self._speech_limit(stmt.line)
+                on_exceed = (self.program.bot.speech_on_exceed
+                             if self.program.bot else "error")
+                if len(text) > limit and on_exceed == "error":
+                    raise self.error(
+                        f"speak の文章は{limit}文字以内に"
+                        "してください。上限は bot 宣言の "
+                        "speech { max_chars 数値 } か環境変数 "
+                        "SABA_TTS_MAX_CHARS で変えられ、"
+                        "on_exceed split / truncate も選べます。",
+                        stmt.line)
+                if on_exceed == "truncate":
+                    chunks = [text[:limit]]
+                elif on_exceed == "split":
+                    chunks = split_speech(text, limit)
+                else:
+                    chunks = [text]
+                if view.queue_count + len(chunks) > VOICE_QUEUE_LIMIT:
+                    raise self.error(
+                        f"再生キューがいっぱいです"
+                        f"（{VOICE_QUEUE_LIMIT}件まで）。"
+                        "stop_playback で止めるか、終わるまで"
+                        "待ってください。", stmt.line)
+                for chunk in chunks:
+                    self.result.actions.append(Action(
+                        kind=stmt.kind, text=chunk, target=target,
+                        details={**options, "guild": guild}))
+                    await self._call_adapter(
+                        stmt.kind, guild, chunk, options,
+                        line=stmt.line)
+                return
             self.result.actions.append(Action(
                 kind=stmt.kind, text=text, target=target,
                 details={**options, "guild": guild}))
@@ -2487,6 +2623,26 @@ class Runtime:
             kind=stmt.kind, text=text, target=target,
             details={**options, "guild": guild}))
         await self._call_adapter(stmt.kind, guild, options, line=stmt.line)
+
+    def _speech_limit(self, line: int) -> int:
+        """speak の文字数上限。環境変数が bot宣言より優先。"""
+        limit = (self.program.bot.speech_max_chars
+                 if self.program.bot else SPEECH_LIMIT)
+        raw = str(self._environ().get(
+            "SABA_TTS_MAX_CHARS", "") or "").strip()
+        if raw:
+            try:
+                value = int(raw)
+            except ValueError:
+                raise self.error(
+                    "環境変数 SABA_TTS_MAX_CHARS は整数に"
+                    "してください。", line) from None
+            if not 1 <= value <= 2000:
+                raise self.error(
+                    "環境変数 SABA_TTS_MAX_CHARS は1〜2000に"
+                    "してください。", line)
+            limit = value
+        return limit
 
     def _check_audio_path(self, text: str, line: int) -> None:
         # 💡 安全側として、Botフォルダ内の相対パスだけを許可する
@@ -2614,6 +2770,10 @@ class Runtime:
             if not self._is_number(value):
                 raise self.error("- の後ろは数値にしてください。", expr.line)
             return -value
+        if isinstance(expr, ast.Send):
+            return await self._exec_send(expr)
+        if isinstance(expr, (ast.Reply, ast.Followup)):
+            return await self._exec_reply(expr)
         if isinstance(expr, ast.Call):
             return await self._eval_call(expr)
         if isinstance(expr, ast.Binary):
@@ -2884,6 +3044,59 @@ class Runtime:
                     "format_number の小数桁は0〜10にしてください。",
                     line)
             return f"{value:,.{decimals}f}"
+        if name in {"replace_dict", "apply_dictionary"}:
+            # 💡 最長一致で置換し、置換結果は再置換しない
+            self._require_args(name, args, {2}, line)
+            text = self._require_text(name, args[0], line)
+            mapping = self._require_record(name, args[1], line)
+            try:
+                return _replace_dict(text, mapping)
+            except SabaError as exc:
+                raise self.error(exc.message, line) from exc
+        if name in {"round_number", "floor_number", "ceil_number",
+                    "abs_number"}:
+            self._require_args(
+                name, args, {1, 2} if name == "round_number" else {1},
+                line)
+            value = self._require_number(name, args[0], line)
+            if name == "abs_number":
+                return abs(value)
+            if name == "floor_number":
+                return math.floor(value)
+            if name == "ceil_number":
+                return math.ceil(value)
+            digits = (self._require_int(name, args[1], line)
+                      if len(args) > 1 else 0)
+            if not -10 <= digits <= 10:
+                raise self.error(
+                    "round_number の桁は-10〜10にしてください。",
+                    line)
+            return round_number(value, digits)
+        if name in {"percent", "format_percent"}:
+            self._require_args(name, args, {1, 2}, line)
+            value = self._require_number(name, args[0], line)
+            digits = (self._require_int(name, args[1], line)
+                      if len(args) > 1 else 1)
+            if not 0 <= digits <= 10:
+                raise self.error(
+                    f"{name} の小数桁は0〜10にしてください。", line)
+            return format_percent(value, digits)
+        if name == "clamp_number":
+            self._require_args(name, args, {3}, line)
+            value = self._require_number(name, args[0], line)
+            low = self._require_number(name, args[1], line)
+            high = self._require_number(name, args[2], line)
+            if low > high:
+                raise self.error(
+                    "clamp_number は小さい順に書いてください"
+                    "（例: clamp_number(x, 0, 100)）。", line)
+            return min(max(value, low), high)
+        if name in {"min_number", "max_number"}:
+            self._require_args(name, args, {2}, line)
+            first = self._require_number(name, args[0], line)
+            second = self._require_number(name, args[1], line)
+            return (min(first, second) if name == "min_number"
+                    else max(first, second))
         raise self.error(f"{name} は呼び出せません。", line)
 
     def _dict_builtin(self, name: str, args: list[Any],
@@ -3587,8 +3800,355 @@ class Runtime:
                      "count": count}))
         return result
 
+    # 📌 セッション状態（メッセージ・部品単位の可変状態）
+    # 💡 保存先はBot専用storeの内部領域。キーは呼び出し側が
+    # メッセージID等で分ける（例: "panel:" + sent.id）ことで、
+    # ロールパネル・募集・ゲームを複数同時に保持できる
+    _SESSION_SCOPE = "__session"
+    _SESSION_FIELD = "state"
+    _SESSION_LIMIT = 10000
+    _SESSION_DEFAULT_TTL = 86400
+
+    def _session_key(self, name: str, value: Any, line: int) -> str:
+        key = to_text(value).strip()
+        if not 1 <= len(key) <= 200 or "\x00" in key:
+            raise self.error(
+                f"{name} のキーは1〜200文字にしてください"
+                '（例: "panel:" + sent.id）。', line)
+        return key
+
+    def _session_prune(self) -> None:
+        now = self._now_utc().timestamp()
+        try:
+            entries = self.store.entries(
+                self._SESSION_SCOPE, self._SESSION_FIELD)
+        except Exception:
+            return
+        for key, record in entries:
+            if isinstance(record, dict):
+                expires = record.get("expires_at")
+                if expires is not None and float(expires) <= now:
+                    self.store.delete(
+                        self._SESSION_SCOPE, key, self._SESSION_FIELD)
+
+    def _session_builtin(self, name: str, args: list[Any],
+                         line: int) -> Any:
+        if name == "session_set":
+            self._require_args(name, args, {2, 3}, line)
+            key = self._session_key(name, args[0], line)
+            value = args[1]
+            options = self._options_record(
+                name, args, 2, {"ttl_seconds"}, line)
+            ttl = options.get("ttl_seconds", self._SESSION_DEFAULT_TTL)
+            if (not self._is_number(ttl)
+                    or not float(ttl).is_integer()
+                    or not 0 <= ttl <= 30 * 86400):
+                raise self.error(
+                    "session_set の ttl_seconds は0〜2592000"
+                    "（30日）の整数にしてください"
+                    "（0は期限なし、既定は86400）。", line)
+            try:
+                encoded = json.dumps(value, ensure_ascii=False)
+            except (TypeError, ValueError):
+                raise self.error(
+                    "session_set の値には文字列・数値・真偽値・"
+                    "none・リスト・辞書だけ入れられます。",
+                    line) from None
+            if len(encoded) > 16384:
+                raise self.error(
+                    "session_set の値は16384文字分以内に"
+                    "してください。", line)
+            self._session_prune()
+            existing = self.store.entries(
+                self._SESSION_SCOPE, self._SESSION_FIELD)
+            if (len(existing) >= self._SESSION_LIMIT
+                    and all(k != key for k, _v in existing)):
+                raise self.error(
+                    f"セッションは{self._SESSION_LIMIT}件までです。"
+                    "session_delete で破棄してください。", line)
+            now = self._now_utc().timestamp()
+            record = {
+                "value": value,
+                "expires_at": (None if int(ttl) == 0
+                               else now + int(ttl)),
+                "updated_at": now,
+            }
+            self.store.set(self._SESSION_SCOPE, key,
+                           self._SESSION_FIELD, record)
+            self.result.actions.append(Action(
+                kind="session_set", text=key,
+                details={"key": key, "ttl_seconds": int(ttl)}))
+            return value
+        if name in {"session_get", "session_exists",
+                    "session_delete"}:
+            self._require_args(
+                name, args, {1, 2} if name == "session_get" else {1},
+                line)
+            key = self._session_key(name, args[0], line)
+            self._session_prune()
+            record = self.store.get(
+                self._SESSION_SCOPE, key, self._SESSION_FIELD)
+            if name == "session_delete":
+                existed = record is not None
+                self.store.delete(
+                    self._SESSION_SCOPE, key, self._SESSION_FIELD)
+                self.result.actions.append(Action(
+                    kind="session_delete", text=key,
+                    details={"key": key, "existed": existed}))
+                return existed
+            if name == "session_exists":
+                return record is not None
+            if record is None:
+                return args[1] if len(args) > 1 else None
+            return record.get("value") if isinstance(
+                record, dict) else None
+        if name == "session_keys":
+            self._require_args(name, args, {0, 1}, line)
+            prefix = to_text(args[0]) if args else ""
+            self._session_prune()
+            keys = [key for key, _v in self.store.entries(
+                self._SESSION_SCOPE, self._SESSION_FIELD)
+                if key.startswith(prefix)]
+            return sorted(keys)[:1000]
+        raise self.error(f"{name} は呼び出せません。", line)
+
+    # 📌 招待追跡（参加者と招待者の突き合わせ・実績集計）
+    _INVITE_SCOPE = "__invite"
+
+    async def _invite_snapshot(self, guild: Any,
+                               line: int) -> dict[str, Any]:
+        invites = await self._call_adapter(
+            "list_invites", guild, line=line)
+        snapshot: dict[str, Any] = {}
+        for invite in invites or []:
+            code = str(getattr(invite, "code", "") or "")
+            if not code:
+                continue
+            inviter = getattr(invite, "inviter", None)
+            snapshot[code] = {
+                "uses": int(getattr(invite, "uses", 0) or 0),
+                "inviter_id": str(
+                    getattr(inviter, "id", "") or ""),
+                "channel_id": str(getattr(
+                    getattr(invite, "channel", None), "id", "")
+                    or ""),
+            }
+        return snapshot
+
+    async def _invite_builtin(self, name: str, args: list[Any],
+                              line: int) -> Any:
+        guild = self.env.get("guild")
+        guild_id = str(getattr(guild, "id", "") or "")
+        if name in {"invite_join", "invite_leave",
+                    "invite_snapshot"} and (guild is None
+                                            or not guild_id):
+            raise self.error(
+                f"{name} はサーバー内だけで使えます。", line)
+        if name == "invite_snapshot":
+            self._require_args(name, args, {0}, line)
+            snapshot = await self._invite_snapshot(guild, line)
+            self.store.set(self._INVITE_SCOPE, guild_id,
+                           "snapshot", snapshot)
+            return {"guild_id": guild_id,
+                    "invite_count": len(snapshot)}
+        if name == "invite_join":
+            self._require_args(name, args, {0, 1}, line)
+            member = args[0] if args else (
+                self.env.get("member") or self.env.get("author"))
+            member_id = str(getattr(member, "id", "") or "")
+            if not member_id:
+                raise self.error(
+                    "invite_join の対象メンバーがありません。", line)
+            before = self.store.get(
+                self._INVITE_SCOPE, guild_id, "snapshot") or {}
+            after = await self._invite_snapshot(guild, line)
+            self.store.set(self._INVITE_SCOPE, guild_id,
+                           "snapshot", after)
+            # 💡 使用回数が増えた招待を参加経路とみなす。
+            # 複数増えた・消えた場合は特定できないため known=false
+            increased = [
+                code for code, info in after.items()
+                if info["uses"] > int(
+                    (before.get(code) or {}).get("uses", 0))]
+            vanished = [code for code in before if code not in after]
+            known = len(increased) == 1 and not vanished
+            code = increased[0] if known else ""
+            inviter_id = (after[code]["inviter_id"] if known else "")
+            record = {
+                "guild_id": guild_id,
+                "member_id": member_id,
+                "inviter_id": inviter_id,
+                "code": code,
+                "known": known,
+                "joined_at": self._now_utc().isoformat(),
+                "left_at": "",
+                "present": True,
+            }
+            self.store.set(self._INVITE_SCOPE,
+                           f"{guild_id}:{member_id}",
+                           "member", record)
+            self.result.actions.append(Action(
+                kind="invite_join", text=code,
+                details={"member_id": member_id,
+                         "inviter_id": inviter_id,
+                         "known": known}))
+            return dict(record)
+        if name == "invite_leave":
+            self._require_args(name, args, {0, 1}, line)
+            member = args[0] if args else (
+                self.env.get("member") or self.env.get("author"))
+            member_id = str(getattr(member, "id", "") or "")
+            if not member_id:
+                raise self.error(
+                    "invite_leave の対象メンバーがありません。", line)
+            record = self.store.get(
+                self._INVITE_SCOPE, f"{guild_id}:{member_id}",
+                "member")
+            if not isinstance(record, dict):
+                return {"guild_id": guild_id,
+                        "member_id": member_id, "inviter_id": "",
+                        "code": "", "known": False,
+                        "joined_at": "", "left_at":
+                        self._now_utc().isoformat(),
+                        "present": False}
+            record = dict(record)
+            record["left_at"] = self._now_utc().isoformat()
+            record["present"] = False
+            self.store.set(self._INVITE_SCOPE,
+                           f"{guild_id}:{member_id}",
+                           "member", record)
+            self.result.actions.append(Action(
+                kind="invite_leave", text=str(record.get("code", "")),
+                details={"member_id": member_id,
+                         "inviter_id": str(
+                             record.get("inviter_id", "")),
+                         "known": bool(record.get("known"))}))
+            return record
+        if name in {"invite_stats", "invite_stats_for"}:
+            self._require_args(
+                name, args, {0} if name == "invite_stats" else {1},
+                line)
+            if not guild_id:
+                raise self.error(
+                    f"{name} はサーバー内だけで使えます。", line)
+            stats: dict[str, dict[str, Any]] = {}
+            for scope_id, record in self.store.entries(
+                    self._INVITE_SCOPE, "member"):
+                if not scope_id.startswith(f"{guild_id}:"):
+                    continue
+                if not isinstance(record, dict):
+                    continue
+                inviter_id = str(record.get("inviter_id", "") or "")
+                entry = stats.setdefault(inviter_id, {
+                    "inviter_id": inviter_id, "joins": 0,
+                    "leaves": 0, "current": 0, "net": 0})
+                entry["joins"] += 1
+                if record.get("present"):
+                    entry["current"] += 1
+                else:
+                    entry["leaves"] += 1
+                entry["net"] = entry["current"]
+            if name == "invite_stats_for":
+                target = args[0]
+                target_id = str(getattr(target, "id", target) or "")
+                return stats.get(target_id, {
+                    "inviter_id": target_id, "joins": 0,
+                    "leaves": 0, "current": 0, "net": 0})
+            return sorted(
+                stats.values(),
+                key=lambda e: (-e["current"], -e["joins"],
+                               e["inviter_id"]))
+        raise self.error(f"{name} は呼び出せません。", line)
+
+    # 📌 話者一覧・外部コマンド
+    async def _tts_speakers_builtin(self, args: list[Any],
+                                    line: int) -> Any:
+        self._require_args("tts_speakers", args, {0}, line)
+        func = getattr(self.adapter, "tts_speakers", None)
+        if not callable(func):
+            raise self.error(
+                "読み上げエンジンが設定されていません。"
+                "話者一覧を取得するには環境変数 SABA_TTS_URL"
+                "（例: http://127.0.0.1:50021）を"
+                "設定してください。", line)
+        result = func()
+        if inspect.isawaitable(result):
+            result = await result
+        return list(result or [])
+
+    async def _external_builtin(self, args: list[Any],
+                                line: int) -> Any:
+        self._require_args("run_external", args, {1, 2, 3}, line)
+        name = args[0]
+        if not isinstance(name, str):
+            raise self.error(
+                "run_external の1番目は外部コマンド名の"
+                "固定文字列にしてください。", line)
+        decl = external_decl(self.program, name)
+        if decl is None:
+            raise self.error(
+                f"外部コマンド {name} は bot 宣言の "
+                "external_commands で許可されていません。"
+                "明示opt-inが必要です。", line)
+        raw_args = args[1] if len(args) > 1 else []
+        if not isinstance(raw_args, list):
+            raise self.error(
+                "run_external の2番目は引数のリストに"
+                "してください。", line)
+        try:
+            argv = validate_external_args(raw_args)
+        except SabaError as exc:
+            raise self.error(exc.message, line) from exc
+        options = self._options_record(
+            "run_external", args, 2,
+            {"input", "timeout_seconds"}, line)
+        input_text = to_text(options.get("input", ""))
+        timeout = options.get("timeout_seconds")
+        if timeout is not None and not self._is_number(timeout):
+            raise self.error(
+                "run_external の timeout_seconds は数値に"
+                "してください。", line)
+        func = getattr(self.adapter, "run_external", None)
+        if not callable(func):
+            raise self.error(
+                f"外部コマンド {name} はこの環境では"
+                "実行できません。", line)
+        timeout_value = (float(timeout)
+                         if timeout is not None else None)
+        if getattr(self.adapter, "_external_in_thread", False):
+            # 💡 実コマンドはイベントループを止めないよう別スレッドで
+            result = await asyncio.to_thread(
+                func, decl, argv, input_text, timeout_value)
+        else:
+            result = func(decl, argv, input_text, timeout_value)
+            if inspect.isawaitable(result):
+                result = await result
+        record = {
+            "exit_code": int(result.get("exit_code", 0)),
+            "stdout": str(result.get("stdout", "")),
+            "stderr": str(result.get("stderr", "")),
+            "truncated": bool(result.get("truncated", False)),
+        }
+        self.result.actions.append(Action(
+            kind="external_command", text=name,
+            details={"name": name, "args": argv,
+                     "exit_code": record["exit_code"],
+                     "truncated": record["truncated"]}))
+        return record
+
     async def _builtin(self, name: str, args: list[Any],
                        line: int) -> Any:
+        # 💡 セッション状態・招待追跡・話者・外部コマンド
+        if name in {"session_set", "session_get", "session_exists",
+                    "session_delete", "session_keys"}:
+            return self._session_builtin(name, args, line)
+        if name in {"invite_join", "invite_leave", "invite_snapshot",
+                    "invite_stats", "invite_stats_for"}:
+            return await self._invite_builtin(name, args, line)
+        if name == "tts_speakers":
+            return await self._tts_speakers_builtin(args, line)
+        if name == "run_external":
+            return await self._external_builtin(args, line)
         # 💡 環境変数（許可リスト制）
         if name in {"env", "env_list"}:
             return self._env_builtin(name, args, line)
@@ -3605,7 +4165,10 @@ class Runtime:
                 "split", "substring", "slice_text", "repeat_text",
                 "pad_left", "pad_right", "truncate_text",
                 "parse_number", "to_number", "to_text", "to_string",
-                "format_number"}:
+                "format_number", "replace_dict", "apply_dictionary",
+                "round_number", "floor_number", "ceil_number",
+                "percent", "format_percent", "clamp_number",
+                "abs_number", "min_number", "max_number"}:
             return self._string_builtin(name, args, line)
         # 💡 辞書とリストの補助
         if name in {

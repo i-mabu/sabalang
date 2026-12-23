@@ -21,7 +21,8 @@ from .fake import (
 )
 from .loader import load_program
 from .ops import TEMPLATE_NAMES, create_project, run_doctor, run_tests
-from .store import has_shared_store
+from .migrate import import_rows, load_import_rows
+from .store import MemoryStore, SqliteStore, has_shared_store
 
 
 def _load(path_text: str):
@@ -187,6 +188,17 @@ def _cmd_run(args: argparse.Namespace) -> int:
                   + ", ".join(program.bot.env_override))
         if program.bot.guild_leave:
             print("guild_leave: enabled（退出は明示文だけ）")
+        if (program.bot.speech_max_chars != 200
+                or program.bot.speech_on_exceed != "error"):
+            print(f"speech: max_chars="
+                  f"{program.bot.speech_max_chars} "
+                  f"on_exceed={program.bot.speech_on_exceed}")
+        if program.bot.execution_log:
+            print("execution_log: enabled")
+        if program.bot.external_commands:
+            print("external_commands: " + ", ".join(
+                entry.name
+                for entry in program.bot.external_commands))
         if program.bot.owner_env or program.bot.owner_ids:
             print("bot owner: 設定あり（値は表示しません）")
         if program.extensions:
@@ -480,6 +492,39 @@ def _cmd_sync(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_import_store(args: argparse.Namespace) -> int:
+    program = _load(args.file)
+    rows = load_import_rows(
+        args.source, table=args.table or "", scope=args.scope or "",
+        field_name=args.field or "", id_column=args.id_column or "",
+        value_column=args.value_column or "")
+    store_path = args.store or str(
+        Path(args.file).with_suffix(".store.db"))
+    # 💡 dry-run では保存先ファイルを作らない
+    store = MemoryStore() if args.dry_run else SqliteStore(store_path)
+    shared_store = None
+    if args.shared_store:
+        shared_store = (MemoryStore() if args.dry_run
+                        else SqliteStore(args.shared_store))
+    try:
+        report = import_rows(
+            program, rows, store, shared_store,
+            overwrite=args.overwrite, dry_run=args.dry_run)
+    finally:
+        store.close()
+        if shared_store is not None:
+            shared_store.close()
+    label = "dry-run（書き込みなし）" if args.dry_run else "取り込み"
+    print(f"{label}: 全{report.total}件、"
+          f"取り込み{report.imported}件、"
+          f"既存のため見送り{report.skipped_existing}件")
+    for name in sorted(report.fields):
+        print(f"  {name}: {report.fields[name]}件")
+    if not args.dry_run:
+        print(f"保存先: {store_path}")
+    return 0
+
+
 def _cmd_new(args: argparse.Namespace) -> int:
     created = create_project(args.name, args.template, force=args.force)
     print(f"{args.name} を作りました（テンプレート: {args.template}）。")
@@ -554,6 +599,40 @@ def build_parser() -> argparse.ArgumentParser:
     sync.add_argument("--shared-store", default=None,
                       help="共有storeの保存先ファイル（SQLite）。"
                            "同期だけの場合は任意")
+
+    import_store = sub.add_parser(
+        "import-store",
+        help="既存JSON / CSV / SQLiteからstoreへ取り込む")
+    import_store.add_argument("file", help=".saba ファイル")
+    import_store.add_argument(
+        "--from", dest="source", required=True,
+        help="移行元ファイル（.json / .csv / .db / .sqlite）")
+    import_store.add_argument(
+        "--store", default=None,
+        help="store の保存先ファイル（既定: .saba の隣）")
+    import_store.add_argument(
+        "--shared-store", default=None,
+        help="共有storeの保存先ファイル（shared 項目用）")
+    import_store.add_argument(
+        "--table", default=None,
+        help="SQLiteの既存表名（sabalang_store が無い場合）")
+    import_store.add_argument(
+        "--scope", default=None,
+        help="取り込み先の範囲（guild / member / global）")
+    import_store.add_argument(
+        "--field", default=None, help="取り込み先のstore項目名")
+    import_store.add_argument(
+        "--id-column", default=None,
+        help="範囲IDが入った列名（既定: id）")
+    import_store.add_argument(
+        "--value-column", default=None,
+        help="値が入った列名（既定: --field と同じ）")
+    import_store.add_argument(
+        "--overwrite", action="store_true",
+        help="既存の値も上書きする（既定は見送る）")
+    import_store.add_argument(
+        "--dry-run", action="store_true",
+        help="検査と件数だけ表示し、書き込まない")
 
     run = sub.add_parser("run", help="Botを実行する")
     run.add_argument("file", help=".saba ファイル")
@@ -649,6 +728,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_doctor(args)
         if args.subcommand == "sync":
             return _cmd_sync(args)
+        if args.subcommand == "import-store":
+            return _cmd_import_store(args)
         if args.subcommand == "run":
             return _cmd_run(args)
     except SabaError as exc:

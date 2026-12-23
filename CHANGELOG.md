@@ -1,5 +1,47 @@
 # 📝 更新履歴
 
+## v0.20.0 - 2026-12-23
+
+第20段階（状態・招待・連携）。
+nightcalm 試作の残件と水無瀬組試作の言語側不足（#9）の
+第3段階を実装した。既存の `.saba` はそのまま動き、
+危険機能は明示opt-inのときだけ有効。
+
+- store の辞書型 `dict`（上限・型検査・共有store対応）、
+  `send` / `reply` / `followup` の戻り値（送信メッセージ）
+- セッション状態 `session_set` / `session_get` /
+  `session_exists` / `session_delete` / `session_keys`
+  （キーで複数保持、期限・破棄つき）
+- 招待追跡 `invite_join` / `invite_leave` /
+  `invite_snapshot` / `invite_stats` / `invite_stats_for`
+  （招待一覧の差分で招待者を特定。特定不能は known: false）
+- `tts_speakers()`（`SABA_TTS_URL` 設定時だけ
+  VOICEVOX互換APIから実取得）と `replace_dict`
+  （最長一致・二重置換防止）
+- 読み上げ上限の bot宣言 `speech { max_chars on_exceed }`
+  と環境変数 `SABA_TTS_MAX_CHARS`（error / truncate / split）
+- コマンド単位のチャンネル制限 `only_in_channels` /
+  `only_in_channel_env`（環境変数で上書き）
+- 実行ログ `execution_log enabled`（opt-in。本文・値は
+  出さない）
+- 数値整形 `round_number` / `floor_number` /
+  `ceil_number` / `percent` / `clamp_number` /
+  `abs_number` / `min_number` / `max_number`
+- ブロックスコープ（内側 let のシャドーイング）と
+  同一場所での `let` 再宣言。後方互換のため、ブロックで
+  初めて let した名前は従来どおり外でも使える
+- 外部コマンド連携 `external_commands` 宣言と
+  `run_external`（許可リスト・シェル不使用・入出力と
+  時間の上限・環境変数は最小限。偽Discordはスタブのみ）
+- 移行支援 CLI `saba import-store`（JSON / CSV / SQLite
+  から store へ。型検査・dry-run・既存値の見送り・
+  shared 振り分け。SQLite は読み取り専用）
+- サンプル `examples/phase20.saba`（期待値JSON付き）を
+  追加し、CI の check / dry-run 対象へ入れた。
+  バージョン表記を v0.20.0 へ追随した。
+  実Discord・実エンジンでの確認は未実施
+  （偽DiscordとモックHTTPサーバーまでの検証）
+
 ## v0.19.0 - 2026-12-23
 
 第19段階（予約語の名前・オプション順序・型・ping）。

@@ -321,6 +321,20 @@ class Parser:
                         "enabled と明示してください。",
                         start)
                 decl.guild_leave = mode == "enabled"
+            elif self._is_ident("speech"):
+                self._parse_speech_settings(decl, start)
+            elif self._is_ident("execution_log"):
+                self.advance()
+                mode = str(self.expect_ident(
+                    "execution_log の有効・無効").value)
+                if mode not in {"enabled", "disabled"}:
+                    raise self.error(
+                        "execution_log は enabled か disabled です。"
+                        "実行ログは明示opt-inのため、必要なBotだけ"
+                        "enabled と書いてください。", start)
+                decl.execution_log = mode == "enabled"
+            elif self._is_ident("external_commands"):
+                self._parse_external_commands(decl, start)
             elif self._is_ident("owner_env"):
                 self.advance()
                 if decl.owner_env:
@@ -333,7 +347,8 @@ class Parser:
                     "bot 宣言の中には intents、prefix、presence、"
                     "voice_recording、command_sync、timezone、"
                     "sharding、logging、http、reminder_restart、"
-                    "env、owner_id、owner_env、guild_leave "
+                    "env、owner_id、owner_env、guild_leave、"
+                    "speech、execution_log、external_commands "
                     "だけ書けます。")
             self.skip_separators()
         self.advance()  # 💡 }
@@ -474,6 +489,112 @@ class Parser:
                     "env の中には allow と override だけ書けます。")
             self.skip_separators()
         self.advance()  # 💡 }
+
+    def _parse_speech_settings(self, decl: ast.BotDecl,
+                               start: Token) -> None:
+        # 💡 speech { max_chars 500 on_exceed split }
+        self.advance()
+        self.skip_separators()
+        self.expect_symbol("{", "speech 宣言")
+        self.skip_separators()
+        while not self._is_symbol("}"):
+            if self.peek().kind == "EOF":
+                raise self.error("speech 宣言が閉じていません。", start)
+            if self._is_ident("max_chars"):
+                self.advance()
+                token = self.peek()
+                if token.kind != "NUMBER" or not float(
+                        token.value).is_integer():
+                    raise self.error(
+                        "speech max_chars の後ろには整数が必要です。",
+                        start)
+                self.advance()
+                decl.speech_max_chars = int(token.value)
+            elif self._is_ident("on_exceed"):
+                self.advance()
+                decl.speech_on_exceed = str(
+                    self.expect_ident("speech on_exceed").value)
+            else:
+                raise self.error(
+                    "speech の中には max_chars と on_exceed "
+                    "だけ書けます。")
+            self.skip_separators()
+        self.advance()
+
+    def _parse_external_commands(self, decl: ast.BotDecl,
+                                 start: Token) -> None:
+        # 💡 external_commands { allow "frame" command "/path/frame"
+        #    timeout 10 max_output_bytes 65536 }
+        self.advance()
+        self.skip_separators()
+        self.expect_symbol("{", "external_commands 宣言")
+        self.skip_separators()
+        while not self._is_symbol("}"):
+            if self.peek().kind == "EOF":
+                raise self.error(
+                    "external_commands 宣言が閉じていません。", start)
+            if not self._is_ident("allow"):
+                raise self.error(
+                    'external_commands の中には allow "名前" '
+                    'command "実行ファイル" の形だけ書けます。')
+            allow_token = self.advance()
+            name = self._plain_string(
+                self._expect_string("external_commands allow"))
+            if not self._is_ident("command"):
+                raise self.error(
+                    'external_commands allow の後ろには '
+                    'command "実行ファイル" が必要です。', allow_token)
+            self.advance()
+            command = self._plain_string(
+                self._expect_string("external_commands command"))
+            entry = ast.ExternalCommandDecl(
+                name=name, command=command, line=allow_token.line)
+            while self.peek().kind == "IDENT" and self.peek().value in {
+                    "timeout", "max_output_bytes", "max_input_bytes"}:
+                key = str(self.advance().value)
+                token = self.peek()
+                if token.kind != "NUMBER":
+                    raise self.error(
+                        f"external_commands {key} の後ろには"
+                        "数値が必要です。", allow_token)
+                self.advance()
+                if key == "timeout":
+                    entry.timeout_seconds = float(token.value)
+                elif key == "max_output_bytes":
+                    entry.max_output_bytes = int(token.value)
+                else:
+                    entry.max_input_bytes = int(token.value)
+            decl.external_commands.append(entry)
+            self.skip_separators()
+        self.advance()
+
+    def _fixed_value(self, value: object, sign: int = 1) -> object:
+        """default 用の固定値（数値・文字列・真偽値・辞書・リスト）。"""
+        if isinstance(value, ast.Literal):
+            if sign < 0:
+                if not isinstance(value.value, (int, float)) or \
+                        isinstance(value.value, bool):
+                    raise self.error(
+                        "default の - は数値にだけ付けられます。")
+                return -value.value
+            return value.value
+        if sign < 0:
+            raise self.error("default の - は数値にだけ付けられます。")
+        if isinstance(value, ast.RecordLiteral):
+            result: dict[str, object] = {}
+            for key, item in value.items:
+                if key in result:
+                    raise self.error(
+                        f"default の辞書のキー {key} が重なっています。")
+                result[key] = self._fixed_value(item)
+            return result
+        if isinstance(value, ast.ListLiteral):
+            return [self._fixed_value(item) for item in value.items]
+        if isinstance(value, ast.Unary) and value.op == "-":
+            return self._fixed_value(value.operand, -1)
+        raise self.error(
+            "default には固定の値が必要です"
+            "（例: default 0、default {}、default {a: 1}）。")
 
     def _parse_string_list(self, what: str) -> list[str]:
         values = [self._plain_string(self._expect_string(what))]
@@ -701,11 +822,8 @@ class Parser:
                         self.advance()
                         sign = -1
                     value = self.parse_expression()
-                    if not isinstance(value, ast.Literal):
-                        raise self.error(
-                            "default には固定の値が必要です。")
-                    field_decl.default = (
-                        sign * value.value if sign < 0 else value.value)
+                    field_decl.default = self._fixed_value(
+                        value, sign)
                     field_decl.has_default = True
                 else:
                     break
@@ -1058,6 +1176,23 @@ class Parser:
                 raise self.error("guilds は1つだけ書けます。")
             target.guild_ids = self._parse_string_list("guilds")  # type: ignore[attr-defined]
             return True
+        if (self._is_ident("only_in_channels")
+                and self._peek_at(1).kind == "STRING"):
+            self.advance()
+            if target.channel_ids:  # type: ignore[attr-defined]
+                raise self.error("only_in_channels は1つだけ書けます。")
+            target.channel_ids = self._parse_string_list(  # type: ignore[attr-defined]
+                "only_in_channels")
+            return True
+        if (self._is_ident("only_in_channel_env")
+                and self._peek_at(1).kind == "STRING"):
+            self.advance()
+            if target.channel_env:  # type: ignore[attr-defined]
+                raise self.error(
+                    "only_in_channel_env は1つだけ書けます。")
+            target.channel_env = self._plain_string(  # type: ignore[attr-defined]
+                self._expect_string("only_in_channel_env"))
+            return True
         if (self._is_ident("cooldown")
                 and self._peek_at(1).kind == "NUMBER"):
             if target.cooldown_seconds is not None:  # type: ignore[attr-defined]
@@ -1154,8 +1289,9 @@ class Parser:
                 raise self.error(
                     "command_group の中には description、permission、"
                     "bot_permission、bot_owner_only、guild_only、"
-                    "contexts、installs、guilds、"
-                    "cooldown、command、command_group だけ書けます。")
+                    "contexts、installs、guilds、cooldown、"
+                    "only_in_channels、only_in_channel_env、"
+                    "command、command_group だけ書けます。")
             self.skip_separators()
         self.advance()  # 💡 }
         return group
@@ -2595,6 +2731,12 @@ class Parser:
                     break
             self.expect_symbol("}", "レコード")
             return ast.RecordLiteral(items=record_items, line=start.line)
+        if token.kind == "IDENT" and token.value in {
+                "send", "reply", "followup"}:
+            # 💡 送信の戻り値（送信したメッセージ）を式として受け取る
+            # （例: let sent = send channel "本文"）。
+            # 文の先頭では従来どおり文として読む
+            return self._parse_send_expression()
         if token.kind == "IDENT":
             if token.value == "true":
                 self.advance()
@@ -2615,6 +2757,32 @@ class Parser:
             self.advance()
             return ast.Var(name=str(token.value), line=token.line)
         raise self.error("値が必要です。", token)
+
+    def _parse_send_expression(self) -> object:
+        """send / reply / followup を式として読む。"""
+        token = self.advance()
+        kind = str(token.value)
+        if kind == "send":
+            channel = self.parse_expression()
+            if self._is_symbol("{"):
+                return ast.Send(channel=channel, value=None,
+                                line=token.line,
+                                payload=self.parse_payload())
+            value = self.parse_expression()
+            return ast.Send(channel=channel, value=value,
+                            line=token.line,
+                            options=self._parse_trailing_options())
+        ephemeral = False
+        if self._is_ident("ephemeral"):
+            self.advance()
+            ephemeral = True
+        cls = ast.Reply if kind == "reply" else ast.Followup
+        if self._is_symbol("{"):
+            return cls(value=None, ephemeral=ephemeral,
+                       line=token.line, payload=self.parse_payload())
+        value = self.parse_expression()
+        return cls(value=value, ephemeral=ephemeral, line=token.line,
+                   options=self._parse_trailing_options())
 
     # 📌 文字列補間
     def _plain_string(self, token: Token) -> str:

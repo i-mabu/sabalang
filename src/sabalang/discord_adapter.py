@@ -18,6 +18,7 @@ from . import ast_nodes as ast
 from .commands import (
     CooldownTracker,
     context_notice,
+    channel_notice,
     cooldown_notice,
     normalize_autocomplete,
     registration_options,
@@ -2334,8 +2335,29 @@ def run_bot(program: ast.Program, token: str,
 
     # 📌 サーバー管理操作（実Discord）
     class ModerationMixin:
+        # 💡 外部コマンドは別スレッドで実行する
+        _external_in_thread = True
+
         def _guild_raw(self) -> Any:
             return None
+
+        def execution_log(self, text: str) -> None:
+            log_message("info", text)
+
+        def tts_speakers(self) -> list[dict[str, Any]]:
+            return TextToSpeech.from_env().list_speakers()
+
+        def run_external(self, decl: Any, args: list[str],
+                         input_text: str,
+                         timeout_seconds: float | None
+                         ) -> dict[str, Any]:
+            from .extras import run_external_command
+            base = None
+            entry = getattr(program, "entry_file", None)
+            if entry:
+                base = Path(entry).resolve().parent
+            return run_external_command(
+                decl, args, input_text, timeout_seconds, cwd=base)
 
         @staticmethod
         def _reason(options: dict[str, Any]) -> str | None:
@@ -2433,6 +2455,7 @@ def run_bot(program: ast.Program, token: str,
             if view is not None:
                 view.message = sent
             payload["message"] = _MessageView(sent)
+            return payload["message"]
 
         async def typing(self, channel: Any) -> None:
             await _unwrap(channel).typing()
@@ -2530,6 +2553,7 @@ def run_bot(program: ast.Program, token: str,
             if view is not None:
                 view.message = sent
             payload["message"] = _MessageView(sent)
+            return payload["message"]
 
         async def set_presence(self, status: str, activity: str,
                                text: str, url: str = "") -> None:
@@ -2734,6 +2758,7 @@ def run_bot(program: ast.Program, token: str,
             if view is not None:
                 view.message = sent
             payload["message"] = _MessageView(sent)
+            return payload["message"]
 
         async def create_role(self, guild: Any, name: str,
                               color: str,
@@ -4116,6 +4141,7 @@ def run_bot(program: ast.Program, token: str,
             if view is not None:
                 view.message = sent
             payload["message"] = _MessageView(sent)
+            return payload["message"]
 
         async def send(self, channel: Any, payload: Any) -> None:
             if isinstance(payload, str):
@@ -4126,6 +4152,7 @@ def run_bot(program: ast.Program, token: str,
             if view is not None:
                 view.message = sent
             payload["message"] = _MessageView(sent)
+            return payload["message"]
 
         async def defer(self, ephemeral: bool = False,
                         thinking: bool = False) -> None:
@@ -4178,6 +4205,7 @@ def run_bot(program: ast.Program, token: str,
             if view is not None:
                 view.message = sent
             payload["message"] = _MessageView(sent)
+            return payload["message"]
 
         async def reply(self, payload: Any, ephemeral: bool = False) -> None:
             if isinstance(payload, str):
@@ -4199,6 +4227,7 @@ def run_bot(program: ast.Program, token: str,
             if view is not None:
                 view.message = sent
             payload["message"] = _MessageView(sent)
+            return payload["message"]
 
         async def send(self, channel: Any, payload: Any) -> None:
             if isinstance(payload, str):
@@ -4209,6 +4238,7 @@ def run_bot(program: ast.Program, token: str,
             if view is not None:
                 view.message = sent
             payload["message"] = _MessageView(sent)
+            return payload["message"]
 
         async def update(self, payload: Any) -> None:
             if isinstance(payload, str):
@@ -4277,7 +4307,7 @@ def run_bot(program: ast.Program, token: str,
                 if view is not None:
                     view.message = sent
                 payload["message"] = _MessageView(sent)
-                return
+                return payload["message"]
             print(payload.get("content", "") if isinstance(payload, dict)
                   else payload)
 
@@ -4290,6 +4320,7 @@ def run_bot(program: ast.Program, token: str,
             if view is not None:
                 view.message = sent
             payload["message"] = _MessageView(sent)
+            return payload["message"]
 
         async def defer(self, ephemeral: bool = False,
                         thinking: bool = False) -> None:
@@ -4753,6 +4784,12 @@ def run_bot(program: ast.Program, token: str,
             guild_id=str(guild.id) if guild is not None else "")
         if notice_text is not None:
             return await notice(notice_text)
+        channel_text = channel_notice(
+            command, program, os.environ,
+            str(getattr(message.channel, "id", "") or ""),
+            shared_store=shared_store_backend)
+        if channel_text is not None:
+            return await notice(channel_text)
         if command.permissions:
             if guild is None:
                 return await notice("このコマンドを使う権限がありません。")
@@ -5554,6 +5591,13 @@ def run_bot(program: ast.Program, token: str,
         if notice_text is not None:
             await notice(notice_text)
             return
+        channel_text = channel_notice(
+            command, program, os.environ,
+            str(getattr(interaction.channel, "id", "") or ""),
+            shared_store=shared_store_backend)
+        if channel_text is not None:
+            await notice(channel_text)
+            return
         if command.permissions:
             if guild is None:
                 await notice("このコマンドを使う権限がありません。")
@@ -5704,6 +5748,11 @@ def run_bot(program: ast.Program, token: str,
                 interaction: Any, current: Any) -> list[Any]:
             if command.bot_owner_only and not is_bot_owner_id(
                     program, interaction.user.id, os.environ):
+                return []
+            if channel_notice(
+                    command, program, os.environ,
+                    str(getattr(interaction.channel, "id", "") or ""),
+                    shared_store=shared_store_backend) is not None:
                 return []
             view = _InteractionView(interaction)
             context = {

@@ -737,6 +737,7 @@ ACTION_PERMISSIONS = {
     "set_nickname": "manage_nicknames",
     "create_invite": "create_instant_invite",
     "delete_invite": "manage_guild",
+    "list_invites": "manage_guild",
     "create_webhook": "manage_webhooks",
     "delete_webhook": "manage_webhooks",
     "edit_webhook": "manage_webhooks",
@@ -1174,9 +1175,10 @@ class Checker:
                         field_decl.line)
                 seen.add(field_decl.name)
                 if field_decl.type_name not in {
-                        "string", "number", "boolean"}:
+                        "string", "number", "boolean", "dict"}:
                     raise self.error(
-                        "store の型は string、number、boolean のどれかです。",
+                        "store の型は string、number、boolean、dict "
+                        "のどれかです（例: data: dict default {}）。",
                         field_decl.line)
                 if not field_decl.has_default:
                     raise self.error(
@@ -1188,6 +1190,7 @@ class Checker:
                     "number": isinstance(value, (int, float))
                     and not isinstance(value, bool),
                     "boolean": isinstance(value, bool),
+                    "dict": isinstance(value, dict),
                 }[field_decl.type_name]
                 if not ok:
                     raise self.error(
@@ -1199,6 +1202,16 @@ class Checker:
                             "store の文字列は4000文字以内にしてください。",
                             field_decl.line)
                     self._warn_token_like(value, field_decl.line)
+                if field_decl.type_name == "dict":
+                    # 💡 既定値も保存時と同じ上限で検査する
+                    from .store import validate_store_value
+                    try:
+                        validate_store_value(
+                            field_decl, value, field_decl.line,
+                            self._current_filename)
+                    except SabaError as exc:
+                        raise self.error(
+                            exc.message, field_decl.line) from exc
 
     # 📌 履歴検査
     def _check_histories(self) -> None:
@@ -1277,6 +1290,14 @@ class Checker:
             "http_patch", "http_delete", "http_head",
             "http_request", "schedule_reminder", "cancel_reminder",
             "list_reminders", "reminder_count",
+            "session_set", "session_get", "session_exists",
+            "session_delete", "session_keys", "invite_join",
+            "invite_leave", "invite_snapshot", "invite_stats",
+            "invite_stats_for", "tts_speakers", "run_external",
+            "replace_dict", "apply_dictionary", "round_number",
+            "floor_number", "ceil_number", "percent",
+            "format_percent", "clamp_number", "abs_number",
+            "min_number", "max_number",
         }
         for decl in self.program.functions:
             if decl.name in self.function_decls:
@@ -1816,6 +1837,49 @@ class Checker:
             problem = env_name_problem(bot.owner_env)
             if problem is not None:
                 raise self.error(problem, bot.line)
+        if not 1 <= bot.speech_max_chars <= 2000:
+            raise self.error(
+                "speech max_chars は1〜2000にしてください"
+                "（既定は200。環境変数 SABA_TTS_MAX_CHARS でも"
+                "上書きできます）。", bot.line)
+        if bot.speech_on_exceed not in {"error", "truncate", "split"}:
+            raise self.error(
+                "speech on_exceed は error、truncate、split の"
+                "どれかです。", bot.line)
+        if len(bot.external_commands) > 20:
+            raise self.error(
+                "external_commands allow は20件までです。", bot.line)
+        seen_external: set[str] = set()
+        for entry in bot.external_commands:
+            if not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", entry.name):
+                raise self.error(
+                    "external_commands の名前は小文字の英数字、-、_ "
+                    "の1〜32文字にしてください。", entry.line)
+            if entry.name in seen_external:
+                raise self.error(
+                    f"external_commands {entry.name} が"
+                    "重なっています。", entry.line)
+            seen_external.add(entry.name)
+            if (not entry.command.strip()
+                    or any(ch.isspace() for ch in entry.command)
+                    or "\x00" in entry.command):
+                raise self.error(
+                    "external_commands command には実行ファイルの"
+                    "場所を1つだけ書いてください（シェルは使いません。"
+                    "引数は run_external のリストで渡します）。",
+                    entry.line)
+            if not 0.1 <= entry.timeout_seconds <= 60:
+                raise self.error(
+                    "external_commands timeout は0.1〜60秒に"
+                    "してください。", entry.line)
+            if not 1024 <= entry.max_output_bytes <= 1048576:
+                raise self.error(
+                    "external_commands max_output_bytes は"
+                    "1024〜1048576にしてください。", entry.line)
+            if not 0 <= entry.max_input_bytes <= 1048576:
+                raise self.error(
+                    "external_commands max_input_bytes は"
+                    "0〜1048576にしてください。", entry.line)
 
     def _check_presence_values(self, status: str, activity: str,
                                text: str, url: str, line: int) -> None:
@@ -2006,6 +2070,33 @@ class Checker:
             raise self.error(
                 "guilds で指定したコマンドの contexts は guild "
                 "だけにしてください。", line)
+        channel_ids = target.channel_ids  # type: ignore[attr-defined]
+        if len(channel_ids) > 100:
+            raise self.error(
+                "only_in_channels は100件までです。", line)
+        seen_channels: set[str] = set()
+        for channel_id in channel_ids:
+            if not is_guild_id(channel_id):
+                raise self.error(
+                    "only_in_channels にはチャンネルID"
+                    "（17〜20桁の数字）を書いてください。", line)
+            if channel_id in seen_channels:
+                raise self.error(
+                    "only_in_channels のチャンネルIDが"
+                    "重なっています。", line)
+            seen_channels.add(channel_id)
+        channel_env = target.channel_env  # type: ignore[attr-defined]
+        if channel_env:
+            problem = env_name_problem(channel_env)
+            if problem is not None:
+                raise self.error(problem, line)
+            bot = self.program.bot
+            if bot is None or channel_env not in bot.env_allow:
+                raise self.error(
+                    f"only_in_channel_env の環境変数 {channel_env} は"
+                    "bot 宣言の env allow にありません。bot 宣言へ "
+                    f'env {{ allow "{channel_env}" }} のように'
+                    "許可してください。", line)
         seconds = target.cooldown_seconds  # type: ignore[attr-defined]
         if seconds is not None:
             if not 1 <= seconds <= 7 * 86400:
@@ -2477,10 +2568,23 @@ class Checker:
     def _check_body(
         self, body: list[object], scope: dict[str, str], context: str,
         permissions: frozenset = frozenset(), guild_only: bool = False,
+        block: bool = False,
     ) -> None:
+        if not block:
+            for stmt in body:
+                self._check_statement(stmt, scope, context, permissions,
+                                      guild_only)
+            return
+        # 💡 ブロックスコープ: 内側で let し直した名前は外側の型へ
+        # 戻し、ブロックで初めて let した名前は従来どおり外でも
+        # 使える（後方互換）
+        inner = dict(scope)
         for stmt in body:
-            self._check_statement(stmt, scope, context, permissions,
+            self._check_statement(stmt, inner, context, permissions,
                                   guild_only)
+        for name, type_name in inner.items():
+            if name not in scope:
+                scope[name] = type_name
 
     def _check_statement(
         self, stmt: object, scope: dict[str, str], context: str,
@@ -2490,10 +2594,13 @@ class Checker:
         if filename:
             self._current_filename = filename
         if isinstance(stmt, ast.Let):
-            if stmt.name in scope:
+            # 💡 再宣言を許可する。ブロック内では外側の名前を
+            # 隠し（シャドーイング）、ブロックを出ると戻る。
+            # store のビュー自体は隠せない
+            if scope.get(stmt.name, "").startswith("store_"):
                 raise self.error(
-                    f"変数 {stmt.name} はすでに使われています。", stmt.line
-                )
+                    f"変数名に {stmt.name} は使えません"
+                    "（store の保存領域です）。", stmt.line)
             scope[stmt.name] = self._check_expr(stmt.value, scope, context, permissions, guild_only)
         elif isinstance(stmt, ast.Assign):
             self._check_assign(stmt, scope, context, permissions,
@@ -2511,8 +2618,8 @@ class Checker:
             cond_type = self._check_expr(stmt.condition, scope, context, permissions, guild_only)
             if cond_type not in {"boolean", "unknown"}:
                 raise self.error("if の条件は真偽値にしてください。", stmt.line)
-            self._check_body(stmt.then_body, scope, context, permissions, guild_only)
-            self._check_body(stmt.else_body, scope, context, permissions, guild_only)
+            self._check_body(stmt.then_body, scope, context, permissions, guild_only, block=True)
+            self._check_body(stmt.else_body, scope, context, permissions, guild_only, block=True)
         elif context == "disconnect" and isinstance(
                 stmt, (ast.Reply, ast.Followup, ast.Send, ast.Update,
                        ast.Defer, ast.ShowModal, ast.Typing,
@@ -2731,7 +2838,7 @@ class Checker:
             self._loop_depth += 1
             try:
                 self._check_body(stmt.body, scope, context, permissions,
-                                 guild_only)
+                                 guild_only, block=True)
             finally:
                 self._loop_depth -= 1
                 if previous is None:
@@ -2753,12 +2860,12 @@ class Checker:
             self._loop_depth += 1
             try:
                 self._check_body(stmt.body, scope, context,
-                                 permissions, guild_only)
+                                 permissions, guild_only, block=True)
             finally:
                 self._loop_depth -= 1
         elif isinstance(stmt, ast.Try):
             self._check_body(stmt.body, scope, context, permissions,
-                             guild_only)
+                             guild_only, block=True)
             if stmt.has_catch:
                 previous = (
                     scope.get(stmt.catch_name)
@@ -2767,7 +2874,7 @@ class Checker:
                     scope[stmt.catch_name] = "record"
                 try:
                     self._check_body(stmt.catch_body, scope, context,
-                                     permissions, guild_only)
+                                     permissions, guild_only, block=True)
                 finally:
                     if stmt.catch_name:
                         if previous is None:
@@ -2776,7 +2883,7 @@ class Checker:
                             scope[stmt.catch_name] = previous
             if stmt.finally_body:
                 self._check_body(stmt.finally_body, scope, context,
-                                 permissions, guild_only)
+                                 permissions, guild_only, block=True)
         elif isinstance(stmt, ast.Throw):
             value_type = self._check_expr(
                 stmt.value, scope, context, permissions, guild_only)
@@ -3668,10 +3775,19 @@ class Checker:
                 text = expr.value
                 if stmt.kind == "play":
                     self._check_audio_path(text, stmt.line)
-                elif len(text) > 200:
+                elif len(text) > (
+                        self.program.bot.speech_max_chars
+                        if self.program.bot else 200) and (
+                        not self.program.bot
+                        or self.program.bot.speech_on_exceed
+                        == "error"):
+                    limit = (self.program.bot.speech_max_chars
+                             if self.program.bot else 200)
                     raise self.error(
-                        "speak の文章は200文字以内にしてください。"
-                        "長い文章は分けて読み上げてください。",
+                        f"speak の文章は{limit}文字以内にしてください。"
+                        "上限は bot 宣言の speech { max_chars 数値 } "
+                        "で変えられ、on_exceed split / truncate も"
+                        "選べます。",
                         stmt.line)
         if stmt.kind == "timeout":
             durations = [key for key in ("minutes", "hours", "days")
@@ -4661,7 +4777,9 @@ class Checker:
                 if decl is not None:
                     for field_decl in decl.fields:
                         if field_decl.name == expr.name:
-                            return field_decl.type_name
+                            return ("record"
+                                    if field_decl.type_name == "dict"
+                                    else field_decl.type_name)
                     raise self.error(
                         f"{target_type.removeprefix('store_')}_store に"
                         f"項目 {expr.name} がありません。使えるのは "
@@ -4712,6 +4830,12 @@ class Checker:
             return "number"
         if isinstance(expr, ast.Binary):
             return self._check_binary(expr, scope, context, permissions, guild_only)
+        if isinstance(expr, (ast.Send, ast.Reply, ast.Followup)):
+            # 💡 送信の戻り値（送信したメッセージ）を受ける式。
+            # 文としての検査をそのまま通す
+            self._check_statement(expr, scope, context, permissions,
+                                  guild_only)
+            return "message"
         if isinstance(expr, ast.Call):
             return self._check_call(expr, scope, context, permissions,
                                     guild_only)
@@ -5664,6 +5788,96 @@ class Checker:
             arg = expr.args[index]
             return arg.value if isinstance(arg, ast.Literal) else None
 
+        if name in {"session_set", "session_get", "session_exists",
+                    "session_delete", "session_keys"}:
+            require({"session_set": {2, 3},
+                     "session_get": {1, 2},
+                     "session_keys": {0, 1}}.get(name, {1}))
+            found = types()
+            if name != "session_keys" and found[0] not in {
+                    "string", "unknown"}:
+                raise self.error(
+                    f"{name} のキーは文字列にしてください"
+                    '（例: "panel:" + sent.id）。', expr.line)
+            if name == "session_keys" and found and found[0] not in {
+                    "string", "unknown"}:
+                raise self.error(
+                    "session_keys の接頭辞は文字列にしてください。",
+                    expr.line)
+            if name == "session_set" and len(expr.args) > 2:
+                options = expr.args[2]
+                if isinstance(options, ast.RecordLiteral):
+                    for key, _value in options.items:
+                        if key != "ttl_seconds":
+                            raise self.error(
+                                "session_set のオプションは "
+                                "ttl_seconds だけ書けます。",
+                                expr.line)
+            if name in {"session_exists", "session_delete"}:
+                return "boolean"
+            if name == "session_keys":
+                return "list"
+            return "unknown"
+        if name in {"invite_join", "invite_leave",
+                    "invite_snapshot", "invite_stats",
+                    "invite_stats_for"}:
+            require({"invite_join": {0, 1},
+                     "invite_leave": {0, 1},
+                     "invite_snapshot": {0},
+                     "invite_stats": {0},
+                     "invite_stats_for": {1}}[name])
+            found = types()
+            if name in {"invite_join", "invite_leave"} and found \
+                    and found[0] not in {"member", "user", "unknown"}:
+                raise self.error(
+                    f"{name} の引数はメンバーにしてください。",
+                    expr.line)
+            if name in {"invite_join", "invite_leave"}:
+                # 💡 招待一覧の取得には管理権限の宣言が要る
+                self._require_permission(
+                    "list_invites", permissions, guild_only,
+                    context, expr.line)
+            if context not in GUILD_CONTEXTS and not guild_only:
+                raise self.error(
+                    f"{name} はサーバー内だけの操作です。"
+                    "guild_only を宣言してください。", expr.line)
+            return "list" if name == "invite_stats" else "record"
+        if name == "tts_speakers":
+            require({0})
+            return "list"
+        if name == "run_external":
+            require({1, 2, 3})
+            name_arg = expr.args[0]
+            if not (isinstance(name_arg, ast.Literal)
+                    and isinstance(name_arg.value, str)):
+                raise self.error(
+                    "run_external の1番目は外部コマンド名の"
+                    '固定文字列にしてください（例: run_external('
+                    '"frame", ["--help"])）。', expr.line)
+            bot = self.program.bot
+            declared = {entry.name for entry in
+                        (bot.external_commands if bot else [])}
+            if name_arg.value not in declared:
+                raise self.error(
+                    f"外部コマンド {name_arg.value} は bot 宣言の "
+                    "external_commands で許可されていません。"
+                    "明示opt-inが必要です（例: external_commands "
+                    '{ allow "' + name_arg.value + '" command '
+                    '"/path/to/command" }）。', expr.line)
+            found = types()
+            if len(found) > 1 and found[1] not in {"list", "unknown"}:
+                raise self.error(
+                    "run_external の2番目は引数のリストに"
+                    "してください。", expr.line)
+            if len(expr.args) > 2 and isinstance(
+                    expr.args[2], ast.RecordLiteral):
+                for key, _value in expr.args[2].items:
+                    if key not in {"input", "timeout_seconds"}:
+                        raise self.error(
+                            "run_external のオプションは input と "
+                            "timeout_seconds だけ書けます。",
+                            expr.line)
+            return "record"
         if name in {"env_set", "env_clear", "env_list_add",
                     "env_list_remove", "env_list_reset"}:
             require({2} if name in {
@@ -5936,13 +6150,21 @@ class Checker:
                 "count_text", "substring", "slice_text",
                 "repeat_text", "pad_left", "pad_right",
                 "truncate_text", "parse_number", "to_number",
-                "to_text", "to_string", "format_number"}:
+                "to_text", "to_string", "format_number",
+                "replace_dict", "apply_dictionary", "round_number",
+                "floor_number", "ceil_number", "percent",
+                "format_percent", "clamp_number", "abs_number",
+                "min_number", "max_number"}:
             counts = {
                 "replace": {3}, "split": {1, 2},
                 "substring": {2, 3}, "slice_text": {2, 3},
                 "repeat_text": {2}, "pad_left": {2, 3},
                 "pad_right": {2, 3}, "truncate_text": {2, 3},
                 "format_number": {1, 2},
+                "replace_dict": {2}, "apply_dictionary": {2},
+                "round_number": {1, 2}, "percent": {1, 2},
+                "format_percent": {1, 2}, "clamp_number": {3},
+                "min_number": {2}, "max_number": {2},
             }.get(name)
             if counts is None:
                 counts = {2} if name in {
@@ -5956,6 +6178,32 @@ class Checker:
                 raise self.error(
                     f"{name} の1番目は文字列にしてください。",
                     expr.line)
+            if name in {"replace_dict", "apply_dictionary"}:
+                if found[0] not in {"string", "unknown"}:
+                    raise self.error(
+                        f"{name} の1番目は文字列にしてください。",
+                        expr.line)
+                if found[1] not in {"record", "unknown"}:
+                    raise self.error(
+                        f"{name} の2番目は辞書にしてください"
+                        '（例: replace_dict(text, {"旧": "新"})）。',
+                        expr.line)
+                return "string"
+            if name in {"round_number", "floor_number",
+                        "ceil_number", "abs_number", "clamp_number",
+                        "min_number", "max_number"}:
+                if any(t not in {"number", "unknown"} for t in found):
+                    raise self.error(
+                        f"{name} の引数は数値にしてください。",
+                        expr.line)
+                return "number"
+            if name in {"percent", "format_percent"}:
+                if any(t not in {"number", "unknown"} for t in found):
+                    raise self.error(
+                        f"{name} の引数は数値にしてください"
+                        "（例: percent(0.123)）。",
+                        expr.line)
+                return "string"
             if name in {"parse_number", "to_number"}:
                 return "number"
             if name in {"is_blank", "starts_with", "ends_with",

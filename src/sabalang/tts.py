@@ -79,6 +79,53 @@ class TextToSpeech:
             "（例: http://127.0.0.1:50021）、外部コマンドなら"
             "SABA_TTS_COMMAND を設定してください。")
 
+    # 📌 話者一覧（VOICEVOX互換API）
+    def list_speakers(self) -> list[dict[str, Any]]:
+        """話者一覧を [{name, id, style, speaker_uuid}] で返す。
+
+        SABA_TTS_URL 設定時だけ実取得する。外部コマンド方式では
+        話者一覧の取得方法が決まらないため案内エラーにする。
+        """
+        if self.command and not self.url:
+            raise SabaError(
+                "話者一覧は VOICEVOX互換エンジン"
+                "（SABA_TTS_URL）設定時だけ取得できます。"
+                "外部コマンド方式では取得できません。")
+        if not self.url:
+            raise SabaError(
+                "読み上げエンジンが設定されていません。"
+                "話者一覧を取得するには環境変数 SABA_TTS_URL"
+                "（例: http://127.0.0.1:50021）を"
+                "設定してください。")
+        parsed = urllib.parse.urlparse(self.url)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise SabaError(
+                "SABA_TTS_URL は http:// か https:// で始まる"
+                "エンジンの場所にしてください。")
+        if parsed.username or parsed.password:
+            raise SabaError(
+                "SABA_TTS_URL へ認証情報を埋め込まないでください。")
+        request = urllib.request.Request(
+            f"{self.url}/speakers", method="GET",
+            headers={"Accept": "application/json"})
+        try:
+            with urllib.request.urlopen(
+                    request, timeout=_TIMEOUT_SECONDS) as response:
+                body = response.read(_MAX_AUDIO_BYTES + 1)
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise SabaError(
+                "読み上げエンジンへ接続できませんでした。"
+                "エンジンが起動しているか、SABA_TTS_URL が"
+                "正しいか確認してください。") from exc
+        if len(body) > _MAX_AUDIO_BYTES:
+            raise SabaError("話者一覧の応答が大きすぎます。")
+        try:
+            data = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise SabaError(
+                "読み上げエンジンの応答が正しくありません。") from exc
+        return normalize_speakers(data)
+
     # 📌 VOICEVOX互換HTTP
     def _synthesize_voicevox(self, text: str, speaker: int,
                              rate: float) -> Path:
@@ -197,3 +244,34 @@ class TextToSpeech:
         with os.fdopen(handle, "wb") as file:
             file.write(audio)
         return Path(name)
+
+
+# 📌 話者一覧の整形
+def normalize_speakers(data: Any) -> list[dict[str, Any]]:
+    """VOICEVOX互換 /speakers の応答を平らなリストへそろえる。"""
+    if not isinstance(data, list):
+        raise SabaError("読み上げエンジンの応答が正しくありません。")
+    result: list[dict[str, Any]] = []
+    for speaker in data[:200]:
+        if not isinstance(speaker, dict):
+            continue
+        name = str(speaker.get("name", "") or "")
+        uuid = str(speaker.get("speaker_uuid", "") or "")
+        styles = speaker.get("styles")
+        if not isinstance(styles, list) or not styles:
+            result.append({"name": name, "id": -1, "style": "",
+                           "speaker_uuid": uuid})
+            continue
+        for style in styles[:100]:
+            if not isinstance(style, dict):
+                continue
+            style_id = style.get("id")
+            result.append({
+                "name": name,
+                "id": int(style_id) if isinstance(
+                    style_id, (int, float))
+                and not isinstance(style_id, bool) else -1,
+                "style": str(style.get("name", "") or ""),
+                "speaker_uuid": uuid,
+            })
+    return result
