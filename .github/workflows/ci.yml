@@ -33,6 +33,7 @@ jobs:
           saba check examples/community.saba
           saba check examples/threads.saba
           saba check examples/media.saba
+          saba check examples/operations.saba
           saba run --dry-run examples/ping.saba --command ping
           saba run --dry-run examples/greeting.saba --message "おはよう"
           saba run --dry-run examples/panel.saba --command panel --button yes
@@ -55,5 +56,7 @@ jobs:
           saba run --dry-run examples/threads.saba --command thread_demo
           saba run --dry-run examples/media.saba --command media_card
           saba run --dry-run examples/media.saba --command media_permissions
+          saba run --dry-run examples/operations.saba --command text_demo --option text=hello
+          saba run --dry-run examples/operations.saba --command extra_demo
           saba test examples
           saba doctor examples/ping.saba

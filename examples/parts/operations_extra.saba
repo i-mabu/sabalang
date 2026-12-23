@@ -1,0 +1,11 @@
+# 📌 import 先の拡張（bot 宣言は入口ファイルだけに書く）
+extension extra {
+  fn shout(text: string) {
+    return upper(trim(text)) + "!"
+  }
+
+  command extra_demo {
+    description "import 先の拡張コマンドです"
+    reply shout(" imported ")
+  }
+}

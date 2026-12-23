@@ -1,0 +1,22 @@
+{
+  "expect": {
+    "command:date_demo": [
+      "今日は"
+    ],
+    "command:extra_demo": [
+      "IMPORTED!"
+    ],
+    "command:http_demo": [
+      "取得できませんでした"
+    ],
+    "command:remind_demo": [
+      "予約しました"
+    ],
+    "command:text_demo": [
+      "項目 3 件"
+    ],
+    "reminder:water": [
+      "テスト"
+    ]
+  }
+}

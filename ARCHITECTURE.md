@@ -11,7 +11,10 @@ src/sabalang/
   checker.py          型・権限・intent の検査
   commands.py         コマンド共通処理（継承・クールダウン・同期計画）
   runtime.py          式と文の評価、メンション無効化
-  store.py            保存領域と履歴（メモリ / SQLite、範囲ビュー）
+  store.py            保存領域・履歴・リマインダー（メモリ / SQLite）
+  loader.py           import 解決・合流とホットリロード判定
+  logbook.py          レベル・形式・伏せ字・ローテーション付きログ
+  http_client.py      許可制・SSRF検査付き外部HTTPクライアント
   scheduling.py       定時実行の時刻計算
   fake.py             偽Discord環境（テスト・dry-run）
   discord_adapter.py  discord.py による実接続（任意依存）
@@ -47,6 +50,10 @@ src/sabalang/
    - 添付・ステッカー・動画/GIFの権限宣言・件数・パス・URL、
      リアクション一覧とVCメンバー管理の権限宣言、録音の
      opt-in・告知・最大秒数、権限上書きの重複指定
+   - timezone・シャーディング・ロギング・HTTP許可先・
+     リマインダー再起動方針、extension名の重複、
+     while / try / throw / remind、辞書反復と要素代入、
+     HTTPの字面URL（許可先・方式・認証情報・上限）
    - `message.content` に対する `message_content` intent
    - トークンらしき文字列の警告
 4. `runtime.Runtime` が1イベント分を評価する。
@@ -81,6 +88,10 @@ src/sabalang/
      なしに再現し、リアクションしたユーザー、VCメンバー
      管理、権限上書き・ロック・権限計算も偽状態へ反映する。
      録音は finish_recording で終了・文字起こしイベントを流す
+     リマインダーは偽の時計と advance_time で発火し、
+     外部HTTPはスタブ応答（実通信なし）で再現する。
+     from_file は import を解決し、reload で
+     ホットリロード（壊れた版は不採用）を再現する
    - 実Discord: discord.py で送信する。Embed は discord.Embed、
      ボタン・選択は discord.ui.View、レイアウトは
      discord.ui.LayoutView（Components V2）、投票は
@@ -108,6 +119,12 @@ src/sabalang/
      permissions_for へ変換する。録音は受信対応
      クライアントがある場合だけ sink で開始し、最大秒数で
      自動停止して recording_end / transcription へつなぐ
+     シャーディングは AutoShardedClient へ切り替え、
+     リマインダーは期限順に claim してから実行する
+     （共有DBでも二重実行しない）。--watch は変更を監視し、
+     検査通過版だけを採用してコマンド再登録・再同期と
+     定時実行・リマインダーの張り直しを行う。
+     外部HTTPは別スレッドで実行し、利用者は非同期を書かない
 
 ## 設計判断
 
@@ -256,4 +273,16 @@ src/sabalang/
   記録し、記録にはファイル内容を含めない。サウンドボードは
   discord.py 2.7 で可能な範囲（作成・編集・削除・一覧・
   再生）を実装した。
-
+- **import の範囲**: 入口ファイル配下の相対パス・`.saba`
+  だけを読み、合流後の宣言には元のファイル名を持たせて
+  エラー位置を保つ。bot宣言は入口だけが持つ。
+- **リマインダーの確定順序**: 期限到来分は実行前に
+  実行済みへ確定させる。落ちた場合に再実行しない代わりに、
+  複数プロセス・シャード共有でも二重送信しない。
+- **外部HTTPの許可制**: 許可ホスト明示が無いと通信できず、
+  DNS解決先の全アドレスが公開範囲でないと接続しない。
+  解決済みIPへ直接つなぎTLS検証は元のホスト名で行うことで、
+  検査後の名前解決差し替えも防ぐ。
+- **ホットリロードの採用条件**: 読み直しと検査を通った
+  版だけを採用し、失敗時は前の版で動き続ける。
+  intents・シャーディング・録音設定は再起動必須とする。

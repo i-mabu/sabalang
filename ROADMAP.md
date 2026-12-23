@@ -258,3 +258,33 @@
   仮想ファイル・リアクション保持・録音イベント、
   `saba doctor` の録音・文字起こし・Pillow診断
 - サンプル `examples/media.saba`
+
+## ✅ 第13段階: 保存・定時実行、運用、言語機能（v0.13.0）
+
+対応範囲表「16. 保存・定時実行」「17. 運用・エラー処理」
+「18. 言語機能」の未対応・一部対応への対応。
+任意ファイル読み書き、非同期の直接記述、クラスは対象外。
+
+- リマインダー: `reminder` 宣言と `remind ... in/after/at`、
+  SQLite永続化、再起動時の `reminder_restart fire|skip`、
+  実行済み先行確定による二重実行防止、`schedule_reminder` /
+  `cancel_reminder` / `list_reminders` / `reminder_count`、
+  件数・遅延・引数の上限
+- シャーディング: `sharding auto` /
+  `sharding manual count N ids ...`、環境変数上書き、
+  `bot.shard_count` / `bot.shard_ids`
+- ロギング: `log debug|info|warn|error`、bot宣言の
+  `logging { level ... format text|json }`、CLI・環境変数
+  上書き、ファイルローテーション、秘密情報の伏せ字
+- ファイル分割: 入口配下限定の `import`、`extension`、
+  `saba run --watch` のホットリロード（検査通過版だけ採用、
+  intents・シャーディング・録音設定は再起動必須）
+- 文字列操作拡充、辞書（要素代入・key/value反復・合流・
+  組み込みとメソッド）、リスト補助、日付・時刻
+  （bot宣言の `timezone` 基準）、`try` / `catch` / `finally` /
+  `throw`、`while`（最大10,000回）
+- 外部HTTP: 許可ホスト明示・HTTPS既定・SSRF検査・
+  タイムアウト・応答サイズ上限・リダイレクト制御・
+  環境変数経由の認証情報。偽Discordではスタブ応答で検証
+- サンプル `examples/operations.saba` と
+  `examples/parts/operations_extra.saba`

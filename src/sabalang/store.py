@@ -54,6 +54,8 @@ class MemoryStore:
         self._data: dict[tuple[str, str, str], Any] = {}
         self._history: list[dict[str, Any]] = []
         self._next_history_id = 1
+        self._reminders: list[dict[str, Any]] = []
+        self._next_reminder_id = 1
         self._lock = threading.Lock()
 
     def get(self, scope: str, scope_id: str, field_name: str) -> Any:
@@ -125,6 +127,91 @@ class MemoryStore:
                 if r["name"] == name and r["guild_id"] == guild_id
                 and (member_id is None or r["member_id"] == member_id))
 
+    # 📌 リマインダー（遅延実行）
+    def schedule_reminder(self, name: str, due_at: float,
+                          guild_id: str, channel_id: str,
+                          member_id: str, payload: dict[str, Any],
+                          guild_name: str = "",
+                          channel_name: str = "",
+                          member_name: str = "") -> dict[str, Any]:
+        with self._lock:
+            record = {
+                "id": str(self._next_reminder_id), "name": name,
+                "due_at": float(due_at), "guild_id": guild_id,
+                "channel_id": channel_id, "member_id": member_id,
+                "guild_name": guild_name,
+                "channel_name": channel_name,
+                "member_name": member_name,
+                "payload": dict(payload), "status": "pending",
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+            self._next_reminder_id += 1
+            self._reminders.append(record)
+            return {**record, "payload": dict(payload)}
+
+    def list_reminders(self, guild_id: str | None = None,
+                       member_id: str | None = None,
+                       limit: int = 100) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = [r for r in self._reminders
+                    if r["status"] == "pending"
+                    and (guild_id is None
+                         or r["guild_id"] == guild_id)
+                    and (member_id is None
+                         or r["member_id"] == member_id)]
+            rows.sort(key=lambda r: (r["due_at"], int(r["id"])))
+            return [{**r, "payload": dict(r["payload"])}
+                    for r in rows[:limit]]
+
+    def count_reminders(self, guild_id: str | None = None,
+                        member_id: str | None = None) -> int:
+        return len(self.list_reminders(guild_id, member_id, 100000))
+
+    def cancel_reminder(self, reminder_id: str,
+                        guild_id: str | None = None,
+                        member_id: str | None = None) -> bool:
+        with self._lock:
+            for record in self._reminders:
+                if (record["id"] == str(reminder_id)
+                        and record["status"] == "pending"
+                        and (guild_id is None
+                             or record["guild_id"] == guild_id)
+                        and (member_id is None
+                             or record["member_id"] == member_id)):
+                    record["status"] = "cancelled"
+                    return True
+            return False
+
+    def claim_due_reminders(self, now: float,
+                            limit: int = 100) -> list[dict[str, Any]]:
+        """期限を過ぎた分を実行済みにして返す（二重実行を防ぐ）。"""
+        with self._lock:
+            due = [r for r in self._reminders
+                   if r["status"] == "pending"
+                   and r["due_at"] <= now]
+            due.sort(key=lambda r: (r["due_at"], int(r["id"])))
+            claimed = due[:limit]
+            for record in claimed:
+                record["status"] = "done"
+            # 💡 古い実行済み・取消済みは掃除する
+            self._reminders = [
+                r for r in self._reminders
+                if r["status"] == "pending"
+                or r["due_at"] > now - 7 * 86400]
+            return [{**r, "payload": dict(r["payload"])}
+                    for r in claimed]
+
+    def drop_overdue_reminders(self, now: float) -> int:
+        """期限を過ぎた分を実行せずに落とす（再起動時 skip 用）。"""
+        with self._lock:
+            dropped = 0
+            for record in self._reminders:
+                if (record["status"] == "pending"
+                        and record["due_at"] <= now):
+                    record["status"] = "skipped"
+                    dropped += 1
+            return dropped
+
     def close(self) -> None:
         pass
 
@@ -161,6 +248,22 @@ class SqliteStore:
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS sabalang_history_lookup "
                 "ON sabalang_history (name, guild_id, member_id, id)")
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS sabalang_reminders ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "name TEXT NOT NULL, due_at REAL NOT NULL, "
+                "guild_id TEXT NOT NULL DEFAULT '', "
+                "channel_id TEXT NOT NULL DEFAULT '', "
+                "member_id TEXT NOT NULL DEFAULT '', "
+                "guild_name TEXT NOT NULL DEFAULT '', "
+                "channel_name TEXT NOT NULL DEFAULT '', "
+                "member_name TEXT NOT NULL DEFAULT '', "
+                "payload TEXT NOT NULL DEFAULT '{}', "
+                "status TEXT NOT NULL DEFAULT 'pending', "
+                "created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)")
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS sabalang_reminders_due "
+                "ON sabalang_reminders (status, due_at, id)")
             self._conn.commit()
         # 💡 保存内容を他人に読まれにくくする
         try:
@@ -289,6 +392,145 @@ class SqliteStore:
         with self._lock:
             row = self._conn.execute(query, params).fetchone()
         return int(row[0]) if row else 0
+
+    # 📌 リマインダー（遅延実行）
+    _REMINDER_COLUMNS = (
+        "id, name, due_at, guild_id, channel_id, member_id, "
+        "guild_name, channel_name, member_name, payload, status, "
+        "created_at")
+
+    @staticmethod
+    def _reminder_record(row: Any) -> dict[str, Any]:
+        try:
+            payload = json.loads(row[9])
+        except (ValueError, TypeError) as exc:
+            raise SabaError(
+                "リマインダーの保存内容が壊れています。") from exc
+        return {
+            "id": str(row[0]), "name": row[1],
+            "due_at": float(row[2]), "guild_id": row[3],
+            "channel_id": row[4], "member_id": row[5],
+            "guild_name": row[6], "channel_name": row[7],
+            "member_name": row[8],
+            "payload": payload if isinstance(payload, dict) else {},
+            "status": row[10], "created_at": row[11],
+        }
+
+    def schedule_reminder(self, name: str, due_at: float,
+                          guild_id: str, channel_id: str,
+                          member_id: str, payload: dict[str, Any],
+                          guild_name: str = "",
+                          channel_name: str = "",
+                          member_name: str = "") -> dict[str, Any]:
+        created_at = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            cursor = self._conn.execute(
+                "INSERT INTO sabalang_reminders (name, due_at, "
+                "guild_id, channel_id, member_id, guild_name, "
+                "channel_name, member_name, payload, status, "
+                "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, "
+                "'pending', ?)",
+                (name, float(due_at), guild_id, channel_id,
+                 member_id, guild_name, channel_name, member_name,
+                 json.dumps(payload, ensure_ascii=False), created_at))
+            reminder_id = int(cursor.lastrowid or 0)
+            self._conn.commit()
+        return {
+            "id": str(reminder_id), "name": name,
+            "due_at": float(due_at), "guild_id": guild_id,
+            "channel_id": channel_id, "member_id": member_id,
+            "guild_name": guild_name, "channel_name": channel_name,
+            "member_name": member_name, "payload": dict(payload),
+            "status": "pending", "created_at": created_at,
+        }
+
+    def list_reminders(self, guild_id: str | None = None,
+                       member_id: str | None = None,
+                       limit: int = 100) -> list[dict[str, Any]]:
+        query = (f"SELECT {self._REMINDER_COLUMNS} "
+                 "FROM sabalang_reminders WHERE status='pending'")
+        params: list[Any] = []
+        if guild_id is not None:
+            query += " AND guild_id=?"
+            params.append(guild_id)
+        if member_id is not None:
+            query += " AND member_id=?"
+            params.append(member_id)
+        query += " ORDER BY due_at, id LIMIT ?"
+        params.append(limit)
+        with self._lock:
+            rows = self._conn.execute(query, params).fetchall()
+        return [self._reminder_record(row) for row in rows]
+
+    def count_reminders(self, guild_id: str | None = None,
+                        member_id: str | None = None) -> int:
+        query = ("SELECT COUNT(*) FROM sabalang_reminders "
+                 "WHERE status='pending'")
+        params: list[Any] = []
+        if guild_id is not None:
+            query += " AND guild_id=?"
+            params.append(guild_id)
+        if member_id is not None:
+            query += " AND member_id=?"
+            params.append(member_id)
+        with self._lock:
+            row = self._conn.execute(query, params).fetchone()
+        return int(row[0]) if row else 0
+
+    def cancel_reminder(self, reminder_id: str,
+                        guild_id: str | None = None,
+                        member_id: str | None = None) -> bool:
+        query = ("UPDATE sabalang_reminders SET status='cancelled' "
+                 "WHERE id=? AND status='pending'")
+        params: list[Any] = [str(reminder_id)]
+        if guild_id is not None:
+            query += " AND guild_id=?"
+            params.append(guild_id)
+        if member_id is not None:
+            query += " AND member_id=?"
+            params.append(member_id)
+        with self._lock:
+            cursor = self._conn.execute(query, params)
+            self._conn.commit()
+        return bool(cursor.rowcount)
+
+    def claim_due_reminders(self, now: float,
+                            limit: int = 100) -> list[dict[str, Any]]:
+        """期限を過ぎた分を実行済みにして返す（二重実行を防ぐ）。
+
+        複数プロセス（シャード分割）で同じDBを共有しても、
+        status の更新に成功したプロセスだけが実行する。
+        """
+        claimed: list[dict[str, Any]] = []
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT {self._REMINDER_COLUMNS} "
+                "FROM sabalang_reminders WHERE status='pending' "
+                "AND due_at<=? ORDER BY due_at, id LIMIT ?",
+                (now, limit)).fetchall()
+            for row in rows:
+                cursor = self._conn.execute(
+                    "UPDATE sabalang_reminders SET status='done' "
+                    "WHERE id=? AND status='pending'", (row[0],))
+                if cursor.rowcount:
+                    record = self._reminder_record(row)
+                    record["status"] = "done"
+                    claimed.append(record)
+            self._conn.execute(
+                "DELETE FROM sabalang_reminders "
+                "WHERE status!='pending' AND due_at<?",
+                (now - 7 * 86400,))
+            self._conn.commit()
+        return claimed
+
+    def drop_overdue_reminders(self, now: float) -> int:
+        """期限を過ぎた分を実行せずに落とす（再起動時 skip 用）。"""
+        with self._lock:
+            cursor = self._conn.execute(
+                "UPDATE sabalang_reminders SET status='skipped' "
+                "WHERE status='pending' AND due_at<=?", (now,))
+            self._conn.commit()
+        return int(cursor.rowcount or 0)
 
     def close(self) -> None:
         with self._lock:

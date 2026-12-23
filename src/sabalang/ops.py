@@ -24,7 +24,8 @@ from .fake import (
     FakeMentionable,
     FakeRole,
 )
-from .parser import parse_source
+from .loader import load_program
+from .logbook import LOG_FORMATS, normalize_level
 
 # 💡 特権intentは開発者ポータル側の有効化も必要になる
 PRIVILEGED_INTENTS = {"message_content", "guild_members", "guild_presences"}
@@ -139,7 +140,10 @@ DISCORD_TOKEN="..." saba run bot.saba
 任意で、エラー通知先チャンネルのIDを
 `SABA_ERROR_CHANNEL_ID` に設定できます。同じエラーの通知は
 60秒に1回までへ抑えます。store の保存先は
-`SABA_STORE_PATH` でも変えられます。
+`SABA_STORE_PATH` でも変えられます。ログは
+`SABA_LOG_LEVEL` / `SABA_LOG_FORMAT` / `SABA_LOG_FILE` で
+変えられます。実接続中にソースを読み直す場合は
+`saba run --watch bot.saba` を使います。
 
 ## Docker
 
@@ -160,6 +164,12 @@ docker compose up -d --build
             "SABA_ERROR_CHANNEL_ID=\n"
             "# 💡 任意。store の保存先\n"
             "SABA_STORE_PATH=\n"
+            "# 💡 任意。ログのレベル（debug/info/warn/error）\n"
+            "SABA_LOG_LEVEL=\n"
+            "# 💡 任意。ログの形式（text/json）\n"
+            "SABA_LOG_FORMAT=\n"
+            "# 💡 任意。ログファイル（大きさで回ります）\n"
+            "SABA_LOG_FILE=\n"
         ),
         ".gitignore": ".env\n*.store.db\n__pycache__/\n",
         "Dockerfile": """FROM python:3.12-slim
@@ -256,10 +266,24 @@ def _discover_saba_files(path: Path) -> list[Path]:
     if path.is_file():
         return [path]
     if path.is_dir():
-        return sorted(
+        files = sorted(
             p for p in path.rglob("*.saba")
             if not any(part.startswith(".") or part == "build"
                        for part in p.relative_to(path).parts))
+        # 💡 import 先は入口経由で検査されるため単独では流さない
+        imported: set[Path] = set()
+        for candidate in files:
+            try:
+                source = candidate.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            for match in re.finditer(
+                    r'^\s*import\s+"([^"]+)"', source,
+                    flags=re.MULTILINE):
+                imported.add(
+                    (candidate.parent / match.group(1)).resolve())
+        entries = [p for p in files if p.resolve() not in imported]
+        return entries or files
     raise SabaError(f"{path} が見つかりません。")
 
 
@@ -423,8 +447,7 @@ def run_tests(path_text: str = ".") -> TestReport:
         label = str(saba_path)
         try:
             expectations = _load_expectations(saba_path)
-            program = parse_source(
-                saba_path.read_text(encoding="utf-8"), label)
+            program = load_program(saba_path)
             check_program(program)
         except SabaError as exc:
             report.cases.append(
@@ -520,6 +543,28 @@ def run_tests(path_text: str = ".") -> TestReport:
                 f"schedule:{decl.name}",
                 lambda d=decl: fake.dispatch_schedule(d.name, guild=guild)))
 
+        def run_reminder(decl: Any) -> Any:
+            # 💡 期限切れとして1件入れて発火させる
+            payload: dict[str, Any] = {}
+            for param_name, type_name in decl.params:
+                payload[param_name] = {
+                    "string": "テスト", "number": 1,
+                    "boolean": False, "list": [],
+                    "record": {}, "dict": {}, "datetime": "2026-01-01",
+                }.get(type_name, "テスト")
+            fake.store.schedule_reminder(
+                decl.name, fake.clock.timestamp() - 1,
+                guild.id, guild.channels[1].id, member.id, payload,
+                guild_name=guild.name,
+                channel_name=guild.channels[1].name,
+                member_name=member.display_name)
+            return fake.dispatch_due_reminders()
+
+        for decl in program.reminders:
+            cases.append((
+                f"reminder:{decl.name}",
+                lambda d=decl: run_reminder(d)))
+
         try:
             for case_name, run in cases:
                 name = f"{label}:{case_name}"
@@ -592,8 +637,7 @@ def run_doctor(path_text: str = "bot.saba",
             "パスを指定してください"))
     else:
         try:
-            program = parse_source(path.read_text(encoding="utf-8"),
-                                   str(path))
+            program = load_program(path)
             result = check_program(program)
             checks.append(DoctorCheck(
                 "Botファイル", "ok",
@@ -667,7 +711,56 @@ def run_doctor(path_text: str = "bot.saba",
                         "タイムゾーン", "error",
                         f"schedule {decl.name} の "
                         f"{decl.timezone_name} を読み込めません"))
-        if program.stores:
+        if len(program.source_files) > 1:
+            checks.append(DoctorCheck(
+                "import", "ok",
+                f"{len(program.source_files)} ファイルを読み込み"
+                "ました（入口フォルダ配下だけ）"))
+        if program.extensions:
+            checks.append(DoctorCheck(
+                "extension", "ok",
+                "、".join(program.extensions)))
+        if program.bot.shard_mode:
+            checks.append(DoctorCheck(
+                "シャーディング", "ok",
+                f"{program.bot.shard_mode}"
+                + (f" count={program.bot.shard_count}"
+                   if program.bot.shard_count else "")
+                + (f" ids={program.bot.shard_ids}"
+                   if program.bot.shard_ids else "")
+                + "。分割配置では各プロセスへ ids の部分集合を"
+                  "割り当て、store は共有DBにしてください"))
+        shard_env = environ.get("SABA_SHARD_COUNT", "").strip()
+        if shard_env and not shard_env.isdigit():
+            checks.append(DoctorCheck(
+                "SABA_SHARD_COUNT", "error",
+                "整数にしてください"))
+        log_level = environ.get("SABA_LOG_LEVEL", "").strip()
+        if log_level and normalize_level(log_level) is None:
+            checks.append(DoctorCheck(
+                "SABA_LOG_LEVEL", "error",
+                "debug、info、warn、error のどれかにしてください"))
+        log_format = environ.get("SABA_LOG_FORMAT", "").strip()
+        if log_format and log_format.lower() not in LOG_FORMATS:
+            checks.append(DoctorCheck(
+                "SABA_LOG_FORMAT", "error",
+                "text か json にしてください"))
+        if program.bot.http_allow_hosts:
+            checks.append(DoctorCheck(
+                "外部HTTP", "ok",
+                "許可先: "
+                + "、".join(program.bot.http_allow_hosts)
+                + f"（timeout {program.bot.http_timeout}秒、"
+                + f"応答上限 {program.bot.http_max_bytes}バイト、"
+                + ("http可" if program.bot.http_allow_http
+                   else "httpsのみ") + "）"))
+        if program.reminders:
+            checks.append(DoctorCheck(
+                "リマインダー", "ok",
+                f"{len(program.reminders)} 件。再起動時に期限切れ"
+                f"だった分は {program.bot.reminder_restart} "
+                "として扱います"))
+        if program.stores or program.reminders:
             store_text = (environ.get("SABA_STORE_PATH")
                           or str(path.with_suffix(".store.db")))
             store_path = Path(store_text)
@@ -773,6 +866,8 @@ def _program_action_kinds(program: Any) -> set[str]:
     bodies = [h.body for h in program.handlers]
     bodies.extend(c.body for c in program.all_commands())
     bodies.extend(d.body for d in program.schedules)
+    bodies.extend(f.body for f in program.functions)
+    bodies.extend(d.body for d in program.reminders)
     kinds: set[str] = set()
     stack: list[Any] = [stmt for body in bodies for stmt in body]
     seen: set[int] = set()

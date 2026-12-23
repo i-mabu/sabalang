@@ -41,13 +41,15 @@ from .ops import (
     run_doctor,
     run_tests,
 )
+from .loader import ProgramReloader, load_program
+from .logbook import configure_logging, get_logger, log_message
 from .media import LocalFile
 from .parser import parse_source
 from .stt import Recording, SpeechToText, Transcript
 from .store import MemoryStore, SqliteStore
 from .tts import TextToSpeech
 
-__version__ = "0.12.0"
+__version__ = "0.13.0"
 
 __all__ = [
     "CheckResult",
@@ -96,4 +98,9 @@ __all__ = [
     "create_project",
     "run_doctor",
     "run_tests",
+    "ProgramReloader",
+    "load_program",
+    "configure_logging",
+    "get_logger",
+    "log_message",
 ]

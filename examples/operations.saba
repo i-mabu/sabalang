@@ -1,0 +1,80 @@
+# 📌 保存・定時実行、運用・エラー処理、言語機能のサンプル
+import "parts/operations_extra.saba"
+
+bot "operationsbot" {
+  intents guilds
+  timezone "Asia/Tokyo"
+  logging {
+    level info
+    format text
+  }
+  http {
+    allow "api.example.com"
+    timeout 5
+    max_bytes 65536
+  }
+  reminder_restart fire
+}
+
+on ready {
+  log info "operationsbot が起動しました（shard {bot.shard_count}）"
+}
+
+reminder water(text: string) {
+  send channel "{member.mention} {text}"
+}
+
+command remind_demo {
+  description "10分後のリマインダーを予約します"
+  remind water("水分補給の時間です") in 10 minutes
+  let pending = reminder_count()
+  reply "予約しました。未実行は {pending} 件です"
+}
+
+command text_demo {
+  description "文字列・辞書・while・try のサンプルです"
+
+  option text: string {
+    description "加工する文章"
+    required
+  }
+
+  let data = {original: text, words: split(trim(text))}
+  data["upper"] = upper(trim(text))
+  let total = 0
+  for key, value in data {
+    total += 1
+  }
+  let i = 0
+  while i < 3 {
+    i += 1
+  }
+  try {
+    throw "サンプルのエラーです"
+  } catch error {
+    log warn error.message
+  }
+  reply "{data.upper} / 項目 {total} 件 / 繰り返し {i} 回"
+}
+
+command date_demo {
+  description "日付・時刻のサンプルです"
+  let current = now()
+  let date_text = format_datetime(current, "%Y年%m月%d日")
+  reply "今日は {date_text}（{current.weekday_name}）です。10分は {duration_text(600)} です"
+}
+
+command http_demo {
+  description "外部HTTP通信のサンプルです（許可先だけ）"
+  try {
+    let response = http_get("https://api.example.com/status")
+    if response.ok {
+      reply "取得できました（status {response.status}）"
+    } else {
+      reply "取得できませんでした（status {response.status}）"
+    }
+  } catch error {
+    log error error.message
+    reply "取得できませんでした"
+  }
+}

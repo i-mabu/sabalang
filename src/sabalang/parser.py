@@ -44,6 +44,8 @@ RESERVED = {
     "guild_store", "member_store", "global_store",
     "command_group", "context_menu", "prefix_command",
     "defer", "followup", "edit_message",
+    "while", "try", "catch", "finally", "throw",
+    "import", "extension", "reminder", "remind",
 }
 
 
@@ -111,42 +113,101 @@ class Parser:
         program = ast.Program(bot=None, filename=self.filename)
         self.skip_separators()
         while self.peek().kind != "EOF":
-            if self._is_ident("bot"):
-                if program.bot is not None:
-                    raise self.error("bot 宣言は1つだけ書けます。")
-                program.bot = self.parse_bot()
-            elif self._is_ident("on"):
-                program.handlers.append(self.parse_handler())
-            elif self._is_ident("command"):
-                program.commands.append(self.parse_command())
-            elif self._is_ident("command_group"):
-                program.command_groups.append(self.parse_command_group())
-            elif self._is_ident("context_menu"):
-                program.context_menus.append(self.parse_context_menu())
-            elif self._is_ident("prefix_command"):
-                program.prefix_commands.append(
-                    self.parse_prefix_command())
-            elif self._is_ident("modal"):
-                program.modals.append(self.parse_modal())
-            elif self._is_ident("store"):
-                program.stores.append(self.parse_store())
-            elif self._is_ident("schedule"):
-                program.schedules.append(self.parse_schedule())
-            elif self._is_ident("fn"):
-                program.functions.append(self.parse_function())
-            elif self._is_ident("history"):
-                program.histories.append(self.parse_history())
-            else:
-                token = self.peek()
-                raise self.error(
-                    "ここには bot、on、command、command_group、"
-                    "context_menu、prefix_command、modal、store、"
-                    "schedule、fn、history のどれかが必要です。", token
-                )
+            self._parse_top_level(program, in_extension=False)
             self.skip_separators()
         # 💡 グループの設定を配下へ伝播しておく
         resolve_commands(program)
         return program
+
+    def _parse_top_level(self, program: ast.Program,
+                         in_extension: bool,
+                         extension_name: str = "") -> None:
+        """宣言を1件読んで program へ足す。"""
+        decl: object = None
+        if self._is_ident("bot"):
+            if in_extension:
+                raise self.error(
+                    "extension の中に bot 宣言は書けません。")
+            if program.bot is not None:
+                raise self.error("bot 宣言は1つだけ書けます。")
+            program.bot = self.parse_bot()
+            decl = program.bot
+        elif self._is_ident("import"):
+            if in_extension:
+                raise self.error(
+                    "extension の中に import は書けません。"
+                    "ファイルの先頭付近へ書いてください。")
+            start = self.advance()
+            relative = self._plain_string(
+                self._expect_string("import"))
+            program.imports.append((relative, start.line))
+        elif self._is_ident("extension"):
+            if in_extension:
+                raise self.error("extension の入れ子はできません。")
+            self._parse_extension(program)
+        elif self._is_ident("on"):
+            decl = self.parse_handler()
+            program.handlers.append(decl)  # type: ignore[arg-type]
+        elif self._is_ident("command"):
+            decl = self.parse_command()
+            program.commands.append(decl)  # type: ignore[arg-type]
+        elif self._is_ident("command_group"):
+            decl = self.parse_command_group()
+            program.command_groups.append(decl)  # type: ignore[arg-type]
+        elif self._is_ident("context_menu"):
+            decl = self.parse_context_menu()
+            program.context_menus.append(decl)  # type: ignore[arg-type]
+        elif self._is_ident("prefix_command"):
+            decl = self.parse_prefix_command()
+            program.prefix_commands.append(decl)  # type: ignore[arg-type]
+        elif self._is_ident("modal"):
+            decl = self.parse_modal()
+            program.modals.append(decl)  # type: ignore[arg-type]
+        elif self._is_ident("store"):
+            decl = self.parse_store()
+            program.stores.append(decl)  # type: ignore[arg-type]
+        elif self._is_ident("schedule"):
+            decl = self.parse_schedule()
+            program.schedules.append(decl)  # type: ignore[arg-type]
+        elif self._is_ident("reminder"):
+            decl = self.parse_reminder()
+            program.reminders.append(decl)  # type: ignore[arg-type]
+        elif self._is_ident("fn"):
+            decl = self.parse_function()
+            program.functions.append(decl)  # type: ignore[arg-type]
+        elif self._is_ident("history"):
+            decl = self.parse_history()
+            program.histories.append(decl)  # type: ignore[arg-type]
+        else:
+            token = self.peek()
+            raise self.error(
+                "ここには bot、import、extension、on、command、"
+                "command_group、context_menu、prefix_command、"
+                "modal、store、schedule、reminder、fn、history の"
+                "どれかが必要です。", token)
+        if decl is not None and extension_name:
+            decl.extension_name = extension_name  # type: ignore[attr-defined]
+
+    def _parse_extension(self, program: ast.Program) -> None:
+        """extension 名前 { 宣言... } のまとまりを読む。"""
+        start = self.advance()  # 💡 extension
+        name = self.expect_new_name("extension 名")
+        extension_name = str(name.value)
+        if extension_name in program.extensions:
+            raise self.error(
+                f"extension {extension_name} が重なっています。", start)
+        program.extensions.append(extension_name)
+        self.skip_separators()
+        self.expect_symbol("{", "extension 宣言")
+        self.skip_separators()
+        while not self._is_symbol("}"):
+            if self.peek().kind == "EOF":
+                raise self.error("extension 宣言が閉じていません。", start)
+            self._parse_top_level(
+                program, in_extension=True,
+                extension_name=extension_name)
+            self.skip_separators()
+        self.advance()  # 💡 }
 
     def parse_bot(self) -> ast.BotDecl:
         start = self.advance()  # 💡 bot
@@ -207,13 +268,142 @@ class Parser:
                 if mode == "guilds":
                     decl.sync_guild_ids = self._parse_string_list(
                         "command_sync guilds")
+            elif self._is_ident("timezone"):
+                self.advance()
+                decl.timezone_name = self._plain_string(
+                    self._expect_string("timezone"))
+            elif self._is_ident("sharding"):
+                self._parse_sharding(decl, start)
+            elif self._is_ident("logging"):
+                self._parse_logging(decl, start)
+            elif self._is_ident("http"):
+                self._parse_http_settings(decl, start)
+            elif self._is_ident("reminder_restart"):
+                self.advance()
+                mode = str(self.expect_ident(
+                    "reminder_restart の方式").value)
+                if mode not in {"fire", "skip"}:
+                    raise self.error(
+                        "reminder_restart は fire か skip です。",
+                        start)
+                decl.reminder_restart = mode
             else:
                 raise self.error(
                     "bot 宣言の中には intents、prefix、presence、"
-                    "voice_recording、command_sync だけ書けます。")
+                    "voice_recording、command_sync、timezone、"
+                    "sharding、logging、http、reminder_restart "
+                    "だけ書けます。")
             self.skip_separators()
         self.advance()  # 💡 }
         return decl
+
+    # 📌 bot 宣言の追加設定
+    def _parse_sharding(self, decl: ast.BotDecl,
+                        start: Token) -> None:
+        # 💡 sharding auto / sharding manual count 4 ids 0, 1
+        self.advance()
+        if decl.shard_mode:
+            raise self.error("sharding は1つだけ書けます。", start)
+        mode = str(self.expect_ident("sharding の方式").value)
+        if mode not in {"auto", "manual", "off"}:
+            raise self.error(
+                "sharding は auto、manual、off のどれかです。", start)
+        decl.shard_mode = "" if mode == "off" else mode
+        while self.peek().kind == "IDENT" and self.peek().value in {
+                "count", "ids"}:
+            key = str(self.advance().value)
+            if key == "count":
+                token = self.peek()
+                if token.kind != "NUMBER" or not float(
+                        token.value).is_integer():
+                    raise self.error(
+                        "sharding count の後ろには整数が必要です。",
+                        start)
+                self.advance()
+                decl.shard_count = int(token.value)
+            else:
+                ids: list[int] = []
+                while True:
+                    token = self.peek()
+                    if token.kind != "NUMBER" or not float(
+                            token.value).is_integer():
+                        raise self.error(
+                            "sharding ids には整数の並びが必要です。",
+                            start)
+                    self.advance()
+                    ids.append(int(token.value))
+                    if self._is_symbol(","):
+                        self.advance()
+                        continue
+                    break
+                decl.shard_ids = ids
+
+    def _parse_logging(self, decl: ast.BotDecl,
+                       start: Token) -> None:
+        # 💡 logging { level info format json }
+        self.advance()
+        self.skip_separators()
+        self.expect_symbol("{", "logging 宣言")
+        self.skip_separators()
+        while not self._is_symbol("}"):
+            if self.peek().kind == "EOF":
+                raise self.error("logging 宣言が閉じていません。", start)
+            if self._is_ident("level"):
+                self.advance()
+                decl.log_level = str(
+                    self.expect_ident("logging level").value)
+            elif self._is_ident("format"):
+                self.advance()
+                decl.log_format = str(
+                    self.expect_ident("logging format").value)
+            else:
+                raise self.error(
+                    "logging の中には level と format だけ書けます。")
+            self.skip_separators()
+        self.advance()  # 💡 }
+
+    def _parse_http_settings(self, decl: ast.BotDecl,
+                             start: Token) -> None:
+        # 💡 http { allow "api.example.com" timeout 5 }
+        self.advance()
+        self.skip_separators()
+        self.expect_symbol("{", "http 宣言")
+        self.skip_separators()
+        while not self._is_symbol("}"):
+            if self.peek().kind == "EOF":
+                raise self.error("http 宣言が閉じていません。", start)
+            if self._is_ident("allow"):
+                self.advance()
+                decl.http_allow_hosts.extend(
+                    self._parse_string_list("http allow"))
+            elif self._is_ident("allow_http"):
+                self.advance()
+                decl.http_allow_http = True
+            elif self._is_ident("timeout"):
+                self.advance()
+                token = self.peek()
+                if token.kind != "NUMBER":
+                    raise self.error(
+                        "http timeout の後ろには数値が必要です。",
+                        start)
+                self.advance()
+                decl.http_timeout = float(token.value)
+            elif self._is_ident("max_bytes"):
+                self.advance()
+                token = self.peek()
+                if token.kind != "NUMBER" or not float(
+                        token.value).is_integer():
+                    raise self.error(
+                        "http max_bytes の後ろには整数が必要です。",
+                        start)
+                self.advance()
+                decl.http_max_bytes = int(token.value)
+            else:
+                raise self.error(
+                    "http の中には allow、allow_http、timeout、"
+                    "max_bytes だけ書けます。")
+            self.skip_separators()
+        self.advance()  # 💡 }
 
     def _parse_string_list(self, what: str) -> list[str]:
         values = [self._plain_string(self._expect_string(what))]
@@ -510,11 +700,9 @@ class Parser:
                 "必要です。", start)
         return decl
 
-    # 📌 関数宣言
-    def parse_function(self) -> ast.FunctionDecl:
-        start = self.advance()  # 💡 fn
-        name = self.expect_new_name("関数名")
-        self.expect_symbol("(", "関数宣言")
+    # 📌 引数並び（fn / reminder 共通）
+    def _parse_params(self, what: str) -> list[tuple[str, str]]:
+        self.expect_symbol("(", what)
         params: list[tuple[str, str]] = []
         self.skip_separators()
         if not self._is_symbol(")"):
@@ -531,9 +719,29 @@ class Parser:
                     self.skip_separators()
                     continue
                 break
-        self.expect_symbol(")", "関数宣言")
+        self.expect_symbol(")", what)
+        return params
+
+    # 📌 関数宣言
+    def parse_function(self) -> ast.FunctionDecl:
+        start = self.advance()  # 💡 fn
+        name = self.expect_new_name("関数名")
+        params = self._parse_params("関数宣言")
         permissions, guild_only, body = self.parse_declared_block()
         return ast.FunctionDecl(
+            name=str(name.value), params=params, body=body,
+            line=start.line, permissions=permissions,
+            guild_only=guild_only)
+
+    # 📌 リマインダー宣言
+    def parse_reminder(self) -> ast.ReminderDecl:
+        start = self.advance()  # 💡 reminder
+        name = self.expect_new_name("reminder 名")
+        params: list[tuple[str, str]] = []
+        if self._is_symbol("("):
+            params = self._parse_params("reminder 宣言")
+        permissions, guild_only, body = self.parse_declared_block()
+        return ast.ReminderDecl(
             name=str(name.value), params=params, body=body,
             line=start.line, permissions=permissions,
             guild_only=guild_only)
@@ -1612,14 +1820,14 @@ class Parser:
                     "reset の後ろには store の項目"
                     "（例: reset member_store.points）が必要です。", token)
             return ast.Reset(target=target, line=token.line)
-        # 💡 代入（変数 / storeの項目、+= と -= も可）
+        # 💡 代入（変数 / storeの項目 / 辞書・リストの要素、+= と -= も可）
         if token.kind == "IDENT" and (
                 token.value not in RESERVED
                 or token.value in {
                     "guild_store", "member_store", "global_store"}):
             saved = self.pos
             target = self.parse_postfix()
-            if (isinstance(target, (ast.Var, ast.Property))
+            if (isinstance(target, (ast.Var, ast.Property, ast.Index))
                     and self.peek().kind == "SYMBOL"
                     and self.peek().value in {"=", "+=", "-="}):
                 op = str(self.advance().value)
@@ -1681,17 +1889,83 @@ class Parser:
         if self._is_ident("for"):
             self.advance()
             name = self.expect_new_name("繰り返しの変数名")
+            value_name = None
+            if self._is_symbol(","):
+                self.advance()
+                value_name = str(
+                    self.expect_new_name("繰り返しの変数名").value)
             if not self._is_ident("in"):
                 raise self.error("for の変数の後ろには in が必要です。")
             self.advance()
             iterable = self.parse_expression()
             body = self.parse_block()
             return ast.For(name=str(name.value), iterable=iterable,
-                           body=body, line=token.line)
+                           body=body, line=token.line,
+                           value_name=value_name)
+        if self._is_ident("while"):
+            self.advance()
+            condition = self.parse_expression()
+            body = self.parse_block()
+            return ast.While(condition=condition, body=body,
+                             line=token.line)
+        if self._is_ident("try"):
+            self.advance()
+            body = self.parse_block()
+            catch_name = None
+            catch_body: list[object] = []
+            finally_body: list[object] = []
+            has_catch = False
+            # 💡 catch / finally は次の行に書いてもよい
+            saved = self.pos
+            self.skip_separators()
+            if self._is_ident("catch"):
+                self.advance()
+                has_catch = True
+                if self.peek().kind == "IDENT":
+                    catch_name = str(
+                        self.expect_new_name("catch の変数名").value)
+                catch_body = self.parse_block()
+                saved = self.pos
+                self.skip_separators()
+            if self._is_ident("finally"):
+                self.advance()
+                finally_body = self.parse_block()
+            else:
+                self.pos = saved
+            if not has_catch and not finally_body:
+                raise self.error(
+                    "try の後ろには catch か finally が必要です。",
+                    token)
+            return ast.Try(body=body, line=token.line,
+                           catch_name=catch_name,
+                           catch_body=catch_body,
+                           finally_body=finally_body,
+                           has_catch=has_catch)
+        if self._is_ident("throw"):
+            self.advance()
+            return ast.Throw(value=self.parse_expression(),
+                             line=token.line)
+        if self._is_ident("remind"):
+            return self._parse_remind(token)
         if self._is_ident("log"):
             self.advance()
+            level = "info"
+            # 💡 log warn "文章" の形。log warn だけなら変数 warn
+            if (self.peek().kind == "IDENT"
+                    and self.peek().value in {
+                        "debug", "info", "warn", "warning", "error"}
+                    and self._peek_at(1).kind not in {
+                        "NEWLINE", "EOF"}
+                    and not (self._peek_at(1).kind == "SYMBOL"
+                             and self._peek_at(1).value in {
+                                 "}", ";", "=", "+=", "-=", "(",
+                                 ".", "[", "+", "-", "*", "/", "%",
+                                 "==", "!=", "<", "<=", ">", ">="})):
+                level = str(self.advance().value)
+                if level == "warning":
+                    level = "warn"
             value = self.parse_expression()
-            return ast.Log(value=value, line=token.line)
+            return ast.Log(value=value, line=token.line, level=level)
         if self._is_ident("stop"):
             self.advance()
             return ast.Stop(line=token.line)
@@ -1706,10 +1980,57 @@ class Parser:
         raise self.error(
             "文の先頭では let、if、reply、followup、defer、send、"
             "update、edit_message、typing、purge_messages、show_modal、"
-            "disable、log、stop、reset、return、for、管理操作、音声操作、"
-            "呼び出し、または代入が必要です。",
+            "disable、log、stop、reset、return、for、while、try、"
+            "throw、remind、管理操作、音声操作、呼び出し、または"
+            "代入が必要です。",
             token,
         )
+
+    # 📌 リマインダー予約の文
+    def _parse_remind(self, start: Token) -> object:
+        # 💡 remind 名前(引数) in 10 minutes / at "日時"
+        self.advance()  # 💡 remind
+        name = self.expect_new_name("reminder 名")
+        args: list[object] = []
+        if self._is_symbol("("):
+            self.advance()
+            self.skip_separators()
+            if not self._is_symbol(")"):
+                while True:
+                    args.append(self.parse_expression())
+                    self.skip_separators()
+                    if self._is_symbol(","):
+                        self.advance()
+                        self.skip_separators()
+                        continue
+                    break
+            self.expect_symbol(")", "remind の引数")
+        if self._is_ident("at"):
+            self.advance()
+            return ast.Remind(name=str(name.value), args=args,
+                              line=start.line,
+                              at_text=self.parse_unary())
+        if self._is_ident("in") or self._is_ident("after"):
+            self.advance()
+            amount = self.parse_unary()
+            unit = self.expect_ident("remind の単位")
+            factors = {"seconds": 1, "second": 1, "minutes": 60,
+                       "minute": 60, "hours": 3600, "hour": 3600,
+                       "days": 86400, "day": 86400}
+            if str(unit.value) not in factors:
+                raise self.error(
+                    "remind の単位は seconds、minutes、hours、days の"
+                    "どれかです。", unit)
+            delay = ast.Binary(
+                op="*", left=amount,
+                right=ast.Literal(value=factors[str(unit.value)],
+                                  line=unit.line),
+                line=start.line)
+            return ast.Remind(name=str(name.value), args=args,
+                              line=start.line, delay_seconds=delay)
+        raise self.error(
+            "remind の後ろには in 数値 単位 か at 日時が必要です"
+            "（例: remind water in 10 minutes）。", start)
 
     # 📌 サーバー管理の文
     def parse_action_statement(self) -> object:
@@ -2189,6 +2510,34 @@ class Parser:
                     self._fix_lines(part, line)
 
 
+def _tag_filename(node: object, filename: str | None,
+                  seen: set[int] | None = None) -> None:
+    """構文木の各ノードへ由来ファイルを持たせる（エラー表示用）。"""
+    from dataclasses import fields, is_dataclass
+
+    visited = seen if seen is not None else set()
+    if id(node) in visited:
+        return
+    visited.add(id(node))
+    if is_dataclass(node):
+        node.filename = filename  # type: ignore[attr-defined]
+        for field_decl in fields(node):  # type: ignore[arg-type]
+            _tag_filename(getattr(node, field_decl.name), filename,
+                          visited)
+    elif isinstance(node, (list, tuple)):
+        for item in node:
+            _tag_filename(item, filename, visited)
+    elif isinstance(node, dict):
+        for item in node.values():
+            _tag_filename(item, filename, visited)
+
+
 def parse_source(source: str, filename: str | None = None) -> ast.Program:
     """ソース文字列を構文解析する。"""
-    return Parser(tokenize(source, filename), filename).parse_program()
+    program = Parser(tokenize(source, filename), filename).parse_program()
+    _tag_filename(program, filename)
+    program.filename = filename
+    if filename:
+        program.source_files = [filename]
+        program.entry_file = filename
+    return program

@@ -48,6 +48,8 @@ from .media import (
     process_image_bytes,
     validate_relative_path,
 )
+from .loader import ProgramReloader
+from .logbook import configure_logging, log_message
 from .runtime import VOICE_QUEUE_LIMIT, Runtime
 from .stt import Recording, SpeechToText, Transcript
 from .scheduling import next_run
@@ -1048,6 +1050,9 @@ class _BotInfo:
         self.avatar_url = ""
         self.status = "online"
         self.activity = ""
+        self.shard_count = 1
+        self.shard_ids: list[int] = []
+        self.timezone = "Asia/Tokyo"
 
     @property
     def mention(self) -> str:
@@ -1060,7 +1065,10 @@ def _unwrap(value: Any) -> Any:
 
 def run_bot(program: ast.Program, token: str,
             store_path: str | None = None,
-            sync_only: bool = False) -> None:
+            sync_only: bool = False,
+            watch: bool = False,
+            log_level: str | None = None,
+            log_format: str | None = None) -> None:
     """実Discordへ接続して Bot を動かす。"""
     try:
         import discord
@@ -1076,23 +1084,81 @@ def run_bot(program: ast.Program, token: str,
     resolve_commands(program)
     cooldowns = CooldownTracker()
 
-    # 💡 store は SQLite へ永続化する。場所は環境変数でも変えられる
-    if program.stores:
-        resolved_store_path = (
-            store_path or os.environ.get("SABA_STORE_PATH")
-            or "sabalang-store.db")
+    # 💡 ロギング（CLI指定 > 環境変数 > bot宣言）
+    log_env = dict(os.environ)
+    if log_level:
+        log_env["SABA_LOG_LEVEL"] = log_level
+    if log_format:
+        log_env["SABA_LOG_FORMAT"] = log_format
+    configure_logging(bot_decl.log_level, bot_decl.log_format,
+                      env=log_env)
+
+    # 💡 store とリマインダーは SQLite へ永続化する
+    resolved_store_path = (
+        store_path or os.environ.get("SABA_STORE_PATH")
+        or "sabalang-store.db")
+    if program.stores or program.reminders:
         store_backend: Any = SqliteStore(resolved_store_path)
     else:
         store_backend = MemoryStore()
+    if bot_decl.reminder_restart == "skip":
+        dropped = store_backend.drop_overdue_reminders(
+            datetime.now(timezone.utc).timestamp())
+        if dropped:
+            log_message(
+                "warn",
+                f"期限切れリマインダー {dropped} 件を"
+                "reminder_restart skip のため実行しませんでした。")
 
     intents = discord.Intents.none()
     for name in bot_decl.intents:
         if hasattr(intents, name):
             setattr(intents, name, True)
 
-    class SabaClient(discord.Client):
+    # 💡 シャーディング（環境変数で配置ごとに上書きできる）
+    shard_mode = bot_decl.shard_mode
+    shard_count = bot_decl.shard_count
+    shard_ids = list(bot_decl.shard_ids)
+    env_count = os.environ.get("SABA_SHARD_COUNT", "").strip()
+    env_ids = os.environ.get("SABA_SHARD_IDS", "").strip()
+    if env_count or env_ids:
+        shard_mode = shard_mode or "manual"
+        if env_count:
+            if not env_count.isdigit() or not (
+                    1 <= int(env_count) <= 1024):
+                raise SabaError(
+                    "SABA_SHARD_COUNT は1〜1024の整数に"
+                    "してください。")
+            shard_count = int(env_count)
+        if env_ids:
+            try:
+                shard_ids = [int(part) for part in
+                             env_ids.split(",") if part.strip()]
+            except ValueError:
+                raise SabaError(
+                    "SABA_SHARD_IDS は 0,1 のような整数の並びに"
+                    "してください。") from None
+    if shard_ids and shard_count is None:
+        raise SabaError(
+            "sharding ids を使う場合は count も必要です"
+            "（全体のシャード数）。")
+    if shard_count is not None and any(
+            shard_id < 0 or shard_id >= shard_count
+            for shard_id in shard_ids):
+        raise SabaError(
+            "sharding ids は0以上、count 未満にしてください。")
+    client_base = (
+        discord.AutoShardedClient if shard_mode else discord.Client)
+
+    class SabaClient(client_base):  # type: ignore[valid-type,misc]
         def __init__(self) -> None:
-            super().__init__(intents=intents)
+            kwargs: dict[str, Any] = {"intents": intents}
+            if shard_mode:
+                if shard_count is not None:
+                    kwargs["shard_count"] = shard_count
+                if shard_ids:
+                    kwargs["shard_ids"] = shard_ids
+            super().__init__(**kwargs)
             self.tree = app_commands.CommandTree(self)
 
         async def setup_hook(self) -> None:
@@ -1102,6 +1168,14 @@ def run_bot(program: ast.Program, token: str,
 
     client = SabaClient()
     bot_info = _BotInfo(bot_decl.name)
+    bot_info.timezone = bot_decl.timezone_name
+    bot_info.shard_count = shard_count or 1
+    bot_info.shard_ids = list(shard_ids)
+    if shard_mode:
+        log_message(
+            "info",
+            f"シャーディング {shard_mode} "
+            f"count={shard_count} ids={shard_ids} で接続します。")
     # 💡 エラー通知先は環境変数だけ。同じ通知は60秒に1回まで
     notifier = ErrorNotifier.from_env()
     _ready_count = 0
@@ -1132,7 +1206,7 @@ def run_bot(program: ast.Program, token: str,
     async def report_error(label: str, exc: BaseException) -> None:
         text = (exc.format() if isinstance(exc, SabaError)
                 else f"{type(exc).__name__}: {exc}")
-        print(f"エラー（{label}）: {text}", file=sys.stderr)
+        log_message("error", f"エラー（{label}）: {text}")
         await notify_text(f"{label}:{text}",
                           format_error_notice(label, text))
 
@@ -3758,8 +3832,8 @@ def run_bot(program: ast.Program, token: str,
         async def show_modal(self, modal: dict[str, Any]) -> None:
             print("モーダルはコマンドかボタンから開いてください。")
 
-        def log(self, text: str) -> None:
-            print(text)
+        def log(self, text: str, level: str = "info") -> None:
+            log_message(level, text)
 
     class InteractionAdapter(ModerationMixin):
         def __init__(self, interaction: Any, view: Any = None) -> None:
@@ -3863,8 +3937,8 @@ def run_bot(program: ast.Program, token: str,
             if message is not None:
                 await message.edit(view=self.view)
 
-        def log(self, text: str) -> None:
-            print(text)
+        def log(self, text: str, level: str = "info") -> None:
+            log_message(level, text)
 
     class LogAdapter(ModerationMixin):
         def __init__(self, guild: Any = None,
@@ -3919,8 +3993,8 @@ def run_bot(program: ast.Program, token: str,
             raise SabaError(
                 "followup はコマンドや部品の応答でだけ使えます。")
 
-        def log(self, text: str) -> None:
-            print(text)
+        def log(self, text: str, level: str = "info") -> None:
+            log_message(level, text)
 
     # 📌 イベント
     _persistent_registered = False
@@ -3934,6 +4008,7 @@ def run_bot(program: ast.Program, token: str,
         bodies.extend(c.body for c in program.all_commands())
         bodies.extend(f.body for f in program.functions)
         bodies.extend(d.body for d in program.schedules)
+        bodies.extend(d.body for d in program.reminders)
         stack: list[Any] = [stmt for body in bodies for stmt in body]
         components: list[dict[str, Any]] = []
         layout_payloads: list[dict[str, Any]] = []
@@ -3989,18 +4064,25 @@ def run_bot(program: ast.Program, token: str,
 
     # 📌 定時実行
     _schedules_started = False
+    _schedule_tasks: list[asyncio.Task] = []
+    _reminder_task: asyncio.Task | None = None
+    _watch_task: asyncio.Task | None = None
 
     async def run_schedule_once(decl: ast.ScheduleDecl) -> None:
         if decl.per_guild:
             guilds = list(client.guilds)
             if not guilds:
-                print(f"schedule {decl.name}: 参加中のサーバーが"
-                      "ありません。")
+                log_message(
+                    "warn",
+                    f"schedule {decl.name}: 参加中のサーバーが"
+                    "ありません。")
                 return
             for guild in guilds:
                 if not _bot_has_permissions(guild, decl.permissions):
-                    print(f"schedule {decl.name}: Botに必要な権限が"
-                          "ありません。")
+                    log_message(
+                        "warn",
+                        f"schedule {decl.name}: Botに必要な権限が"
+                        "ありません。")
                     continue
                 runtime = Runtime(
                     program, LogAdapter(guild=guild),
@@ -4030,13 +4112,189 @@ def run_bot(program: ast.Program, token: str,
             except Exception as exc:  # 💡 落ちても次回は続ける
                 await report_error(f"schedule {decl.name}", exc)
 
-    def start_schedules() -> None:
+    def start_schedules(restart: bool = False) -> None:
         nonlocal _schedules_started
-        if _schedules_started:
+        if _schedules_started and not restart:
             return
+        for task in _schedule_tasks:
+            task.cancel()
+        _schedule_tasks.clear()
         _schedules_started = True
         for decl in program.schedules:
-            asyncio.create_task(schedule_loop(decl))
+            _schedule_tasks.append(
+                asyncio.create_task(schedule_loop(decl)))
+
+    # 📌 リマインダー（遅延実行）
+    async def run_reminder_once(record: dict[str, Any]) -> None:
+        decl = next((d for d in program.reminders
+                     if d.name == record["name"]), None)
+        if decl is None:
+            log_message(
+                "warn",
+                f"reminder {record['name']} が宣言されていない"
+                "ため実行しませんでした。")
+            return
+        guild = None
+        if record.get("guild_id"):
+            guild = client.get_guild(int(record["guild_id"]))
+            if guild is None:
+                try:
+                    guild = await client.fetch_guild(
+                        int(record["guild_id"]))
+                except Exception:
+                    guild = None
+        channel = None
+        if record.get("channel_id"):
+            channel = client.get_channel(int(record["channel_id"]))
+            if channel is None:
+                try:
+                    channel = await client.fetch_channel(
+                        int(record["channel_id"]))
+                except Exception:
+                    channel = None
+        if record.get("channel_id") and channel is None:
+            log_message(
+                "warn",
+                f"reminder {decl.name}: 送信先チャンネルが"
+                "見つからないため実行しませんでした。")
+            return
+        member = None
+        if guild is not None and record.get("member_id"):
+            member = guild.get_member(int(record["member_id"]))
+            if member is None:
+                try:
+                    member = await guild.fetch_member(
+                        int(record["member_id"]))
+                except Exception:
+                    member = None
+        if guild is not None and not _bot_has_permissions(
+                guild, decl.permissions):
+            log_message(
+                "warn",
+                f"reminder {decl.name}: Botに必要な権限が"
+                "ありません。")
+            return
+        context: dict[str, Any] = {"bot": bot_info}
+        if guild is not None:
+            context["guild"] = _GuildView(guild)
+        if channel is not None:
+            context["channel"] = _ChannelView(channel)
+        if member is not None:
+            member_view = _MemberView(member)
+            context["member"] = member_view
+            context["author"] = member_view
+        for _key, _value in (record.get("payload") or {}).items():
+            if _key not in ("bot", "guild", "channel", "member",
+                            "author", "voice"):
+                context[_key] = _value
+        runtime = Runtime(
+            program, LogAdapter(guild=guild), context, "reminder",
+            store=store_backend)
+        try:
+            await runtime.run_body(decl.body)
+        except SabaError as exc:
+            await report_error(f"reminder {decl.name}", exc)
+
+    async def reminder_loop() -> None:
+        # 💡 期限切れは起動直後に1回だけ実行し、以後は近い順に待つ
+        while True:
+            try:
+                now = datetime.now(timezone.utc).timestamp()
+                claimed = store_backend.claim_due_reminders(now)
+                for record in claimed:
+                    await run_reminder_once(record)
+                pending = store_backend.list_reminders(limit=1)
+                if pending:
+                    delay = max(
+                        float(pending[0]["due_at"]) - now, 0.1)
+                    await asyncio.sleep(min(delay, 30.0))
+                else:
+                    await asyncio.sleep(5.0)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                await report_error("reminder", exc)
+                await asyncio.sleep(5.0)
+
+    def start_reminders(restart: bool = False) -> None:
+        nonlocal _reminder_task
+        if _reminder_task is not None and not restart:
+            return
+        if _reminder_task is not None:
+            _reminder_task.cancel()
+        _reminder_task = asyncio.create_task(reminder_loop())
+
+    # 📌 ホットリロード（--watch）
+    async def adopt_reloaded(candidate: ast.Program) -> None:
+        nonlocal program, bot_decl, store_backend, cooldowns
+        nonlocal _persistent_registered
+        program = candidate
+        assert candidate.bot is not None
+        bot_decl = candidate.bot
+        resolve_commands(program)
+        cooldowns = CooldownTracker()
+        bot_info.name = bot_decl.name
+        bot_info.timezone = bot_decl.timezone_name
+        if (candidate.stores or candidate.reminders) and isinstance(
+                store_backend, MemoryStore):
+            store_backend = SqliteStore(resolved_store_path)
+        # 💡 コマンドを登録し直して同期する
+        client.tree.clear_commands(guild=None)
+        for guild_id in sync_plan(program)["guilds"]:
+            client.tree.clear_commands(
+                guild=discord.Object(id=int(guild_id)))
+        register_commands()
+        await sync_commands()
+        _persistent_registered = False
+        await register_persistent()
+        start_schedules(restart=True)
+        start_reminders(restart=True)
+        try:
+            await apply_declared_presence()
+        except Exception as exc:
+            await report_error("presence", exc)
+        log_message(
+            "info",
+            "ソースの変更を読み直しました"
+            f"（{len(program.source_files)} ファイル）。")
+
+    async def watch_loop() -> None:
+        entry = program.entry_file or program.filename
+        if not entry:
+            log_message(
+                "warn",
+                "--watch はファイルから読み込んだ場合だけ"
+                "使えます。")
+            return
+        reloader = ProgramReloader(entry)
+        reloader.program = program
+        reloader._stamps = ProgramReloader._current_stamps(program)
+        log_message("info", "ホットリロードの監視を始めました。")
+        while True:
+            await asyncio.sleep(1.0)
+            try:
+                candidate = await asyncio.to_thread(
+                    reloader.check_changed)
+            except SabaError as exc:
+                # 💡 壊れた版は採用せず、前の版で動き続ける
+                await report_error("hot reload", exc)
+                reloader.mark_seen()
+                continue
+            except Exception as exc:
+                await report_error("hot reload", exc)
+                reloader.mark_seen()
+                continue
+            if candidate is not None:
+                try:
+                    await adopt_reloaded(candidate)
+                except Exception as exc:
+                    await report_error("hot reload", exc)
+
+    def start_watch() -> None:
+        nonlocal _watch_task
+        if not watch or _watch_task is not None:
+            return
+        _watch_task = asyncio.create_task(watch_loop())
 
     async def _dispatch_playback_end(guild: Any,
                                      track: dict[str, Any]) -> None:
@@ -4083,11 +4341,13 @@ def run_bot(program: ast.Program, token: str,
                 getattr(client.user, "display_avatar", None))
         if _ready_count > 1:
             guidance = reconnect_guidance(_ready_count - 1)
-            print(guidance, file=sys.stderr)
+            log_message("warn", guidance)
             await notify_text(f"reconnect:{_ready_count}",
                               f"ℹ️ {guidance}")
         await register_persistent()
         start_schedules()
+        start_reminders()
+        start_watch()
         try:
             await apply_declared_presence()
         except Exception as exc:
@@ -4114,7 +4374,7 @@ def run_bot(program: ast.Program, token: str,
     async def on_disconnect() -> None:
         nonlocal _disconnect_count
         _disconnect_count += 1
-        print(disconnect_guidance(), file=sys.stderr)
+        log_message("warn", disconnect_guidance())
         await dispatch_event(
             "disconnect",
             {"bot": bot_info, "disconnect_count": _disconnect_count},
@@ -4124,7 +4384,7 @@ def run_bot(program: ast.Program, token: str,
     async def on_resumed() -> None:
         nonlocal _reconnect_count
         _reconnect_count += 1
-        print("Discordとの接続が再開しました。", file=sys.stderr)
+        log_message("info", "Discordとの接続が再開しました。")
         await dispatch_event(
             "reconnect",
             {"bot": bot_info, "reconnect_count": _reconnect_count},
@@ -4847,12 +5107,16 @@ def run_bot(program: ast.Program, token: str,
         await client.tree.set_translator(SabaTranslator())
         plan = sync_plan(program)
         if plan["mode"] == "manual" and not sync_only:
-            print("command_sync manual: 起動時の同期をしません。"
-                  "saba sync で同期してください。")
+            log_message(
+                "info",
+                "command_sync manual: 起動時の同期をしません。"
+                "saba sync で同期してください。")
             return
         if plan["global"]:
             synced = await client.tree.sync()
-            print(f"全体用コマンドを同期しました（{len(synced)}件）。")
+            log_message(
+                "info",
+                f"全体用コマンドを同期しました（{len(synced)}件）。")
         for guild_id in plan["guilds"]:
             guild_obj = discord.Object(id=int(guild_id))
             if (plan["mode"] == "guilds"
@@ -4860,8 +5124,10 @@ def run_bot(program: ast.Program, token: str,
                 # 💡 全体用コマンドを指定サーバーへ写して即時反映する
                 client.tree.copy_global_to(guild=guild_obj)
             synced = await client.tree.sync(guild=guild_obj)
-            print(f"サーバー {guild_id} へコマンドを同期しました"
-                  f"（{len(synced)}件）。")
+            log_message(
+                "info",
+                f"サーバー {guild_id} へコマンドを同期しました"
+                f"（{len(synced)}件）。")
 
     def allowed_contexts(target: Any) -> Any:
         if target.contexts is None:
@@ -5169,28 +5435,32 @@ def run_bot(program: ast.Program, token: str,
             "interaction": discord.Interaction, "target": target_type}
         return callback
 
-    for command in program.commands:
-        client.tree.add_command(build_slash_command(command))
-    for group in program.command_groups:
-        client.tree.add_command(build_group(group))
-    for command in program.context_menus:
-        menu = app_commands.ContextMenu(
-            name=localized(command.name, command.name_localizations),
-            callback=make_context_callback(command),
-            type=(discord.AppCommandType.user
-                  if command.kind == "context_user"
-                  else discord.AppCommandType.message),
-            guild_ids=([int(g) for g in command.guild_ids]
-                       if command.guild_ids else None),
-            allowed_contexts=allowed_contexts(command),
-            allowed_installs=allowed_installs(command),
-        )
-        if command.permissions:
-            menu.default_permissions = discord.Permissions(
-                **{name: True for name in command.permissions})
-        if command.guild_only and command.contexts is None:
-            menu.guild_only = True
-        client.tree.add_command(menu)
+    def register_commands() -> None:
+        """現在のプログラムのコマンドをツリーへ登録する。"""
+        for command in program.commands:
+            client.tree.add_command(build_slash_command(command))
+        for group in program.command_groups:
+            client.tree.add_command(build_group(group))
+        for command in program.context_menus:
+            menu = app_commands.ContextMenu(
+                name=localized(command.name, command.name_localizations),
+                callback=make_context_callback(command),
+                type=(discord.AppCommandType.user
+                      if command.kind == "context_user"
+                      else discord.AppCommandType.message),
+                guild_ids=([int(g) for g in command.guild_ids]
+                           if command.guild_ids else None),
+                allowed_contexts=allowed_contexts(command),
+                allowed_installs=allowed_installs(command),
+            )
+            if command.permissions:
+                menu.default_permissions = discord.Permissions(
+                    **{name: True for name in command.permissions})
+            if command.guild_only and command.contexts is None:
+                menu.guild_only = True
+            client.tree.add_command(menu)
+
+    register_commands()
 
     try:
         client.run(token)

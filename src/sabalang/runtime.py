@@ -1,12 +1,15 @@
 # 📌 実行部
 """構文木の評価。Discord への送信はアダプタへ委ねる。"""
 
+import asyncio
+import fnmatch
 import inspect
 import json
+import math
 import random
 import re
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from . import ast_nodes as ast
@@ -36,6 +39,8 @@ from .media import (
     extension_of,
     validate_relative_path,
 )
+from .http_client import perform_request, prepare_request
+from .scheduling import load_timezone
 from .store import MemoryStore, StoreScopeView
 
 # 📌 メンション無効化
@@ -202,6 +207,13 @@ class ExecutionResult:
         return [a for a in self.actions if a.kind == "history_append"]
 
     @property
+    def reminders(self) -> list[Action]:
+        return [a for a in self.actions
+                if a.kind in {"reminder_scheduled",
+                              "reminder_cancelled",
+                              "reminder_fired"}]
+
+    @property
     def voice_actions(self) -> list[Action]:
         return [a for a in self.actions if a.kind in VOICE_ACTIONS]
 
@@ -355,6 +367,7 @@ class Runtime:
         self.rng = rng or getattr(adapter, "rng", None) or random.Random()
         self._call_depth = 0
         self._loop_depth = 0
+        self._current_filename = program.filename
         set_context = getattr(adapter, "set_context", None)
         if set_context is not None:
             set_context(context)
@@ -417,7 +430,33 @@ class Runtime:
         return StoreScopeView(self.store, decl, scope_id)
 
     def error(self, message: str, line: int) -> SabaError:
-        return SabaError(message, line, self.program.filename)
+        return SabaError(
+            message, line,
+            self._current_filename or self.program.filename)
+
+    def _now_utc(self) -> datetime:
+        """現在時刻（UTC）。偽Discordでは偽の時計を使う。"""
+        provider = getattr(self.adapter, "clock_now", None)
+        if callable(provider):
+            value = provider()
+            if isinstance(value, datetime):
+                if value.tzinfo is None:
+                    value = value.replace(tzinfo=timezone.utc)
+                return value.astimezone(timezone.utc)
+        return datetime.now(timezone.utc)
+
+    def _timezone(self, name: Any, line: int) -> Any:
+        """タイムゾーン名を解決する。省略時は bot 宣言の既定。"""
+        text = to_text(name).strip() if name is not None else ""
+        if not text:
+            bot = self.program.bot
+            text = bot.timezone_name if bot else "Asia/Tokyo"
+        zone = load_timezone(text)
+        if zone is None:
+            raise self.error(
+                f"知らない timezone {text} です。"
+                '例: "Asia/Tokyo"', line)
+        return zone, text
 
     async def run_body(self, body: list[Any]) -> ExecutionResult:
         try:
@@ -432,6 +471,9 @@ class Runtime:
 
     # 📌 文の実行
     async def exec_statement(self, stmt: Any) -> None:
+        filename = getattr(stmt, "filename", None)
+        if filename:
+            self._current_filename = filename
         if isinstance(stmt, ast.Let):
             self.env[stmt.name] = await self.eval_expr(stmt.value)
         elif isinstance(stmt, ast.Assign):
@@ -536,31 +578,125 @@ class Runtime:
         elif isinstance(stmt, ast.Break):
             if self._loop_depth == 0:
                 raise self.error(
-                    "break は for の中だけで使えます。", stmt.line)
+                    "break は for / while の中だけで使えます。",
+                    stmt.line)
             raise _BreakSignal()
         elif isinstance(stmt, ast.Continue):
             if self._loop_depth == 0:
                 raise self.error(
-                    "continue は for の中だけで使えます。", stmt.line)
+                    "continue は for / while の中だけで使えます。",
+                    stmt.line)
             raise _ContinueSignal()
+        elif isinstance(stmt, ast.While):
+            iterations = 0
+            self._loop_depth += 1
+            try:
+                while True:
+                    condition = await self.eval_expr(stmt.condition)
+                    if not isinstance(condition, bool):
+                        raise self.error(
+                            "while の条件は真偽値にしてください。",
+                            stmt.line)
+                    if not condition:
+                        break
+                    iterations += 1
+                    if iterations > LOOP_LIMIT:
+                        raise self.error(
+                            f"while は{LOOP_LIMIT}回までです。"
+                            "条件が変わるか見直してください。",
+                            stmt.line)
+                    try:
+                        for inner in stmt.body:
+                            await self.exec_statement(inner)
+                    except _ContinueSignal:
+                        continue
+            except _BreakSignal:
+                pass
+            finally:
+                self._loop_depth -= 1
+        elif isinstance(stmt, ast.Try):
+            try:
+                try:
+                    for inner in stmt.body:
+                        await self.exec_statement(inner)
+                except SabaError as exc:
+                    if not stmt.has_catch:
+                        raise
+                    if stmt.catch_name:
+                        self.env[stmt.catch_name] = {
+                            "message": exc.message,
+                            "line": exc.line or stmt.line,
+                            "filename": exc.filename or "",
+                        }
+                    for inner in stmt.catch_body:
+                        await self.exec_statement(inner)
+            finally:
+                # 💡 finally は stop / return / break でも実行する
+                for inner in stmt.finally_body:
+                    await self.exec_statement(inner)
+        elif isinstance(stmt, ast.Throw):
+            value = await self.eval_expr(stmt.value)
+            if isinstance(value, dict) and "message" in value:
+                raise self.error(to_text(value["message"]), stmt.line)
+            raise self.error(to_text(value), stmt.line)
+        elif isinstance(stmt, ast.Remind):
+            args = [await self.eval_expr(arg) for arg in stmt.args]
+            if stmt.at_text is not None:
+                at_value = await self.eval_expr(stmt.at_text)
+                due = self._parse_datetime_value(at_value, stmt.line)
+                delay = (due - self._now_utc()).total_seconds()
+            else:
+                delay_value = await self.eval_expr(stmt.delay_seconds)
+                if not self._is_number(delay_value):
+                    raise self.error(
+                        "remind の遅延は数値にしてください。",
+                        stmt.line)
+                delay = float(delay_value)
+            await self._schedule_reminder(
+                stmt.name, args, None, delay, stmt.line)
         elif isinstance(stmt, ast.For):
             iterable = await self.eval_expr(stmt.iterable)
-            if isinstance(iterable, str):
+            pairs: list[tuple[Any, Any]] | None = None
+            if isinstance(iterable, dict):
+                pairs = list(iterable.items())
+                items = [key for key, _value in pairs]
+            elif isinstance(iterable, str):
                 items = list(iterable)
             elif isinstance(iterable, list):
                 items = list(iterable)
             else:
                 raise self.error(
-                    "for で回せるのはリストか文字列です。", stmt.line)
+                    "for で回せるのはリスト・文字列・辞書です。",
+                    stmt.line)
             if len(items) > LOOP_LIMIT:
                 raise self.error(
                     f"for は{LOOP_LIMIT}件までです。", stmt.line)
+            if stmt.value_name and pairs is None:
+                # 💡 リストの {key, value} / [key, value] も受け付ける
+                pairs = []
+                for item in items:
+                    if isinstance(item, dict) and "key" in item:
+                        pairs.append((item["key"], item.get("value")))
+                    elif isinstance(item, list) and len(item) == 2:
+                        pairs.append((item[0], item[1]))
+                    else:
+                        raise self.error(
+                            "for key, value で回せるのは辞書か、"
+                            "key と value を持つレコードのリストです。",
+                            stmt.line)
             missing = object()
             previous = self.env.get(stmt.name, missing)
+            previous_value = (
+                self.env.get(stmt.value_name, missing)
+                if stmt.value_name else missing)
             self._loop_depth += 1
             try:
-                for item in items:
-                    self.env[stmt.name] = item
+                entries = pairs if pairs is not None else [
+                    (item, None) for item in items]
+                for key, value in entries:
+                    self.env[stmt.name] = key
+                    if stmt.value_name:
+                        self.env[stmt.value_name] = value
                     try:
                         for inner in stmt.body:
                             await self.exec_statement(inner)
@@ -574,12 +710,32 @@ class Runtime:
                     self.env.pop(stmt.name, None)
                 else:
                     self.env[stmt.name] = previous
+                if stmt.value_name:
+                    if previous_value is missing:
+                        self.env.pop(stmt.value_name, None)
+                    else:
+                        self.env[stmt.value_name] = previous_value
         elif isinstance(stmt, ast.ExprStmt):
             await self.eval_expr(stmt.value)
         elif isinstance(stmt, ast.Log):
             text = to_text(await self.eval_expr(stmt.value))
-            self.result.actions.append(Action(kind="log", text=text))
-            await self._call_adapter("log", text)
+            level = getattr(stmt, "level", "info") or "info"
+            self.result.actions.append(Action(
+                kind="log", text=text, details={"level": level}))
+            log_func = getattr(self.adapter, "log", None)
+            if log_func is not None:
+                try:
+                    params = inspect.signature(log_func).parameters
+                    accepts_level = (
+                        len(params) >= 2
+                        or any(p.kind == inspect.Parameter.VAR_POSITIONAL
+                               for p in params.values()))
+                except (TypeError, ValueError):
+                    accepts_level = False
+                if accepts_level:
+                    await self._call_adapter("log", text, level)
+                else:
+                    await self._call_adapter("log", text)
         elif isinstance(stmt, ast.Stop):
             raise _StopSignal()
         else:  # pragma: no cover - 内部エラー
@@ -1297,12 +1453,67 @@ class Runtime:
             self.env[name] = self._augmented(
                 current, value, stmt.op, stmt.line)
             return
+        if isinstance(stmt.target, ast.Index):
+            container = await self.eval_expr(stmt.target.target)
+            index = await self.eval_expr(stmt.target.index)
+            if isinstance(container, dict):
+                if not isinstance(index, str):
+                    raise self.error(
+                        "辞書のキーは文字列にしてください。",
+                        stmt.line)
+                if len(container) >= LIST_LIMIT and index not in container:
+                    raise self.error(
+                        f"辞書は{LIST_LIMIT}件までです。", stmt.line)
+                if stmt.op != "=":
+                    if index not in container:
+                        raise self.error(
+                            f"辞書にキー {index} がありません。",
+                            stmt.line)
+                    value = self._augmented(
+                        container[index], value, stmt.op, stmt.line)
+                container[index] = value
+                return
+            if isinstance(container, list):
+                if (not self._is_number(index)
+                        or not float(index).is_integer()):
+                    raise self.error(
+                        "添字は整数にしてください。", stmt.line)
+                position = int(index)
+                if position < 0:
+                    position += len(container)
+                if not 0 <= position < len(container):
+                    raise self.error(
+                        f"添字 {int(index)} は範囲外です"
+                        f"（{len(container)}件）。", stmt.line)
+                if stmt.op != "=":
+                    value = self._augmented(
+                        container[position], value, stmt.op,
+                        stmt.line)
+                container[position] = value
+                return
+            raise self.error(
+                "添字へ代入できるのは辞書とリストです。", stmt.line)
         if isinstance(stmt.target, ast.Property):
             view = await self.eval_expr(stmt.target.target)
+            if isinstance(view, dict):
+                if (len(view) >= LIST_LIMIT
+                        and stmt.target.name not in view):
+                    raise self.error(
+                        f"辞書は{LIST_LIMIT}件までです。", stmt.line)
+                if stmt.op != "=":
+                    if stmt.target.name not in view:
+                        raise self.error(
+                            f"辞書にキー {stmt.target.name} が"
+                            "ありません。", stmt.line)
+                    value = self._augmented(
+                        view[stmt.target.name], value, stmt.op,
+                        stmt.line)
+                view[stmt.target.name] = value
+                return
             if not isinstance(view, StoreScopeView):
                 raise self.error(
-                    "代入できるのは変数と store の項目だけです。",
-                    stmt.line)
+                    "代入できるのは変数・store の項目・辞書・"
+                    "リストの要素だけです。", stmt.line)
             if stmt.op != "=":
                 current = view.get_field(
                     stmt.target.name, stmt.line, self.program.filename)
@@ -1319,11 +1530,19 @@ class Runtime:
                          "field": stmt.target.name, "value": saved}))
             return
         raise self.error(
-            "代入できるのは変数と store の項目だけです。", stmt.line)
+            "代入できるのは変数・store の項目・辞書・リストの"
+            "要素だけです。", stmt.line)
 
     def _augmented(self, current: Any, value: Any, op: str,
                    line: int) -> Any:
         if op == "+=":
+            if isinstance(current, dict) and isinstance(value, dict):
+                merged = dict(current)
+                merged.update(value)
+                if len(merged) > LIST_LIMIT:
+                    raise self.error(
+                        f"辞書は{LIST_LIMIT}件までです。", line)
+                return merged
             if isinstance(current, list) and isinstance(value, list):
                 return current + value
             if isinstance(current, str):
@@ -2172,6 +2391,9 @@ class Runtime:
 
     # 📌 式の評価
     async def eval_expr(self, expr: Any) -> Any:
+        filename = getattr(expr, "filename", None)
+        if filename:
+            self._current_filename = filename
         if isinstance(expr, ast.Literal):
             return expr.value
         if isinstance(expr, ast.StringTemplate):
@@ -2188,6 +2410,9 @@ class Runtime:
                     f"リストは{LIST_LIMIT}件までです。", expr.line)
             return [await self.eval_expr(item) for item in expr.items]
         if isinstance(expr, ast.RecordLiteral):
+            if len(expr.items) > LIST_LIMIT:
+                raise self.error(
+                    f"辞書は{LIST_LIMIT}件までです。", expr.line)
             record: dict[str, Any] = {}
             for key, value_expr in expr.items:
                 if key in record:
@@ -2329,8 +2554,731 @@ class Runtime:
         guild = self.env.get("guild") or self.context.get("guild")
         return str(getattr(guild, "id", "") or "")
 
+    # 📌 文字列・辞書・日付時刻・HTTP・リマインダーの組み込み
+    def _require_text(self, name: str, value: Any, line: int) -> str:
+        if not isinstance(value, str):
+            raise self.error(
+                f"{name} の引数は文字列にしてください。", line)
+        if len(value) > 100000:
+            raise self.error(
+                f"{name} の文字列は100000文字までです。", line)
+        return value
+
+    def _require_record(self, name: str, value: Any,
+                        line: int) -> dict[str, Any]:
+        if not isinstance(value, dict):
+            raise self.error(
+                f"{name} の引数は辞書（レコード）にしてください。",
+                line)
+        return value
+
+    def _string_builtin(self, name: str, args: list[Any],
+                        line: int) -> Any:
+        if name in {"trim", "strip", "lower", "upper", "title_case",
+                    "capitalize", "reverse_text", "lines", "words",
+                    "is_blank"}:
+            self._require_args(name, args, {1}, line)
+            text = self._require_text(name, args[0], line)
+            if name in {"trim", "strip"}:
+                return text.strip()
+            if name == "lower":
+                return text.lower()
+            if name == "upper":
+                return text.upper()
+            if name == "title_case":
+                return text.title()
+            if name == "capitalize":
+                return text.capitalize()
+            if name == "reverse_text":
+                return text[::-1]
+            if name == "lines":
+                return text.splitlines()[:LIST_LIMIT]
+            if name == "words":
+                return text.split()[:LIST_LIMIT]
+            return not text.strip()
+        if name in {"starts_with", "ends_with",
+                    "index_of", "find_text", "last_index_of",
+                    "remove_prefix", "remove_suffix", "matches",
+                    "count_text"}:
+            self._require_args(name, args, {2}, line)
+            text = self._require_text(name, args[0], line)
+            other = self._require_text(name, args[1], line)
+            if name == "starts_with":
+                return text.startswith(other)
+            if name == "ends_with":
+                return text.endswith(other)
+            if name in {"index_of", "find_text"}:
+                return text.find(other)
+            if name == "last_index_of":
+                return text.rfind(other)
+            if name == "remove_prefix":
+                return (text[len(other):]
+                        if other and text.startswith(other) else text)
+            if name == "remove_suffix":
+                return (text[:-len(other)]
+                        if other and text.endswith(other) else text)
+            if name == "matches":
+                if len(other) > 200:
+                    raise self.error(
+                        "matches のパターンは200文字までです。", line)
+                return fnmatch.fnmatchcase(text, other)
+            if name == "count_text":
+                if not other:
+                    raise self.error(
+                        "count_text の2番目が空です。", line)
+                return text.count(other)
+        if name == "replace":
+            self._require_args(name, args, {3}, line)
+            text = self._require_text(name, args[0], line)
+            before = self._require_text(name, args[1], line)
+            after = self._require_text(name, args[2], line)
+            if not before:
+                raise self.error(
+                    "replace の2番目が空です。", line)
+            result = text.replace(before, after)
+            if len(result) > 100000:
+                raise self.error(
+                    "replace の結果が長すぎます。", line)
+            return result
+        if name == "split":
+            self._require_args(name, args, {1, 2}, line)
+            text = self._require_text(name, args[0], line)
+            if len(args) == 1:
+                return text.split()[:LIST_LIMIT]
+            separator = self._require_text(name, args[1], line)
+            if not separator:
+                raise self.error("split の区切りが空です。", line)
+            parts = text.split(separator)
+            if len(parts) > LIST_LIMIT:
+                raise self.error(
+                    f"split の結果は{LIST_LIMIT}件までです。", line)
+            return parts
+        if name in {"substring", "slice_text"}:
+            self._require_args(name, args, {2, 3}, line)
+            text = self._require_text(name, args[0], line)
+            start = self._require_int(name, args[1], line)
+            end = (self._require_int(name, args[2], line)
+                   if len(args) > 2 else len(text))
+            if start < 0:
+                start += len(text)
+            if end < 0:
+                end += len(text)
+            start = min(max(start, 0), len(text))
+            end = min(max(end, 0), len(text))
+            return text[start:end] if end >= start else ""
+        if name == "repeat_text":
+            self._require_args(name, args, {2}, line)
+            text = self._require_text(name, args[0], line)
+            count = self._require_int(name, args[1], line)
+            if not 0 <= count <= 10000 or len(text) * count > 100000:
+                raise self.error(
+                    "repeat_text の結果は100000文字までです。", line)
+            return text * count
+        if name in {"pad_left", "pad_right"}:
+            self._require_args(name, args, {2, 3}, line)
+            text = self._require_text(name, args[0], line)
+            width = self._require_int(name, args[1], line)
+            fill = (self._require_text(name, args[2], line)
+                    if len(args) > 2 else " ")
+            if not 0 <= width <= 10000 or len(fill) != 1:
+                raise self.error(
+                    f"{name} の幅は0〜10000、埋める文字は1文字に"
+                    "してください。", line)
+            return (text.rjust(width, fill) if name == "pad_left"
+                    else text.ljust(width, fill))
+        if name == "truncate_text":
+            self._require_args(name, args, {2, 3}, line)
+            text = self._require_text(name, args[0], line)
+            limit = self._require_int(name, args[1], line)
+            suffix = (self._require_text(name, args[2], line)
+                      if len(args) > 2 else "…")
+            if not 0 <= limit <= 100000:
+                raise self.error(
+                    "truncate_text の上限が正しくありません。", line)
+            if len(text) <= limit:
+                return text
+            if limit <= len(suffix):
+                return suffix[:limit]
+            return text[:limit - len(suffix)] + suffix
+        if name in {"parse_number", "to_number"}:
+            self._require_args(name, args, {1}, line)
+            if self._is_number(args[0]):
+                return args[0]
+            text = self._require_text(name, args[0], line).strip()
+            try:
+                value = float(text.replace(",", ""))
+            except ValueError:
+                raise self.error(
+                    f"{name} で数値にできませんでした: {text[:50]}",
+                    line) from None
+            if not math.isfinite(value):
+                raise self.error(
+                    f"{name} の結果が有限の数値ではありません。", line)
+            return int(value) if value.is_integer() else value
+        if name in {"to_text", "to_string"}:
+            self._require_args(name, args, {1}, line)
+            return to_text(args[0])
+        if name == "format_number":
+            self._require_args(name, args, {1, 2}, line)
+            value = self._require_number(name, args[0], line)
+            decimals = (self._require_int(name, args[1], line)
+                        if len(args) > 1 else 0)
+            if not 0 <= decimals <= 10:
+                raise self.error(
+                    "format_number の小数桁は0〜10にしてください。",
+                    line)
+            return f"{value:,.{decimals}f}"
+        raise self.error(f"{name} は呼び出せません。", line)
+
+    def _dict_builtin(self, name: str, args: list[Any],
+                      line: int) -> Any:
+        if name in {"values", "dict_values", "entries",
+                    "dict_entries"}:
+            self._require_args(name, args, {1}, line)
+            record = self._require_record(name, args[0], line)
+            if name in {"values", "dict_values"}:
+                return list(record.values())
+            return [{"key": key, "value": value}
+                    for key, value in record.items()]
+        if name in {"dict_get", "get_value"}:
+            self._require_args(name, args, {2, 3}, line)
+            record = self._require_record(name, args[0], line)
+            key = self._require_text(name, args[1], line)
+            return record.get(key, args[2] if len(args) > 2 else None)
+        if name in {"dict_set", "set_value"}:
+            self._require_args(name, args, {3}, line)
+            record = self._require_record(name, args[0], line)
+            key = self._require_text(name, args[1], line)
+            if len(record) >= LIST_LIMIT and key not in record:
+                raise self.error(
+                    f"辞書は{LIST_LIMIT}件までです。", line)
+            record[key] = args[2]
+            return record
+        if name in {"dict_remove", "remove_key", "delete_key"}:
+            self._require_args(name, args, {2}, line)
+            record = self._require_record(name, args[0], line)
+            key = self._require_text(name, args[1], line)
+            return record.pop(key, None)
+        if name in {"dict_has", "has_key"}:
+            self._require_args(name, args, {2}, line)
+            record = self._require_record(name, args[0], line)
+            return self._require_text(name, args[1], line) in record
+        if name in {"dict_merge", "merge_records", "merge"}:
+            self._require_args(name, args, {2}, line)
+            merged = dict(self._require_record(name, args[0], line))
+            merged.update(self._require_record(name, args[1], line))
+            if len(merged) > LIST_LIMIT:
+                raise self.error(
+                    f"辞書は{LIST_LIMIT}件までです。", line)
+            return merged
+        if name == "dict_from_entries":
+            self._require_args(name, args, {1}, line)
+            items = self._require_list(name, args[0], line)
+            record: dict[str, Any] = {}
+            for item in items:
+                if isinstance(item, dict) and "key" in item:
+                    record[to_text(item["key"])] = item.get("value")
+                elif isinstance(item, list) and len(item) == 2:
+                    record[to_text(item[0])] = item[1]
+                else:
+                    raise self.error(
+                        "dict_from_entries には key と value を"
+                        "持つレコードのリストが必要です。", line)
+            return record
+        if name == "range":
+            self._require_args(name, args, {1, 2, 3}, line)
+            numbers = [self._require_int(name, arg, line)
+                       for arg in args]
+            if len(numbers) == 1:
+                start, end, step = 0, numbers[0], 1
+            elif len(numbers) == 2:
+                start, end, step = numbers[0], numbers[1], 1
+            else:
+                start, end, step = numbers
+            if step == 0:
+                raise self.error(
+                    "range の刻みは0にできません。", line)
+            result = list(range(start, end, step))
+            if len(result) > LIST_LIMIT:
+                raise self.error(
+                    f"range は{LIST_LIMIT}件までです。", line)
+            return result
+        if name == "enumerate":
+            self._require_args(name, args, {1}, line)
+            items = self._require_list(name, args[0], line)
+            return [{"index": index, "value": value}
+                    for index, value in enumerate(items)]
+        if name in {"sort_list", "sorted_list"}:
+            self._require_args(name, args, {1, 2}, line)
+            items = list(self._require_list(name, args[0], line))
+            reverse = bool(args[1]) if len(args) > 1 else False
+            try:
+                return sorted(items, reverse=reverse)
+            except TypeError:
+                raise self.error(
+                    "sort_list の要素の型がそろっていません。",
+                    line) from None
+        if name in {"reverse_list", "reversed_list"}:
+            self._require_args(name, args, {1}, line)
+            return list(reversed(
+                self._require_list(name, args[0], line)))
+        if name in {"unique_list", "unique"}:
+            self._require_args(name, args, {1}, line)
+            result: list[Any] = []
+            for item in self._require_list(name, args[0], line):
+                if item not in result:
+                    result.append(item)
+            return result
+        raise self.error(f"{name} は呼び出せません。", line)
+
+    # 📌 日付・時刻
+    def _parse_datetime_value(self, value: Any, line: int,
+                              timezone_name: Any = None) -> datetime:
+        """日時文字列・epoch秒・レコードを UTC の datetime へ。"""
+        zone, _name = self._timezone(timezone_name, line)
+        if isinstance(value, dict):
+            if "timestamp" in value:
+                value = value["timestamp"]
+            elif "iso" in value:
+                value = value["iso"]
+            elif "date" in value:
+                value = value["date"]
+        if self._is_number(value):
+            try:
+                return datetime.fromtimestamp(
+                    float(value), timezone.utc)
+            except (OverflowError, OSError, ValueError):
+                raise self.error(
+                    "日時の数値が範囲外です。", line) from None
+        if not isinstance(value, str) or not value.strip():
+            raise self.error(
+                "日時は ISO 8601 文字列（例: "
+                '"2026-12-23T09:00:00+09:00"）か epoch 秒で'
+                "書いてください。", line)
+        text = value.strip()
+        try:
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+                parsed = datetime.strptime(text, "%Y-%m-%d")
+                parsed = parsed.replace(tzinfo=zone)
+            elif re.fullmatch(r"\d{2}:\d{2}(:\d{2})?", text):
+                today = self._now_utc().astimezone(zone).date()
+                clock = datetime.strptime(
+                    text, "%H:%M:%S" if len(text) == 8 else "%H:%M")
+                parsed = datetime.combine(
+                    today, clock.time(), tzinfo=zone)
+            else:
+                parsed = datetime.fromisoformat(
+                    text.replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=zone)
+        except ValueError:
+            raise self.error(
+                f"日時 {text[:60]} を読み取れませんでした。"
+                'ISO 8601（例: "2026-12-23T09:00:00+09:00"）で'
+                "書いてください。", line) from None
+        return parsed.astimezone(timezone.utc)
+
+    def _datetime_record(self, moment: datetime,
+                         timezone_name: Any,
+                         line: int) -> dict[str, Any]:
+        zone, name = self._timezone(timezone_name, line)
+        local = moment.astimezone(zone)
+        weekday_names = ["monday", "tuesday", "wednesday",
+                         "thursday", "friday", "saturday", "sunday"]
+        return {
+            "iso": local.isoformat(timespec="seconds"),
+            "date": local.strftime("%Y-%m-%d"),
+            "time": local.strftime("%H:%M:%S"),
+            "year": local.year, "month": local.month,
+            "day": local.day, "hour": local.hour,
+            "minute": local.minute, "second": local.second,
+            "weekday": local.isoweekday(),
+            "weekday_name": weekday_names[local.weekday()],
+            "timestamp": int(moment.timestamp()),
+            "timezone": name,
+        }
+
+    def _datetime_builtin(self, name: str, args: list[Any],
+                          line: int) -> Any:
+        if name in {"now", "now_text", "today", "current_time"}:
+            self._require_args(name, args, {0, 1}, line)
+            zone_name = args[0] if args else None
+            record = self._datetime_record(
+                self._now_utc(), zone_name, line)
+            if name == "now":
+                return record
+            if name == "now_text":
+                return record["iso"]
+            return record["date"] if name == "today" else record["time"]
+        if name == "timestamp":
+            self._require_args(name, args, {0, 1}, line)
+            if not args:
+                return int(self._now_utc().timestamp())
+            return int(self._parse_datetime_value(
+                args[0], line).timestamp())
+        if name in {"date_parts", "parse_datetime"}:
+            self._require_args(name, args, {1, 2}, line)
+            zone_name = args[1] if len(args) > 1 else None
+            moment = self._parse_datetime_value(
+                args[0], line, zone_name)
+            return self._datetime_record(moment, zone_name, line)
+        if name == "format_datetime":
+            self._require_args(name, args, {2, 3}, line)
+            pattern = self._require_text(name, args[1], line)
+            if len(pattern) > 100:
+                raise self.error(
+                    "format_datetime の形式は100文字までです。", line)
+            allowed = set("YymdHMSjUWwAaBbBpPzZ%")
+            for code in re.findall(r"%(.)", pattern):
+                if code not in allowed:
+                    raise self.error(
+                        f"format_datetime で %{code} は使えません。",
+                        line)
+            zone_name = args[2] if len(args) > 2 else None
+            zone, _zone_name = self._timezone(zone_name, line)
+            moment = self._parse_datetime_value(
+                args[0], line, zone_name)
+            return moment.astimezone(zone).strftime(pattern)
+        if name in {"add_seconds", "add_minutes", "add_hours",
+                    "add_days"}:
+            self._require_args(name, args, {2, 3}, line)
+            zone_name = args[2] if len(args) > 2 else None
+            moment = self._parse_datetime_value(
+                args[0], line, zone_name)
+            amount = self._require_number(name, args[1], line)
+            factor = {"add_seconds": 1, "add_minutes": 60,
+                      "add_hours": 3600, "add_days": 86400}[name]
+            if abs(amount * factor) > 100 * 365 * 86400:
+                raise self.error(
+                    f"{name} の幅が大きすぎます。", line)
+            shifted = moment + timedelta(seconds=amount * factor)
+            return self._datetime_record(
+                shifted, zone_name, line)["iso"]
+        if name in {"seconds_between", "minutes_between",
+                    "hours_between", "days_between",
+                    "is_before", "is_after"}:
+            self._require_args(name, args, {2}, line)
+            first = self._parse_datetime_value(args[0], line)
+            second = self._parse_datetime_value(args[1], line)
+            if name == "is_before":
+                return first < second
+            if name == "is_after":
+                return first > second
+            seconds = (second - first).total_seconds()
+            factor = {"seconds_between": 1, "minutes_between": 60,
+                      "hours_between": 3600,
+                      "days_between": 86400}[name]
+            value = seconds / factor
+            return int(value) if float(value).is_integer() else value
+        if name in {"weekday", "weekday_name", "is_today"}:
+            self._require_args(name, args, {1, 2}, line)
+            zone_name = args[1] if len(args) > 1 else None
+            moment = self._parse_datetime_value(
+                args[0], line, zone_name)
+            record = self._datetime_record(moment, zone_name, line)
+            if name == "weekday":
+                return record["weekday"]
+            if name == "weekday_name":
+                return record["weekday_name"]
+            today = self._datetime_record(
+                self._now_utc(), zone_name, line)["date"]
+            return record["date"] == today
+        if name == "time_until":
+            self._require_args(name, args, {1}, line)
+            moment = self._parse_datetime_value(args[0], line)
+            return int((moment - self._now_utc()).total_seconds())
+        if name == "duration_text":
+            self._require_args(name, args, {1}, line)
+            seconds = int(self._require_number(name, args[0], line))
+            sign = "-" if seconds < 0 else ""
+            rest = abs(seconds)
+            days, rest = divmod(rest, 86400)
+            hours, rest = divmod(rest, 3600)
+            minutes, secs = divmod(rest, 60)
+            parts = []
+            if days:
+                parts.append(f"{days}日")
+            if hours:
+                parts.append(f"{hours}時間")
+            if minutes:
+                parts.append(f"{minutes}分")
+            if secs or not parts:
+                parts.append(f"{secs}秒")
+            return sign + "".join(parts)
+        raise self.error(f"{name} は呼び出せません。", line)
+
+    # 📌 外部HTTP通信
+    async def _http_builtin(self, name: str, args: list[Any],
+                            line: int) -> Any:
+        bot = self.program.bot
+        allow_hosts = list(bot.http_allow_hosts) if bot else []
+        allow_http = bool(bot.http_allow_http) if bot else False
+        default_timeout = bot.http_timeout if bot else 5.0
+        default_max = bot.http_max_bytes if bot else 262144
+        option_keys = {
+            "headers", "body", "json", "timeout", "max_bytes",
+            "follow_redirects", "bearer_env", "header_env", "query"}
+        if name == "http_request":
+            self._require_args(name, args, {2, 3}, line)
+            method = to_text(args[0]).upper()
+            url = args[1]
+            options = args[2] if len(args) > 2 else {}
+        elif name in {"http_get", "http_delete", "http_head"}:
+            self._require_args(name, args, {1, 2}, line)
+            method = name.removeprefix("http_").upper()
+            url = args[0]
+            options = args[1] if len(args) > 1 else {}
+        else:
+            self._require_args(name, args, {1, 2, 3}, line)
+            method = name.removeprefix("http_").upper()
+            url = args[0]
+            options = {}
+            if len(args) > 1 and args[1] is not None:
+                payload = args[1]
+                if (isinstance(payload, dict) and payload
+                        and set(payload) <= option_keys
+                        and set(payload) & option_keys):
+                    options = dict(payload)
+                elif isinstance(payload, dict) or isinstance(
+                        payload, list):
+                    options = {"json": payload}
+                else:
+                    options = {"body": to_text(payload)}
+            if len(args) > 2 and args[2] is not None:
+                if not isinstance(args[2], dict):
+                    raise self.error(
+                        f"{name} のオプションはレコードに"
+                        "してください。", line)
+                options.update(args[2])
+        if options is None:
+            options = {}
+        if not isinstance(options, dict):
+            raise self.error(
+                f"{name} のオプションはレコードにしてください。",
+                line)
+        if not isinstance(url, str):
+            raise self.error(
+                f"{name} のURLは文字列にしてください。", line)
+        # 💡 偽Discordでも許可先・SSRFの形は同じに検査する
+        prepared = prepare_request(
+            method, url, options, allow_hosts, allow_http,
+            default_timeout, default_max, line,
+            self._current_filename)
+        handler = getattr(self.adapter, "http_request", None)
+        if handler is not None:
+            outcome = handler(prepared)
+            if inspect.isawaitable(outcome):
+                outcome = await outcome
+            if not isinstance(outcome, dict) or "status" not in outcome:
+                raise self.error(
+                    "http の応答が正しくありません。", line)
+            result = outcome
+        else:
+            result = await asyncio.to_thread(
+                perform_request, method, url, options, allow_hosts,
+                allow_http, default_timeout, default_max, line,
+                self._current_filename)
+        self.result.actions.append(Action(
+            kind="http_request", text=url,
+            details={"method": method, "url": url,
+                     "status": result.get("status")}))
+        return result
+
+    # 📌 リマインダー
+    def _public_reminder(self, record: dict[str, Any]) -> dict[str, Any]:
+        due = datetime.fromtimestamp(
+            float(record["due_at"]), timezone.utc)
+        return {
+            "id": str(record["id"]), "name": record["name"],
+            "due_at": self._datetime_record(due, None, 1)["iso"],
+            "guild_id": record.get("guild_id", ""),
+            "channel_id": record.get("channel_id", ""),
+            "member_id": record.get("member_id", ""),
+            "payload": dict(record.get("payload") or {}),
+        }
+
+    async def _schedule_reminder(
+            self, name: str, args: list[Any] | None,
+            payload: dict[str, Any] | None, delay: float,
+            line: int) -> dict[str, Any]:
+        decl = next((d for d in self.program.reminders
+                     if d.name == name), None)
+        if decl is None:
+            raise self.error(
+                f"reminder {name} が宣言されていません。"
+                f"reminder {name} {{ ... }} のように"
+                "宣言してください。", line)
+        if args is not None:
+            if len(args) != len(decl.params):
+                raise self.error(
+                    f"reminder {name} の引数は"
+                    f"{len(decl.params)}個です。", line)
+            payload = {
+                param: value
+                for (param, _type), value in zip(decl.params, args)}
+        payload = dict(payload or {})
+        known = {param for param, _type in decl.params}
+        for key in payload:
+            if key not in known:
+                raise self.error(
+                    f"reminder {name} に引数 {key} はありません。",
+                    line)
+        missing = [param for param, _type in decl.params
+                   if param not in payload]
+        if missing:
+            raise self.error(
+                f"reminder {name} の引数 "
+                + "、".join(missing) + " がありません。", line)
+        if not math.isfinite(delay) or not 1 <= delay <= 365 * 86400:
+            raise self.error(
+                "リマインダーの遅延は1秒〜365日にしてください。",
+                line)
+        try:
+            encoded = json.dumps(payload, ensure_ascii=False)
+        except (TypeError, ValueError):
+            raise self.error(
+                "リマインダーの引数には文字列・数値・真偽値・"
+                "リスト・辞書だけ入れられます。", line) from None
+        if len(encoded) > 8000:
+            raise self.error(
+                "リマインダーの引数は8000文字以内にしてください。",
+                line)
+        guild = self.env.get("guild") or self.context.get("guild")
+        channel = self.env.get("channel") or self.context.get(
+            "channel")
+        member = (self.context.get("author")
+                  or self.context.get("member")
+                  or self.env.get("author")
+                  or self.env.get("member"))
+        guild_id = str(getattr(guild, "id", "") or "")
+        channel_id = str(getattr(channel, "id", "") or "")
+        member_id = str(getattr(member, "id", "") or "")
+        if decl.guild_only and not guild_id:
+            raise self.error(
+                f"reminder {name} はサーバー内だけで予約できます。",
+                line)
+        count_total = self.store.count_reminders()
+        if count_total >= 10000:
+            raise self.error(
+                "未実行のリマインダーが上限（10000件）に"
+                "達しています。", line)
+        if member_id and self.store.count_reminders(
+                guild_id or None, member_id) >= 100:
+            raise self.error(
+                "未実行のリマインダーは1人100件までです。", line)
+        if guild_id and self.store.count_reminders(
+                guild_id) >= 1000:
+            raise self.error(
+                "未実行のリマインダーは1サーバー1000件までです。",
+                line)
+        due_at = self._now_utc().timestamp() + delay
+        record = self.store.schedule_reminder(
+            name, due_at, guild_id, channel_id, member_id, payload,
+            guild_name=str(getattr(guild, "name", "") or ""),
+            channel_name=str(getattr(channel, "name", "") or ""),
+            member_name=str(
+                getattr(member, "display_name", "")
+                or getattr(member, "name", "") or ""))
+        public = self._public_reminder(record)
+        self.result.actions.append(Action(
+            kind="reminder_scheduled", text=name,
+            details={"reminder": public}))
+        return public
+
+    def _reminder_scope(self) -> tuple[str | None, str | None]:
+        guild = self.env.get("guild") or self.context.get("guild")
+        member = (self.context.get("author")
+                  or self.context.get("member"))
+        guild_id = str(getattr(guild, "id", "") or "") or None
+        member_id = str(getattr(member, "id", "") or "") or None
+        return guild_id, member_id
+
+    async def _reminder_builtin(self, name: str, args: list[Any],
+                                line: int) -> Any:
+        if name == "schedule_reminder":
+            self._require_args(name, args, {2, 3}, line)
+            reminder_name = self._require_text(name, args[0], line)
+            delay = self._require_number(name, args[1], line)
+            payload = args[2] if len(args) > 2 else {}
+            if payload is None:
+                payload = {}
+            if not isinstance(payload, dict):
+                raise self.error(
+                    "schedule_reminder の3番目は辞書に"
+                    "してください。", line)
+            return await self._schedule_reminder(
+                reminder_name, None, payload, float(delay), line)
+        guild_id, member_id = self._reminder_scope()
+        if name == "cancel_reminder":
+            self._require_args(name, args, {1}, line)
+            reminder_id = to_text(args[0]).strip()
+            cancelled = self.store.cancel_reminder(
+                reminder_id, guild_id, member_id)
+            if cancelled:
+                self.result.actions.append(Action(
+                    kind="reminder_cancelled", text=reminder_id,
+                    details={"id": reminder_id}))
+            return cancelled
+        if name == "list_reminders":
+            self._require_args(name, args, {0, 1}, line)
+            limit = (self._require_int(name, args[0], line)
+                     if args else 20)
+            if not 1 <= limit <= 100:
+                raise self.error(
+                    "list_reminders の件数は1〜100にしてください。",
+                    line)
+            return [self._public_reminder(record)
+                    for record in self.store.list_reminders(
+                        guild_id, member_id, limit)]
+        if name == "reminder_count":
+            self._require_args(name, args, {0}, line)
+            return self.store.count_reminders(guild_id, member_id)
+        raise self.error(f"{name} は呼び出せません。", line)
+
     async def _builtin(self, name: str, args: list[Any],
                        line: int) -> Any:
+        # 💡 文字列操作
+        if name in {
+                "trim", "strip", "lower", "upper", "title_case",
+                "capitalize", "reverse_text", "lines", "words",
+                "is_blank", "starts_with", "ends_with", "index_of",
+                "find_text", "last_index_of", "remove_prefix",
+                "remove_suffix", "matches", "count_text", "replace",
+                "split", "substring", "slice_text", "repeat_text",
+                "pad_left", "pad_right", "truncate_text",
+                "parse_number", "to_number", "to_text", "to_string",
+                "format_number"}:
+            return self._string_builtin(name, args, line)
+        # 💡 辞書とリストの補助
+        if name in {
+                "values", "dict_values", "entries", "dict_entries",
+                "dict_get", "get_value", "dict_set", "set_value",
+                "dict_remove", "remove_key", "delete_key", "dict_has",
+                "has_key", "dict_merge", "merge_records", "merge",
+                "dict_from_entries", "range", "enumerate",
+                "sort_list", "sorted_list", "reverse_list",
+                "reversed_list", "unique_list", "unique"}:
+            return self._dict_builtin(name, args, line)
+        # 💡 日付・時刻
+        if name in {
+                "now", "now_text", "today", "current_time",
+                "timestamp", "date_parts", "parse_datetime",
+                "format_datetime", "add_seconds", "add_minutes",
+                "add_hours", "add_days", "seconds_between",
+                "minutes_between", "hours_between", "days_between",
+                "is_before", "is_after", "weekday", "weekday_name",
+                "is_today", "time_until", "duration_text"}:
+            return self._datetime_builtin(name, args, line)
+        # 💡 外部HTTP通信
+        if name in {
+                "http_get", "http_post", "http_put", "http_patch",
+                "http_delete", "http_head", "http_request"}:
+            return await self._http_builtin(name, args, line)
+        # 💡 リマインダー
+        if name in {
+                "schedule_reminder", "cancel_reminder",
+                "list_reminders", "reminder_count"}:
+            return await self._reminder_builtin(name, args, line)
         # 💡 乱数
         if name == "random_int":
             self._require_args(name, args, {2}, line)
@@ -2409,7 +3357,7 @@ class Runtime:
             self._require_args(name, args, {1}, line)
             if not isinstance(args[0], dict):
                 raise self.error(
-                    "keys の引数はレコードにしてください。", line)
+                    "keys の引数は辞書（レコード）にしてください。", line)
             return list(args[0].keys())
         # 💡 store の列挙・集計
         if name in {"store_entries", "store_sum", "store_count",
@@ -3085,6 +4033,91 @@ class Runtime:
         if isinstance(expr.func, ast.Property):
             target = await self.eval_expr(expr.func.target)
             method = expr.func.name
+            if isinstance(target, str):
+                method_map = {
+                    "trim": "trim", "strip": "strip",
+                    "lower": "lower", "upper": "upper",
+                    "title_case": "title_case",
+                    "capitalize": "capitalize",
+                    "reverse": "reverse_text",
+                    "lines": "lines", "words": "words",
+                    "replace": "replace", "split": "split",
+                    "starts_with": "starts_with",
+                    "ends_with": "ends_with",
+                    "index_of": "index_of",
+                    "last_index_of": "last_index_of",
+                    "substring": "substring",
+                    "repeat": "repeat_text",
+                    "pad_left": "pad_left",
+                    "pad_right": "pad_right",
+                    "remove_prefix": "remove_prefix",
+                    "remove_suffix": "remove_suffix",
+                    "matches": "matches",
+                    "truncate": "truncate_text",
+                }
+                if method == "contains":
+                    self._require_args(method, args, {1}, expr.line)
+                    return self._require_text(
+                        method, args[0], expr.line) in target
+                if method in {"count", "length"}:
+                    self._require_args(method, args, {0}, expr.line)
+                    return len(target)
+                if method in method_map:
+                    return self._string_builtin(
+                        method_map[method], [target, *args],
+                        expr.line)
+                raise self.error(
+                    f"文字列にメソッド {method} はありません。",
+                    expr.line)
+            if isinstance(target, dict):
+                if method == "keys":
+                    self._require_args(method, args, {0}, expr.line)
+                    return list(target.keys())
+                if method in {"count", "length"}:
+                    self._require_args(method, args, {0}, expr.line)
+                    return len(target)
+                method_map = {
+                    "values": "values", "entries": "entries",
+                    "get": "dict_get", "set": "dict_set",
+                    "remove": "dict_remove", "has": "dict_has",
+                    "merge": "dict_merge",
+                }
+                if method in method_map:
+                    return self._dict_builtin(
+                        method_map[method], [target, *args],
+                        expr.line)
+                raise self.error(
+                    f"辞書にメソッド {method} はありません。"
+                    "値の参照は辞書.キー か辞書[\"キー\"] です。",
+                    expr.line)
+            if isinstance(target, list):
+                if method in {"count", "length"}:
+                    self._require_args(method, args, {0}, expr.line)
+                    return len(target)
+                if method == "contains":
+                    self._require_args(method, args, {1}, expr.line)
+                    return args[0] in target
+                if method == "index_of":
+                    self._require_args(method, args, {1}, expr.line)
+                    return (target.index(args[0])
+                            if args[0] in target else -1)
+                if method in {"join", "first", "last", "append",
+                              "push"}:
+                    return await self._builtin(
+                        method, [target, *args], expr.line)
+                method_map = {
+                    "sorted": "sort_list", "sort": "sort_list",
+                    "reversed": "reverse_list",
+                    "reverse": "reverse_list",
+                    "unique": "unique_list",
+                }
+                if method in method_map:
+                    return self._dict_builtin(
+                        method_map[method], [target, *args],
+                        expr.line)
+                raise self.error(
+                    f"リストにメソッド {method} はありません。",
+                    expr.line)
             if method in {"channel", "role", "member", "category"}:
                 attr = {"channel": "channels", "role": "roles",
                         "member": "members",
@@ -4028,6 +5061,13 @@ class Runtime:
                     "比べる値の型が合っていません。", expr.line
                 ) from None
         if op == "+":
+            if isinstance(left, dict) and isinstance(right, dict):
+                merged = dict(left)
+                merged.update(right)
+                if len(merged) > LIST_LIMIT:
+                    raise self.error(
+                        f"辞書は{LIST_LIMIT}件までです。", expr.line)
+                return merged
             if isinstance(left, list) and isinstance(right, list):
                 if len(left) + len(right) > LIST_LIMIT:
                     raise self.error(
@@ -4040,6 +5080,14 @@ class Runtime:
             raise self.error(
                 "+ の両側は数値か文字列にしてください。", expr.line
             )
+        if op == "*" and isinstance(left, (str, list)) and (
+                self._is_number(right)
+                and float(right).is_integer()):
+            count = int(right)
+            if not 0 <= count <= 10000 or len(left) * count > 100000:
+                raise self.error(
+                    "* の繰り返し結果が大きすぎます。", expr.line)
+            return left * count
         if not self._is_number(left) or not self._is_number(right):
             raise self.error(f"{op} の両側は数値にしてください。", expr.line)
         if op == "-":

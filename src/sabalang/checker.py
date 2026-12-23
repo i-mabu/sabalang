@@ -29,6 +29,8 @@ from .commands import (
     resolve_commands,
 )
 from .errors import SabaError
+from .http_client import host_allowed, valid_allow_host
+from .logbook import LOG_FORMATS, normalize_level
 from .media import SEND_EXTENSIONS, validate_relative_path
 from .scheduling import load_timezone, parse_daily_time
 
@@ -351,6 +353,9 @@ PROPERTIES: dict[str, dict[str, str]] = {
         "avatar_url": "string",
         "status": "string",
         "activity": "string",
+        "shard_count": "number",
+        "shard_ids": "list",
+        "timezone": "string",
     },
     "component": {
         "id": "string",
@@ -901,7 +906,9 @@ _TYPE_NAMES_JA = {
     "none": "値なし",
     "unknown": "不明",
     "list": "リスト",
-    "record": "レコード",
+    "record": "辞書（レコード）",
+    "dict": "辞書",
+    "datetime": "日時",
     "store_guild": "サーバーの保存領域",
     "store_member": "メンバーの保存領域",
     "store_global": "全体の保存領域",
@@ -940,6 +947,23 @@ def _modal_value_type(field_decl: ast.ModalField) -> str:
     return single if max_values == 1 else "list"
 
 
+def _literal_number(expr: object) -> float | None:
+    """固定の数値式なら値を返す（remind の上限検査用）。"""
+    if isinstance(expr, ast.Literal) and isinstance(
+            expr.value, (int, float)) and not isinstance(
+            expr.value, bool):
+        return float(expr.value)
+    if isinstance(expr, ast.Binary) and expr.op == "*":
+        left = _literal_number(expr.left)
+        right = _literal_number(expr.right)
+        if left is not None and right is not None:
+            return left * right
+    if isinstance(expr, ast.Unary) and expr.op == "-":
+        value = _literal_number(expr.operand)
+        return -value if value is not None else None
+    return None
+
+
 @dataclass
 class CheckResult:
     warnings: list[str] = field(default_factory=list)
@@ -957,11 +981,15 @@ class Checker:
         self.store_decls: dict[str, ast.StoreDecl] = {}
         self.function_decls: dict[str, ast.FunctionDecl] = {}
         self.history_decls: dict[str, ast.HistoryDecl] = {}
+        self.reminder_decls: dict[str, ast.ReminderDecl] = {}
         self._loop_depth = 0
         self._in_function = False
+        self._current_filename = program.filename
 
     def error(self, message: str, line: int) -> SabaError:
-        return SabaError(message, line, self.program.filename)
+        return SabaError(
+            message, line,
+            self._current_filename or self.program.filename)
 
     def check(self) -> CheckResult:
         program = self.program
@@ -981,11 +1009,14 @@ class Checker:
         self._check_bot_settings(bot)
         resolve_commands(program)
 
-        if (not program.handlers and not program.all_commands()
-                and not program.schedules):
+        if len(set(program.extensions)) != len(program.extensions):
             raise self.error(
-                "on ハンドラ、command、schedule のどれかが1つ以上"
-                "必要です。", bot.line
+                "extension 名が重なっています。", bot.line)
+        if (not program.handlers and not program.all_commands()
+                and not program.schedules and not program.reminders):
+            raise self.error(
+                "on ハンドラ、command、schedule、reminder の"
+                "どれかが1つ以上必要です。", bot.line
             )
 
         self._check_stores()
@@ -1046,6 +1077,7 @@ class Checker:
         self._check_all_commands()
 
         self._check_schedules()
+        self._check_reminders()
 
         self._check_component_handlers(seen_handlers)
         return CheckResult(warnings=self.warnings)
@@ -1147,6 +1179,31 @@ class Checker:
             "has_all_roles", "is_owner", "is_administrator",
             "list_channel_overwrites", "channel_overwrite",
             "first_attachment",
+            "trim", "strip", "lower", "upper", "title_case",
+            "capitalize", "reverse_text", "lines", "words",
+            "is_blank", "starts_with", "ends_with", "index_of",
+            "find_text", "last_index_of", "remove_prefix",
+            "remove_suffix", "matches", "count_text", "replace",
+            "split", "substring", "slice_text", "repeat_text",
+            "pad_left", "pad_right", "truncate_text",
+            "parse_number", "to_number", "to_text", "to_string",
+            "format_number", "values", "dict_values", "entries",
+            "dict_entries", "dict_get", "get_value", "dict_set",
+            "set_value", "dict_remove", "remove_key", "delete_key",
+            "dict_has", "has_key", "dict_merge", "merge_records",
+            "merge", "dict_from_entries", "range", "enumerate",
+            "sort_list", "sorted_list", "reverse_list",
+            "reversed_list", "unique_list", "unique",
+            "now", "now_text", "today", "current_time", "timestamp",
+            "date_parts", "parse_datetime", "format_datetime",
+            "add_seconds", "add_minutes", "add_hours", "add_days",
+            "seconds_between", "minutes_between", "hours_between",
+            "days_between", "is_before", "is_after", "weekday",
+            "weekday_name", "is_today", "time_until",
+            "duration_text", "http_get", "http_post", "http_put",
+            "http_patch", "http_delete", "http_head",
+            "http_request", "schedule_reminder", "cancel_reminder",
+            "list_reminders", "reminder_count",
         }
         for decl in self.program.functions:
             if decl.name in self.function_decls:
@@ -1184,7 +1241,8 @@ class Checker:
                 seen.add(param_name)
                 if type_name not in {
                         "unknown", "string", "number", "boolean",
-                        "list", "record", "member", "user", "channel",
+                        "list", "record", "dict", "datetime",
+                        "member", "user", "channel",
                         "guild", "role", "message", "mentionable",
                         "attachment", "thread", "invite", "emoji",
                         "sticker", "presence", "scheduled_event",
@@ -1195,7 +1253,9 @@ class Checker:
                     raise self.error(
                         f"知らない引数の型 {type_name} です。",
                         decl.line)
-                scope[param_name] = type_name
+                scope[param_name] = (
+                    "record" if type_name in {"dict", "datetime"}
+                    else type_name)
             self._inject_store_scope(scope)
             self._in_function = True
             try:
@@ -1248,6 +1308,57 @@ class Checker:
             self._check_body(
                 decl.body, scope, context,
                 frozenset(decl.permissions), decl.per_guild)
+
+    # 📌 reminder 検査
+    def _check_reminders(self) -> None:
+        for decl in self.program.reminders:
+            filename = getattr(decl, "filename", None)
+            if filename:
+                self._current_filename = filename
+            if decl.name in self.reminder_decls:
+                raise self.error(
+                    f"reminder {decl.name} が重なっています。",
+                    decl.line)
+            if decl.name in self.function_decls:
+                raise self.error(
+                    f"reminder {decl.name} は関数名と重なっています。",
+                    decl.line)
+            self.reminder_decls[decl.name] = decl
+        for decl in self.program.reminders:
+            filename = getattr(decl, "filename", None)
+            if filename:
+                self._current_filename = filename
+            self._check_permissions(decl.permissions, decl.line)
+            if len(decl.params) > 10:
+                raise self.error(
+                    "reminder の引数は10個までです。", decl.line)
+            scope: dict[str, str] = {
+                "bot": "bot", "guild": "guild", "member": "member",
+                "author": "member", "channel": "channel",
+                "voice": "voice",
+            }
+            seen: set[str] = set()
+            for param_name, type_name in decl.params:
+                if param_name in seen or param_name in scope:
+                    raise self.error(
+                        f"reminder の引数 {param_name} が"
+                        "重なっています。", decl.line)
+                seen.add(param_name)
+                if type_name not in {
+                        "unknown", "string", "number", "boolean",
+                        "list", "record", "dict", "datetime"}:
+                    raise self.error(
+                        "reminder の引数には文字列・数値・真偽値・"
+                        "リスト・辞書だけ使えます"
+                        "（保存して再起動後も使うため）。",
+                        decl.line)
+                scope[param_name] = (
+                    "record" if type_name in {"dict", "datetime"}
+                    else type_name)
+            self._inject_store_scope(scope)
+            self._check_body(
+                decl.body, scope, "reminder",
+                frozenset(decl.permissions), decl.guild_only)
 
     # 📌 モーダル検査
     def _check_modals(self) -> None:
@@ -1493,6 +1604,70 @@ class Checker:
             raise self.error(
                 "command_sync guilds にはサーバーIDが必要です。",
                 bot.line)
+        if load_timezone(bot.timezone_name) is None:
+            raise self.error(
+                f"知らない timezone {bot.timezone_name} です。"
+                '例: timezone "Asia/Tokyo"', bot.line)
+        if bot.shard_mode not in {"", "auto", "manual"}:
+            raise self.error(
+                "sharding は auto、manual、off のどれかです。",
+                bot.line)
+        if bot.shard_mode == "manual" and bot.shard_count is None:
+            raise self.error(
+                "sharding manual には count が必要です"
+                "（例: sharding manual count 4）。", bot.line)
+        if bot.shard_count is not None and not (
+                1 <= bot.shard_count <= 1024):
+            raise self.error(
+                "sharding count は1〜1024にしてください。", bot.line)
+        if len(set(bot.shard_ids)) != len(bot.shard_ids):
+            raise self.error(
+                "sharding ids が重なっています。", bot.line)
+        for shard_id in bot.shard_ids:
+            if shard_id < 0 or (
+                    bot.shard_count is not None
+                    and shard_id >= bot.shard_count):
+                raise self.error(
+                    "sharding ids は0以上、count 未満に"
+                    "してください。", bot.line)
+        if bot.shard_ids and not bot.shard_mode:
+            raise self.error(
+                "sharding ids は sharding auto / manual と一緒に"
+                "書いてください。", bot.line)
+        if normalize_level(bot.log_level) is None:
+            raise self.error(
+                "logging level は debug、info、warn、error の"
+                "どれかです。", bot.line)
+        if bot.log_format not in LOG_FORMATS:
+            raise self.error(
+                "logging format は text か json です。", bot.line)
+        if len(bot.http_allow_hosts) > 50:
+            raise self.error(
+                "http allow は50件までです。", bot.line)
+        seen_hosts: set[str] = set()
+        for host in bot.http_allow_hosts:
+            if not valid_allow_host(host):
+                raise self.error(
+                    f"http allow のホスト {host} が正しく"
+                    "ありません（例: allow \"api.example.com\"、"
+                    'サブドメインは "*.example.com"）。', bot.line)
+            lowered = host.lower()
+            if lowered in seen_hosts:
+                raise self.error(
+                    f"http allow {host} が重なっています。",
+                    bot.line)
+            seen_hosts.add(lowered)
+        if not 0.1 <= bot.http_timeout <= 30:
+            raise self.error(
+                "http timeout は0.1〜30秒にしてください。",
+                bot.line)
+        if not 1024 <= bot.http_max_bytes <= 1048576:
+            raise self.error(
+                "http max_bytes は1024〜1048576にしてください。",
+                bot.line)
+        if bot.reminder_restart not in {"fire", "skip"}:
+            raise self.error(
+                "reminder_restart は fire か skip です。", bot.line)
 
     def _check_presence_values(self, status: str, activity: str,
                                text: str, url: str, line: int) -> None:
@@ -2123,6 +2298,9 @@ class Checker:
         self, stmt: object, scope: dict[str, str], context: str,
         permissions: frozenset = frozenset(), guild_only: bool = False,
     ) -> None:
+        filename = getattr(stmt, "filename", None)
+        if filename:
+            self._current_filename = filename
         if isinstance(stmt, ast.Let):
             if stmt.name in scope:
                 raise self.error(
@@ -2331,20 +2509,37 @@ class Checker:
             if self._loop_depth == 0:
                 name = "break" if isinstance(stmt, ast.Break) else "continue"
                 raise self.error(
-                    f"{name} は for の中だけで使えます。", stmt.line)
+                    f"{name} は for / while の中だけで使えます。", stmt.line)
         elif isinstance(stmt, ast.For):
             iterable_type = self._check_expr(
                 stmt.iterable, scope, context, permissions, guild_only)
-            if iterable_type not in {"list", "string", "unknown"}:
+            if iterable_type not in {
+                    "list", "string", "record", "unknown"}:
                 raise self.error(
-                    "for で回せるのはリストか文字列です。", stmt.line)
-            if stmt.name in scope and scope[stmt.name].startswith(
-                    "store_"):
-                raise self.error(
-                    f"繰り返しの変数に {stmt.name} は使えません。",
+                    "for で回せるのはリスト・文字列・辞書です。",
                     stmt.line)
+            if stmt.value_name and iterable_type not in {
+                    "record", "list", "unknown"}:
+                raise self.error(
+                    "for key, value で回せるのは辞書か、key と "
+                    "value を持つレコードのリストです。", stmt.line)
+            for var_name in (stmt.name, stmt.value_name):
+                if var_name and var_name in scope and scope[
+                        var_name].startswith("store_"):
+                    raise self.error(
+                        f"繰り返しの変数に {var_name} は使えません。",
+                        stmt.line)
+            if stmt.value_name == stmt.name:
+                raise self.error(
+                    "for の変数名が重なっています。", stmt.line)
             previous = scope.get(stmt.name)
-            scope[stmt.name] = "unknown"
+            previous_value = (
+                scope.get(stmt.value_name) if stmt.value_name
+                else None)
+            scope[stmt.name] = (
+                "string" if iterable_type == "record" else "unknown")
+            if stmt.value_name:
+                scope[stmt.value_name] = "unknown"
             self._loop_depth += 1
             try:
                 self._check_body(stmt.body, scope, context, permissions,
@@ -2355,10 +2550,107 @@ class Checker:
                     scope.pop(stmt.name, None)
                 else:
                     scope[stmt.name] = previous
+                if stmt.value_name:
+                    if previous_value is None:
+                        scope.pop(stmt.value_name, None)
+                    else:
+                        scope[stmt.value_name] = previous_value
+        elif isinstance(stmt, ast.While):
+            cond_type = self._check_expr(
+                stmt.condition, scope, context, permissions,
+                guild_only)
+            if cond_type not in {"boolean", "unknown"}:
+                raise self.error(
+                    "while の条件は真偽値にしてください。", stmt.line)
+            self._loop_depth += 1
+            try:
+                self._check_body(stmt.body, scope, context,
+                                 permissions, guild_only)
+            finally:
+                self._loop_depth -= 1
+        elif isinstance(stmt, ast.Try):
+            self._check_body(stmt.body, scope, context, permissions,
+                             guild_only)
+            if stmt.has_catch:
+                previous = (
+                    scope.get(stmt.catch_name)
+                    if stmt.catch_name else None)
+                if stmt.catch_name:
+                    scope[stmt.catch_name] = "record"
+                try:
+                    self._check_body(stmt.catch_body, scope, context,
+                                     permissions, guild_only)
+                finally:
+                    if stmt.catch_name:
+                        if previous is None:
+                            scope.pop(stmt.catch_name, None)
+                        else:
+                            scope[stmt.catch_name] = previous
+            if stmt.finally_body:
+                self._check_body(stmt.finally_body, scope, context,
+                                 permissions, guild_only)
+        elif isinstance(stmt, ast.Throw):
+            value_type = self._check_expr(
+                stmt.value, scope, context, permissions, guild_only)
+            if value_type not in {"string", "record", "unknown"}:
+                raise self.error(
+                    "throw の後ろは文字列か、message を持つ"
+                    "レコードにしてください。", stmt.line)
+        elif isinstance(stmt, ast.Remind):
+            decl = self.reminder_decls.get(stmt.name)
+            if decl is None:
+                # 💡 宣言より前に書かれた場合も拾えるよう全体から探す
+                decl = next(
+                    (d for d in self.program.reminders
+                     if d.name == stmt.name), None)
+            if decl is None:
+                raise self.error(
+                    f"reminder {stmt.name} が宣言されていません。"
+                    f"reminder {stmt.name} {{ ... }} のように"
+                    "宣言してください。", stmt.line)
+            if len(stmt.args) != len(decl.params):
+                raise self.error(
+                    f"reminder {stmt.name} の引数は"
+                    f"{len(decl.params)}個です。", stmt.line)
+            for arg in stmt.args:
+                self._check_expr(arg, scope, context, permissions,
+                                 guild_only)
+            if stmt.at_text is not None:
+                at_type = self._check_expr(
+                    stmt.at_text, scope, context, permissions,
+                    guild_only)
+                if at_type not in {"string", "number", "record",
+                                   "unknown"}:
+                    raise self.error(
+                        "remind at の後ろは日時文字列に"
+                        "してください。", stmt.line)
+                if isinstance(stmt.at_text, ast.Literal) and (
+                        isinstance(stmt.at_text.value, str)):
+                    self._check_datetime_text(
+                        stmt.at_text.value, stmt.line, "remind at")
+            else:
+                delay_type = self._check_expr(
+                    stmt.delay_seconds, scope, context, permissions,
+                    guild_only)
+                if delay_type not in {"number", "unknown"}:
+                    raise self.error(
+                        "remind の遅延は数値にしてください。",
+                        stmt.line)
+                literal = _literal_number(stmt.delay_seconds)
+                if literal is not None and not (
+                        1 <= literal <= 365 * 86400):
+                    raise self.error(
+                        "リマインダーの遅延は1秒〜365日に"
+                        "してください。", stmt.line)
         elif isinstance(stmt, ast.ExprStmt):
             self._check_expr(stmt.value, scope, context, permissions,
                              guild_only)
         elif isinstance(stmt, ast.Log):
+            if normalize_level(
+                    getattr(stmt, "level", "info")) is None:
+                raise self.error(
+                    "log のレベルは debug、info、warn、error の"
+                    "どれかです。", stmt.line)
             self._check_expr(stmt.value, scope, context, permissions, guild_only)
         elif isinstance(stmt, ast.Stop):
             pass
@@ -2383,19 +2675,45 @@ class Checker:
                     f"{name} 自体には代入できません。"
                     f"項目へ代入してください（例: {name}.points = 1）。",
                     stmt.line)
+        elif isinstance(stmt.target, ast.Index):
+            base_type = self._check_expr(
+                stmt.target.target, scope, context, permissions,
+                guild_only)
+            index_type = self._check_expr(
+                stmt.target.index, scope, context, permissions,
+                guild_only)
+            if base_type == "record":
+                if index_type not in {"string", "unknown"}:
+                    raise self.error(
+                        "辞書のキーは文字列にしてください。",
+                        stmt.line)
+            elif base_type in {"list", "unknown"}:
+                if index_type not in {"number", "unknown"}:
+                    raise self.error(
+                        "添字は整数にしてください。", stmt.line)
+            else:
+                raise self.error(
+                    "添字へ代入できるのは辞書とリストです。",
+                    stmt.line)
+            expected = "unknown"
         elif isinstance(stmt.target, ast.Property):
             base_type = self._check_expr(
                 stmt.target.target, scope, context, permissions,
                 guild_only)
-            if not base_type.startswith("store_"):
+            if base_type == "record":
+                expected = "unknown"
+            elif not base_type.startswith("store_"):
                 raise self.error(
-                    "代入できるのは変数と store の項目だけです。",
-                    stmt.line)
-            expected = self._check_expr(
-                stmt.target, scope, context, permissions, guild_only)
+                    "代入できるのは変数・store の項目・辞書・"
+                    "リストの要素だけです。", stmt.line)
+            else:
+                expected = self._check_expr(
+                    stmt.target, scope, context, permissions,
+                    guild_only)
         else:
             raise self.error(
-                "代入できるのは変数と store の項目だけです。", stmt.line)
+                "代入できるのは変数・store の項目・辞書・リストの"
+                "要素だけです。", stmt.line)
         if stmt.op == "-=":
             if expected not in {"number", "unknown"} or value_type not in {
                     "number", "unknown"}:
@@ -2403,6 +2721,11 @@ class Checker:
                     "-= の両側は数値にしてください。", stmt.line)
             return
         if stmt.op == "+=":
+            if expected == "record":
+                if value_type not in {"record", "unknown"}:
+                    raise self.error(
+                        "+= で辞書へ足せるのは辞書です。", stmt.line)
+                return
             if expected == "list":
                 if value_type not in {"list", "unknown"}:
                     raise self.error(
@@ -3915,6 +4238,9 @@ class Checker:
         self, expr: object, scope: dict[str, str], context: str,
         permissions: frozenset = frozenset(), guild_only: bool = False,
     ) -> str:
+        filename = getattr(expr, "filename", None)
+        if filename:
+            self._current_filename = filename
         if isinstance(expr, ast.Literal):
             if expr.value is None:
                 return "none"
@@ -4028,13 +4354,21 @@ class Checker:
                         + "、".join(f.name for f in decl.fields)
                         + " です。", expr.line)
             if target_type == "record":
-                return "unknown"
+                return "number" if expr.name in {
+                    "count", "length"} else "unknown"
             if target_type == "list":
-                if expr.name == "count":
+                if expr.name in {"count", "length"}:
                     return "number"
                 raise self.error(
                     f"リストにはプロパティ {expr.name} がありません。"
                     "count(リスト) を使ってください。", expr.line)
+            if target_type == "string":
+                if expr.name in {"count", "length"}:
+                    return "number"
+                raise self.error(
+                    f"文字列にはプロパティ {expr.name} が"
+                    "ありません。count(文字列) を使ってください。",
+                    expr.line)
             props = PROPERTIES.get(target_type)
             if props is None:
                 if target_type == "unknown":
@@ -4129,6 +4463,8 @@ class Checker:
                 types = arg_types()
                 for (_param, expected), actual in zip(
                         decl.params, types):
+                    if expected in ("dict", "datetime"):
+                        expected = "record"
                     if (expected != "unknown" and actual != "unknown"
                             and expected != actual
                             and {expected, actual} != {"member", "user"}):
@@ -4161,6 +4497,53 @@ class Checker:
             target_type = self._check_expr(
                 expr.func.target, scope, context, permissions, guild_only)
             method = expr.func.name
+            if target_type in {"string", "record", "list"}:
+                string_methods = {
+                    "trim": "string", "strip": "string",
+                    "lower": "string", "upper": "string",
+                    "title_case": "string", "capitalize": "string",
+                    "reverse": "string", "lines": "list",
+                    "words": "list", "replace": "string",
+                    "split": "list", "starts_with": "boolean",
+                    "ends_with": "boolean", "contains": "boolean",
+                    "index_of": "number", "last_index_of": "number",
+                    "substring": "string", "repeat": "string",
+                    "pad_left": "string", "pad_right": "string",
+                    "remove_prefix": "string",
+                    "remove_suffix": "string", "matches": "boolean",
+                    "truncate": "string", "count": "number",
+                    "length": "number",
+                }
+                record_methods = {
+                    "keys": "list", "values": "list",
+                    "entries": "list", "get": "unknown",
+                    "set": "record", "remove": "unknown",
+                    "has": "boolean", "merge": "record",
+                    "count": "number", "length": "number",
+                }
+                list_methods = {
+                    "count": "number", "length": "number",
+                    "contains": "boolean", "index_of": "number",
+                    "join": "string", "first": "unknown",
+                    "last": "unknown", "append": "list",
+                    "push": "list", "sorted": "list",
+                    "sort": "list", "reversed": "list",
+                    "reverse": "list", "unique": "list",
+                }
+                table = {
+                    "string": string_methods,
+                    "record": record_methods,
+                    "list": list_methods,
+                }[target_type]
+                if method not in table:
+                    label = {
+                        "string": "文字列", "record": "辞書",
+                        "list": "リスト"}[target_type]
+                    raise self.error(
+                        f"{label}にメソッド {method} はありません。",
+                        expr.line)
+                arg_types()
+                return table[method]
             if target_type == "guild" and method in {
                     "channel", "role", "member", "category"}:
                 require({1}, f"guild.{method}")
@@ -5129,6 +5512,202 @@ class Checker:
                     "count_records の2番目はメンバーにしてください。",
                     expr.line)
             return "number"
+        # 💡 文字列操作
+        if name in {
+                "trim", "strip", "lower", "upper", "title_case",
+                "capitalize", "reverse_text", "is_blank", "lines",
+                "words", "split", "starts_with", "ends_with",
+                "index_of", "find_text", "last_index_of", "replace",
+                "remove_prefix", "remove_suffix", "matches",
+                "count_text", "substring", "slice_text",
+                "repeat_text", "pad_left", "pad_right",
+                "truncate_text", "parse_number", "to_number",
+                "to_text", "to_string", "format_number"}:
+            counts = {
+                "replace": {3}, "split": {1, 2},
+                "substring": {2, 3}, "slice_text": {2, 3},
+                "repeat_text": {2}, "pad_left": {2, 3},
+                "pad_right": {2, 3}, "truncate_text": {2, 3},
+                "format_number": {1, 2},
+            }.get(name)
+            if counts is None:
+                counts = {2} if name in {
+                    "starts_with", "ends_with", "index_of",
+                    "find_text", "last_index_of", "remove_prefix",
+                    "remove_suffix", "matches", "count_text"} else {1}
+            require(counts)
+            found = types()
+            if name not in {"to_text", "to_string"} and found[0] not in {
+                    "string", "number", "unknown"}:
+                raise self.error(
+                    f"{name} の1番目は文字列にしてください。",
+                    expr.line)
+            if name in {"parse_number", "to_number"}:
+                return "number"
+            if name in {"is_blank", "starts_with", "ends_with",
+                        "matches"}:
+                return "boolean"
+            if name in {"index_of", "find_text", "last_index_of",
+                        "count_text"}:
+                return "number"
+            if name in {"lines", "words", "split"}:
+                return "list"
+            return "string"
+        # 💡 辞書とリストの補助
+        if name in {
+                "values", "dict_values", "entries", "dict_entries",
+                "dict_get", "get_value", "dict_set", "set_value",
+                "dict_remove", "remove_key", "delete_key", "dict_has",
+                "has_key", "dict_merge", "merge_records", "merge",
+                "dict_from_entries", "range", "enumerate",
+                "sort_list", "sorted_list", "reverse_list",
+                "reversed_list", "unique_list", "unique"}:
+            counts = {
+                "dict_get": {2, 3}, "get_value": {2, 3},
+                "dict_set": {3}, "set_value": {3},
+                "dict_remove": {2}, "remove_key": {2},
+                "delete_key": {2}, "dict_has": {2}, "has_key": {2},
+                "dict_merge": {2}, "merge_records": {2},
+                "merge": {2}, "range": {1, 2, 3},
+                "sort_list": {1, 2}, "sorted_list": {1, 2},
+            }.get(name, {1})
+            require(counts)
+            found = types()
+            if name in {"range"}:
+                if any(t not in {"number", "unknown"} for t in found):
+                    raise self.error(
+                        "range の引数は整数にしてください。",
+                        expr.line)
+                return "list"
+            if name in {"enumerate", "sort_list", "sorted_list",
+                        "reverse_list", "reversed_list",
+                        "unique_list", "unique",
+                        "dict_from_entries"}:
+                if found[0] not in {"list", "unknown"}:
+                    raise self.error(
+                        f"{name} の引数はリストにしてください。",
+                        expr.line)
+                return "record" if name == "dict_from_entries" else "list"
+            if found[0] not in {"record", "unknown"}:
+                raise self.error(
+                    f"{name} の1番目は辞書（レコード）に"
+                    "してください。", expr.line)
+            if name in {"values", "dict_values", "entries",
+                        "dict_entries"}:
+                return "list"
+            if name in {"dict_has", "has_key"}:
+                return "boolean"
+            if name in {"dict_set", "set_value", "dict_merge",
+                        "merge_records", "merge"}:
+                return "record"
+            return "unknown"
+        # 💡 日付・時刻
+        if name in {
+                "now", "now_text", "today", "current_time",
+                "timestamp", "date_parts", "parse_datetime",
+                "format_datetime", "add_seconds", "add_minutes",
+                "add_hours", "add_days", "seconds_between",
+                "minutes_between", "hours_between", "days_between",
+                "is_before", "is_after", "weekday", "weekday_name",
+                "is_today", "time_until", "duration_text"}:
+            counts = {
+                "now": {0, 1}, "now_text": {0, 1}, "today": {0, 1},
+                "current_time": {0, 1}, "timestamp": {0, 1},
+                "date_parts": {1, 2}, "parse_datetime": {1, 2},
+                "format_datetime": {2, 3},
+                "add_seconds": {2, 3}, "add_minutes": {2, 3},
+                "add_hours": {2, 3}, "add_days": {2, 3},
+                "seconds_between": {2}, "minutes_between": {2},
+                "hours_between": {2}, "days_between": {2},
+                "is_before": {2}, "is_after": {2},
+                "weekday": {1, 2}, "weekday_name": {1, 2},
+                "is_today": {1, 2}, "time_until": {1},
+                "duration_text": {1},
+            }[name]
+            require(counts)
+            found = types()
+            # 💡 タイムゾーン名の固定文字列は検査する
+            tz_index = {
+                "now": 0, "now_text": 0, "today": 0,
+                "current_time": 0, "date_parts": 1,
+                "parse_datetime": 1, "format_datetime": 2,
+                "add_seconds": 2, "add_minutes": 2,
+                "add_hours": 2, "add_days": 2, "weekday": 1,
+                "weekday_name": 1, "is_today": 1,
+            }.get(name)
+            if tz_index is not None and len(expr.args) > tz_index:
+                tz_value = literal(tz_index)
+                if isinstance(tz_value, str) and (
+                        load_timezone(tz_value) is None):
+                    raise self.error(
+                        f"知らない timezone {tz_value} です。"
+                        '例: "Asia/Tokyo"', expr.line)
+            if name in {"now", "date_parts", "parse_datetime"}:
+                return "record"
+            if name in {"now_text", "today", "current_time",
+                        "format_datetime", "add_seconds",
+                        "add_minutes", "add_hours", "add_days",
+                        "weekday_name", "duration_text"}:
+                return "string"
+            if name in {"is_before", "is_after", "is_today"}:
+                return "boolean"
+            return "number"
+        # 💡 外部HTTP通信
+        if name in {
+                "http_get", "http_post", "http_put", "http_patch",
+                "http_delete", "http_head", "http_request"}:
+            return self._check_http_builtin(
+                name, expr, scope, context, permissions, guild_only)
+        # 💡 リマインダー
+        if name in {
+                "schedule_reminder", "cancel_reminder",
+                "list_reminders", "reminder_count"}:
+            if name == "schedule_reminder":
+                require({2, 3})
+                found = types()
+                if found[0] not in {"string", "unknown"}:
+                    raise self.error(
+                        "schedule_reminder の1番目は reminder 名の"
+                        "文字列にしてください。", expr.line)
+                if found[1] not in {"number", "unknown"}:
+                    raise self.error(
+                        "schedule_reminder の2番目は遅延秒数に"
+                        "してください。", expr.line)
+                reminder_name = literal(0)
+                if isinstance(reminder_name, str):
+                    decl = next(
+                        (d for d in self.program.reminders
+                         if d.name == reminder_name), None)
+                    if decl is None:
+                        raise self.error(
+                            f"reminder {reminder_name} が宣言されて"
+                            "いません。", expr.line)
+                    if len(expr.args) > 2 and isinstance(
+                            expr.args[2], ast.RecordLiteral):
+                        known = {p for p, _t in decl.params}
+                        for key, _value in expr.args[2].items:
+                            if known and key not in known:
+                                raise self.error(
+                                    f"reminder {reminder_name} に"
+                                    f"引数 {key} はありません。",
+                                    expr.line)
+                delay = literal(1)
+                if isinstance(delay, (int, float)) and not (
+                        1 <= delay <= 365 * 86400):
+                    raise self.error(
+                        "リマインダーの遅延は1秒〜365日に"
+                        "してください。", expr.line)
+                return "record"
+            if name == "cancel_reminder":
+                require({1})
+                types()
+                return "boolean"
+            if name == "list_reminders":
+                require({0, 1})
+                types()
+                return "list"
+            require({0})
+            return "number"
         if name in {"fetch_message", "fetch_messages",
                     "search_messages", "purge_messages"}:
             return self._check_message_builtin(
@@ -5147,6 +5726,94 @@ class Checker:
             return self._check_media_builtin(
                 name, expr, scope, context, permissions, guild_only)
         return None
+
+    # 📌 外部HTTP組み込みの検査
+    def _check_http_builtin(
+            self, name: str, expr: ast.Call, scope: dict[str, str],
+            context: str, permissions: frozenset,
+            guild_only: bool) -> str:
+        def require(counts: set[int]) -> None:
+            if len(expr.args) not in counts:
+                raise self.error(
+                    f"{name} の引数の数が正しくありません。",
+                    expr.line)
+
+        bot = self.program.bot
+        allow_hosts = list(bot.http_allow_hosts) if bot else []
+        if not allow_hosts:
+            raise self.error(
+                "外部HTTPを使うには、bot 宣言に http { allow "
+                "\"api.example.com\" } のように許可先が必要です。",
+                expr.line)
+        if name == "http_request":
+            require({2, 3})
+            url_index = 1
+            method_value = (
+                expr.args[0].value
+                if isinstance(expr.args[0], ast.Literal) else None)
+            if isinstance(method_value, str) and (
+                    method_value.upper() not in {
+                        "GET", "POST", "PUT", "PATCH", "DELETE",
+                        "HEAD"}):
+                raise self.error(
+                    "http_request のメソッドは GET、POST、PUT、"
+                    "PATCH、DELETE、HEAD のどれかです。", expr.line)
+        elif name in {"http_get", "http_delete", "http_head"}:
+            require({1, 2})
+            url_index = 0
+        else:
+            require({1, 2, 3})
+            url_index = 0
+        for arg in expr.args:
+            self._check_expr(arg, scope, context, permissions,
+                             guild_only)
+        url_arg = expr.args[url_index]
+        if isinstance(url_arg, ast.Literal) and isinstance(
+                url_arg.value, str):
+            from urllib.parse import urlsplit
+
+            parts = urlsplit(url_arg.value)
+            scheme = parts.scheme.lower()
+            if scheme not in {"https", "http"}:
+                raise self.error(
+                    "http のURLは https:// で始めてください。",
+                    expr.line)
+            if scheme == "http" and not (
+                    bot and bot.http_allow_http):
+                raise self.error(
+                    "http:// は既定で使えません。bot 宣言の http "
+                    "に allow_http を書いた場合だけ使えます。",
+                    expr.line)
+            host = (parts.hostname or "").lower()
+            if not host or not host_allowed(host, allow_hosts):
+                raise self.error(
+                    f"http の送信先 {host or '(なし)'} は許可"
+                    "されていません。bot 宣言の http allow へ"
+                    "追加してください。", expr.line)
+            if parts.username or parts.password:
+                raise self.error(
+                    "http のURLに認証情報を埋め込めません。",
+                    expr.line)
+        # 💡 オプションの固定値は上限も検査する
+        for arg in expr.args:
+            if not isinstance(arg, ast.RecordLiteral):
+                continue
+            for key, value in arg.items:
+                if key == "timeout" and isinstance(
+                        value, ast.Literal) and isinstance(
+                        value.value, (int, float)):
+                    if not 0.1 <= float(value.value) <= 30:
+                        raise self.error(
+                            "http の timeout は0.1〜30秒に"
+                            "してください。", expr.line)
+                if key == "max_bytes" and isinstance(
+                        value, ast.Literal) and isinstance(
+                        value.value, (int, float)):
+                    if not 1024 <= float(value.value) <= 1048576:
+                        raise self.error(
+                            "http の max_bytes は1024〜1048576に"
+                            "してください。", expr.line)
+        return "record"
 
     # 📌 メディア・リアクション・権限チェック組み込みの検査
     def _check_media_builtin(
@@ -5612,6 +6279,10 @@ class Checker:
                 raise self.error("比べる値の型が合っていません。", expr.line)
             return "boolean"
         if op == "+":
+            if left == "record" and right in {"record", "unknown"}:
+                return "record"
+            if right == "record" and left == "unknown":
+                return "record"
             if left == "list" and right in {"list", "unknown"}:
                 return "list"
             if right == "list" and left == "unknown":
@@ -5622,6 +6293,9 @@ class Checker:
                 return "number"
             raise self.error("+ の両側は数値か文字列にしてください。", expr.line)
         # 💡 - * / %
+        if op == "*" and left in {"string", "list"} and right in {
+                "number", "unknown"}:
+            return left
         if left not in {"number", "unknown"} or right not in {"number", "unknown"}:
             raise self.error(f"{op} の両側は数値にしてください。", expr.line)
         return "number"

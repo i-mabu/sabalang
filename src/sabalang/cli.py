@@ -19,16 +19,13 @@ from .fake import (
     FakeMentionable,
     FakeRole,
 )
+from .loader import load_program
 from .ops import TEMPLATE_NAMES, create_project, run_doctor, run_tests
-from .parser import parse_source
 
 
 def _load(path_text: str):
-    path = Path(path_text)
-    if not path.is_file():
-        raise SabaError(f"ファイル {path_text} が見つかりません。")
-    source = path.read_text(encoding="utf-8")
-    program = parse_source(source, str(path))
+    # 💡 import を解決して読み込む
+    program = load_program(path_text)
     result = check_program(program)
     for warning in result.warnings:
         print(f"警告: {warning}", file=sys.stderr)
@@ -58,7 +55,10 @@ def _cmd_check(args: argparse.Namespace) -> int:
         f"ハンドラ {len(program.handlers)} 件、"
         f"モーダル {len(program.modals)} 件、"
         f"store {len(program.stores)} 件、"
-        f"schedule {len(program.schedules)} 件）"
+        f"schedule {len(program.schedules)} 件、"
+        f"reminder {len(program.reminders)} 件、"
+        f"extension {len(program.extensions)} 件、"
+        f"ファイル {len(program.source_files)} 件）"
     )
     return 0
 
@@ -102,6 +102,10 @@ def _print_actions(label: str, result) -> None:
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
+    if args.watch and args.dry_run:
+        raise SabaError(
+            "--watch は実接続のときだけ使えます。"
+            "dry-run では使えません。")
     program = _load(args.file)
     assert program.bot is not None
 
@@ -142,6 +146,28 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 timing = f"every {decl.interval_seconds} seconds"
             scope = "per guild" if decl.per_guild else "global"
             print(f"schedule {decl.name}: {timing} ({scope})")
+        for decl in program.reminders:
+            params = ", ".join(name for name, _t in decl.params)
+            print(f"reminder {decl.name}({params})")
+        print(f"timezone: {program.bot.timezone_name}")
+        if program.bot.shard_mode:
+            print(
+                f"sharding: {program.bot.shard_mode}"
+                f" count={program.bot.shard_count}"
+                f" ids={program.bot.shard_ids}")
+        print(
+            f"logging: level={args.log_level or program.bot.log_level}"
+            f" format={args.log_format or program.bot.log_format}")
+        if program.bot.http_allow_hosts:
+            print(
+                "http allow: "
+                + ", ".join(program.bot.http_allow_hosts)
+                + f" timeout={program.bot.http_timeout}"
+                + f" max_bytes={program.bot.http_max_bytes}")
+        if program.extensions:
+            print("extensions: " + ", ".join(program.extensions))
+        if len(program.source_files) > 1:
+            print("files: " + ", ".join(program.source_files))
         # 💡 dry-run は既定でメモリ内。--store 指定時だけ永続化する
         fake = FakeDiscord(program, store_path=args.store)
         result = fake.dispatch_ready()
@@ -393,7 +419,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
     # 💡 保存先の既定は .saba ファイルの隣（例: bot.store.db）
     store_path = args.store or str(
         Path(args.file).with_suffix(".store.db"))
-    run_bot(program, token, store_path=store_path)
+    run_bot(program, token, store_path=store_path,
+            watch=args.watch, log_level=args.log_level,
+            log_format=args.log_format)
     return 0
 
 
@@ -552,6 +580,16 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--store", default=None,
                      help="store の保存先ファイル（SQLite）。"
                           "dry-runでは指定時だけ永続化する")
+    run.add_argument(
+        "--watch", action="store_true",
+        help="実接続中にソースの変更を読み直す（ホットリロード）。"
+             "壊れた版は採用せず前の版で動き続ける")
+    run.add_argument(
+        "--log-level", choices=["debug", "info", "warn", "error"],
+        default=None, help="ログレベル（bot宣言・環境変数より優先）")
+    run.add_argument(
+        "--log-format", choices=["text", "json"], default=None,
+        help="ログ形式（bot宣言・環境変数より優先）")
     return parser
 
 

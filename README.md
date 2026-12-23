@@ -4,8 +4,8 @@ Discordbot専用言語。拡張子は `.saba`、コマンドは `saba` です。
 
 | 項目 | 内容 |
 |---|---|
-| バージョン | v0.12.0 |
-| 状態 | 第12段階（添付・メディア、リアクション、VC・録音・文字起こし、権限上書き・権限チェック） |
+| バージョン | v0.13.0 |
+| 状態 | 第13段階（リマインダー、シャーディング、ロギング、ホットリロード・import、文字列・辞書・日時・例外・外部HTTP・while） |
 | 実装 | Python 3.11+ |
 | ライセンス | MIT |
 
@@ -1026,6 +1026,10 @@ VOICEVOX互換エンジン:
 
 ```bash
 SABA_TTS_URL="http://127.0.0.1:50021" DISCORD_TOKEN="..." saba run bot.saba
+saba run --watch bot.saba
+saba run --log-level warn --log-format json bot.saba
+saba check examples/operations.saba
+saba test examples/operations.saba
 ```
 
 - 話者は `speak text speaker 3` のように指定でき、省略時は
@@ -2026,6 +2030,243 @@ on transcription {
     読めます。知らない権限名は検査・実行の両方で
     日本語エラーになります。
 
+## 保存・定時実行、運用、言語機能（第13段階）
+
+サンプルは `examples/operations.saba`（import 先は
+`examples/parts/operations_extra.saba`）です。
+
+### リマインダー（遅延実行）
+
+`reminder` で実行内容を宣言し、`remind` で予約します。
+予約は store と同じ SQLite へ永続化され、再起動後も残ります。
+期限切れは既定（`reminder_restart fire`）で起動直後に1回だけ
+実行し、`reminder_restart skip` では破棄します。実行済みは
+先に確定させるため、複数プロセス・シャードで共有しても
+二重実行しません。
+
+```saba
+bot "reminderbot" {
+  intents guilds
+  reminder_restart fire
+}
+
+reminder water(text: string) {
+  send channel "{member.mention} {text}"
+}
+
+command remind_demo {
+  description "10分後に知らせます"
+  remind water("水分補給の時間です") in 10 minutes
+  reply "予約しました（未実行 {reminder_count()} 件）"
+}
+```
+
+- `remind 名前(引数) in 10 minutes` / `after 30 seconds` /
+  `at "2026-12-24T09:00:00+09:00"`（1秒〜365日）
+- 組み込み: `schedule_reminder(名前, 秒数, 辞書)`、
+  `cancel_reminder(ID)`、`list_reminders(件数)`、
+  `reminder_count()`
+- 引数は永続化できる値だけ（文字列・数値・真偽値・リスト・
+  辞書）。上限は全体10,000件、メンバー100件、サーバー1,000件
+- 実行文脈は予約時の `guild` / `channel` / `member` を復元します
+
+### シャーディング
+
+```saba
+bot "bigbot" {
+  intents guilds
+  sharding auto
+}
+```
+
+`sharding auto` は discord.py の自動シャーディング、
+`sharding manual count 4 ids 0, 1` は担当シャードの明示です。
+環境変数 `SABA_SHARD_COUNT` / `SABA_SHARD_IDS` で上書きできます。
+`bot.shard_count` / `bot.shard_ids` で参照できます。
+シャード間で共有する store・リマインダーは同じ SQLite を
+指してください。intents・シャーディングの変更は再起動が必要です。
+
+### ロギング
+
+`log` にレベルを付けられます。既定は標準エラーへ
+`時刻 [レベル] 本文` で出し、トークンらしき値は伏せます。
+
+```saba
+bot "logbot" {
+  intents guilds
+  logging {
+    level info
+    format text
+  }
+}
+
+command demo {
+  description "demo"
+  log "通常"
+  log warn "注意"
+  log error "失敗"
+  reply "ok"
+}
+```
+
+レベルは `debug` / `info` / `warn` / `error`、形式は
+`text` / `json` です。`saba run --log-level warn --log-format json`
+と環境変数 `SABA_LOG_LEVEL` / `SABA_LOG_FORMAT` で上書きでき、
+`SABA_LOG_FILE` を指定するとローテーション付き
+（5MB・3世代）ファイルへも書きます。
+
+### ファイル分割・import・extension・ホットリロード
+
+```saba
+import "parts/commands.saba"
+
+bot "splitbot" {
+  intents guilds
+}
+```
+
+- `import` は入口ファイル配下の相対パス・`.saba` だけです。
+  URL・絶対パス・フォルダ外・循環はエラーです（最大50ファイル）
+- import 先に `bot` 宣言は書けません。宣言は1つの
+  プログラムへ合流し、エラーは元のファイル名で出ます
+- `extension 名前 { ... }` でコマンド・ハンドラ・関数・
+  リマインダーをまとめられます（入れ子は不可）
+- `saba run --watch bot.saba` で変更を監視し、検査を通った
+  版だけを採用します。壊れた版では前の版で動き続け、
+  intents・シャーディング・録音設定の変更は再起動を案内します
+
+### 文字列・辞書・リスト・while
+
+```saba
+command demo {
+  description "demo"
+  let data = {a: 1}
+  data["b"] = 2
+  data.c = 3
+  let total = 0
+  for key, value in data {
+    total += value
+  }
+  let i = 0
+  while i < 3 {
+    i += 1
+  }
+  let greeting = upper(trim(" hi "))
+  reply "{total} {i} {greeting}"
+}
+```
+
+- 文字列: `trim` / `lower` / `upper` / `title_case` /
+  `capitalize` / `reverse_text` / `lines` / `words` /
+  `is_blank` / `starts_with` / `ends_with` / `index_of` /
+  `last_index_of` / `remove_prefix` / `remove_suffix` /
+  `matches`（ワイルドカード）/ `count_text` / `replace` /
+  `split` / `substring` / `repeat_text` / `pad_left` /
+  `pad_right` / `truncate_text` / `parse_number` /
+  `to_text` / `format_number`。メソッド形式
+  （`text.trim()` など）も使えます。`"ab" * 3` の繰り返しも可
+- 辞書: 要素代入、`for key, value in 辞書`、`keys` /
+  `values` / `entries` / `dict_get` / `dict_set` /
+  `dict_remove` / `dict_has` / `dict_merge` /
+  `dict_from_entries`、`{a: 1} + {b: 2}` の合流、
+  `data.count`。型名は `dict`（`record` と同じ）
+- リスト: 要素代入、`range` / `enumerate` / `sort_list` /
+  `reverse_list` / `unique_list` とメソッド形式
+- `while 条件 { ... }` は真偽値条件で最大10,000回まで。
+  `break` / `continue` が使えます
+
+### 日付・時刻
+
+bot宣言の `timezone "Asia/Tokyo"`（既定）が基準です。
+`bot.timezone` で参照できます。
+
+```saba
+command demo {
+  description "demo"
+  let current = now()
+  reply "{today()} {current_time()} {current.weekday_name}"
+}
+```
+
+`now` / `now_text` / `today` / `current_time` / `timestamp` /
+`date_parts` / `parse_datetime` / `format_datetime` /
+`add_seconds` / `add_minutes` / `add_hours` / `add_days` /
+`seconds_between` / `minutes_between` / `hours_between` /
+`days_between` / `is_before` / `is_after` / `weekday` /
+`weekday_name` / `is_today` / `time_until` / `duration_text`
+が使えます。入力は ISO 8601、`YYYY-MM-DD`、`HH:MM`、
+epoch秒を受け付け、書式指定は安全な範囲だけ許可します。
+
+### 例外処理
+
+```saba
+command demo {
+  description "demo"
+  try {
+    throw "だめでした"
+  } catch error {
+    reply "捕まえた: {error.message}"
+  } finally {
+    log "後片付け"
+  }
+}
+```
+
+実行時エラーは `catch` で捕まえられ、`error.message` /
+`error.line` / `error.filename` が読めます。`finally` は
+`return` / `stop` / `break` / `continue` でも実行されます。
+これらの制御はエラーとして捕まえません。
+
+### 外部HTTP通信
+
+許可先を bot宣言で明示した場合だけ通信できます。
+既定は HTTPS のみ、リダイレクト無効です。
+
+```saba
+bot "apibot" {
+  intents guilds
+  http {
+    allow "api.example.com", "*.example.org"
+    timeout 5
+    max_bytes 65536
+  }
+}
+
+command demo {
+  description "demo"
+  let response = http_get("https://api.example.com/status")
+  if response.ok {
+    reply response.json.message
+  } else {
+    reply "取得できませんでした（{response.status}）"
+  }
+}
+```
+
+- `http_get` / `http_post` / `http_put` / `http_patch` /
+  `http_delete` / `http_head` / `http_request`。
+  応答は `status` / `ok` / `headers` / `text` / `json` /
+  `url` / `bytes`
+- SSRF対策: 許可ホスト以外・IP直書き・localhost・
+  URL内認証情報・非標準ポートを拒否し、DNS解決先が
+  内部アドレスなら接続しません。解決済みIPへ直接つなぎ、
+  TLSのホスト名検証は元の名前で行います
+- タイムアウトは既定5秒（0.1〜30秒）、応答は既定
+  262,144バイト（1,024〜1,048,576バイト）まで。
+  リクエスト本文は65,536バイトまで
+- リダイレクトは `{follow_redirects: true}` の明示時だけ
+  最大3回まで追い、各転送先も許可・SSRF検査を通します。
+  認証ヘッダは転送時に落とします
+- 平文HTTPは bot宣言の `allow_http` 明示時だけです
+- 認証情報はソースへ書かず、`{bearer_env: "ENV_NAME"}` /
+  `{header_env: {X-Api-Key: "ENV_NAME"}}` で環境変数から
+  読みます。値はログ・記録へ出しません
+- オプション: `headers` / `body` / `json` / `query` /
+  `timeout` / `max_bytes` / `follow_redirects`
+
+任意ファイル読み書き、非同期の直接記述、クラスは
+意図的に対象外です。
+
 ## 安全側の既定値
 
 - トークンは環境変数 `DISCORD_TOKEN` のみ。値は表示しません。
@@ -2088,6 +2329,14 @@ on transcription {
   シェルを使わずに実行します。
 - サーバー設定では owner譲渡・vanity URL・コミュニティ化・
   発見可能化など波及の大きい項目を露出していません。
+- リマインダーは永続化し、実行済みを先に確定させて
+  二重実行を防ぎます。件数・遅延・引数サイズに上限があります。
+- 外部HTTPは許可ホスト明示・HTTPS既定・SSRF検査・
+  タイムアウト・応答サイズ上限が必須で、認証情報は
+  環境変数経由だけです。リダイレクトは既定で追いません。
+- `import` は入口配下の `.saba` だけを読み、ホットリロードは
+  検査を通った版だけを採用します。
+- ログはトークンらしき値を伏せます。`while` は10,000回までです。
 
 ## CLI
 
@@ -2199,6 +2448,15 @@ Botの権限不足も再現できます。
 `on recording_end`（文字起こし指定時は
 `on transcription` も）が流れます。VCメンバー管理と
 権限上書き・ロックは偽オブジェクトの状態へ反映されます。
+リマインダーは `fake.list_reminders()` /
+`fake.cancel_reminder(ID)` / `fake.dispatch_due_reminders()` で
+確認でき、`advance_time` でも発火します。外部HTTPは実通信せず、
+`fake.add_http_response(URL, json_data={...})` で応答を用意し、
+`fake.http_requests` で送信内容（認証情報は伏せ字）を確認できます。
+`FakeDiscord.from_file` は import を解決し、`fake.reload()` で
+ホットリロードを再現できます。シャード数は
+`fake.bot_info.shard_count`、サーバーの担当は
+`fake.guild_shard_id(guild)` で確認できます。
 結果の `replies` / `sends` / `logs` / `updates` / `notices` /
 `embeds` / `components` / `modals` / `moderations` / `voice_actions` /
 `store_writes` /
@@ -2216,7 +2474,9 @@ python -m unittest discover -s tests -v
 
 ## 未実装範囲
 
-第1〜12段階の範囲は実装済みです。次の段階は未定です。
+第1〜13段階の範囲は実装済みです。次の段階は未定です。
+任意ファイル読み書き、非同期の直接記述、クラスは
+意図的に対象外です。
 URL再生と Go Live（画面共有）は意図的に対象外です。
 実接続の音声受信は受信対応クライアントがある場合だけ
 開始でき、discord.py 本体だけでは録音開始時に

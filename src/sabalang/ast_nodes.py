@@ -315,6 +315,8 @@ class ActionStmt:
 class Log:
     value: Any
     line: int
+    # 💡 level は debug / info / warn / error
+    level: str = "info"
 
 
 @dataclass
@@ -344,6 +346,42 @@ class For:
     iterable: Any
     body: list[Any]
     line: int
+    # 💡 for key, value in 辞書 の2つ目（任意）
+    value_name: str | None = None
+
+
+@dataclass
+class While:
+    condition: Any
+    body: list[Any]
+    line: int
+
+
+@dataclass
+class Try:
+    body: list[Any]
+    line: int
+    # 💡 catch の変数名（任意）と本体、finally 本体（任意）
+    catch_name: str | None = None
+    catch_body: list[Any] = field(default_factory=list)
+    finally_body: list[Any] = field(default_factory=list)
+    has_catch: bool = False
+
+
+@dataclass
+class Throw:
+    value: Any
+    line: int
+
+
+@dataclass
+class Remind:
+    # 💡 remind 名前(引数) in 数値 単位 / at 日時文字列
+    name: str
+    args: list[Any]
+    line: int
+    delay_seconds: Any = None
+    at_text: Any = None
 
 
 @dataclass
@@ -377,6 +415,22 @@ class BotDecl:
     presence_url: str = ""
     # 💡 音声受信・録音の明示opt-in（既定は無効）
     voice_recording: bool = False
+    # 💡 日付・時刻とリマインダーの既定タイムゾーン
+    timezone_name: str = "Asia/Tokyo"
+    # 💡 シャーディング（mode は "" / auto / manual）
+    shard_mode: str = ""
+    shard_count: int | None = None
+    shard_ids: list[int] = field(default_factory=list)
+    # 💡 ロギング（level / format は環境変数で上書きできる）
+    log_level: str = "info"
+    log_format: str = "text"
+    # 💡 外部HTTP通信の許可先（空なら外部HTTPは使えない）
+    http_allow_hosts: list[str] = field(default_factory=list)
+    http_allow_http: bool = False
+    http_timeout: float = 5.0
+    http_max_bytes: int = 262144
+    # 💡 再起動時に期限を過ぎていたリマインダーの扱い（fire / skip）
+    reminder_restart: str = "fire"
 
 
 @dataclass
@@ -579,6 +633,17 @@ class HistoryDecl:
 
 
 @dataclass
+class ReminderDecl:
+    # 💡 遅延実行の本体。引数は保存できる値だけを受け取る
+    name: str
+    params: list[tuple[str, str]]
+    body: list[Any]
+    line: int
+    permissions: list[str] = field(default_factory=list)
+    guild_only: bool = False
+
+
+@dataclass
 class Program:
     bot: BotDecl | None
     handlers: list[Handler] = field(default_factory=list)
@@ -592,6 +657,14 @@ class Program:
     command_groups: list[CommandGroup] = field(default_factory=list)
     context_menus: list[Command] = field(default_factory=list)
     prefix_commands: list[Command] = field(default_factory=list)
+    reminders: list[ReminderDecl] = field(default_factory=list)
+    # 💡 extension 名の一覧（宣言のまとまり。実行時の意味は持たない）
+    extensions: list[str] = field(default_factory=list)
+    # 💡 import の (相対パス, 行) の並び（loader が解決する）
+    imports: list[tuple[str, int]] = field(default_factory=list)
+    # 💡 読み込んだファイルの一覧（ホットリロードの監視対象）
+    source_files: list[str] = field(default_factory=list)
+    entry_file: str | None = None
 
     def slash_commands(self) -> list[Command]:
         """グループ配下を含むスラッシュコマンドをすべて返す。"""

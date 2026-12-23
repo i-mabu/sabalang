@@ -39,6 +39,8 @@ from .media import (
     process_image_bytes,
     validate_relative_path,
 )
+from .loader import ProgramReloader, load_program
+from .logbook import redact
 from .stt import Recording, Transcript
 from .parser import parse_source
 from .runtime import Action, ExecutionResult, Runtime, sanitize_mentions
@@ -827,6 +829,9 @@ class FakeBotInfo:
     avatar_url: str = ""
     status: str = "online"
     activity: str = ""
+    shard_count: int = 1
+    shard_ids: list[int] = field(default_factory=list)
+    timezone: str = "Asia/Tokyo"
 
     @property
     def mention(self) -> str:
@@ -873,6 +878,10 @@ class _RecordingAdapter:
         self._next_rule_id = 830000000000000100
         self._next_emoji_id = 800000000000000100
         self._next_sticker_id = 810000000000000100
+        # 💡 外部HTTPのスタブと記録（認証情報は伏せて記録する）
+        self.http_stubs: dict[tuple[str, str], dict[str, Any]] = {}
+        self.http_requests: list[dict[str, Any]] = []
+        self.clock_now: Any = None
 
     def set_context(self, context: dict[str, Any]) -> None:
         self.current_channel = context.get("channel")
@@ -1025,8 +1034,63 @@ class _RecordingAdapter:
     def disable_components(self) -> None:
         self.actions.append(Action(kind="disable"))
 
-    def log(self, text: str) -> None:
-        self.actions.append(Action(kind="log", text=text))
+    def log(self, text: str, level: str = "info") -> None:
+        self.actions.append(Action(
+            kind="log", text=text, details={"level": level}))
+
+    def http_request(self, prepared: dict[str, Any]) -> dict[str, Any]:
+        """外部HTTPのスタブ応答を返す。実通信はしない。"""
+        import json as _json
+
+        headers = {
+            str(k): ("***" if str(k).lower() in {
+                "authorization", "cookie", "x-api-key"} else str(v))
+            for k, v in (prepared.get("headers") or {}).items()}
+        body = prepared.get("body")
+        self.http_requests.append({
+            "method": prepared["method"], "url": prepared["url"],
+            "headers": headers,
+            "body": redact(body.decode("utf-8", errors="replace"))
+            if isinstance(body, bytes) else "",
+        })
+        stub = self.http_stubs.get(
+            (prepared["method"], prepared["url"]))
+        if stub is None:
+            stub = self.http_stubs.get(("", prepared["url"]))
+        if stub is None:
+            return {
+                "status": 404, "ok": False, "headers": {},
+                "text": "", "json": None, "url": prepared["url"],
+                "bytes": 0,
+            }
+        status = int(stub.get("status", 200))
+        response_headers = {
+            str(k).lower(): str(v)
+            for k, v in (stub.get("headers") or {}).items()}
+        if stub.get("json") is not None:
+            response_text = _json.dumps(
+                stub["json"], ensure_ascii=False)
+            response_headers.setdefault(
+                "content-type", "application/json")
+            parsed = stub["json"]
+        else:
+            response_text = str(stub.get("text", ""))
+            parsed = None
+            if response_text.lstrip()[:1] in {"{", "["}:
+                try:
+                    parsed = _json.loads(response_text)
+                except ValueError:
+                    parsed = None
+        size = len(response_text.encode("utf-8"))
+        if size > int(prepared.get("max_bytes", 262144)):
+            raise SabaError(
+                "http の応答が上限（"
+                f"{prepared.get('max_bytes')}バイト）を超えました。")
+        return {
+            "status": status, "ok": 200 <= status < 300,
+            "headers": response_headers, "text": response_text,
+            "json": parsed, "url": prepared["url"], "bytes": size,
+        }
 
     # 📌 履歴取得と一括削除
     def _history(self, channel: Any) -> list[FakeMessage]:
@@ -2717,13 +2781,24 @@ class FakeDiscord:
                  store_path: str | Path | None = None,
                  clock: datetime | None = None,
                  seed: int | None = None) -> None:
+        if program.imports:
+            raise SabaError(
+                "import を使う場合は FakeDiscord.from_file で"
+                "読み込んでください（相対パスの解決にファイルの"
+                "場所が必要です）。", None, program.filename)
         self.warnings = check_program(program).warnings
         self.program = program
         self.adapter = _RecordingAdapter()
+        self._reloader: ProgramReloader | None = None
         # 💡 種を指定すると乱数の結果を再現できる
         self.adapter.rng = random.Random(seed)
         bot_name = program.bot.name if program.bot else ""
         self.bot_info = FakeBotInfo(name=bot_name)
+        if program.bot is not None:
+            self.bot_info.timezone = program.bot.timezone_name
+            self.bot_info.shard_count = (
+                program.bot.shard_count or 1)
+            self.bot_info.shard_ids = list(program.bot.shard_ids)
         self.adapter.bot_info = self.bot_info
         self.disconnect_count = 0
         self.reconnect_count = 0
@@ -2753,6 +2828,11 @@ class FakeDiscord:
         self._next_due: dict[str, datetime] = {
             decl.name: next_run(self.clock, decl)
             for decl in program.schedules}
+        self.adapter.clock_now = lambda: self.clock
+        # 💡 再起動時 skip の場合は期限切れを落としておく
+        if (program.bot is not None
+                and program.bot.reminder_restart == "skip"):
+            self.store.drop_overdue_reminders(self.clock.timestamp())
 
     @property
     def bot_permissions(self) -> set[str] | None:
@@ -2792,9 +2872,85 @@ class FakeDiscord:
 
     @classmethod
     def from_file(cls, path: str | Path, **kwargs: Any) -> "FakeDiscord":
-        path = Path(path)
-        return cls.from_source(
-            path.read_text(encoding="utf-8"), str(path), **kwargs)
+        # 💡 import を解決して読み込む
+        program = load_program(path)
+        fake = cls(program, **kwargs)
+        try:
+            fake._reloader = ProgramReloader(path)
+            fake._reloader.program = program
+            fake._reloader._stamps = (
+                ProgramReloader._current_stamps(program))
+        except SabaError:
+            fake._reloader = None
+        return fake
+
+    # 📌 外部HTTPスタブとホットリロード
+    def add_http_response(
+            self, url: str, status: int = 200, text: str = "",
+            json_data: Any = None,
+            headers: dict[str, str] | None = None,
+            method: str | None = None) -> None:
+        """外部HTTPのスタブ応答を用意する（実通信はしない）。"""
+        key = ((method or "").upper(), url)
+        self.adapter.http_stubs[key] = {
+            "status": status, "text": text, "json": json_data,
+            "headers": headers or {},
+        }
+
+    @property
+    def http_requests(self) -> list[dict[str, Any]]:
+        """記録された外部HTTPリクエスト（認証情報は伏せ済み）。"""
+        return list(self.adapter.http_requests)
+
+    def guild_shard_id(self, guild: FakeGuild) -> int:
+        """サーバーが属するシャード番号を返す。"""
+        count = self.bot_info.shard_count or 1
+        try:
+            return (int(guild.id) >> 22) % count
+        except (TypeError, ValueError):
+            return 0
+
+    def reload(self) -> bool:
+        """ファイルが変わっていれば読み直す。採用したら True。
+
+        壊れた版は SabaError になり、前の版で動き続ける。
+        from_file で読み込んだ場合だけ使える。
+        """
+        if self._reloader is None:
+            raise SabaError(
+                "reload は FakeDiscord.from_file で読み込んだ"
+                "場合だけ使えます。", None, self.program.filename)
+        candidate = self._reloader.check_changed()
+        if candidate is None:
+            return False
+        self._adopt_program(candidate)
+        return True
+
+    def reload_program(self, program: ast.Program) -> None:
+        """検査を通ったプログラムへ差し替える（テスト用）。"""
+        self.warnings = check_program(program).warnings
+        self._adopt_program(program)
+
+    def _adopt_program(self, program: ast.Program) -> None:
+        self.program = program
+        if program.bot is not None:
+            self.bot_info.name = program.bot.name
+            self.bot_info.timezone = program.bot.timezone_name
+            self.bot_info.shard_count = program.bot.shard_count or 1
+            self.bot_info.shard_ids = list(program.bot.shard_ids)
+            if program.bot.presence_status:
+                self.adapter.apply_presence(
+                    program.bot.presence_status,
+                    program.bot.presence_activity,
+                    program.bot.presence_text,
+                    program.bot.presence_url)
+        self._next_due = {
+            decl.name: next_run(self.clock, decl)
+            for decl in program.schedules}
+        # 💡 永続でない部品セッションは捨てる
+        self.sessions = {
+            key: value for key, value in self.sessions.items()
+            if value.get("persistent")}
 
     # 📌 履歴の種まきと投票の再現
     def add_message(self, content: str = "", *,
@@ -2865,6 +3021,10 @@ class FakeDiscord:
             result = await runtime.run_body(handler.body)
             merged.actions.extend(result.actions)
             merged.stopped = merged.stopped or result.stopped
+        # 💡 再起動時に期限を過ぎていた分はここで1回だけ実行する
+        due_result = await self._dispatch_due_reminders()
+        merged.actions.extend(due_result.actions)
+        merged.stopped = merged.stopped or due_result.stopped
         self._register_sessions(merged, None)
         return merged
 
@@ -4156,19 +4316,35 @@ class FakeDiscord:
         while True:
             due = [(when, name) for name, when in self._next_due.items()
                    if when <= target]
-            if not due:
+            pending = self.store.list_reminders(limit=1)
+            reminder_when = None
+            if pending:
+                candidate = datetime.fromtimestamp(
+                    float(pending[0]["due_at"]), timezone.utc)
+                if candidate <= target:
+                    reminder_when = candidate
+            if not due and reminder_when is None:
                 break
-            when, name = min(due)
-            decl = next(d for d in self.program.schedules
-                        if d.name == name)
-            self.clock = when
-            result = await self._dispatch_schedule(name)
-            merged.actions.extend(result.actions)
-            merged.stopped = merged.stopped or result.stopped
-            self._next_due[name] = advance_due(when, decl)
-            executions += 1
+            # 💡 早い方から順に発火する
+            if reminder_when is not None and (
+                    not due or reminder_when <= min(due)[0]):
+                self.clock = max(self.clock, reminder_when)
+                result = await self._dispatch_due_reminders()
+                merged.actions.extend(result.actions)
+                merged.stopped = merged.stopped or result.stopped
+                executions += 1
+            else:
+                when, name = min(due)
+                decl = next(d for d in self.program.schedules
+                            if d.name == name)
+                self.clock = when
+                result = await self._dispatch_schedule(name)
+                merged.actions.extend(result.actions)
+                merged.stopped = merged.stopped or result.stopped
+                self._next_due[name] = advance_due(when, decl)
+                executions += 1
             if executions >= 1000:
-                # 💡 進めすぎた分は取りこぼしとして飛ばす
+                # 💡 進めすぎた定時実行は取りこぼしとして飛ばす
                 for decl2 in self.program.schedules:
                     while self._next_due[decl2.name] <= target:
                         self._next_due[decl2.name] = advance_due(
@@ -4176,6 +4352,86 @@ class FakeDiscord:
                 break
         self.clock = target
         return merged
+
+    # 📌 リマインダー
+    def list_reminders(self) -> list[dict[str, Any]]:
+        """未実行のリマインダーを返す。"""
+        return self.store.list_reminders(limit=100)
+
+    def cancel_reminder(self, reminder_id: str) -> bool:
+        """リマインダーを取り消す。"""
+        return self.store.cancel_reminder(str(reminder_id))
+
+    def dispatch_due_reminders(self) -> ExecutionResult:
+        """期限を過ぎたリマインダーを実行する。"""
+        return asyncio.run(self._dispatch_due_reminders())
+
+    async def _dispatch_due_reminders(self) -> ExecutionResult:
+        merged = ExecutionResult()
+        for record in self.store.claim_due_reminders(
+                self.clock.timestamp()):
+            result = await self._run_reminder(record)
+            merged.actions.extend(result.actions)
+            merged.stopped = merged.stopped or result.stopped
+        return merged
+
+    async def _run_reminder(
+            self, record: dict[str, Any]) -> ExecutionResult:
+        decl = next((d for d in self.program.reminders
+                     if d.name == record["name"]), None)
+        if decl is None:
+            return ExecutionResult(actions=[Action(
+                kind="notice",
+                text=f"reminder {record['name']} が宣言されて"
+                     "いないため実行しませんでした。")])
+        notice = self._permission_notice(decl.permissions)
+        if notice is not None:
+            return notice
+        guild = next(
+            (g for g in self.guilds
+             if g.id == record.get("guild_id")), None)
+        if guild is None:
+            guild = FakeGuild(
+                id=record.get("guild_id") or "300000000000000001",
+                name=record.get("guild_name") or "テストサーバー")
+            self._register_guild(guild)
+        channel = next(
+            (c for c in guild.channels
+             if c.id == record.get("channel_id")), None)
+        if channel is None:
+            channel = FakeChannel(
+                id=record.get("channel_id") or "200000000000000001",
+                name=record.get("channel_name") or "general")
+            guild.channels.append(channel)
+            guild.sync()
+        member = next(
+            (m for m in guild.members
+             if m.id == record.get("member_id")), None)
+        if member is None:
+            member = FakeMember(
+                id=record.get("member_id") or "100000000000000001",
+                name=record.get("member_name") or "テスター",
+                display_name=record.get("member_name") or "テスター")
+            guild.members.append(member)
+            guild.sync()
+        context: dict[str, Any] = {
+            "bot": self.bot_info, "guild": guild,
+            "channel": channel, "member": member,
+            "author": member,
+        }
+        for _key, _value in (record.get("payload") or {}).items():
+            if _key not in ("bot", "guild", "channel", "member",
+                            "author", "voice"):
+                context[_key] = _value
+        runtime = Runtime(
+            self.program, self.adapter, context, "reminder",
+            store=self.store)
+        result = await runtime.run_body(decl.body)
+        result.actions.insert(0, Action(
+            kind="reminder_fired", text=decl.name,
+            details={"id": str(record["id"]), "name": decl.name}))
+        self._register_sessions(result, member)
+        return result
 
     def _register_sessions(self, result: ExecutionResult,
                            owner: FakeMember | None) -> None:
@@ -4210,6 +4466,7 @@ class FakeDiscord:
         bodies.extend(c.body for c in self.program.all_commands())
         bodies.extend(f.body for f in self.program.functions)
         bodies.extend(d.body for d in self.program.schedules)
+        bodies.extend(d.body for d in self.program.reminders)
         stack: list[Any] = [stmt for body in bodies for stmt in body]
         while stack:
             node = stack.pop()

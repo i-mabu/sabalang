@@ -1,5 +1,49 @@
 # 📝 更新履歴
 
+## v0.13.0 - 2026-12-23
+
+第13段階（保存・定時実行、運用・エラー処理、言語機能）。
+対応範囲表「16. 保存・定時実行」「17. 運用・エラー処理」
+「18. 言語機能」の未対応・一部対応をまとめて実装した（#7）。
+任意ファイル読み書き、非同期の直接記述、クラスは対象外。
+
+- リマインダー: `reminder` 宣言、`remind ... in/after/at`、
+  SQLite永続化と再起動時の `reminder_restart fire|skip`、
+  実行済みを先に確定させる二重実行防止、
+  `schedule_reminder` / `cancel_reminder` /
+  `list_reminders` / `reminder_count`、件数・遅延・引数上限。
+  `saba test` は reminder のケースも実行する
+- シャーディング: `sharding auto` /
+  `sharding manual count N ids ...`、`SABA_SHARD_COUNT` /
+  `SABA_SHARD_IDS` 上書き、`bot.shard_count` / `bot.shard_ids`
+- ロギング: `log debug|info|warn|error`、bot宣言の
+  `logging` ブロック、`saba run --log-level/--log-format`、
+  `SABA_LOG_LEVEL` / `SABA_LOG_FORMAT` / `SABA_LOG_FILE`
+  （5MB・3世代ローテーション）、秘密情報の伏せ字
+- ファイル分割・運用: 入口配下限定の `import`、`extension`、
+  `saba run --watch` ホットリロード（検査通過版だけ採用し、
+  壊れた版では前の版で継続。intents・シャーディング・
+  録音設定の変更は再起動必須）。`saba check` / dry-run /
+  `saba doctor` の表示も追随
+- 言語機能: 文字列操作拡充（組み込みとメソッド）、辞書
+  （要素代入、`for key, value`、合流、組み込みとメソッド、
+  型名 `dict`）、リスト補助（`range` / `enumerate` /
+  `sort_list` / `reverse_list` / `unique_list`）、
+  日付・時刻（bot宣言の `timezone`、既定 `Asia/Tokyo`）、
+  `try` / `catch` / `finally` / `throw`、`while`
+  （最大10,000回、`break` / `continue`）
+- 外部HTTP: `http_get` ほか6メソッドと `http_request`。
+  bot宣言の `http { allow ... }` 必須、HTTPS既定
+  （平文は `allow_http` 明示時だけ）、SSRF検査
+  （IP直書き・localhost・内部解決先・非標準ポート拒否）、
+  タイムアウトと応答サイズ上限、リダイレクトは明示時のみ
+  最大3回で各転送先を再検査、認証情報は
+  `bearer_env` / `header_env` の環境変数経由だけ。
+  偽Discordは `add_http_response` スタブで実通信なしに検証
+- サンプル `examples/operations.saba`（import 先
+  `examples/parts/operations_extra.saba`）を追加し、
+  バージョン表記を v0.13.0 へ追随した
+
 ## v0.12.0 - 2026-12-23
 
 第12段階（添付・メディア、リアクション、VC・録音・
