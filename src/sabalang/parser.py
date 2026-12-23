@@ -38,7 +38,8 @@ RESERVED = {
     "min_length", "max_length", "footer", "color", "thumbnail",
     "image", "inline", "min_values", "max_values",
     "permission", "guild_only", "none", "exists", "components",
-    "store", "schedule", "reset",
+    "store", "schedule", "reset", "fn", "return", "for", "in",
+    "break", "continue", "history", "limit",
     "guild_store", "member_store", "global_store",
 }
 
@@ -113,11 +114,15 @@ class Parser:
                 program.stores.append(self.parse_store())
             elif self._is_ident("schedule"):
                 program.schedules.append(self.parse_schedule())
+            elif self._is_ident("fn"):
+                program.functions.append(self.parse_function())
+            elif self._is_ident("history"):
+                program.histories.append(self.parse_history())
             else:
                 token = self.peek()
                 raise self.error(
-                    "ここには bot、on、command、modal、store、schedule の"
-                    "どれかが必要です。", token
+                    "ここには bot、on、command、modal、store、schedule、"
+                    "fn、history のどれかが必要です。", token
                 )
             self.skip_separators()
         return program
@@ -384,10 +389,79 @@ class Parser:
                 "必要です。", start)
         return decl
 
+    # 📌 関数宣言
+    def parse_function(self) -> ast.FunctionDecl:
+        start = self.advance()  # 💡 fn
+        name = self.expect_new_name("関数名")
+        self.expect_symbol("(", "関数宣言")
+        params: list[tuple[str, str]] = []
+        self.skip_separators()
+        if not self._is_symbol(")"):
+            while True:
+                param = self.expect_new_name("引数名")
+                type_name = "unknown"
+                if self._is_symbol(":"):
+                    self.advance()
+                    type_name = str(self.expect_ident("引数の型").value)
+                params.append((str(param.value), type_name))
+                self.skip_separators()
+                if self._is_symbol(","):
+                    self.advance()
+                    self.skip_separators()
+                    continue
+                break
+        self.expect_symbol(")", "関数宣言")
+        permissions, guild_only, body = self.parse_declared_block()
+        return ast.FunctionDecl(
+            name=str(name.value), params=params, body=body,
+            line=start.line, permissions=permissions,
+            guild_only=guild_only)
+
+    # 📌 履歴宣言
+    def parse_history(self) -> ast.HistoryDecl:
+        start = self.advance()  # 💡 history
+        name = self.expect_new_name("履歴名")
+        decl = ast.HistoryDecl(name=str(name.value), line=start.line)
+        self.skip_separators()
+        self.expect_symbol("{", "history 宣言")
+        self.skip_separators()
+        seen_limit = False
+        while not self._is_symbol("}"):
+            if self.peek().kind == "EOF":
+                raise self.error("history 宣言が閉じていません。", start)
+            if not self._is_ident("limit"):
+                raise self.error("history の中には limit だけ書けます。")
+            if seen_limit:
+                raise self.error("limit が重なっています。", start)
+            seen_limit = True
+            self.advance()
+            token = self.peek()
+            if token.kind != "NUMBER" or not float(token.value).is_integer():
+                raise self.error("limit の後ろには整数が必要です。")
+            self.advance()
+            decl.limit = int(token.value)
+            self.skip_separators()
+        self.advance()
+        return decl
+
     def parse_command(self) -> ast.Command:
         start = self.advance()  # 💡 command
         name = self.expect_new_name("コマンド名")
-        command = ast.Command(name=str(name.value), line=start.line)
+        command_name = str(name.value)
+        # 💡 コマンド名のハイフン（例: game-points）を受け付ける
+        while self._is_symbol("-"):
+            self.advance()
+            part = self.peek()
+            if part.kind == "IDENT":
+                command_name += "-" + str(part.value)
+                self.advance()
+            elif part.kind == "NUMBER" and float(part.value).is_integer():
+                command_name += "-" + str(int(part.value))
+                self.advance()
+            else:
+                raise self.error(
+                    "コマンド名の - の後ろには名前が必要です。", part)
+        command = ast.Command(name=command_name, line=start.line)
         self.skip_separators()
         self.expect_symbol("{", "command 宣言")
         self.skip_separators()
@@ -776,6 +850,29 @@ class Parser:
                 "join_voice", "leave_voice", "play", "speak",
                 "pause_playback", "resume_playback", "stop_playback"}:
             return self.parse_action_statement()
+        if self._is_ident("return"):
+            self.advance()
+            if self.peek().kind in {"NEWLINE", "EOF"} or self._is_symbol(
+                    "}") or self._is_symbol(";"):
+                return ast.Return(value=None, line=token.line)
+            return ast.Return(
+                value=self.parse_expression(), line=token.line)
+        if self._is_ident("break"):
+            self.advance()
+            return ast.Break(line=token.line)
+        if self._is_ident("continue"):
+            self.advance()
+            return ast.Continue(line=token.line)
+        if self._is_ident("for"):
+            self.advance()
+            name = self.expect_new_name("繰り返しの変数名")
+            if not self._is_ident("in"):
+                raise self.error("for の変数の後ろには in が必要です。")
+            self.advance()
+            iterable = self.parse_expression()
+            body = self.parse_block()
+            return ast.For(name=str(name.value), iterable=iterable,
+                           body=body, line=token.line)
         if self._is_ident("log"):
             self.advance()
             value = self.parse_expression()
@@ -783,9 +880,18 @@ class Parser:
         if self._is_ident("stop"):
             self.advance()
             return ast.Stop(line=token.line)
+        # 💡 関数や組み込みの呼び出しを文として書ける
+        if token.kind == "IDENT" and token.value not in RESERVED:
+            expr = self.parse_postfix()
+            if isinstance(expr, ast.Call):
+                return ast.ExprStmt(value=expr, line=token.line)
+            raise self.error(
+                "文として書けるのは呼び出しだけです"
+                "（例: do_thing()）。", token)
         raise self.error(
             "文の先頭では let、if、reply、send、update、show_modal、"
-            "disable、log、stop、reset、管理操作、音声操作、または代入が必要です。",
+            "disable、log、stop、reset、return、for、管理操作、音声操作、"
+            "呼び出し、または代入が必要です。",
             token,
         )
 
@@ -912,6 +1018,14 @@ class Parser:
                 name = self.expect_ident("プロパティ名")
                 expr = ast.Property(
                     target=expr, name=str(name.value), line=dot.line)
+            elif self._is_symbol("["):
+                bracket = self.advance()
+                self.skip_separators()
+                index = self.parse_expression()
+                self.skip_separators()
+                self.expect_symbol("]", "添字")
+                expr = ast.Index(
+                    target=expr, index=index, line=bracket.line)
             elif self._is_symbol("("):
                 paren = self.advance()
                 args: list[object] = []
@@ -943,6 +1057,51 @@ class Parser:
             expr = self.parse_expression()
             self.expect_symbol(")", "括弧")
             return expr
+        if self._is_symbol("["):
+            start = self.advance()
+            items: list[object] = []
+            self.skip_separators()
+            if not self._is_symbol("]"):
+                while True:
+                    items.append(self.parse_expression())
+                    self.skip_separators()
+                    if self._is_symbol(","):
+                        self.advance()
+                        self.skip_separators()
+                        if self._is_symbol("]"):
+                            break
+                        continue
+                    break
+            self.expect_symbol("]", "リスト")
+            return ast.ListLiteral(items=items, line=start.line)
+        if self._is_symbol("{"):
+            start = self.advance()
+            record_items: list[tuple[str, object]] = []
+            self.skip_separators()
+            if not self._is_symbol("}"):
+                while True:
+                    key_token = self.peek()
+                    if key_token.kind == "IDENT":
+                        key = str(key_token.value)
+                        self.advance()
+                    elif key_token.kind == "STRING":
+                        key = self._plain_string(key_token)
+                        self.advance()
+                    else:
+                        raise self.error(
+                            "レコードのキーには名前が必要です。", key_token)
+                    self.expect_symbol(":", "レコード")
+                    record_items.append((key, self.parse_expression()))
+                    self.skip_separators()
+                    if self._is_symbol(","):
+                        self.advance()
+                        self.skip_separators()
+                        if self._is_symbol("}"):
+                            break
+                        continue
+                    break
+            self.expect_symbol("}", "レコード")
+            return ast.RecordLiteral(items=record_items, line=start.line)
         if token.kind == "IDENT":
             if token.value == "true":
                 self.advance()
@@ -979,7 +1138,23 @@ class Parser:
                 i += 2
                 continue
             if ch == "{":
-                end = text.find("}", i + 1)
+                # 💡 レコード等の入れ子の { } に対応する
+                depth = 0
+                end = -1
+                in_string = False
+                for j in range(i, len(text)):
+                    cj = text[j]
+                    if cj == "\x00":
+                        continue
+                    if cj == '"':
+                        in_string = not in_string
+                    elif not in_string and cj == "{":
+                        depth += 1
+                    elif not in_string and cj == "}":
+                        depth -= 1
+                        if depth == 0:
+                            end = j
+                            break
                 if end < 0:
                     raise self.error("文字列補間が閉じていません。", token)
                 inner = text[i + 1 : end].strip()
@@ -1019,13 +1194,20 @@ class Parser:
     def _fix_lines(self, node: object, line: int) -> None:
         if hasattr(node, "line"):
             node.line = line  # type: ignore[attr-defined]
-        for attr in ("target", "operand", "left", "right", "func"):
+        for attr in ("target", "operand", "left", "right", "func",
+                     "index"):
             child = getattr(node, attr, None)
             if child is not None:
                 self._fix_lines(child, line)
         if isinstance(node, ast.Call):
             for arg in node.args:
                 self._fix_lines(arg, line)
+        if isinstance(node, ast.ListLiteral):
+            for item in node.items:
+                self._fix_lines(item, line)
+        if isinstance(node, ast.RecordLiteral):
+            for _key, value in node.items:
+                self._fix_lines(value, line)
         if isinstance(node, ast.StringTemplate):
             for part in node.parts:
                 if not isinstance(part, str):

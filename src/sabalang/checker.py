@@ -324,6 +324,8 @@ _TYPE_NAMES_JA = {
     "track": "再生中の曲",
     "none": "値なし",
     "unknown": "不明",
+    "list": "リスト",
+    "record": "レコード",
     "store_guild": "サーバーの保存領域",
     "store_member": "メンバーの保存領域",
     "store_global": "全体の保存領域",
@@ -345,6 +347,10 @@ class Checker:
             "button": [], "select": []}
         self.modal_ids: set[str] = set()
         self.store_decls: dict[str, ast.StoreDecl] = {}
+        self.function_decls: dict[str, ast.FunctionDecl] = {}
+        self.history_decls: dict[str, ast.HistoryDecl] = {}
+        self._loop_depth = 0
+        self._in_function = False
 
     def error(self, message: str, line: int) -> SabaError:
         return SabaError(message, line, self.program.filename)
@@ -373,6 +379,8 @@ class Checker:
             )
 
         self._check_stores()
+        self._check_histories()
+        self._check_functions()
         self._check_modals()
         seen_handlers: set[tuple[str, str | None]] = set()
         for handler in program.handlers:
@@ -477,6 +485,73 @@ class Checker:
                             "store の文字列は4000文字以内にしてください。",
                             field_decl.line)
                     self._warn_token_like(value, field_decl.line)
+
+    # 📌 履歴検査
+    def _check_histories(self) -> None:
+        for decl in self.program.histories:
+            if decl.name in self.history_decls:
+                raise self.error(
+                    f"history {decl.name} が重なっています。", decl.line)
+            self.history_decls[decl.name] = decl
+            if not 1 <= decl.limit <= 100000:
+                raise self.error(
+                    "history の limit は1〜100000にしてください。",
+                    decl.line)
+
+    # 📌 関数検査
+    def _check_functions(self) -> None:
+        builtin_names = {
+            "random_int", "random_number", "chance", "choice",
+            "random_choice", "shuffle", "count", "append", "push",
+            "join", "first", "last", "sum", "keys", "store_entries",
+            "store_sum", "store_count", "top_members",
+            "append_record", "recent_records", "count_records",
+            "find_channel", "find_role", "create_role",
+            "create_channel", "member_store_for", "guild_store_for",
+        }
+        for decl in self.program.functions:
+            if decl.name in self.function_decls:
+                raise self.error(
+                    f"関数 {decl.name} が重なっています。", decl.line)
+            if decl.name in builtin_names:
+                raise self.error(
+                    f"関数名 {decl.name} は組み込みと重なっています。",
+                    decl.line)
+            self.function_decls[decl.name] = decl
+        for decl in self.program.functions:
+            self._check_permissions(decl.permissions, decl.line)
+            if len(decl.params) > 10:
+                raise self.error(
+                    "関数の引数は10個までです。", decl.line)
+            # 💡 関数は文脈変数と引数だけを見る
+            scope: dict[str, str] = {
+                "bot": "bot", "guild": "guild", "member": "member",
+                "author": "member", "channel": "channel",
+                "message": "message", "interaction": "interaction",
+                "voice": "voice",
+            }
+            seen: set[str] = set()
+            for param_name, type_name in decl.params:
+                if param_name in seen:
+                    raise self.error(
+                        f"引数 {param_name} が重なっています。", decl.line)
+                seen.add(param_name)
+                if type_name not in {
+                        "unknown", "string", "number", "boolean",
+                        "list", "record", "member", "user", "channel",
+                        "guild", "role", "message"}:
+                    raise self.error(
+                        f"知らない引数の型 {type_name} です。",
+                        decl.line)
+                scope[param_name] = type_name
+            self._inject_store_scope(scope)
+            self._in_function = True
+            try:
+                self._check_body(
+                    decl.body, scope, "function",
+                    frozenset(decl.permissions), decl.guild_only)
+            finally:
+                self._in_function = False
 
     def _inject_store_scope(self, scope: dict[str, str]) -> None:
         # 💡 文脈にある対象の保存領域だけを使えるようにする
@@ -795,7 +870,8 @@ class Checker:
         elif isinstance(stmt, ast.Reply):
             if context not in {
                     "message", "command", "button", "select", "modal",
-                    "message_edit", "reaction_add", "reaction_remove"}:
+                    "message_edit", "reaction_add", "reaction_remove",
+                    "function"}:
                 where = ("schedule の中" if context.startswith("schedule")
                          else f"on {context} の中")
                 raise self.error(
@@ -803,7 +879,7 @@ class Checker:
                     "send でチャンネルへ送ってください。", stmt.line
                 )
             if stmt.ephemeral and context not in {
-                    "command", "button", "select", "modal"}:
+                    "command", "button", "select", "modal", "function"}:
                 raise self.error(
                     "reply ephemeral は command、button、select、modal の"
                     "中だけで使えます。", stmt.line
@@ -823,7 +899,7 @@ class Checker:
             else:
                 self._check_expr(stmt.value, scope, context, permissions, guild_only)
         elif isinstance(stmt, ast.Update):
-            if context not in {"button", "select"}:
+            if context not in {"button", "select", "function"}:
                 raise self.error(
                     "update は on button と on select の中だけで使えます。",
                     stmt.line)
@@ -832,7 +908,8 @@ class Checker:
             else:
                 self._check_expr(stmt.value, scope, context, permissions, guild_only)
         elif isinstance(stmt, ast.ShowModal):
-            if context not in {"command", "button", "select"}:
+            if context not in {"command", "button", "select",
+                               "function"}:
                 raise self.error(
                     "show_modal は command、on button、on select の中だけで"
                     "使えます。", stmt.line)
@@ -845,13 +922,48 @@ class Checker:
                 raise self.error(
                     f"on modal {stmt.modal_id} が必要です。", stmt.line)
         elif isinstance(stmt, ast.DisableComponents):
-            if context not in {"button", "select"}:
+            if context not in {"button", "select", "function"}:
                 raise self.error(
                     "disable buttons は on button と on select の中だけで"
                     "使えます。", stmt.line)
         elif isinstance(stmt, ast.ActionStmt):
             self._check_action(stmt, scope, context, permissions,
                                guild_only)
+        elif isinstance(stmt, ast.Return):
+            if stmt.value is not None:
+                self._check_expr(stmt.value, scope, context, permissions,
+                                 guild_only)
+        elif isinstance(stmt, (ast.Break, ast.Continue)):
+            if self._loop_depth == 0:
+                name = "break" if isinstance(stmt, ast.Break) else "continue"
+                raise self.error(
+                    f"{name} は for の中だけで使えます。", stmt.line)
+        elif isinstance(stmt, ast.For):
+            iterable_type = self._check_expr(
+                stmt.iterable, scope, context, permissions, guild_only)
+            if iterable_type not in {"list", "string", "unknown"}:
+                raise self.error(
+                    "for で回せるのはリストか文字列です。", stmt.line)
+            if stmt.name in scope and scope[stmt.name].startswith(
+                    "store_"):
+                raise self.error(
+                    f"繰り返しの変数に {stmt.name} は使えません。",
+                    stmt.line)
+            previous = scope.get(stmt.name)
+            scope[stmt.name] = "unknown"
+            self._loop_depth += 1
+            try:
+                self._check_body(stmt.body, scope, context, permissions,
+                                 guild_only)
+            finally:
+                self._loop_depth -= 1
+                if previous is None:
+                    scope.pop(stmt.name, None)
+                else:
+                    scope[stmt.name] = previous
+        elif isinstance(stmt, ast.ExprStmt):
+            self._check_expr(stmt.value, scope, context, permissions,
+                             guild_only)
         elif isinstance(stmt, ast.Log):
             self._check_expr(stmt.value, scope, context, permissions, guild_only)
         elif isinstance(stmt, ast.Stop):
@@ -897,6 +1009,11 @@ class Checker:
                     "-= の両側は数値にしてください。", stmt.line)
             return
         if stmt.op == "+=":
+            if expected == "list":
+                if value_type not in {"list", "unknown"}:
+                    raise self.error(
+                        "+= でリストへ足せるのはリストです。", stmt.line)
+                return
             if expected == "string":
                 if value_type not in {
                         "string", "number", "boolean", "unknown"}:
@@ -1267,6 +1384,44 @@ class Checker:
             if isinstance(expr.value, (int, float)):
                 return "number"
             return "unknown"
+        if isinstance(expr, ast.ListLiteral):
+            if len(expr.items) > 10000:
+                raise self.error(
+                    "リストは10000件までです。", expr.line)
+            for item in expr.items:
+                self._check_expr(item, scope, context, permissions,
+                                 guild_only)
+            return "list"
+        if isinstance(expr, ast.RecordLiteral):
+            seen_keys: set[str] = set()
+            for key, value in expr.items:
+                if key in seen_keys:
+                    raise self.error(
+                        f"レコードのキー {key} が重なっています。",
+                        expr.line)
+                seen_keys.add(key)
+                self._check_expr(value, scope, context, permissions,
+                                 guild_only)
+            return "record"
+        if isinstance(expr, ast.Index):
+            target_type = self._check_expr(
+                expr.target, scope, context, permissions, guild_only)
+            index_type = self._check_expr(
+                expr.index, scope, context, permissions, guild_only)
+            if target_type == "record":
+                if index_type not in {"string", "unknown"}:
+                    raise self.error(
+                        "レコードのキーは文字列にしてください。",
+                        expr.line)
+            elif target_type in {"list", "string", "unknown"}:
+                if index_type not in {"number", "unknown"}:
+                    raise self.error(
+                        "添字は整数にしてください。", expr.line)
+            else:
+                raise self.error(
+                    "添字を使えるのはリスト・文字列・レコードです。",
+                    expr.line)
+            return "string" if target_type == "string" else "unknown"
         if isinstance(expr, ast.StringTemplate):
             for part in expr.parts:
                 if isinstance(part, str):
@@ -1321,6 +1476,14 @@ class Checker:
                         f"項目 {expr.name} がありません。使えるのは "
                         + "、".join(f.name for f in decl.fields)
                         + " です。", expr.line)
+            if target_type == "record":
+                return "unknown"
+            if target_type == "list":
+                if expr.name == "count":
+                    return "number"
+                raise self.error(
+                    f"リストにはプロパティ {expr.name} がありません。"
+                    "count(リスト) を使ってください。", expr.line)
             props = PROPERTIES.get(target_type)
             if props is None:
                 if target_type == "unknown":
@@ -1418,11 +1581,41 @@ class Checker:
                             "color は #RRGGBB の形で書いてください。",
                             expr.line)
                 return "role" if name == "create_role" else "channel"
+            # 💡 ユーザー定義関数
+            decl = self.function_decls.get(name)
+            if decl is not None:
+                require({len(decl.params)}, name)
+                types = arg_types()
+                for (_param, expected), actual in zip(
+                        decl.params, types):
+                    if (expected != "unknown" and actual != "unknown"
+                            and expected != actual
+                            and {expected, actual} != {"member", "user"}):
+                        raise self.error(
+                            f"関数 {name} の引数は"
+                            f"{_TYPE_NAMES_JA.get(expected, expected)}に"
+                            "してください。", expr.line)
+                # 💡 関数内の危険な操作は呼び出し側の権限も要る
+                missing = set(decl.permissions) - set(permissions)
+                if missing and "administrator" not in permissions:
+                    raise self.error(
+                        f"関数 {name} には permission "
+                        + "、".join(sorted(missing))
+                        + " の宣言が必要です。", expr.line)
+                if (decl.guild_only and context not in GUILD_CONTEXTS
+                        and not guild_only):
+                    raise self.error(
+                        f"関数 {name} はサーバー内だけの操作です。"
+                        "guild_only を宣言してください。", expr.line)
+                return "unknown"
+            # 💡 乱数・リスト・集計・履歴の組み込み
+            builtin_result = self._check_builtin(
+                name, expr, scope, context, permissions, guild_only)
+            if builtin_result is not None:
+                return builtin_result
             raise self.error(
-                f"呼び出せるのは find_channel、find_role、create_role、"
-                f"create_channel、member_store_for、guild_store_for と"
-                f"メソッドだけです。{name} は"
-                "呼び出せません。", expr.line)
+                f"{name} は呼び出せません。関数は fn {name}(...) "
+                "で宣言してください。", expr.line)
         if isinstance(expr.func, ast.Property):
             target_type = self._check_expr(
                 expr.func.target, scope, context, permissions, guild_only)
@@ -1450,6 +1643,215 @@ class Checker:
                 f"メソッド {method} はありません。", expr.line)
         raise self.error("この形の呼び出しは使えません。", expr.line)
 
+    # 📌 乱数・リスト・集計・履歴の組み込み検査
+    def _check_builtin(
+        self, name: str, expr: ast.Call, scope: dict[str, str],
+        context: str, permissions: frozenset, guild_only: bool,
+    ) -> str | None:
+        def types() -> list[str]:
+            return [self._check_expr(arg, scope, context, permissions,
+                                     guild_only) for arg in expr.args]
+
+        def require(counts: set[int]) -> None:
+            if len(expr.args) not in counts:
+                raise self.error(
+                    f"{name} の引数の数が正しくありません。", expr.line)
+
+        def literal(index: int) -> object:
+            arg = expr.args[index]
+            return arg.value if isinstance(arg, ast.Literal) else None
+
+        if name == "random_int":
+            require({2})
+            if any(t not in {"number", "unknown"} for t in types()):
+                raise self.error(
+                    "random_int の引数は整数にしてください。", expr.line)
+            low, high = literal(0), literal(1)
+            if isinstance(low, (int, float)) and isinstance(
+                    high, (int, float)) and low > high:
+                raise self.error(
+                    "random_int は小さい順に書いてください"
+                    "（例: random_int(1, 6)）。", expr.line)
+            return "number"
+        if name == "random_number":
+            require({0, 2})
+            if any(t not in {"number", "unknown"} for t in types()):
+                raise self.error(
+                    "random_number の引数は数値にしてください。",
+                    expr.line)
+            return "number"
+        if name == "chance":
+            require({1})
+            if types()[0] not in {"number", "unknown"}:
+                raise self.error(
+                    "chance は0〜1の割合で書いてください"
+                    "（例: chance(0.05)）。", expr.line)
+            value = literal(0)
+            if isinstance(value, (int, float)) and not 0 <= value <= 1:
+                raise self.error(
+                    "chance は0〜1の割合で書いてください"
+                    "（例: chance(0.05)）。", expr.line)
+            return "boolean"
+        if name in {"choice", "random_choice", "shuffle", "first",
+                    "last"}:
+            require({1})
+            if types()[0] not in {"list", "unknown"}:
+                raise self.error(
+                    f"{name} の引数はリストにしてください。", expr.line)
+            if name == "shuffle":
+                return "list"
+            return "unknown"
+        if name == "count":
+            require({1})
+            if types()[0] not in {"list", "string", "record",
+                                  "unknown"}:
+                raise self.error(
+                    "count の引数はリスト・文字列・レコードに"
+                    "してください。", expr.line)
+            return "number"
+        if name in {"append", "push"}:
+            require({2})
+            if types()[0] not in {"list", "unknown"}:
+                raise self.error(
+                    f"{name} の1番目はリストにしてください。",
+                    expr.line)
+            return "list"
+        if name == "join":
+            require({1, 2})
+            found = types()
+            if found[0] not in {"list", "unknown"}:
+                raise self.error(
+                    "join の1番目はリストにしてください。", expr.line)
+            if len(found) > 1 and found[1] not in {"string",
+                                                    "unknown"}:
+                raise self.error(
+                    "join の区切りは文字列にしてください。", expr.line)
+            return "string"
+        if name == "sum":
+            require({1})
+            if types()[0] not in {"list", "unknown"}:
+                raise self.error(
+                    "sum の引数はリストにしてください。", expr.line)
+            return "number"
+        if name == "keys":
+            require({1})
+            if types()[0] not in {"record", "unknown"}:
+                raise self.error(
+                    "keys の引数はレコードにしてください。", expr.line)
+            return "list"
+        if name in {"store_entries", "store_sum", "store_count",
+                    "top_members"}:
+            require({2})
+            found = types()
+            if name == "top_members":
+                if "member" not in self.store_decls:
+                    raise self.error(
+                        "top_members を使うには store member の宣言が"
+                        "必要です。", expr.line)
+                if found[0] not in {"string", "unknown"}:
+                    raise self.error(
+                        "top_members の1番目は項目名の文字列に"
+                        "してください。", expr.line)
+                if found[1] not in {"number", "unknown"}:
+                    raise self.error(
+                        "top_members の2番目は件数にしてください。",
+                        expr.line)
+                field_name = literal(0)
+                if isinstance(field_name, str):
+                    decl = self.store_decls["member"]
+                    field_decl = next(
+                        (f for f in decl.fields
+                         if f.name == field_name), None)
+                    if field_decl is None:
+                        raise self.error(
+                            f"member_store に項目 {field_name} が"
+                            "ありません。使えるのは "
+                            + "、".join(f.name for f in decl.fields)
+                            + " です。", expr.line)
+                    if field_decl.type_name != "number":
+                        raise self.error(
+                            "top_members は数値の項目だけに使えます。",
+                            expr.line)
+                if context not in GUILD_CONTEXTS and not guild_only:
+                    raise self.error(
+                        "top_members はサーバー内だけの操作です。"
+                        "guild_only を宣言してください。", expr.line)
+                return "list"
+            scope_name = literal(0)
+            if isinstance(scope_name, str):
+                if scope_name not in {"guild", "member", "global"}:
+                    raise self.error(
+                        "store の範囲は guild、member、global の"
+                        "どれかです。", expr.line)
+                if scope_name not in self.store_decls:
+                    raise self.error(
+                        f"store {scope_name} の宣言が必要です。",
+                        expr.line)
+                field_name = literal(1)
+                if isinstance(field_name, str):
+                    decl = self.store_decls[scope_name]
+                    field_decl = next(
+                        (f for f in decl.fields
+                         if f.name == field_name), None)
+                    if field_decl is None:
+                        raise self.error(
+                            f"{scope_name}_store に項目 {field_name} "
+                            "がありません。使えるのは "
+                            + "、".join(f.name for f in decl.fields)
+                            + " です。", expr.line)
+                    if (name == "store_sum"
+                            and field_decl.type_name != "number"):
+                        raise self.error(
+                            "store_sum は数値の項目だけに使えます。",
+                            expr.line)
+            return "list" if name == "store_entries" else "number"
+        if name in {"append_record", "recent_records",
+                    "count_records"}:
+            if name == "append_record":
+                require({3})
+            elif name == "recent_records":
+                require({2, 3})
+            else:
+                require({1, 2})
+            found = types()
+            history_name = literal(0)
+            if isinstance(history_name, str) and (
+                    history_name not in self.history_decls):
+                raise self.error(
+                    f"履歴 {history_name} が宣言されていません。"
+                    f"history {history_name} {{ limit 1000 }} のように"
+                    "宣言してください。", expr.line)
+            if name == "append_record":
+                if found[1] not in {"member", "user", "none",
+                                    "unknown"}:
+                    raise self.error(
+                        "append_record の2番目はメンバーに"
+                        "してください。", expr.line)
+                if found[2] not in {"record", "unknown"}:
+                    raise self.error(
+                        "append_record の3番目はレコードに"
+                        "してください（例: {game: \"dice\"}）。",
+                        expr.line)
+                return "record"
+            if name == "recent_records":
+                if found[1] not in {"number", "unknown"}:
+                    raise self.error(
+                        "recent_records の2番目は件数にしてください。",
+                        expr.line)
+                if len(found) > 2 and found[2] not in {
+                        "member", "user", "none", "unknown"}:
+                    raise self.error(
+                        "recent_records の3番目はメンバーに"
+                        "してください。", expr.line)
+                return "list"
+            if len(found) > 1 and found[1] not in {
+                    "member", "user", "none", "unknown"}:
+                raise self.error(
+                    "count_records の2番目はメンバーにしてください。",
+                    expr.line)
+            return "number"
+        return None
+
     def _check_binary(
         self, expr: ast.Binary, scope: dict[str, str], context: str,
         permissions: frozenset = frozenset(), guild_only: bool = False,
@@ -1469,12 +1871,15 @@ class Checker:
                 )
             return "boolean"
         if op == "contains":
+            if left in {"list", "record"}:
+                return "boolean"
             if left not in {"string", "unknown"} or right not in {
                 "string",
                 "unknown",
             }:
                 raise self.error(
-                    "contains の両側は文字列にしてください。", expr.line
+                    "contains の左は文字列・リスト・レコードに"
+                    "してください。", expr.line
                 )
             return "boolean"
         if op in {"==", "!="}:
@@ -1483,6 +1888,8 @@ class Checker:
                 and right not in {"unknown", "none"}
                 and left != right
                 and {left, right} != {"member", "user"}
+                and "list" not in {left, right}
+                and "record" not in {left, right}
             ):
                 raise self.error(
                     "比べる値の型が合っていません。", expr.line
@@ -1501,6 +1908,10 @@ class Checker:
                 raise self.error("比べる値の型が合っていません。", expr.line)
             return "boolean"
         if op == "+":
+            if left == "list" and right in {"list", "unknown"}:
+                return "list"
+            if right == "list" and left == "unknown":
+                return "list"
             if left == "string" or right == "string":
                 return "string"
             if left in {"number", "unknown"} and right in {"number", "unknown"}:

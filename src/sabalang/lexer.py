@@ -15,7 +15,7 @@ class Token:
 
 # 📌 記号一覧
 _TWO_CHAR = {"==", "!=", "<=", ">=", "+=", "-="}
-_ONE_CHAR = set("{}():,.=<>+-*/%;")
+_ONE_CHAR = set("{}()[]:, .=<>+-*/%;".replace(" ", ""))
 
 
 def tokenize(source: str, filename: str | None = None) -> list[Token]:

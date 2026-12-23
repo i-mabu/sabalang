@@ -1,5 +1,28 @@
 # 📝 更新履歴
 
+## v0.7.0 - 2026-12-23
+
+第7段階（乱数・リスト・関数・集計・履歴）。
+水無瀬組の試作で見つかった不足機能への対応。
+
+- 乱数: `random_int` / `random_number` / `chance` / `choice`
+  （別名 `random_choice`）/ `shuffle`。偽Discordでは
+  `seed` 指定で結果を再現できる
+- リスト・レコードリテラル、添字アクセス、`count` / `append` /
+  `push` / `join` / `first` / `last` / `sum` / `keys`、
+  `for` / `break` / `continue`（上限10000件）
+- 関数: `fn` / `return`、型付き引数、再帰上限。関数は文脈変数と
+  store だけを見て、危険な操作には関数と呼び出し側の両方に
+  `permission` 宣言が必要
+- store列挙・集計: `store_entries` / `store_count` /
+  `store_sum` / `top_members`（ランキング、同点はID順）
+- 履歴: `history` 宣言と `append_record` / `recent_records` /
+  `count_records`。保持上限つきで、store と同じ保存先へ永続化
+- ハイフン付きコマンド名（`game-logs` 等）を受け付けるよう修正
+  （ドキュメントと実装の不一致を解消）
+- 文字列補間の中でレコードリテラルを使えるよう修正
+- サンプル `examples/games.saba`
+
 ## v0.6.0 - 2026-12-23
 
 第6段階（音声）。

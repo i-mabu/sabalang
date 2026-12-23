@@ -47,6 +47,26 @@ class Binary:
     line: int
 
 
+@dataclass
+class ListLiteral:
+    items: list[Any]
+    line: int
+
+
+@dataclass
+class RecordLiteral:
+    # 💡 items は (キー, 値) の並び
+    items: list[tuple[str, Any]]
+    line: int
+
+
+@dataclass
+class Index:
+    target: Any
+    index: Any
+    line: int
+
+
 # 📌 文
 @dataclass
 class Let:
@@ -201,6 +221,36 @@ class Stop:
 
 
 @dataclass
+class Return:
+    value: Any
+    line: int
+
+
+@dataclass
+class Break:
+    line: int
+
+
+@dataclass
+class Continue:
+    line: int
+
+
+@dataclass
+class For:
+    name: str
+    iterable: Any
+    body: list[Any]
+    line: int
+
+
+@dataclass
+class ExprStmt:
+    value: Any
+    line: int
+
+
+@dataclass
 class Reset:
     # 💡 target は store の項目（Property）
     target: Any
@@ -302,6 +352,23 @@ class ScheduleDecl:
 
 
 @dataclass
+class FunctionDecl:
+    name: str
+    params: list[tuple[str, str]]
+    body: list[Any]
+    line: int
+    permissions: list[str] = field(default_factory=list)
+    guild_only: bool = False
+
+
+@dataclass
+class HistoryDecl:
+    name: str
+    line: int
+    limit: int = 10000
+
+
+@dataclass
 class Program:
     bot: BotDecl | None
     handlers: list[Handler] = field(default_factory=list)
@@ -309,4 +376,6 @@ class Program:
     modals: list[ModalDecl] = field(default_factory=list)
     stores: list[StoreDecl] = field(default_factory=list)
     schedules: list[ScheduleDecl] = field(default_factory=list)
+    functions: list[FunctionDecl] = field(default_factory=list)
+    histories: list[HistoryDecl] = field(default_factory=list)
     filename: str | None = None

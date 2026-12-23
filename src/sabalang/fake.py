@@ -2,6 +2,7 @@
 """実Discordへ接続せず、イベントを流して検証するための環境。"""
 
 import asyncio
+import random
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -442,10 +443,13 @@ class FakeDiscord:
 
     def __init__(self, program: ast.Program, store: Any = None,
                  store_path: str | Path | None = None,
-                 clock: datetime | None = None) -> None:
+                 clock: datetime | None = None,
+                 seed: int | None = None) -> None:
         self.warnings = check_program(program).warnings
         self.program = program
         self.adapter = _RecordingAdapter()
+        # 💡 種を指定すると乱数の結果を再現できる
+        self.adapter.rng = random.Random(seed)
         bot_name = program.bot.name if program.bot else ""
         self.bot_info = FakeBotInfo(name=bot_name)
         self.sessions: dict[str, dict[str, Any]] = {}

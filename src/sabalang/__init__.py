@@ -28,7 +28,7 @@ from .parser import parse_source
 from .store import MemoryStore, SqliteStore
 from .tts import TextToSpeech
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 __all__ = [
     "CheckResult",

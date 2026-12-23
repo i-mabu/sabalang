@@ -73,3 +73,16 @@
   on playback_end
 - 権限宣言（connect / speak）と guild_voice_states intent の検査、
   saba doctor の ffmpeg / PyNaCl / 読み上げエンジン診断
+
+## ✅ 第7段階: 乱数・リスト・関数・集計・履歴（v0.7.0）
+
+- 乱数（random_int / random_number / chance / choice / shuffle。
+  偽Discordでは seed で再現可能）
+- リスト・レコードリテラル、添字、count / append / join /
+  first / last / sum / keys、for / break / continue
+- 関数（fn / return、型付き引数、再帰上限、権限宣言の伝播）
+- store列挙・集計（store_entries / store_count / store_sum /
+  top_members でランキング）
+- 履歴（history 宣言、append_record / recent_records /
+  count_records、保持上限、SQLite永続化）
+- ハイフン付きコマンド名（game-logs 等）

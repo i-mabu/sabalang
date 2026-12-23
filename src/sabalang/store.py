@@ -3,6 +3,7 @@
 
 import json
 import math
+from datetime import datetime, timezone
 import os
 import sqlite3
 import threading
@@ -51,6 +52,8 @@ class MemoryStore:
 
     def __init__(self) -> None:
         self._data: dict[tuple[str, str, str], Any] = {}
+        self._history: list[dict[str, Any]] = []
+        self._next_history_id = 1
         self._lock = threading.Lock()
 
     def get(self, scope: str, scope_id: str, field_name: str) -> Any:
@@ -69,6 +72,58 @@ class MemoryStore:
     def delete(self, scope: str, scope_id: str, field_name: str) -> None:
         with self._lock:
             self._data.pop((scope, scope_id, field_name), None)
+
+    def entries(self, scope: str,
+                field_name: str) -> list[tuple[str, Any]]:
+        """保存済みの (範囲ID, 値) を列挙する。"""
+        with self._lock:
+            return [(scope_id, value)
+                    for (saved_scope, scope_id, saved_field), value
+                    in self._data.items()
+                    if saved_scope == scope
+                    and saved_field == field_name]
+
+    def append_history(self, name: str, guild_id: str, member_id: str,
+                       data: dict[str, Any],
+                       limit: int) -> dict[str, Any]:
+        with self._lock:
+            record = {
+                **data, "id": self._next_history_id,
+                "guild_id": guild_id, "member_id": member_id,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+            self._next_history_id += 1
+            self._history.append({"name": name, **record})
+            # 💡 保持上限を超えた古い分を落とす
+            same = [r for r in self._history
+                    if r["name"] == name and r["guild_id"] == guild_id]
+            excess = len(same) - limit
+            if excess > 0:
+                drop_ids = {r["id"] for r in same[:excess]}
+                self._history = [
+                    r for r in self._history if r["id"] not in drop_ids]
+            return dict(record)
+
+    def list_history(self, name: str, guild_id: str,
+                     member_id: str | None,
+                     limit: int) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = [r for r in self._history
+                    if r["name"] == name
+                    and r["guild_id"] == guild_id
+                    and (member_id is None
+                         or r["member_id"] == member_id)]
+            rows.sort(key=lambda r: r["id"], reverse=True)
+            return [{k: v for k, v in r.items() if k != "name"}
+                    for r in rows[:limit]]
+
+    def count_history(self, name: str, guild_id: str,
+                      member_id: str | None) -> int:
+        with self._lock:
+            return sum(
+                1 for r in self._history
+                if r["name"] == name and r["guild_id"] == guild_id
+                and (member_id is None or r["member_id"] == member_id))
 
     def close(self) -> None:
         pass
@@ -97,6 +152,15 @@ class SqliteStore:
                 "field TEXT NOT NULL, value TEXT NOT NULL, "
                 "updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, "
                 "PRIMARY KEY (scope, scope_id, field))")
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS sabalang_history ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "name TEXT NOT NULL, guild_id TEXT NOT NULL, "
+                "member_id TEXT NOT NULL, data TEXT NOT NULL, "
+                "created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)")
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS sabalang_history_lookup "
+                "ON sabalang_history (name, guild_id, member_id, id)")
             self._conn.commit()
         # 💡 保存内容を他人に読まれにくくする
         try:
@@ -147,6 +211,84 @@ class SqliteStore:
                 "WHERE scope=? AND scope_id=? AND field=?",
                 (scope, scope_id, field_name))
             self._conn.commit()
+
+    def entries(self, scope: str,
+                field_name: str) -> list[tuple[str, Any]]:
+        """保存済みの (範囲ID, 値) を列挙する。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT scope_id, value FROM sabalang_store "
+                "WHERE scope=? AND field=?",
+                (scope, field_name)).fetchall()
+        result: list[tuple[str, Any]] = []
+        for scope_id, raw in rows:
+            try:
+                result.append((scope_id, json.loads(raw)))
+            except (ValueError, TypeError) as exc:
+                raise SabaError(
+                    "store の保存内容が壊れています。"
+                    f"（{scope}.{field_name}）") from exc
+        return result
+
+    def append_history(self, name: str, guild_id: str, member_id: str,
+                       data: dict[str, Any],
+                       limit: int) -> dict[str, Any]:
+        created_at = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            cursor = self._conn.execute(
+                "INSERT INTO sabalang_history "
+                "(name, guild_id, member_id, data, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (name, guild_id, member_id,
+                 json.dumps(data, ensure_ascii=False), created_at))
+            record_id = int(cursor.lastrowid or 0)
+            # 💡 保持上限を超えた古い分を落とす
+            self._conn.execute(
+                "DELETE FROM sabalang_history WHERE name=? "
+                "AND guild_id=? AND id NOT IN ("
+                "SELECT id FROM sabalang_history WHERE name=? "
+                "AND guild_id=? ORDER BY id DESC LIMIT ?)",
+                (name, guild_id, name, guild_id, limit))
+            self._conn.commit()
+        return {**data, "id": record_id, "guild_id": guild_id,
+                "member_id": member_id, "created_at": created_at}
+
+    def list_history(self, name: str, guild_id: str,
+                     member_id: str | None,
+                     limit: int) -> list[dict[str, Any]]:
+        query = ("SELECT id, guild_id, member_id, data, created_at "
+                 "FROM sabalang_history WHERE name=? AND guild_id=?")
+        params: list[Any] = [name, guild_id]
+        if member_id is not None:
+            query += " AND member_id=?"
+            params.append(member_id)
+        query += " ORDER BY id DESC LIMIT ?"
+        params.append(limit)
+        with self._lock:
+            rows = self._conn.execute(query, params).fetchall()
+        result: list[dict[str, Any]] = []
+        for record_id, saved_guild, saved_member, raw, created_at in rows:
+            try:
+                data = json.loads(raw)
+            except (ValueError, TypeError) as exc:
+                raise SabaError(
+                    f"履歴 {name} の保存内容が壊れています。") from exc
+            result.append({
+                **data, "id": record_id, "guild_id": saved_guild,
+                "member_id": saved_member, "created_at": created_at})
+        return result
+
+    def count_history(self, name: str, guild_id: str,
+                      member_id: str | None) -> int:
+        query = ("SELECT COUNT(*) FROM sabalang_history "
+                 "WHERE name=? AND guild_id=?")
+        params: list[Any] = [name, guild_id]
+        if member_id is not None:
+            query += " AND member_id=?"
+            params.append(member_id)
+        with self._lock:
+            row = self._conn.execute(query, params).fetchone()
+        return int(row[0]) if row else 0
 
     def close(self) -> None:
         with self._lock:

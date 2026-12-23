@@ -1,0 +1,78 @@
+# 📌 乱数・リスト・関数・集計・履歴のサンプル
+bot "gamesbot" {
+  intents guilds, guild_messages, message_content
+}
+
+# 💡 メンバーごとのポイント
+store member {
+  points: number default 100
+  plays: number default 0
+}
+
+# 💡 ゲーム履歴（最新10000件まで保持）
+history game_logs {
+  limit 10000
+}
+
+# 💡 候補から1つ選ぶ共通処理
+fn pick(items: list) {
+  return choice(items)
+}
+
+# 💡 結果を保存して履歴にも残す
+fn record(game: string, delta: number) {
+  member_store.points += delta
+  member_store.plays += 1
+  append_record("game_logs", member, {game: game, delta: delta})
+  return member_store.points
+}
+
+command omikuji {
+  description "今日のおみくじを引きます"
+  let result = pick(["大吉", "中吉", "小吉", "吉", "末吉", "凶", "大凶"])
+  reply "🎋 今日のおみくじは【{result}】です"
+}
+
+command dice {
+  description "サイコロで勝負します"
+  guild_only
+  let mine = random_int(1, 6)
+  let bot_roll = random_int(1, 6)
+  let delta = 0
+  if mine > bot_roll {
+    delta = 10
+  }
+  if mine < bot_roll {
+    delta = -5
+  }
+  let total = record("dice", delta)
+  reply "🎲 あなた {mine} / Bot {bot_roll}（{delta}pt、合計 {total}pt）"
+}
+
+command ranking {
+  description "ポイントランキングを表示します"
+  guild_only
+  let lines = []
+  for row in top_members("points", 10) {
+    append(lines, "{row.rank}位 {row.name}: {row.value}pt")
+  }
+  if count(lines) == 0 {
+    reply "まだランキングがありません"
+    stop
+  }
+  reply "🏆 **ランキング**\n{join(lines, \"\\n\")}"
+}
+
+command game-logs {
+  description "自分のゲーム履歴を表示します"
+  guild_only
+  let lines = []
+  for entry in recent_records("game_logs", 20, member) {
+    append(lines, "{entry.game}: {entry.delta}pt")
+  }
+  if count(lines) == 0 {
+    reply "まだ履歴がありません"
+    stop
+  }
+  reply "📜 **履歴**（全{count_records(\"game_logs\", member)}件）\n{join(lines, \"\\n\")}"
+}

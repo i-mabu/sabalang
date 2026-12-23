@@ -2,6 +2,8 @@
 """構文木の評価。Discord への送信はアダプタへ委ねる。"""
 
 import inspect
+import json
+import random
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -49,6 +51,11 @@ def sanitize_mentions(text: str) -> str:
 
 def to_text(value: Any) -> str:
     """値を表示用文字列へ変換する。"""
+    if isinstance(value, list):
+        return "、".join(to_text(item) for item in value)
+    if isinstance(value, dict):
+        return "、".join(
+            f"{key}: {to_text(item)}" for key, item in value.items())
     if isinstance(value, bool):
         return "true" if value else "false"
     if value is None:
@@ -124,6 +131,10 @@ class ExecutionResult:
                 if a.kind in {"store_set", "store_reset"}]
 
     @property
+    def history_appends(self) -> list[Action]:
+        return [a for a in self.actions if a.kind == "history_append"]
+
+    @property
     def voice_actions(self) -> list[Action]:
         return [a for a in self.actions if a.kind in VOICE_ACTIONS]
 
@@ -185,6 +196,28 @@ class _StopSignal(Exception):
     """stop 文による正常終了。"""
 
 
+class _ReturnSignal(Exception):
+    """return 文による関数からの復帰。"""
+
+    def __init__(self, value: Any) -> None:
+        self.value = value
+
+
+class _BreakSignal(Exception):
+    """break 文による繰り返しの終了。"""
+
+
+class _ContinueSignal(Exception):
+    """continue 文による次の周回への移動。"""
+
+
+# 📌 繰り返しと再帰の上限
+LOOP_LIMIT = 10000
+CALL_DEPTH_LIMIT = 100
+LIST_LIMIT = 10000
+RECORD_TEXT_LIMIT = 8000
+
+
 class Runtime:
     """1イベント分の実行を担当する。
 
@@ -199,13 +232,19 @@ class Runtime:
         context: dict[str, Any],
         context_kind: str,
         store: Any = None,
+        rng: Any = None,
     ) -> None:
         self.program = program
         self.adapter = adapter
+        self.context: dict[str, Any] = dict(context)
         self.env: dict[str, Any] = dict(context)
         self.context_kind = context_kind
         self.result = ExecutionResult()
         self.store = store if store is not None else MemoryStore()
+        # 💡 乱数はアダプタ側の rng を優先し、種で再現できるようにする
+        self.rng = rng or getattr(adapter, "rng", None) or random.Random()
+        self._call_depth = 0
+        self._loop_depth = 0
         if "guild" in context:
             self.env["voice"] = VoiceView(adapter, context.get("guild"))
         self._inject_stores(context)
@@ -273,6 +312,9 @@ class Runtime:
                 await self.exec_statement(stmt)
         except _StopSignal:
             self.result.stopped = True
+        except _ReturnSignal:
+            # 💡 ハンドラ直下の return は stop と同じ扱い
+            self.result.stopped = True
         return self.result
 
     # 📌 文の実行
@@ -326,6 +368,53 @@ class Runtime:
             await self._call_adapter("disable_components")
         elif isinstance(stmt, ast.ActionStmt):
             await self._exec_action(stmt)
+        elif isinstance(stmt, ast.Return):
+            value = (await self.eval_expr(stmt.value)
+                     if stmt.value is not None else None)
+            raise _ReturnSignal(value)
+        elif isinstance(stmt, ast.Break):
+            if self._loop_depth == 0:
+                raise self.error(
+                    "break は for の中だけで使えます。", stmt.line)
+            raise _BreakSignal()
+        elif isinstance(stmt, ast.Continue):
+            if self._loop_depth == 0:
+                raise self.error(
+                    "continue は for の中だけで使えます。", stmt.line)
+            raise _ContinueSignal()
+        elif isinstance(stmt, ast.For):
+            iterable = await self.eval_expr(stmt.iterable)
+            if isinstance(iterable, str):
+                items = list(iterable)
+            elif isinstance(iterable, list):
+                items = list(iterable)
+            else:
+                raise self.error(
+                    "for で回せるのはリストか文字列です。", stmt.line)
+            if len(items) > LOOP_LIMIT:
+                raise self.error(
+                    f"for は{LOOP_LIMIT}件までです。", stmt.line)
+            missing = object()
+            previous = self.env.get(stmt.name, missing)
+            self._loop_depth += 1
+            try:
+                for item in items:
+                    self.env[stmt.name] = item
+                    try:
+                        for inner in stmt.body:
+                            await self.exec_statement(inner)
+                    except _ContinueSignal:
+                        continue
+            except _BreakSignal:
+                pass
+            finally:
+                self._loop_depth -= 1
+                if previous is missing:
+                    self.env.pop(stmt.name, None)
+                else:
+                    self.env[stmt.name] = previous
+        elif isinstance(stmt, ast.ExprStmt):
+            await self.eval_expr(stmt.value)
         elif isinstance(stmt, ast.Log):
             text = to_text(await self.eval_expr(stmt.value))
             self.result.actions.append(Action(kind="log", text=text))
@@ -508,6 +597,8 @@ class Runtime:
     def _augmented(self, current: Any, value: Any, op: str,
                    line: int) -> Any:
         if op == "+=":
+            if isinstance(current, list) and isinstance(value, list):
+                return current + value
             if isinstance(current, str):
                 return current + to_text(value)
             if self._is_number(current) and self._is_number(value):
@@ -721,6 +812,49 @@ class Runtime:
                 else:
                     chunks.append(to_text(await self.eval_expr(part)))
             return "".join(chunks)
+        if isinstance(expr, ast.ListLiteral):
+            if len(expr.items) > LIST_LIMIT:
+                raise self.error(
+                    f"リストは{LIST_LIMIT}件までです。", expr.line)
+            return [await self.eval_expr(item) for item in expr.items]
+        if isinstance(expr, ast.RecordLiteral):
+            record: dict[str, Any] = {}
+            for key, value_expr in expr.items:
+                if key in record:
+                    raise self.error(
+                        f"レコードのキー {key} が重なっています。",
+                        expr.line)
+                record[key] = await self.eval_expr(value_expr)
+            return record
+        if isinstance(expr, ast.Index):
+            target = await self.eval_expr(expr.target)
+            index = await self.eval_expr(expr.index)
+            if isinstance(target, dict):
+                if not isinstance(index, str):
+                    raise self.error(
+                        "レコードのキーは文字列にしてください。",
+                        expr.line)
+                if index not in target:
+                    raise self.error(
+                        f"レコードにキー {index} がありません。",
+                        expr.line)
+                return target[index]
+            if not isinstance(target, (list, str)):
+                raise self.error(
+                    "添字を使えるのはリスト・文字列・レコードです。",
+                    expr.line)
+            if (not self._is_number(index)
+                    or not float(index).is_integer()):
+                raise self.error(
+                    "添字は整数にしてください。", expr.line)
+            position = int(index)
+            if position < 0:
+                position += len(target)
+            if not 0 <= position < len(target):
+                raise self.error(
+                    f"添字 {int(index)} は範囲外です"
+                    f"（{len(target)}件）。", expr.line)
+            return target[position]
         if isinstance(expr, ast.Var):
             if expr.name not in self.env:
                 raise self.error(f"変数 {expr.name} がありません。", expr.line)
@@ -746,6 +880,342 @@ class Runtime:
         if isinstance(expr, ast.Binary):
             return await self._eval_binary(expr)
         raise self.error("知らない式です。", getattr(expr, "line", 1))
+
+    # 📌 関数呼び出し
+    async def _call_function(self, decl: Any, args: list[Any],
+                             line: int) -> Any:
+        if len(args) != len(decl.params):
+            raise self.error(
+                f"関数 {decl.name} の引数は{len(decl.params)}個です。",
+                line)
+        if self._call_depth >= CALL_DEPTH_LIMIT:
+            raise self.error(
+                "関数の呼び出しが深すぎます。再帰を見直してください。",
+                line)
+        # 💡 関数は文脈変数と引数だけを見て、呼び出し元の局所変数は見ない
+        saved_env = self.env
+        new_env: dict[str, Any] = dict(self.context)
+        for key in ("guild_store", "member_store", "global_store",
+                    "voice"):
+            if key in saved_env:
+                new_env[key] = saved_env[key]
+        for (param_name, _type_name), value in zip(decl.params, args):
+            new_env[param_name] = value
+        self.env = new_env
+        self._call_depth += 1
+        try:
+            for stmt in decl.body:
+                await self.exec_statement(stmt)
+            return None
+        except _ReturnSignal as signal:
+            return signal.value
+        finally:
+            self._call_depth -= 1
+            self.env = saved_env
+
+    # 📌 組み込みの補助
+    def _require_args(self, name: str, args: list[Any],
+                      counts: set[int], line: int) -> None:
+        if len(args) not in counts:
+            raise self.error(
+                f"{name} の引数の数が正しくありません。", line)
+
+    def _require_number(self, name: str, value: Any, line: int) -> float:
+        if not self._is_number(value):
+            raise self.error(f"{name} の引数は数値にしてください。", line)
+        return float(value)
+
+    def _require_int(self, name: str, value: Any, line: int) -> int:
+        number = self._require_number(name, value, line)
+        if not number.is_integer():
+            raise self.error(f"{name} の引数は整数にしてください。", line)
+        return int(number)
+
+    def _require_list(self, name: str, value: Any, line: int) -> list[Any]:
+        if not isinstance(value, list):
+            raise self.error(f"{name} の引数はリストにしてください。", line)
+        return value
+
+    def _history_decl(self, name: Any, line: int) -> Any:
+        decl = next((d for d in self.program.histories
+                     if d.name == name), None)
+        if decl is None:
+            raise self.error(
+                f"履歴 {name} が宣言されていません。"
+                f"history {name} {{ limit 1000 }} のように"
+                "宣言してください。", line)
+        return decl
+
+    def _guild_id(self) -> str:
+        guild = self.env.get("guild") or self.context.get("guild")
+        return str(getattr(guild, "id", "") or "")
+
+    async def _builtin(self, name: str, args: list[Any],
+                       line: int) -> Any:
+        # 💡 乱数
+        if name == "random_int":
+            self._require_args(name, args, {2}, line)
+            low = self._require_int(name, args[0], line)
+            high = self._require_int(name, args[1], line)
+            if low > high:
+                raise self.error(
+                    "random_int は小さい順に書いてください"
+                    "（例: random_int(1, 6)）。", line)
+            return self.rng.randint(low, high)
+        if name == "random_number":
+            self._require_args(name, args, {0, 2}, line)
+            if not args:
+                return self.rng.random()
+            low = self._require_number(name, args[0], line)
+            high = self._require_number(name, args[1], line)
+            if low > high:
+                raise self.error(
+                    "random_number は小さい順に書いてください。", line)
+            return self.rng.uniform(low, high)
+        if name == "chance":
+            self._require_args(name, args, {1}, line)
+            probability = self._require_number(name, args[0], line)
+            if not 0 <= probability <= 1:
+                raise self.error(
+                    "chance は0〜1の割合で書いてください"
+                    "（例: chance(0.05)）。", line)
+            return self.rng.random() < probability
+        if name in {"choice", "random_choice"}:
+            self._require_args(name, args, {1}, line)
+            items = self._require_list(name, args[0], line)
+            if not items:
+                raise self.error(
+                    f"{name} のリストが空です。", line)
+            return self.rng.choice(items)
+        if name == "shuffle":
+            self._require_args(name, args, {1}, line)
+            items = list(self._require_list(name, args[0], line))
+            self.rng.shuffle(items)
+            return items
+        # 💡 リスト
+        if name == "count":
+            self._require_args(name, args, {1}, line)
+            if isinstance(args[0], (list, str, dict)):
+                return len(args[0])
+            raise self.error(
+                "count の引数はリスト・文字列・レコードに"
+                "してください。", line)
+        if name in {"append", "push"}:
+            self._require_args(name, args, {2}, line)
+            items = self._require_list(name, args[0], line)
+            if len(items) >= LIST_LIMIT:
+                raise self.error(
+                    f"リストは{LIST_LIMIT}件までです。", line)
+            items.append(args[1])
+            return items
+        if name == "join":
+            self._require_args(name, args, {1, 2}, line)
+            items = self._require_list(name, args[0], line)
+            separator = to_text(args[1]) if len(args) > 1 else "、"
+            return separator.join(to_text(item) for item in items)
+        if name in {"first", "last"}:
+            self._require_args(name, args, {1}, line)
+            items = self._require_list(name, args[0], line)
+            if not items:
+                return None
+            return items[0] if name == "first" else items[-1]
+        if name == "sum":
+            self._require_args(name, args, {1}, line)
+            items = self._require_list(name, args[0], line)
+            total: float = 0
+            for item in items:
+                total += self._require_number(name, item, line)
+            return int(total) if float(total).is_integer() else total
+        if name == "keys":
+            self._require_args(name, args, {1}, line)
+            if not isinstance(args[0], dict):
+                raise self.error(
+                    "keys の引数はレコードにしてください。", line)
+            return list(args[0].keys())
+        # 💡 store の列挙・集計
+        if name in {"store_entries", "store_sum", "store_count",
+                    "top_members"}:
+            return await self._store_aggregate(name, args, line)
+        # 💡 履歴
+        if name == "append_record":
+            self._require_args(name, args, {3}, line)
+            decl = self._history_decl(args[0], line)
+            member = args[1]
+            member_id = ("" if member is None else
+                         str(getattr(member, "id", "") or ""))
+            if member is not None and not member_id:
+                raise self.error(
+                    "append_record の対象メンバーがありません。", line)
+            data = args[2]
+            if not isinstance(data, dict):
+                raise self.error(
+                    "append_record の3番目はレコードにしてください"
+                    "（例: {game: \"dice\"}）。", line)
+            reserved = {"id", "guild_id", "member_id", "created_at"}
+            if reserved & set(data):
+                raise self.error(
+                    "履歴レコードに id、guild_id、member_id、"
+                    "created_at は書けません。自動で付きます。", line)
+            try:
+                encoded = json.dumps(data, ensure_ascii=False)
+            except (TypeError, ValueError):
+                raise self.error(
+                    "履歴レコードには文字列・数値・真偽値・リスト・"
+                    "レコードだけ入れられます。", line) from None
+            if len(encoded) > RECORD_TEXT_LIMIT:
+                raise self.error(
+                    f"履歴レコードは{RECORD_TEXT_LIMIT}文字以内に"
+                    "してください。", line)
+            record = self.store.append_history(
+                decl.name, self._guild_id(), member_id, data,
+                decl.limit)
+            self.result.actions.append(Action(
+                kind="history_append", text=decl.name,
+                details={"history": decl.name, "record": record}))
+            return record
+        if name in {"recent_records", "count_records"}:
+            self._require_args(
+                name, args, {2, 3} if name == "recent_records" else {1, 2},
+                line)
+            decl = self._history_decl(args[0], line)
+            member_id: str | None = None
+            limit = 20
+            rest = args[1:]
+            if name == "recent_records":
+                limit = self._require_int(name, rest[0], line)
+                if not 1 <= limit <= 1000:
+                    raise self.error(
+                        "recent_records の件数は1〜1000にしてください。",
+                        line)
+                rest = rest[1:]
+            if rest:
+                member = rest[0]
+                member_id = ("" if member is None else
+                             str(getattr(member, "id", "") or ""))
+                if member is not None and not member_id:
+                    raise self.error(
+                        f"{name} の対象メンバーがありません。", line)
+            if name == "count_records":
+                return self.store.count_history(
+                    decl.name, self._guild_id(), member_id)
+            return self.store.list_history(
+                decl.name, self._guild_id(), member_id, limit)
+        raise self.error(f"{name} は呼び出せません。", line)
+
+    async def _store_aggregate(self, name: str, args: list[Any],
+                               line: int) -> Any:
+        if name == "top_members":
+            self._require_args(name, args, {2}, line)
+            scope_name, field_name = "member", args[0]
+            limit = self._require_int(name, args[1], line)
+            if not 1 <= limit <= 100:
+                raise self.error(
+                    "top_members の件数は1〜100にしてください。", line)
+        else:
+            self._require_args(name, args, {2}, line)
+            scope_name, field_name = args
+            limit = 0
+        if scope_name not in {"guild", "member", "global"}:
+            raise self.error(
+                "store の範囲は guild、member、global のどれかです。",
+                line)
+        decl = next((d for d in self.program.stores
+                     if d.scope == scope_name), None)
+        if decl is None:
+            raise self.error(
+                f"store {scope_name} の宣言が必要です。", line)
+        field_decl = next((f for f in decl.fields
+                           if f.name == field_name), None)
+        if field_decl is None:
+            raise self.error(
+                f"{scope_name}_store に項目 {field_name} が"
+                "ありません。使えるのは "
+                + "、".join(f.name for f in decl.fields) + " です。",
+                line)
+        entries = self.store.entries(scope_name, str(field_name))
+        guild_id = self._guild_id()
+        rows: list[dict[str, Any]] = []
+        for scope_id, value in entries:
+            if scope_name == "member":
+                saved_guild, _, member_id = scope_id.partition(":")
+                if guild_id and saved_guild != guild_id:
+                    continue
+                rows.append({
+                    "id": scope_id, "guild_id": saved_guild,
+                    "member_id": member_id, "value": value})
+            elif scope_name == "guild":
+                rows.append({
+                    "id": scope_id, "guild_id": scope_id,
+                    "value": value})
+            else:
+                rows.append({"id": scope_id, "value": value})
+        if name == "store_count":
+            return len(rows)
+        if name == "store_sum":
+            if field_decl.type_name != "number":
+                raise self.error(
+                    "store_sum は数値の項目だけに使えます。", line)
+            total = sum(float(row["value"]) for row in rows)
+            return int(total) if float(total).is_integer() else total
+        if name == "store_entries":
+            rows.sort(key=lambda row: str(row["id"]))
+            return rows
+        # 💡 top_members: 数値の大きい順、同点はID順
+        if field_decl.type_name != "number":
+            raise self.error(
+                "top_members は数値の項目だけに使えます。", line)
+        if not guild_id:
+            raise self.error(
+                "top_members はサーバー内だけで使えます。", line)
+        rows.sort(key=lambda row: (-float(row["value"]),
+                                   str(row["member_id"])))
+        guild = self.env.get("guild") or self.context.get("guild")
+        result: list[dict[str, Any]] = []
+        for rank, row in enumerate(rows[:limit], start=1):
+            member_id = str(row["member_id"])
+            member = await self._resolve_member(guild, member_id)
+            display = str(getattr(member, "display_name", "") or
+                          getattr(member, "name", "") or member_id)
+            mention = str(getattr(member, "mention", "") or
+                          f"<@{member_id}>")
+            result.append({
+                "rank": rank, "member_id": member_id, "name": display,
+                "mention": mention, "value": row["value"],
+                "member": member})
+        return result
+
+    async def _resolve_member(self, guild: Any,
+                              member_id: str) -> Any:
+        resolver = getattr(self.adapter, "resolve_member", None)
+        if resolver is not None:
+            try:
+                outcome = resolver(guild, member_id)
+                if inspect.isawaitable(outcome):
+                    outcome = await outcome
+                if outcome is not None:
+                    return outcome
+            except Exception:
+                pass
+        finder = getattr(self.adapter, "find_member", None)
+        if finder is not None:
+            try:
+                outcome = finder(guild, member_id)
+                if inspect.isawaitable(outcome):
+                    outcome = await outcome
+                return outcome
+            except Exception:
+                return None
+        # 💡 実行者本人は文脈から名前を引ける
+        for key in ("member", "author"):
+            person = self.context.get(key)
+            if person is not None and str(
+                    getattr(person, "id", "")) == member_id:
+                return person
+        members = getattr(guild, "members", None) or []
+        for member in members:
+            if str(getattr(member, "id", "")) == member_id:
+                return member
+        return None
 
     # 📌 組み込み呼び出しの評価
     async def _eval_call(self, expr: Any) -> Any:
@@ -777,7 +1247,11 @@ class Runtime:
                     kind=name, text=label, target=created,
                     details={"guild": guild, "extra": extra}))
                 return created
-            raise self.error(f"{name} は呼び出せません。", expr.line)
+            decl = next((d for d in self.program.functions
+                         if d.name == name), None)
+            if decl is not None:
+                return await self._call_function(decl, args, expr.line)
+            return await self._builtin(name, args, expr.line)
         if isinstance(expr.func, ast.Property):
             target = await self.eval_expr(expr.func.target)
             method = expr.func.name
@@ -869,9 +1343,14 @@ class Runtime:
         right = await self.eval_expr(expr.right)
 
         if op == "contains":
+            if isinstance(left, list):
+                return right in left
+            if isinstance(left, dict):
+                return isinstance(right, str) and right in left
             if not isinstance(left, str) or not isinstance(right, str):
                 raise self.error(
-                    "contains の両側は文字列にしてください。", expr.line
+                    "contains の左は文字列・リスト・レコードに"
+                    "してください。", expr.line
                 )
             return right in left
         if op == "==":
@@ -892,6 +1371,11 @@ class Runtime:
                     "比べる値の型が合っていません。", expr.line
                 ) from None
         if op == "+":
+            if isinstance(left, list) and isinstance(right, list):
+                if len(left) + len(right) > LIST_LIMIT:
+                    raise self.error(
+                        f"リストは{LIST_LIMIT}件までです。", expr.line)
+                return left + right
             if isinstance(left, str) or isinstance(right, str):
                 return to_text(left) + to_text(right)
             if self._is_number(left) and self._is_number(right):

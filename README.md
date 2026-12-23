@@ -4,8 +4,8 @@ Discordbot専用言語。拡張子は `.saba`、コマンドは `saba` です。
 
 | 項目 | 内容 |
 |---|---|
-| バージョン | v0.6.0 |
-| 状態 | 第6段階（音声） |
+| バージョン | v0.7.0 |
+| 状態 | 第7段階（乱数・リスト・関数・集計・履歴） |
 | 実装 | Python 3.11+ |
 | ライセンス | MIT |
 
@@ -738,6 +738,99 @@ on message {
 }
 ```
 
+## 乱数・リスト・関数・集計・履歴（第7段階）
+
+ゲーム系Botで必要になる共通処理を言語側へ入れました。
+サンプルは `examples/games.saba` です。
+
+### 乱数とリスト
+
+```saba
+let roll = random_int(1, 6)
+let result = choice(["大吉", "吉", "凶"])
+if chance(0.05) {
+  reply "激レアです"
+}
+let items = [3, 1, 2]
+append(items, 4)
+for item in items {
+  log "{item}"
+}
+reply "{count(items)}件、合計{sum(items)}、{join(items, \"-\")}"
+```
+
+- 乱数: `random_int(min, max)`（両端含む）、
+  `random_number()` / `random_number(min, max)`、
+  `chance(割合)`（0〜1）、`choice(list)`（別名 `random_choice`）、
+  `shuffle(list)`（元のリストは変えない）
+- リスト: `[1, 2, 3]`、添字 `items[0]`（負の添字は後ろから）、
+  `count`、`append` / `push`、`join(list, 区切り)`、
+  `first` / `last`（空なら `none`）、`sum`
+- レコード: `{game: "dice", delta: 10}`、`record.game`、
+  `keys(record)`。文字列補間の中でも使えます
+- 繰り返し: `for item in list { ... }`（文字列も1文字ずつ）、
+  `break` / `continue`。上限は10000件です
+
+### 関数
+
+```saba
+fn record(game: string, delta: number) {
+  member_store.points += delta
+  append_record("game_logs", member, {game: game, delta: delta})
+  return member_store.points
+}
+```
+
+- `fn 名前(引数: 型) { ... }` と `return 値`。再帰も使えます
+  （呼び出しの深さに上限があります）
+- 関数は文脈変数（member、guild、channel など）と store だけを見て、
+  呼び出し元の局所変数は見ません
+- 危険な操作を関数内で使う場合は、関数にも `permission` 宣言が
+  必要で、呼び出し側にも同じ宣言が求められます
+- 組み込みと同じ名前の関数は作れません
+
+### store の列挙・集計とランキング
+
+```saba
+for row in top_members("points", 10) {
+  log "{row.rank}位 {row.name}: {row.value}pt"
+}
+```
+
+- `top_members(項目名, 件数)`: 同じサーバーの member store を
+  数値の大きい順に返します（同点はID順、1〜100件）。
+  各行は `rank` / `member_id` / `name` / `mention` / `value` /
+  `member` を持ちます。サーバー内だけで使えます
+- `store_entries(範囲, 項目名)`、`store_count(範囲, 項目名)`、
+  `store_sum(範囲, 項目名)`: 範囲は `"guild"` / `"member"` /
+  `"global"`。member は同じサーバーの分だけを数えます
+
+### 履歴
+
+```saba
+history game_logs {
+  limit 10000
+}
+
+append_record("game_logs", member, {game: "dice", delta: 10})
+for entry in recent_records("game_logs", 20, member) {
+  log "{entry.game}: {entry.delta}pt"
+}
+log "全{count_records(\"game_logs\", member)}件"
+```
+
+- `history 名前 { limit 件数 }` で宣言します。保持上限を超えた
+  古いレコードは自動で消えます
+- `append_record(履歴名, メンバー, レコード)` で追加します。
+  `id` / `guild_id` / `member_id` / `created_at` は自動で付きます。
+  メンバーに `none` を渡すとサーバー全体の記録になります
+- `recent_records(履歴名, 件数, メンバー)` は新しい順に返します
+  （メンバー省略時はサーバー全体）。`count_records` は件数です
+- 履歴は store と同じ保存先（メモリ / SQLite）へ入ります。
+  サーバーをまたいで漏れません
+
+コマンド名にはハイフンも使えます（例: `command game-logs { ... }`）。
+
 ## 安全側の既定値
 
 - トークンは環境変数 `DISCORD_TOKEN` のみ。値は表示しません。
@@ -817,6 +910,8 @@ Botの権限不足も再現できます。
 永続化も再現でき、`fake.close()` で閉じます。
 音声は `fake.voice_status(guild)` で状態を確認でき、
 `fake.finish_playback(guild)` で再生終了を再現できます。
+乱数は `FakeDiscord.from_file(path, seed=42)` のように種を指定すると
+結果を再現できます。履歴の追加は結果の `history_appends` でも確認できます。
 定時実行は `fake.dispatch_schedule(名前)` で手動実行でき、
 `fake.set_clock(日時)` と `fake.advance_time(秒数)` で
 時刻を進めて発火を確認できます。`advance_time` は
@@ -838,7 +933,7 @@ python -m unittest discover -s tests -v
 
 ## 未実装範囲
 
-第1〜6段階の範囲は実装済みです。次の段階は未定です。
+第1〜7段階の範囲は実装済みです。次の段階は未定です。
 
 今後の計画は [ROADMAP.md](ROADMAP.md)、構成は
 [ARCHITECTURE.md](ARCHITECTURE.md) を参照してください。
