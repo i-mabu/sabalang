@@ -4,8 +4,8 @@ Discordbot専用言語。拡張子は `.saba`、コマンドは `saba` です。
 
 | 項目 | 内容 |
 |---|---|
-| バージョン | v0.8.0 |
-| 状態 | 第8段階（コマンド拡張） |
+| バージョン | v0.9.0 |
+| 状態 | 第9段階（メッセージ・Embed・部品・モーダル） |
 | 実装 | Python 3.11+ |
 | ライセンス | MIT |
 
@@ -21,9 +21,14 @@ SabaLang は、Discordbotを書くためだけの小さな言語です。
 
 ```bash
 pip install .
-# 実Discordへ接続する場合
+# 実Discordへ接続する場合（discord.py 2.7 以上）
 pip install ".[discord]"
 ```
+
+実接続の任意依存は discord.py 2.7 以上です。Components V2
+（`layout`）は 2.6、モーダル内のファイルアップロードは 2.7 で
+追加されたためです。検査・dry-run・テストには discord.py は
+要りません。
 
 開発中は、リポジトリ直下で次でも動きます。
 
@@ -817,6 +822,9 @@ saba run --dry-run examples/commands.saba --command "config set" --option fruit=
 saba run --dry-run examples/commands.saba --command "config find" --autocomplete query=ap
 saba run --dry-run examples/commands.saba --context-user プロフィール
 saba run --dry-run examples/commands.saba --message "!echo こんにちは"
+saba run --dry-run examples/messages.saba --command vote
+saba run --dry-run examples/messages.saba --command pick --select target_user=100000000000000009
+saba run --dry-run examples/messages.saba --command apply --modal application --field assignee=100000000000000009 --field screenshot=a.png
 saba sync --dry-run examples/commands.saba
 saba sync bot.saba
 saba new mybot --template points
@@ -1118,13 +1126,303 @@ log "全{count_records(\"game_logs\", member)}件"
 
 コマンド名にはハイフンも使えます（例: `command game-logs { ... }`）。
 
+## メッセージ・Embed・部品・モーダル（第9段階）
+
+対応範囲表の「2. メッセージ」「3. Embed」「4. 部品」
+「5. モーダル」への対応です。サンプルは
+`examples/messages.saba` です。
+
+### defer / followup / typing
+
+時間のかかるコマンドでは、まず `defer` で応答を保留し、
+終わってから `followup` で送れます。`defer` は最初の応答として
+1回だけ、`followup` は `defer` か `reply` の後だけ使えます
+（`command`、`on button`、`on select`、`on modal`、関数の中）。
+
+```saba
+command slow {
+  description "遅い処理"
+  defer thinking
+  typing channel
+  followup "完了しました"
+  followup ephemeral "補足です"
+}
+```
+
+- `defer ephemeral` / `defer thinking` / `defer ephemeral thinking`
+- `typing`（文脈のチャンネル）/ `typing channel` で
+  タイピング表示を出します。
+- モーダルは最初の応答として開く必要があるため、`defer` や
+  `reply` の後に `show_modal` は書けません（実行時エラー）。
+
+### メッセージの編集・削除・履歴・一括削除
+
+```saba
+edit_message message "新しい本文"
+delete_message message delay 5
+purge_messages channel limit 50 from member contains "spam" reason "掃除"
+```
+
+- `edit_message 対象 "本文"` とブロック形式
+  （`edit_message 対象 { ... }`）が使えます。
+- `delete_message` の `delay` は0〜3600秒です。
+- 一括削除は上限 `limit` が必須で、1〜100です。`limit` は
+  走査件数の上限でもあります（新しい順に最大 `limit` 件を見て、
+  条件に合うものを消します）。ピン留めは安全側として残します。
+  修飾は `from`（メンバー）、`contains`（本文の部分一致、
+  `message_content` intent 必須）、`reason`、`before` / `after`
+  （メッセージ）です。`permission manage_messages` が必要です。
+- 履歴取得は組み込み関数です。いずれも
+  `permission read_message_history` が必要で、件数は1〜100です。
+
+```saba
+let one = fetch_message(channel, "123456789012345678")
+let recent = fetch_messages(channel, 5)
+let filtered = fetch_messages(channel, 5, {from: member, before: one})
+let found = search_messages(channel, "キーワード", 10)
+let deleted = purge_messages(channel, 10, {contains: "spam"})
+```
+
+`fetch_messages` / `search_messages` は新しい順に返します。
+`from` / `contains` で絞る場合は、新しい順に最大200件を
+走査してから絞ります。`search_messages` には
+`message_content` intent も必要です。見つからない
+`fetch_message` は `none` になります。
+
+メッセージのプロパティも増えました: `id`、`content`、
+`clean_content`、`author`、`channel`、`guild`、`pinned`、
+`jump_url`、`created_at`、`edited_at`、`edited`、`reference`、
+`reference_id`、`attachments` / `attachment_count`、`embeds` /
+`embed_count`、`reactions` / `reaction_count`、`mentions` /
+`mention_count`、`role_mentions`、`channel_mentions`、
+`mention_everyone`、`type`、`system`、`tts`、`webhook_id`、
+`poll`。`content` と `clean_content` には `message_content`
+intent が必要です。
+
+### メンション個別許可と返信参照
+
+既定では `@everyone`、`@here`、ロールメンションは無効化され、
+実接続でもメンションは通知されません。必要なときだけ、
+送信ごとに明示的に許可します。
+
+```saba
+reply "{member.mention} さんへ" allow_mention member
+send channel "@everyone お知らせ" allow_mentions everyone
+reply "返しました" reply_to message allow_mentions replied_user
+```
+
+- `allow_mentions users, roles` のように種別で許可できます。
+  種別は `users` / `roles` / `everyone` / `replied_user` です。
+- `allow_mention 対象` は、そのメンバー／ロールだけを許可します。
+- ブロック形式の中にも `allow_mentions`、`allow_mention`、
+  `reply_to` を書けます。
+- `reply_to メッセージ` は返信参照を付けます。`send` と、
+  メッセージ文脈の `reply` / `send_dm` でだけ使えます。
+  コマンドや部品の `reply`、`followup`、`update`、
+  `edit_message` には書けません。
+
+### 投票
+
+```saba
+command vote {
+  description "投票"
+  permission send_polls
+  guild_only
+  reply {
+    content "投票です"
+    poll {
+      question "どちらがよいですか"
+      answer "A案" emoji "🅰️"
+      answer "B案"
+      duration 2 days
+      multiple
+    }
+  }
+}
+```
+
+- `permission send_polls` が必要です。質問は1〜300文字、
+  回答は2〜10件で各1〜55文字、期間は1〜768時間
+  （`duration 数値 hours|days` か `duration_hours 数値`）です。
+- `poll` は `reply` / `followup` / `send` / `send_dm` でだけ
+  使え、Embed・ページ送り・ボタン・選択メニューとは
+  併用できません。ephemeral な返信にも付けられません。
+- 終了は管理操作 `end_poll message`
+  （`permission manage_messages` 必須）です。
+- `message.poll` から `question`、`answers`、`answer_count`、
+  `total_votes`、`multiple`、`expires_at`、`finalized`、
+  `victor` を読めます。
+
+### Embed の拡張と複数Embed
+
+`embed` ブロックを複数書くと、複数Embedとして送れます
+（合計6000文字まで）。`url`、`author`（`url` / `icon` 修飾）、
+`thumbnail`、`image`、`footer` の `icon`、`timestamp`
+（`now` か ISO 8601 文字列）も書けます。URL は `https://`、
+`http://`、`attachment://` で始まるものだけ受け付けます。
+
+```saba
+reply {
+  content "お知らせ"
+  embed {
+    title "題名"
+    url "https://example.com"
+    author "作者" url "https://example.com" icon "https://example.com/icon.png"
+    thumbnail "https://example.com/thumb.png"
+    image "https://example.com/image.png"
+    footer "脚注" icon "https://example.com/footer.png"
+    timestamp now
+  }
+  embed {
+    title "補足"
+  }
+}
+```
+
+### 対象選択メニュー
+
+文字列選択に加えて、ユーザー／ロール／チャンネル／
+mentionable の選択メニューが書けます。placeholder は
+文字列で書きます。
+
+```saba
+select user target "対象を選んでください" {
+  min_values 1
+  max_values 3
+  default member
+}
+select channel destination "送信先" {
+  channel_types text, news
+}
+```
+
+- 種類は `user` / `role` / `channel` / `mentionable` です。
+  `channel_types` はチャンネル選択だけで、`text`、`voice`、
+  `category`、`news`、`stage_voice`、`forum`、`media`、
+  `public_thread`、`private_thread`、`news_thread` から選びます。
+- `default 対象` で初期選択を付けられます（永続部品には
+  付けられません）。文字列選択では `option ... default` か
+  ブロック内の `default "値"` / `default ["値", ...]` です。
+- ハンドラでは従来の `selected`（文字列）に加えて、
+  `selected_count`、`selected_items`（対象のリスト）、
+  `selected_ids`（IDのリスト）が使えます。
+
+### Components V2 レイアウト
+
+`layout` ブロックで、コンテナ・テキスト・区切り・セクション・
+ギャラリー・アクション行を組み立てられます。
+
+```saba
+reply {
+  layout {
+    container color "#5865F2" spoiler {
+      text "# 見出し"
+      separator large
+      section {
+        text "説明"
+        thumbnail "https://example.com/thumb.png" description "画像"
+      }
+      gallery {
+        image "https://example.com/a.png" description "A"
+      }
+      action_row {
+        buttons {
+          button yes "はい" style success
+        }
+      }
+      action_row {
+        select user target "対象" {
+        }
+      }
+    }
+  }
+}
+```
+
+- Discord の仕様どおり、`layout` は本文・Embed・ページ送り・
+  投票とは併用できません。ボタンと選択メニューは
+  `action_row` の中へ書きます。
+- `separator` は `hidden` / `small` / `large`、`section` の
+  テキストは1〜3件でアクセサリ（`thumbnail` か単独 `button`）
+  が必須、`gallery` の画像は1〜10件です。部品は合計40件、
+  固定テキストは合計4000文字までです。
+- 永続部品を含む `layout` は、再起動後に復元するため、
+  テキスト・画像URL・色を固定の文字列／値にしてください。
+
+### モーダルの拡張
+
+フィールドに `type` を書くと、選択メニューや
+ファイルアップロードも置けます。`description`（100文字以内）
+も書けます。
+
+```saba
+modal application {
+  title "申請"
+  field name {
+    label "名前"
+    description "表示名を書いてください"
+    default "{member.display_name}"
+  }
+  field category {
+    label "分類"
+    type select
+    required
+    option "bug" "不具合"
+    option "feature" "要望" default
+  }
+  field assignee {
+    label "担当"
+    type user_select
+    required
+  }
+  field screenshot {
+    label "画像"
+    type file_upload
+    required
+    max_size 1048576
+    extensions png, jpg
+  }
+}
+
+command apply {
+  description "申請"
+  show_modal application with {name: member.display_name}
+}
+```
+
+- `type` は `text`（既定）/ `select` / `user_select` /
+  `role_select` / `channel_select` / `mentionable_select` /
+  `file_upload` です。選択系は `min_values` / `max_values`、
+  `channel_select` は `channel_types` も書けます。
+- 初期値は、宣言側の `default`（固定文字列、補間入り文字列、
+  式のいずれも可）で動的に決められます。表示時に
+  `show_modal ID with {フィールド名: 値}` と書くと、
+  そちらが優先されます。コマンドオプションの値で初期値を
+  決めたい場合は `with` 側で渡してください。
+- 送信値の型は、`text` が文字列、選択系・ファイルは
+  `max_values` が1なら単体、それ以外はリストです。
+  テキスト以外は常に `{フィールド名}_values` というリストも
+  使えます。未選択の単体は、選択系では空文字列、
+  `file_upload` では `none` です。
+- `file_upload` は1〜10件まで、`max_size` は
+  1〜25,000,000バイト、`extensions` で拡張子を絞れます。
+  受け取りだけを行い、ダウンロードや実行はしません。
+  初期値は付けられません。
+
 ## 安全側の既定値
 
 - トークンは環境変数 `DISCORD_TOKEN` のみ。値は表示しません。
 - Bot自身のメッセージは `on message` で処理しません。
 - `@everyone`、`@here`、ロールメンションは、送信時に
-  ゼロ幅スペースを入れて無効化します。実接続でも
-  `AllowedMentions.none()` を使います。
+  ゼロ幅スペースを入れて無効化します。実接続でも既定は
+  メンション無効で、`allow_mention` / `allow_mentions` を
+  書いた送信だけ、指定した対象・種別に限って許可します。
+- 一括削除は上限必須（1〜100、走査件数の上限でもある）で、
+  ピン留めは残します。履歴取得には
+  `read_message_history`、投票には `send_polls` の
+  権限宣言が必要です。
+- モーダルのファイルアップロードは件数・サイズ・拡張子で
+  絞れ、受け取りだけを行います。
 - `message.content` は `message_content` intent の明示が必要です。
 - トークンらしき文字列は検査時に警告します。
 - `owner_only` の部品は実行した人だけが操作でき、一時部品には
@@ -1211,6 +1509,14 @@ Botの権限不足も再現できます。
 流れ、クールダウンは `advance_time(秒数)` で進められます。
 実行文脈は `run_command(..., context="private_channel", install="user")`
 のように指定できます。
+メッセージまわりでは、`fake.add_message("本文", channel=...)` で
+履歴へ種まきし、`fake.messages(channel)` で履歴（古い順）を
+確認できます。投票は `fake.vote_poll(message, "A案")` で
+1票入れられます。対象選択メニューは、オブジェクト、ID文字列、
+メンション文字列のいずれでも `dispatch_select` へ渡せ、
+モーダルの選択系・ファイル欄も `submit_modal` で再現できます
+（ファイルは `FakeAttachment` のリスト）。結果の `followups` /
+`polls` / `layouts` でも内容を確認できます。
 定時実行は `fake.dispatch_schedule(名前)` で手動実行でき、
 `fake.set_clock(日時)` と `fake.advance_time(秒数)` で
 時刻を進めて発火を確認できます。`advance_time` は
@@ -1232,8 +1538,10 @@ python -m unittest discover -s tests -v
 
 ## 未実装範囲
 
-第1〜8段階の範囲は実装済みです。次の段階は未定です。
+第1〜9段階の範囲は実装済みです。次の段階は未定です。
 添付ファイルの送信・画像処理は後段階で扱います。
+Components V2 とモーダル内ファイルアップロードは
+discord.py 2.7 以上で可能な範囲を実装済みです。
 
 今後の計画は [ROADMAP.md](ROADMAP.md)、構成は
 [ARCHITECTURE.md](ARCHITECTURE.md) を参照してください。

@@ -335,6 +335,22 @@ def _result_text(result: Any) -> str:
     for action in result.actions:
         if action.text:
             parts.append(action.text)
+        if action.poll is not None:
+            parts.append(str(action.poll.get("question", "")))
+            parts.extend(
+                str(a.get("text", ""))
+                for a in action.poll.get("answers", []))
+        if action.layout is not None:
+            stack = [action.layout]
+            while stack:
+                node = stack.pop()
+                if isinstance(node, dict):
+                    for key in ("text", "content"):
+                        if isinstance(node.get(key), str):
+                            parts.append(node[key])
+                    stack.extend(node.values())
+                elif isinstance(node, list):
+                    stack.extend(node)
         for embed in action.embeds:
             parts.append(str(embed.get("title", "")))
             parts.append(str(embed.get("description", "")))
@@ -413,7 +429,8 @@ def run_tests(path_text: str = ".") -> TestReport:
         member = FakeMember(permissions={
             "kick_members", "ban_members", "moderate_members",
             "manage_roles", "manage_channels", "manage_messages",
-            "manage_guild", "connect", "speak"},
+            "manage_guild", "connect", "speak",
+            "read_message_history", "send_polls"},
             voice_channel=FakeChannel(
                 id="200000000000000003", name="vc", type="voice"))
         guild = FakeGuild(

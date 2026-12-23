@@ -11,6 +11,8 @@ from .fake import (
     FakeMember,
     FakeMentionable,
     FakeMessage,
+    FakePoll,
+    FakePollAnswer,
     FakeReaction,
     FakeRole,
     FakeTrack,
@@ -30,7 +32,7 @@ from .parser import parse_source
 from .store import MemoryStore, SqliteStore
 from .tts import TextToSpeech
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 
 __all__ = [
     "CheckResult",
@@ -41,6 +43,8 @@ __all__ = [
     "FakeMember",
     "FakeMentionable",
     "FakeMessage",
+    "FakePoll",
+    "FakePollAnswer",
     "FakeReaction",
     "FakeRole",
     "FakeTrack",

@@ -1,0 +1,212 @@
+# 📌 メッセージ・Embed・部品・モーダルのサンプル
+bot "messagesbot" {
+  intents guilds, guild_messages, message_content
+}
+
+on ready {
+  log "メッセージBotが起動しました"
+}
+
+on message {
+  if message.author.bot {
+    stop
+  }
+  if message.content contains "返信して" {
+    reply "返信しました" reply_to message allow_mentions replied_user
+  }
+}
+
+command slow {
+  description "defer と followup のサンプルです"
+  defer thinking
+  typing channel
+  followup "完了しました"
+}
+
+command cards {
+  description "複数Embedのサンプルです"
+  reply {
+    content "{member.mention} さんへのお知らせです"
+    allow_mention member
+    embed {
+      title "お知らせ"
+      url "https://example.com/news"
+      description "詳しくはリンク先を見てください"
+      color "#5865F2"
+      author "運営" url "https://example.com" icon "https://example.com/icon.png"
+      thumbnail "https://example.com/thumb.png"
+      image "https://example.com/image.png"
+      footer "SabaLang" icon "https://example.com/footer.png"
+      timestamp now
+    }
+    embed {
+      title "補足"
+      description "2つ目のEmbedです"
+    }
+  }
+}
+
+command vote {
+  description "投票のサンプルです"
+  permission send_polls
+  guild_only
+  reply {
+    content "投票です"
+    poll {
+      question "どちらがよいですか"
+      answer "A案" emoji "🅰️"
+      answer "B案"
+      duration 2 days
+      multiple
+    }
+  }
+}
+
+command pick {
+  description "対象選択メニューのサンプルです"
+  guild_only
+  reply {
+    content "対象を選んでください"
+    select user target_user "ユーザーを選んでください" {
+      min_values 1
+      max_values 3
+      default member
+    }
+    select role target_role "ロールを選んでください" {
+    }
+    select channel destination "送信先を選んでください" {
+      channel_types text, news
+    }
+    select mentionable target_any "メンション対象を選んでください" {
+    }
+  }
+}
+
+command layout_demo {
+  description "Components V2レイアウトのサンプルです"
+  reply {
+    layout {
+      container color "#5865F2" {
+        text "# レイアウト見出し"
+        separator large
+        section {
+          text "説明文です"
+          thumbnail "https://example.com/thumb.png" description "画像"
+        }
+        gallery {
+          image "https://example.com/a.png" description "A"
+        }
+        action_row {
+          buttons {
+            button layout_yes "はい" style success
+          }
+        }
+        action_row {
+          select user layout_target "対象を選んでください" {
+          }
+        }
+      }
+    }
+  }
+}
+
+command recent {
+  description "履歴取得のサンプルです"
+  permission read_message_history
+  guild_only
+  let messages = fetch_messages(channel, 5)
+  let count = 0
+  for entry in messages {
+    count += 1
+  }
+  reply ephemeral "直近のメッセージは {count} 件です"
+}
+
+command cleanup {
+  description "一括削除のサンプルです"
+  permission manage_messages
+  guild_only
+  let deleted = purge_messages(channel, 10, {contains: "spam", reason: "掃除"})
+  reply ephemeral "削除しました: {deleted} 件"
+}
+
+command edit_demo {
+  description "メッセージ編集のサンプルです"
+  permission read_message_history
+  guild_only
+  send channel "編集前のメッセージです"
+  let messages = fetch_messages(channel, 1)
+  for entry in messages {
+    edit_message entry "編集後のメッセージです"
+  }
+  reply ephemeral "編集しました"
+}
+
+modal application {
+  title "申請"
+  field name {
+    label "名前"
+    description "表示名を書いてください"
+    default "{member.display_name}"
+  }
+  field category {
+    label "分類"
+    type select
+    required
+    option "bug" "不具合"
+    option "feature" "要望" default
+  }
+  field assignee {
+    label "担当"
+    type user_select
+    required
+  }
+  field destination {
+    label "送信先"
+    type channel_select
+    channel_types text
+  }
+  field screenshot {
+    label "画像"
+    type file_upload
+    max_size 1048576
+    extensions png, jpg
+  }
+}
+
+command apply {
+  description "モーダルのサンプルです"
+  show_modal application with {name: member.display_name}
+}
+
+on button layout_yes {
+  reply ephemeral "はいが選ばれました"
+}
+
+on select target_user {
+  reply ephemeral "ユーザー選択: {selected}（{selected_count}件）"
+}
+
+on select target_role {
+  reply ephemeral "ロール選択: {selected}（{selected_count}件）"
+}
+
+on select destination {
+  reply ephemeral "チャンネル選択: {selected}（{selected_count}件）"
+}
+
+on select target_any {
+  reply ephemeral "メンション対象選択: {selected}（{selected_count}件）"
+}
+
+on select layout_target {
+  reply ephemeral "レイアウト内選択: {selected}（{selected_count}件）"
+}
+
+on modal application {
+  let files = 0
+  for entry in screenshot_values {
+    files += 1
+  }
+  reply ephemeral "申請を受け付けました: {name} / {category} / {assignee.mention} / 画像{files}件"
+}

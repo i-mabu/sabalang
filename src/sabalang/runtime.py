@@ -6,6 +6,7 @@ import json
 import random
 import re
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any
 
 from . import ast_nodes as ast
@@ -42,11 +43,19 @@ def clean_speech_text(text: str) -> str:
     return text
 
 
-def sanitize_mentions(text: str) -> str:
-    """@everyone / @here / ロールメンションを既定で無効化する。"""
-    text = text.replace("@everyone", "@\u200beveryone")
-    text = text.replace("@here", "@\u200bhere")
-    return _ROLE_MENTION.sub("<@\u200b&\\1>", text)
+def sanitize_mentions(text: str,
+                      allowed: frozenset | set = frozenset()) -> str:
+    """@everyone / @here / ロールメンションを既定で無効化する。
+
+    allowed に everyone / roles を入れた場合だけ、その種別を
+    そのまま残す（個別許可は AllowedMentions 側で絞る）。
+    """
+    if "everyone" not in allowed:
+        text = text.replace("@everyone", "@\u200beveryone")
+        text = text.replace("@here", "@\u200bhere")
+    if "roles" not in allowed:
+        text = _ROLE_MENTION.sub("<@\u200b&\\1>", text)
+    return text
 
 
 def to_text(value: Any) -> str:
@@ -87,6 +96,14 @@ class Action:
     reason: str = ""
     details: dict[str, Any] = field(default_factory=dict)
 
+    @property
+    def poll(self) -> dict[str, Any] | None:
+        return self.payload.get("poll") if self.payload else None
+
+    @property
+    def layout(self) -> dict[str, Any] | None:
+        return self.payload.get("layout") if self.payload else None
+
 
 @dataclass
 class ExecutionResult:
@@ -108,6 +125,20 @@ class ExecutionResult:
     @property
     def updates(self) -> list[str]:
         return [a.text for a in self.actions if a.kind == "update"]
+
+    @property
+    def followups(self) -> list[str]:
+        return [a.text for a in self.actions if a.kind == "followup"]
+
+    @property
+    def polls(self) -> list[dict[str, Any]]:
+        return [a.payload["poll"] for a in self.actions
+                if a.payload and a.payload.get("poll")]
+
+    @property
+    def layouts(self) -> list[dict[str, Any]]:
+        return [a.payload["layout"] for a in self.actions
+                if a.payload and a.payload.get("layout")]
 
     @property
     def notices(self) -> list[str]:
@@ -144,7 +175,8 @@ class ExecutionResult:
             "kick", "ban", "unban", "timeout", "remove_timeout",
             "add_role", "remove_role", "delete_role", "delete_channel",
             "rename_channel", "set_topic", "pin", "unpin",
-            "delete_message", "add_reaction", "remove_reaction",
+            "delete_message", "purge_messages", "end_poll",
+            "add_reaction", "remove_reaction",
             "clear_reactions", "create_role", "create_channel",
         }
         return [a for a in self.actions if a.kind in kinds]
@@ -245,6 +277,9 @@ class Runtime:
         self.rng = rng or getattr(adapter, "rng", None) or random.Random()
         self._call_depth = 0
         self._loop_depth = 0
+        set_context = getattr(adapter, "set_context", None)
+        if set_context is not None:
+            set_context(context)
         if "guild" in context:
             self.env["voice"] = VoiceView(adapter, context.get("guild"))
         self._inject_stores(context)
@@ -343,26 +378,74 @@ class Runtime:
             body = stmt.then_body if condition else stmt.else_body
             for inner in body:
                 await self.exec_statement(inner)
-        elif isinstance(stmt, ast.Reply):
-            payload = await self._payload(stmt.payload, stmt.value, stmt.line)
-            action = self._action("reply", payload, ephemeral=stmt.ephemeral)
+        elif isinstance(stmt, (ast.Reply, ast.Followup)):
+            kind = "reply" if isinstance(stmt, ast.Reply) else "followup"
+            payload = await self._payload(
+                stmt.payload, stmt.value, stmt.line, stmt.options)
+            action = self._action(kind, payload, ephemeral=stmt.ephemeral)
             self.result.actions.append(action)
-            await self._call_adapter("reply", payload, stmt.ephemeral)
+            await self._call_adapter(kind, payload, stmt.ephemeral,
+                                     line=stmt.line)
+        elif isinstance(stmt, ast.Defer):
+            self.result.actions.append(Action(
+                kind="defer", ephemeral=stmt.ephemeral,
+                details={"thinking": stmt.thinking}))
+            await self._call_adapter(
+                "defer", stmt.ephemeral, stmt.thinking, line=stmt.line)
         elif isinstance(stmt, ast.Send):
             channel = await self.eval_expr(stmt.channel)
-            payload = await self._payload(stmt.payload, stmt.value, stmt.line)
+            if channel is None:
+                raise self.error("送信先のチャンネルがありません。", stmt.line)
+            payload = await self._payload(
+                stmt.payload, stmt.value, stmt.line, stmt.options)
             action = self._action("send", payload, channel=channel)
             self.result.actions.append(action)
-            await self._call_adapter("send", channel, payload)
+            await self._call_adapter("send", channel, payload,
+                                     line=stmt.line)
         elif isinstance(stmt, ast.Update):
-            payload = await self._payload(stmt.payload, stmt.value, stmt.line)
+            payload = await self._payload(
+                stmt.payload, stmt.value, stmt.line, stmt.options)
             action = self._action("update", payload)
             self.result.actions.append(action)
-            await self._call_adapter("update", payload)
+            await self._call_adapter("update", payload, line=stmt.line)
+        elif isinstance(stmt, ast.EditMessage):
+            target = await self.eval_expr(stmt.target)
+            if target is None:
+                raise self.error(
+                    "編集するメッセージがありません。", stmt.line)
+            payload = await self._payload(
+                stmt.payload, stmt.value, stmt.line, stmt.options)
+            action = self._action("edit_message", payload, target=target)
+            self.result.actions.append(action)
+            await self._call_adapter(
+                "edit_message", target, payload, line=stmt.line)
+        elif isinstance(stmt, ast.Typing):
+            channel = (await self.eval_expr(stmt.channel)
+                       if stmt.channel is not None
+                       else self.env.get("channel"))
+            if channel is None:
+                raise self.error(
+                    "タイピング表示のチャンネルがありません。", stmt.line)
+            self.result.actions.append(Action(
+                kind="typing", channel=channel, target=channel))
+            await self._call_adapter("typing", channel, line=stmt.line)
+        elif isinstance(stmt, ast.PurgeMessages):
+            channel = await self.eval_expr(stmt.channel)
+            options = await self._purge_options(stmt.options, stmt.line)
+            action = Action(kind="purge_messages", channel=channel,
+                            target=channel, details=dict(options))
+            self.result.actions.append(action)
+            deleted = await self._call_adapter(
+                "purge_messages", channel, options, line=stmt.line)
+            action.details["deleted_count"] = (
+                int(deleted) if isinstance(deleted, (int, float))
+                and not isinstance(deleted, bool) else 0)
+            action.text = str(action.details["deleted_count"])
         elif isinstance(stmt, ast.ShowModal):
-            modal = self._modal_payload(stmt.modal_id, stmt.line)
+            modal = await self._modal_payload(
+                stmt.modal_id, stmt.line, stmt.defaults)
             self.result.actions.append(Action(kind="modal", modal=modal))
-            await self._call_adapter("show_modal", modal)
+            await self._call_adapter("show_modal", modal, line=stmt.line)
         elif isinstance(stmt, ast.DisableComponents):
             self.result.actions.append(Action(kind="disable"))
             await self._call_adapter("disable_components")
@@ -431,38 +514,132 @@ class Runtime:
                       components=payload.get("components", []),
                       payload=payload, **kwargs)
 
-    async def _payload(self, decl: Any, value: Any, line: int) -> dict[str, Any]:
+    async def _allowed_mentions(self, categories: list[str],
+                                target_exprs: list[Any],
+                                line: int) -> tuple[dict[str, Any], set[str]]:
+        """メンション許可を解決する。既定は全部無効。"""
+        allowed: dict[str, Any] = {
+            "users": False, "roles": False, "everyone": False,
+            "replied_user": False, "user_ids": [], "role_ids": [],
+        }
+        sanitize_allowed: set[str] = set()
+        for kind in categories:
+            if kind not in {"users", "roles", "everyone", "replied_user"}:
+                raise self.error(
+                    f"知らないメンション種別 {kind} です。", line)
+            allowed[kind] = True
+            if kind in {"everyone", "roles"}:
+                sanitize_allowed.add(kind)
+        for expr in target_exprs:
+            target = await self.eval_expr(expr)
+            if target is None:
+                raise self.error(
+                    "allow_mention の対象がありません。", line)
+            target_id = str(getattr(target, "id", "") or "")
+            if not target_id:
+                raise self.error(
+                    "allow_mention の対象が正しくありません。", line)
+            kind = str(getattr(target, "kind", "") or "")
+            mention = str(getattr(target, "mention", "") or "")
+            if kind == "role" or mention.startswith("<@&"):
+                allowed["role_ids"].append(target_id)
+                sanitize_allowed.add("roles")
+            else:
+                allowed["user_ids"].append(target_id)
+        return allowed, sanitize_allowed
+
+    async def _payload(self, decl: Any, value: Any, line: int,
+                       options: dict[str, Any] | None = None
+                       ) -> dict[str, Any]:
+        options = options or {}
         if decl is None:
-            text = sanitize_mentions(to_text(await self.eval_expr(value)))
+            categories = list(options.get("allow_mentions", []))
+            allowed, sanitize_allowed = await self._allowed_mentions(
+                categories, list(options.get("allow_targets", [])), line)
+            text = sanitize_mentions(
+                to_text(await self.eval_expr(value)), sanitize_allowed)
             self._check_length(text, 2000, "本文", line)
+            reference = None
+            if options.get("reference") is not None:
+                reference = await self.eval_expr(options["reference"])
+                if reference is None:
+                    raise self.error(
+                        "reply_to のメッセージがありません。", line)
             return {"content": text, "embeds": [], "components": [],
-                    "timeout": None, "owner_only": False, "pages": []}
-        pages = [await self._page(page) for page in decl.pages]
+                    "timeout": None, "owner_only": False, "pages": [],
+                    "layout": None, "poll": None,
+                    "allowed_mentions": allowed, "reference": reference}
+        allowed, sanitize_allowed = await self._allowed_mentions(
+            list(decl.allow_mentions), list(decl.allow_targets), line)
+        reference = None
+        if decl.reference is not None:
+            reference = await self.eval_expr(decl.reference)
+            if reference is None:
+                raise self.error(
+                    "reply_to のメッセージがありません。", line)
+        pages = [await self._page(page, sanitize_allowed)
+                 for page in decl.pages]
+        layout = None
+        poll = None
         if pages:
             content = pages[0]["content"]
             embeds = pages[0]["embeds"]
             components = self._page_components(0, len(pages))
+        elif decl.layout is not None:
+            content = ""
+            embeds = []
+            layout, components = await self._layout(
+                decl.layout, sanitize_allowed)
         else:
             content = ""
             if decl.content is not None:
                 content = sanitize_mentions(
-                    to_text(await self.eval_expr(decl.content)))
-            embeds = [await self._embed(e) for e in decl.embeds]
-            components = [await self._button(b) for b in decl.buttons]
-            components.extend([await self._select(sel) for sel in decl.selects])
+                    to_text(await self.eval_expr(decl.content)),
+                    sanitize_allowed)
+            embeds = [await self._embed(e, sanitize_allowed)
+                      for e in decl.embeds]
+            components = [await self._button(b, sanitize_allowed)
+                          for b in decl.buttons]
+            components.extend(
+                [await self._select(sel, sanitize_allowed)
+                 for sel in decl.selects])
+            if decl.poll is not None:
+                poll = await self._poll(decl.poll, sanitize_allowed)
         self._check_length(content, 2000, "本文", line)
+        # 💡 Embed 合計は全件で6000文字まで
+        embed_total = sum(self._embed_total(e) for e in embeds)
+        if embed_total > 6000:
+            raise self.error(
+                "embed の合計は全件で6000文字以内です。", line)
         return {"content": content, "embeds": embeds,
                 "components": components, "timeout": decl.timeout,
                 "owner_only": decl.owner_only, "pages": pages,
-                "page_index": 0}
+                "page_index": 0, "layout": layout, "poll": poll,
+                "allowed_mentions": allowed, "reference": reference}
 
-    async def _page(self, page: Any) -> dict[str, Any]:
+    @staticmethod
+    def _embed_total(embed: dict[str, Any]) -> int:
+        total = sum(len(str(embed.get(key, ""))) for key in (
+            "title", "description", "footer", "author"))
+        total += sum(len(f["name"]) + len(f["value"])
+                     for f in embed.get("fields", []))
+        return total
+
+    async def _page(self, page: Any,
+                    sanitize_allowed: set[str] = frozenset()
+                    ) -> dict[str, Any]:
         content = ""
         if page.content is not None:
-            content = sanitize_mentions(to_text(await self.eval_expr(page.content)))
+            content = sanitize_mentions(
+                to_text(await self.eval_expr(page.content)),
+                sanitize_allowed)
         self._check_length(content, 2000, "本文", page.line)
-        return {"content": content,
-                "embeds": [await self._embed(e) for e in page.embeds]}
+        embeds = [await self._embed(e, sanitize_allowed)
+                  for e in page.embeds]
+        if sum(self._embed_total(e) for e in embeds) > 6000:
+            raise self.error(
+                "embed の合計は全件で6000文字以内です。", page.line)
+        return {"content": content, "embeds": embeds}
 
     @staticmethod
     def _page_components(index: int, total: int) -> list[dict[str, Any]]:
@@ -479,12 +656,15 @@ class Runtime:
              "persistent": False, "url": None, "emoji": None},
         ]
 
-    async def _embed(self, decl: Any) -> dict[str, Any]:
+    async def _embed(self, decl: Any,
+                     sanitize_allowed: set[str] = frozenset()
+                     ) -> dict[str, Any]:
         embed: dict[str, Any] = {"fields": []}
         limits = {"title": 256, "description": 4096, "footer": 2048,
                   "author": 256}
         for key, expr, line in decl.items:
-            text = sanitize_mentions(to_text(await self.eval_expr(expr)))
+            text = sanitize_mentions(
+                to_text(await self.eval_expr(expr)), sanitize_allowed)
             if key in limits:
                 self._check_length(text, limits[key], key, line)
             if key == "color":
@@ -492,71 +672,397 @@ class Runtime:
                     raise self.error(
                         "color は #RRGGBB の形で書いてください。", line)
                 embed[key] = int(text[1:], 16)
+            elif key == "timestamp":
+                embed[key] = self._timestamp_text(text, line)
+            elif key in {"url", "thumbnail", "image", "author_url",
+                         "author_icon", "footer_icon"}:
+                self._check_url(text, line, f"embed の {key}")
+                embed[key] = text
             else:
                 embed[key] = text
         for field_decl in decl.fields:
-            name = sanitize_mentions(to_text(await self.eval_expr(field_decl.name)))
-            value = sanitize_mentions(to_text(await self.eval_expr(field_decl.value)))
+            name = sanitize_mentions(
+                to_text(await self.eval_expr(field_decl.name)),
+                sanitize_allowed)
+            value = sanitize_mentions(
+                to_text(await self.eval_expr(field_decl.value)),
+                sanitize_allowed)
             self._check_length(name, 256, "field 名", field_decl.line)
             self._check_length(value, 1024, "field の値", field_decl.line)
             embed["fields"].append({"name": name, "value": value,
                                     "inline": field_decl.inline})
-        total = sum(len(str(v)) for k, v in embed.items() if k != "fields")
-        total += sum(len(f["name"]) + len(f["value"]) for f in embed["fields"])
-        if total > 6000:
+        if self._embed_total(embed) > 6000:
             raise self.error("embed の合計は6000文字以内です。", decl.line)
         return embed
 
-    async def _button(self, decl: Any) -> dict[str, Any]:
-        label = sanitize_mentions(to_text(await self.eval_expr(decl.label)))
+    def _timestamp_text(self, text: str, line: int) -> str:
+        if text == "now":
+            return datetime.now(timezone.utc).isoformat()
+        candidate = text[:-1] + "+00:00" if text.endswith("Z") else text
+        try:
+            parsed = datetime.fromisoformat(candidate)
+        except ValueError:
+            raise self.error(
+                "timestamp は now か ISO 8601 形式"
+                "（例: \"2026-12-23T12:00:00+09:00\"）で"
+                "書いてください。", line) from None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.isoformat()
+
+    def _check_url(self, text: str, line: int, what: str) -> None:
+        if not (text.startswith(("https://", "http://", "attachment://"))
+                and len(text) <= 2048):
+            raise self.error(
+                f"{what} は https:// か http:// で始まるURLに"
+                "してください。", line)
+
+    async def _button(self, decl: Any,
+                      sanitize_allowed: set[str] = frozenset()
+                      ) -> dict[str, Any]:
+        label = sanitize_mentions(
+            to_text(await self.eval_expr(decl.label)), sanitize_allowed)
         self._check_length(label, 80, "button のラベル", decl.line)
+        url = (to_text(await self.eval_expr(decl.url))
+               if decl.url else None)
+        if url:
+            self._check_url(url, decl.line, "link ボタンの url")
         return {"kind": "button", "id": decl.id, "label": label,
-                "style": decl.style,
-                "url": to_text(await self.eval_expr(decl.url)) if decl.url else None,
+                "style": decl.style, "url": url,
                 "emoji": to_text(await self.eval_expr(decl.emoji)) if decl.emoji else None,
                 "disabled": decl.disabled, "persistent": decl.persistent}
 
-    async def _select(self, decl: Any) -> dict[str, Any]:
-        placeholder = sanitize_mentions(
-            to_text(await self.eval_expr(decl.placeholder)))
-        self._check_length(placeholder, 150, "placeholder", decl.line)
+    async def _select_options(self, decl_options: list[Any],
+                              sanitize_allowed: set[str]
+                              ) -> list[dict[str, Any]]:
         options = []
-        for option in decl.options:
+        for option in decl_options:
             value = to_text(await self.eval_expr(option.value))
-            label = sanitize_mentions(to_text(await self.eval_expr(option.label)))
+            label = sanitize_mentions(
+                to_text(await self.eval_expr(option.label)),
+                sanitize_allowed)
             self._check_length(value, 100, "option の値", option.line)
             self._check_length(label, 100, "option のラベル", option.line)
             description = None
             if option.description is not None:
                 description = sanitize_mentions(
-                    to_text(await self.eval_expr(option.description)))
+                    to_text(await self.eval_expr(option.description)),
+                    sanitize_allowed)
                 self._check_length(description, 100, "option の説明",
                                    option.line)
             options.append({
                 "value": value, "label": label,
                 "description": description,
                 "emoji": to_text(await self.eval_expr(option.emoji))
-                if option.emoji else None})
-        return {"kind": "select", "id": decl.id,
-                "placeholder": placeholder, "options": options,
+                if option.emoji else None,
+                "default": bool(getattr(option, "default", False))})
+        return options
+
+    async def _select(self, decl: Any,
+                      sanitize_allowed: set[str] = frozenset()
+                      ) -> dict[str, Any]:
+        placeholder = sanitize_mentions(
+            to_text(await self.eval_expr(decl.placeholder)),
+            sanitize_allowed)
+        self._check_length(placeholder, 150, "placeholder", decl.line)
+        options = await self._select_options(
+            decl.options, sanitize_allowed)
+        default_values: list[Any] = []
+        if decl.default is not None:
+            raw = await self.eval_expr(decl.default)
+            default_values = raw if isinstance(raw, list) else [raw]
+            if decl.kind == "string":
+                default_values = [to_text(v) for v in default_values]
+                known = {o["value"] for o in options}
+                for value in default_values:
+                    if value not in known:
+                        raise self.error(
+                            "select の default が選択肢にありません。",
+                            decl.line)
+                for option in options:
+                    option["default"] = option["value"] in default_values
+            else:
+                for target in default_values:
+                    if target is None or not str(
+                            getattr(target, "id", "") or ""):
+                        raise self.error(
+                            "select の default の対象がありません。",
+                            decl.line)
+            if not decl.min_values <= len(default_values) <= max(
+                    decl.max_values, len(default_values)):
+                raise self.error(
+                    "select の default の件数が正しくありません。",
+                    decl.line)
+            if len(default_values) > decl.max_values:
+                raise self.error(
+                    "select の default が max_values を超えています。",
+                    decl.line)
+        return {"kind": "select", "select_kind": decl.kind,
+                "id": decl.id, "placeholder": placeholder,
+                "options": options,
+                "channel_types": list(decl.channel_types),
+                "default_values": default_values,
                 "min_values": decl.min_values,
                 "max_values": decl.max_values,
                 "disabled": decl.disabled, "persistent": decl.persistent}
 
-    def _modal_payload(self, modal_id: str, line: int) -> dict[str, Any]:
+    # 📌 投票の評価
+    async def _poll(self, decl: Any,
+                    sanitize_allowed: set[str]) -> dict[str, Any]:
+        question = sanitize_mentions(
+            to_text(await self.eval_expr(decl.question)),
+            sanitize_allowed)
+        if not 1 <= len(question) <= 300:
+            raise self.error(
+                "poll の question は1〜300文字にしてください。", decl.line)
+        if not 2 <= len(decl.answers) <= 10:
+            raise self.error(
+                "poll の answer は2〜10件にしてください。", decl.line)
+        answers = []
+        for text_expr, emoji_expr, line in decl.answers:
+            text = sanitize_mentions(
+                to_text(await self.eval_expr(text_expr)), sanitize_allowed)
+            if not 1 <= len(text) <= 55:
+                raise self.error(
+                    "poll の answer は1〜55文字にしてください。", line)
+            emoji = (to_text(await self.eval_expr(emoji_expr))
+                     if emoji_expr is not None else None)
+            answers.append({"text": text, "emoji": emoji})
+        duration_hours = 24
+        if decl.duration_hours is not None:
+            raw = await self.eval_expr(decl.duration_hours)
+            if (not self._is_number(raw)
+                    or not float(raw).is_integer()
+                    or not 1 <= raw <= 768):
+                raise self.error(
+                    "poll の期間は1〜768時間（32日）にしてください。",
+                    decl.line)
+            duration_hours = int(raw)
+        return {"question": question, "answers": answers,
+                "duration_hours": duration_hours,
+                "multiple": bool(decl.multiple)}
+
+    # 📌 Components V2 レイアウトの評価
+    async def _layout(self, decl: Any, sanitize_allowed: set[str]
+                      ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        components: list[dict[str, Any]] = []
+        state = {"count": 0, "text_total": 0}
+
+        async def walk(item: Any) -> dict[str, Any]:
+            state["count"] += 1
+            if item.kind == "container":
+                color = None
+                if item.options.get("color") is not None:
+                    text = to_text(await self.eval_expr(
+                        item.options["color"]))
+                    if not re.fullmatch(r"#[0-9A-Fa-f]{6}", text):
+                        raise self.error(
+                            "color は #RRGGBB の形で書いてください。",
+                            item.line)
+                    color = int(text[1:], 16)
+                return {"kind": "container", "color": color,
+                        "spoiler": bool(item.options.get("spoiler")),
+                        "children": [await walk(child)
+                                     for child in item.children]}
+            if item.kind == "text":
+                text = sanitize_mentions(
+                    to_text(await self.eval_expr(item.value)),
+                    sanitize_allowed)
+                state["text_total"] += len(text)
+                if not text:
+                    raise self.error(
+                        "layout の text が空です。", item.line)
+                return {"kind": "text", "content": text}
+            if item.kind == "separator":
+                return {"kind": "separator",
+                        "visible": item.options.get("visible", True),
+                        "spacing": item.options.get("spacing", "small")}
+            if item.kind == "section":
+                children = [await walk(child) for child in item.children]
+                accessory = item.accessory
+                if isinstance(accessory, ast.ButtonDecl):
+                    state["count"] += 1
+                    button = await self._button(
+                        accessory, sanitize_allowed)
+                    components.append(button)
+                    accessory_data: dict[str, Any] = button
+                else:
+                    accessory_data = await walk(accessory)
+                return {"kind": "section", "children": children,
+                        "accessory": accessory_data}
+            if item.kind == "thumbnail":
+                url = to_text(await self.eval_expr(item.value))
+                self._check_url(url, item.line, "thumbnail")
+                description = None
+                if item.options.get("description") is not None:
+                    description = sanitize_mentions(
+                        to_text(await self.eval_expr(
+                            item.options["description"])),
+                        sanitize_allowed)
+                    self._check_length(
+                        description, 1024, "thumbnail の description",
+                        item.line)
+                return {"kind": "thumbnail", "url": url,
+                        "description": description,
+                        "spoiler": bool(item.options.get("spoiler"))}
+            if item.kind == "gallery":
+                return {"kind": "gallery",
+                        "children": [await walk(child)
+                                     for child in item.children]}
+            if item.kind == "image":
+                url = to_text(await self.eval_expr(item.value))
+                self._check_url(url, item.line, "gallery の image")
+                description = None
+                if item.options.get("description") is not None:
+                    description = sanitize_mentions(
+                        to_text(await self.eval_expr(
+                            item.options["description"])),
+                        sanitize_allowed)
+                    self._check_length(
+                        description, 1024, "image の description",
+                        item.line)
+                return {"kind": "image", "url": url,
+                        "description": description,
+                        "spoiler": bool(item.options.get("spoiler"))}
+            if item.kind == "action_row":
+                buttons = []
+                for button_decl in item.buttons:
+                    state["count"] += 1
+                    button = await self._button(
+                        button_decl, sanitize_allowed)
+                    buttons.append(button)
+                    components.append(button)
+                selects = []
+                for select_decl in item.selects:
+                    state["count"] += 1
+                    select = await self._select(
+                        select_decl, sanitize_allowed)
+                    selects.append(select)
+                    components.append(select)
+                return {"kind": "action_row", "buttons": buttons,
+                        "selects": selects}
+            raise self.error("知らない layout 部品です。", item.line)
+
+        items = [await walk(item) for item in decl.items]
+        if state["count"] > 40:
+            raise self.error(
+                "layout の部品は合計40件までです。", decl.line)
+        if state["text_total"] > 4000:
+            raise self.error(
+                "layout の text は合計4000文字以内にしてください。",
+                decl.line)
+        return {"kind": "layout", "items": items}, components
+
+    # 📌 モーダルの組み立て（動的な初期値を含む）
+    async def _modal_payload(self, modal_id: str, line: int,
+                             defaults_expr: Any = None
+                             ) -> dict[str, Any]:
         modal = next((m for m in self.program.modals if m.id == modal_id), None)
         if modal is None:
             raise self.error(f"モーダル {modal_id} がありません。", line)
-        return {"id": modal.id, "title": modal.title, "fields": [
-            {"name": f.name, "label": f.label, "style": f.style,
-             "required": f.required, "placeholder": f.placeholder,
-             "default": f.default, "min_length": f.min_length,
-             "max_length": f.max_length} for f in modal.fields]}
+        overrides: dict[str, Any] = {}
+        if defaults_expr is not None:
+            raw = await self.eval_expr(defaults_expr)
+            if not isinstance(raw, dict):
+                raise self.error(
+                    "show_modal の with の後ろにはレコードが必要です。",
+                    line)
+            overrides = raw
+            known = {f.name for f in modal.fields}
+            for key in overrides:
+                if key not in known:
+                    raise self.error(
+                        f"モーダル {modal_id} にフィールド {key} が"
+                        "ありません。", line)
+        fields = []
+        for field_decl in modal.fields:
+            if field_decl.name in overrides:
+                default_raw = overrides[field_decl.name]
+                has_default = True
+            elif field_decl.default_expr is not None:
+                default_raw = await self.eval_expr(
+                    field_decl.default_expr)
+                has_default = True
+            elif field_decl.default:
+                default_raw = field_decl.default
+                has_default = True
+            else:
+                default_raw = None
+                has_default = False
+            fields.append(await self._modal_field(
+                field_decl, default_raw, has_default, line))
+        return {"id": modal.id, "title": modal.title, "fields": fields}
+
+    async def _modal_field(self, field_decl: Any, default_raw: Any,
+                           has_default: bool, line: int
+                           ) -> dict[str, Any]:
+        kind = field_decl.kind
+        base: dict[str, Any] = {
+            "name": field_decl.name, "label": field_decl.label,
+            "description": field_decl.description, "kind": kind,
+            "style": field_decl.style, "required": field_decl.required,
+            "placeholder": field_decl.placeholder,
+            "default": "", "default_values": [],
+            "min_length": field_decl.min_length,
+            "max_length": field_decl.max_length,
+            "min_values": field_decl.min_values,
+            "max_values": field_decl.max_values,
+            "channel_types": list(field_decl.channel_types),
+            "options": [], "max_size": field_decl.max_size,
+            "extensions": list(field_decl.extensions),
+        }
+        if kind == "text":
+            if has_default and default_raw is not None:
+                text = sanitize_mentions(to_text(default_raw))
+                self._check_length(text, 4000, "default", line)
+                if (field_decl.max_length is not None
+                        and len(text) > field_decl.max_length):
+                    raise self.error(
+                        "default が max_length を超えています。", line)
+                base["default"] = text
+            return base
+        if kind == "file_upload":
+            if has_default:
+                raise self.error(
+                    "file_upload に default は書けません。", line)
+            return base
+        if kind == "select":
+            base["options"] = await self._select_options(
+                field_decl.options, set())
+            # 💡 option の default は初期選択として扱う
+            base["default_values"] = [
+                o["value"] for o in base["options"] if o.get("default")]
+        if has_default and default_raw is not None:
+            values = (default_raw if isinstance(default_raw, list)
+                      else [default_raw])
+            if kind == "select":
+                values = [to_text(v) for v in values]
+                known = {o["value"] for o in base["options"]}
+                for value in values:
+                    if value not in known:
+                        raise self.error(
+                            "モーダルの default が選択肢にありません。",
+                            line)
+                for option in base["options"]:
+                    option["default"] = option["value"] in values
+            else:
+                for target in values:
+                    if target is None or not str(
+                            getattr(target, "id", "") or ""):
+                        raise self.error(
+                            "モーダルの default の対象がありません。",
+                            line)
+            max_values = field_decl.max_values or 1
+            if len(values) > max_values:
+                raise self.error(
+                    "モーダルの default が max_values を超えています。",
+                    line)
+            base["default_values"] = values
+        return base
 
     def _check_length(self, text: str, limit: int, what: str, line: int) -> None:
         if len(text) > limit:
             raise self.error(f"{what}は{limit}文字以内にしてください。", line)
-
 
     # 📌 代入の実行
     async def _exec_assign(self, stmt: Any) -> None:
@@ -609,6 +1115,38 @@ class Runtime:
             return current - value
         raise self.error("-= の両側は数値にしてください。", line)
 
+    async def _purge_options(self, option_exprs: dict[str, Any],
+                             line: int) -> dict[str, Any]:
+        options: dict[str, Any] = {}
+        for key, expr in option_exprs.items():
+            value = await self.eval_expr(expr)
+            if key == "limit":
+                if (not self._is_number(value)
+                        or not float(value).is_integer()
+                        or not 1 <= value <= 100):
+                    raise self.error(
+                        "purge_messages の limit は1〜100の整数に"
+                        "してください。", line)
+                value = int(value)
+            elif key in {"contains", "reason"}:
+                value = sanitize_mentions(to_text(value))
+                if key == "reason":
+                    self._check_length(value, 512, "reason", line)
+                if key == "contains" and not value:
+                    raise self.error(
+                        "purge_messages の contains が空です。", line)
+            elif key in {"from", "before", "after"}:
+                if value is None:
+                    raise self.error(
+                        f"purge_messages の {key} の対象がありません。",
+                        line)
+            options[key] = value
+        if "limit" not in options:
+            raise self.error(
+                "purge_messages には上限が必須です"
+                "（例: purge_messages channel limit 50）。", line)
+        return options
+
     # 📌 サーバー管理操作の実行
     async def _exec_action(self, stmt: Any) -> None:
         if stmt.kind in VOICE_ACTIONS:
@@ -632,6 +1170,12 @@ class Runtime:
                 raise self.error(
                     "timeout は1分〜28日にしてください。", stmt.line)
             options["duration_minutes"] = minutes
+        if stmt.kind == "delete_message" and "delay" in options:
+            delay = options["delay"]
+            if not self._is_number(delay) or not 0 <= delay <= 3600:
+                raise self.error(
+                    "delay は0〜3600秒にしてください。", stmt.line)
+            options["delay"] = float(delay)
         if stmt.kind == "ban" and "delete_days" in options:
             days = options["delete_days"]
             if not float(days).is_integer() or not 0 <= days <= 7:
@@ -647,7 +1191,13 @@ class Runtime:
             if stmt.payload is not None:
                 payload = await self._payload(stmt.payload, None, stmt.line)
             else:
-                payload = await self._payload(None, stmt.args[1], stmt.line)
+                send_options = {
+                    key: stmt.options[key]
+                    for key in ("allow_mentions", "allow_targets",
+                                "reference")
+                    if key in stmt.options}
+                payload = await self._payload(
+                    None, stmt.args[1], stmt.line, send_options)
             action = self._action("send_dm", payload, channel=target)
             action.target = target
             self.result.actions.append(action)
@@ -1109,7 +1659,105 @@ class Runtime:
                     decl.name, self._guild_id(), member_id)
             return self.store.list_history(
                 decl.name, self._guild_id(), member_id, limit)
+        if name in {"fetch_message", "fetch_messages",
+                    "search_messages", "purge_messages"}:
+            return await self._message_builtin(name, args, line)
         raise self.error(f"{name} は呼び出せません。", line)
+
+    async def _message_builtin(self, name: str, args: list[Any],
+                               line: int) -> Any:
+        if name == "purge_messages":
+            self._require_args(name, args, {2, 3}, line)
+            channel, limit = args[0], args[1]
+            if channel is None:
+                raise self.error(
+                    "purge_messages のチャンネルがありません。", line)
+            if (not self._is_number(limit)
+                    or not float(limit).is_integer()
+                    or not 1 <= limit <= 100):
+                raise self.error(
+                    "purge_messages の上限は1〜100の整数に"
+                    "してください。", line)
+            options: dict[str, Any] = {"limit": int(limit)}
+            if len(args) == 3:
+                if not isinstance(args[2], dict):
+                    raise self.error(
+                        "purge_messages の3番目はレコードに"
+                        "してください。", line)
+                for key, value in args[2].items():
+                    if key not in {"from", "contains", "reason",
+                                   "before", "after"}:
+                        raise self.error(
+                            f"purge_messages に {key} は書けません。",
+                            line)
+                    if key in {"contains", "reason"}:
+                        value = sanitize_mentions(to_text(value))
+                    if value is None:
+                        raise self.error(
+                            f"purge_messages の {key} の対象が"
+                            "ありません。", line)
+                    options[key] = value
+            action = Action(kind="purge_messages", channel=channel,
+                            target=channel, details=dict(options))
+            self.result.actions.append(action)
+            deleted = await self._call_adapter(
+                "purge_messages", channel, options, line=line)
+            count = (int(deleted) if isinstance(deleted, (int, float))
+                     and not isinstance(deleted, bool) else 0)
+            action.details["deleted_count"] = count
+            action.text = str(count)
+            return count
+        if name == "fetch_message":
+            self._require_args(name, args, {2}, line)
+            channel, message_id = args
+            if channel is None or not to_text(message_id).strip():
+                raise self.error(
+                    "fetch_message の対象がありません。", line)
+            found = await self._call_adapter(
+                "fetch_message", channel, to_text(message_id).strip(),
+                line=line)
+            self.result.actions.append(Action(
+                kind="fetch_message", channel=channel, target=found,
+                text=to_text(message_id)))
+            return found
+        if name == "fetch_messages":
+            self._require_args(name, args, {2, 3}, line)
+            channel, limit = args[0], args[1]
+            options = {}
+            if len(args) == 3:
+                if not isinstance(args[2], dict):
+                    raise self.error(
+                        "fetch_messages の3番目はレコードに"
+                        "してください。", line)
+                for key, value in args[2].items():
+                    if key not in {"before", "after", "from"}:
+                        raise self.error(
+                            f"fetch_messages に {key} は書けません。",
+                            line)
+                    options[key] = value
+        else:
+            self._require_args(name, args, {3}, line)
+            channel, keyword, limit = args
+            if not to_text(keyword).strip():
+                raise self.error(
+                    "search_messages のキーワードが空です。", line)
+            options = {"contains": to_text(keyword)}
+        if channel is None:
+            raise self.error(f"{name} のチャンネルがありません。", line)
+        if (not self._is_number(limit)
+                or not float(limit).is_integer()
+                or not 1 <= limit <= 100):
+            raise self.error(
+                "履歴取得の件数は1〜100の整数にしてください。", line)
+        found = await self._call_adapter(
+            "fetch_messages", channel, int(limit), options, line=line)
+        messages = list(found) if isinstance(found, list) else []
+        self.result.actions.append(Action(
+            kind=name, channel=channel, text=str(len(messages)),
+            details={"limit": int(limit), "count": len(messages),
+                     **{k: v for k, v in options.items()
+                        if k == "contains"}}))
+        return messages
 
     async def _store_aggregate(self, name: str, args: list[Any],
                                line: int) -> Any:

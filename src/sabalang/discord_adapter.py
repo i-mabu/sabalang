@@ -103,16 +103,97 @@ class _GuildView:
             len(getattr(raw, "channels", []) or []) if raw else 0)
 
 
+class _PollView:
+    """投票の結果。answers はレコードのリストで返す。"""
+
+    def __init__(self, raw: Any) -> None:
+        self.raw = raw
+        question = getattr(raw, "question", "")
+        self.question = str(getattr(question, "text", question) or "")
+        self.answers = []
+        for answer in getattr(raw, "answers", []) or []:
+            media = getattr(answer, "media", None)
+            self.answers.append({
+                "id": int(getattr(answer, "id", 0) or 0),
+                "text": str(getattr(media, "text", "") or ""),
+                "emoji": str(getattr(media, "emoji", "") or ""),
+                "votes": int(getattr(answer, "vote_count", 0) or 0),
+            })
+        self.answer_count = len(self.answers)
+        self.total_votes = int(getattr(raw, "total_votes", 0) or 0)
+        self.multiple = bool(getattr(raw, "multiple", False))
+        expires = getattr(raw, "expires_at", None)
+        self.expires_at = expires.isoformat() if expires else ""
+        self.finalized = bool(
+            getattr(raw, "is_finalised", False)
+            or getattr(raw, "is_finalized", False))
+        victor_id = getattr(raw, "victor_answer_id", None)
+        self.victor = next(
+            (a["text"] for a in self.answers if a["id"] == victor_id), "")
+
+
 class _MessageView:
     def __init__(self, raw: Any) -> None:
         self.raw = raw
         self.id = str(raw.id)
         self.content = str(getattr(raw, "content", ""))
+        self.clean_content = str(
+            getattr(raw, "clean_content", self.content) or "")
         self.author = _MemberView(raw.author)
         self.channel = _ChannelView(raw.channel)
         self.guild = _GuildView(getattr(raw, "guild", None))
         self.pinned = bool(getattr(raw, "pinned", False))
         self.jump_url = str(getattr(raw, "jump_url", ""))
+        created = getattr(raw, "created_at", None)
+        self.created_at = created.isoformat() if created else ""
+        edited = getattr(raw, "edited_at", None)
+        self.edited_at = edited.isoformat() if edited else ""
+        self.edited = edited is not None
+        reference = getattr(raw, "reference", None)
+        resolved = getattr(reference, "resolved", None)
+        self.reference = (
+            _MessageView(resolved)
+            if resolved is not None and hasattr(resolved, "author")
+            else None)
+        self.reference_id = str(
+            getattr(reference, "message_id", "") or "")
+        self.attachments = [
+            _AttachmentView(item)
+            for item in getattr(raw, "attachments", []) or []]
+        self.attachment_count = len(self.attachments)
+        self.embeds = [
+            {"title": str(getattr(e, "title", "") or ""),
+             "description": str(getattr(e, "description", "") or ""),
+             "url": str(getattr(e, "url", "") or "")}
+            for e in getattr(raw, "embeds", []) or []]
+        self.embed_count = len(self.embeds)
+        self.reactions = [
+            {"emoji": str(getattr(r, "emoji", "")),
+             "count": int(getattr(r, "count", 0) or 0)}
+            for r in getattr(raw, "reactions", []) or []]
+        self.reaction_count = len(self.reactions)
+        self.mentions = [
+            _MemberView(item)
+            for item in getattr(raw, "mentions", []) or []]
+        self.mention_count = len(self.mentions)
+        self.role_mentions = [
+            _RoleView(item)
+            for item in getattr(raw, "role_mentions", []) or []]
+        self.channel_mentions = [
+            _ChannelView(item)
+            for item in getattr(raw, "channel_mentions", []) or []]
+        self.mention_everyone = bool(
+            getattr(raw, "mention_everyone", False))
+        self.type = str(getattr(getattr(raw, "type", None), "name", "")
+                        or getattr(raw, "type", "default"))
+        self.system = bool(
+            getattr(raw, "is_system", lambda: False)()
+            if callable(getattr(raw, "is_system", None))
+            else getattr(raw, "system", False))
+        self.tts = bool(getattr(raw, "tts", False))
+        self.webhook_id = str(getattr(raw, "webhook_id", "") or "")
+        poll = getattr(raw, "poll", None)
+        self.poll = _PollView(poll) if poll is not None else None
 
 
 class _InteractionView:
@@ -272,16 +353,25 @@ def run_bot(program: ast.Program, token: str,
 
     # 📌 画面部品の変換
     def build_embed(data: dict[str, Any]) -> Any:
+        timestamp = None
+        if data.get("timestamp"):
+            timestamp = datetime.fromisoformat(data["timestamp"])
         embed = discord.Embed(
             title=data.get("title") or None,
             description=data.get("description") or None,
             color=data.get("color"),
             url=data.get("url") or None,
+            timestamp=timestamp,
         )
-        if data.get("footer"):
-            embed.set_footer(text=data["footer"])
+        if data.get("footer") or data.get("footer_icon"):
+            embed.set_footer(
+                text=data.get("footer") or None,
+                icon_url=data.get("footer_icon") or None)
         if data.get("author"):
-            embed.set_author(name=data["author"])
+            embed.set_author(
+                name=data["author"],
+                url=data.get("author_url") or None,
+                icon_url=data.get("author_icon") or None)
         if data.get("thumbnail"):
             embed.set_thumbnail(url=data["thumbnail"])
         if data.get("image"):
@@ -292,14 +382,60 @@ def run_bot(program: ast.Program, token: str,
                             inline=field_data.get("inline", False))
         return embed
 
-    def payload_kwargs(payload: dict[str, Any]) -> dict[str, Any]:
+    def build_allowed_mentions(payload: dict[str, Any]) -> Any:
+        data = payload.get("allowed_mentions") or {}
+        user_ids = data.get("user_ids") or []
+        role_ids = data.get("role_ids") or []
+        return discord.AllowedMentions(
+            everyone=bool(data.get("everyone")),
+            users=([discord.Object(id=int(uid)) for uid in user_ids]
+                   if user_ids else bool(data.get("users"))),
+            roles=([discord.Object(id=int(rid)) for rid in role_ids]
+                   if role_ids else bool(data.get("roles"))),
+            replied_user=bool(data.get("replied_user")),
+        )
+
+    def build_poll(data: dict[str, Any]) -> Any:
+        poll = discord.Poll(
+            question=data["question"],
+            duration=timedelta(hours=int(data.get("duration_hours", 24))),
+            multiple=bool(data.get("multiple")),
+        )
+        for answer in data.get("answers", []):
+            poll.add_answer(text=answer["text"],
+                            emoji=answer.get("emoji") or None)
+        return poll
+
+    def payload_kwargs(payload: dict[str, Any], *,
+                       reference: bool = False) -> dict[str, Any]:
         kwargs: dict[str, Any] = {
-            "allowed_mentions": discord.AllowedMentions.none()}
+            "allowed_mentions": build_allowed_mentions(payload)}
+        if payload.get("layout"):
+            # 💡 Components V2 は content / embeds と併用できない
+            return kwargs
         if payload.get("content"):
             kwargs["content"] = payload["content"]
         embeds = [build_embed(e) for e in payload.get("embeds", [])]
         if embeds:
             kwargs["embeds"] = embeds
+        if payload.get("poll"):
+            kwargs["poll"] = build_poll(payload["poll"])
+        if reference and payload.get("reference") is not None:
+            kwargs["reference"] = _unwrap(payload["reference"])
+            allowed = payload.get("allowed_mentions") or {}
+            kwargs["mention_author"] = bool(allowed.get("replied_user"))
+        return kwargs
+
+    def edit_kwargs(payload: dict[str, Any]) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {
+            "allowed_mentions": build_allowed_mentions(payload)}
+        if payload.get("layout"):
+            kwargs["content"] = None
+            kwargs["embeds"] = []
+            return kwargs
+        kwargs["content"] = payload.get("content") or None
+        kwargs["embeds"] = [build_embed(e)
+                            for e in payload.get("embeds", [])]
         return kwargs
 
     async def dispatch_component(event: str, target_id: str,
@@ -337,22 +473,144 @@ def run_bot(program: ast.Program, token: str,
                 {"content": "エラーが発生しました。", "embeds": [],
                  "components": []}, ephemeral=True)
 
-    class SabaView(discord.ui.View):
-        def __init__(self, payload: dict[str, Any],
-                     owner_id: int | None = None) -> None:
-            components = payload.get("components", [])
-            persistent = any(c.get("persistent") for c in components)
-            timeout = None if persistent else (
-                payload.get("timeout") if payload.get("timeout") is not None
-                else 180.0)
-            super().__init__(timeout=timeout)
-            self.payload = payload
-            self.owner_id = owner_id
-            self.owner_only = bool(payload.get("owner_only"))
-            self.message: Any = None
-            self.page_index = int(payload.get("page_index", 0))
-            for component in components:
-                self.add_item(self._make_item(component))
+    def wrap_selected(kind: str, values: list[Any]) -> list[Any]:
+        wrapped = []
+        for value in values:
+            if kind == "string":
+                wrapped.append(str(value))
+            elif kind == "user":
+                wrapped.append(_MemberView(value))
+            elif kind == "role":
+                wrapped.append(_RoleView(value))
+            elif kind == "channel":
+                wrapped.append(_ChannelView(value))
+            elif kind == "mentionable":
+                is_role = value.__class__.__name__ == "Role"
+                wrapped.append(_MentionableView(
+                    value, "role" if is_role else "member"))
+            else:
+                wrapped.append(value)
+        return wrapped
+
+    def make_button(component: dict[str, Any], view: Any) -> Any:
+        style_map = {
+            "primary": discord.ButtonStyle.primary,
+            "secondary": discord.ButtonStyle.secondary,
+            "success": discord.ButtonStyle.success,
+            "danger": discord.ButtonStyle.danger,
+            "link": discord.ButtonStyle.link,
+        }
+        button = discord.ui.Button(
+            label=component.get("label") or None,
+            style=style_map.get(component.get("style"),
+                                discord.ButtonStyle.primary),
+            url=component.get("url"),
+            emoji=component.get("emoji"),
+            disabled=bool(component.get("disabled")),
+            custom_id=None if component.get("style") == "link"
+            else f"sabalang:{component['id']}",
+        )
+        if component.get("style") != "link":
+            async def callback(interaction: Any,
+                               cid: str = component["id"]) -> None:
+                if cid in {"page_prev", "page_next", "page_info"}:
+                    await view._turn_page(interaction, cid)
+                else:
+                    await dispatch_component(
+                        "button", cid, interaction, view=view)
+            button.callback = callback
+        return button
+
+    def make_select(component: dict[str, Any], view: Any = None,
+                    *, in_modal: bool = False) -> Any:
+        kind = component.get("select_kind", "string")
+        common: dict[str, Any] = {
+            "placeholder": component.get("placeholder") or None,
+            "min_values": int(component.get("min_values", 1)),
+            "max_values": int(component.get("max_values", 1)),
+            "disabled": bool(component.get("disabled")),
+            "custom_id": f"sabalang:{component['id']}"
+            if not in_modal else component["id"],
+        }
+        if in_modal:
+            common["required"] = common["min_values"] >= 1
+            common.pop("disabled")
+        if kind == "string":
+            options = [
+                discord.SelectOption(
+                    label=option["label"], value=option["value"],
+                    description=option.get("description"),
+                    emoji=option.get("emoji"),
+                    default=bool(option.get("default")))
+                for option in component.get("options", [])]
+            select = discord.ui.Select(options=options, **common)
+        else:
+            defaults = []
+            for value in component.get("default_values", []):
+                raw = _unwrap(value)
+                if isinstance(raw, (discord.Object, discord.User,
+                                    discord.Member, discord.Role,
+                                    discord.abc.GuildChannel,
+                                    discord.Thread)):
+                    defaults.append(raw)
+                    continue
+                # 💡 偽Discordの対象などはIDだけのObjectへ寄せる
+                if kind == "mentionable":
+                    object_type = (discord.Role if getattr(
+                        value, "kind", "") == "role" else discord.User)
+                else:
+                    object_type = {
+                        "user": discord.User,
+                        "role": discord.Role,
+                        "channel": discord.abc.GuildChannel,
+                    }[kind]
+                defaults.append(discord.Object(
+                    id=int(getattr(value, "id")), type=object_type))
+            if defaults:
+                common["default_values"] = defaults
+            cls = {
+                "user": discord.ui.UserSelect,
+                "role": discord.ui.RoleSelect,
+                "channel": discord.ui.ChannelSelect,
+                "mentionable": discord.ui.MentionableSelect,
+            }[kind]
+            if kind == "channel" and component.get("channel_types"):
+                common["channel_types"] = [
+                    getattr(discord.ChannelType, name)
+                    for name in component["channel_types"]]
+            select = cls(**common)
+        if not in_modal:
+            async def callback(interaction: Any,
+                               cid: str = component["id"],
+                               item: Any = select,
+                               select_kind: str = kind) -> None:
+                raw_values = list(item.values)
+                items = wrap_selected(select_kind, raw_values)
+                if select_kind == "string":
+                    selected = items[0] if items else ""
+                    selected_ids = list(items)
+                else:
+                    selected = (str(getattr(items[0], "mention", "")
+                                    or getattr(items[0], "name", ""))
+                                if items else "")
+                    selected_ids = [str(getattr(i, "id", ""))
+                                    for i in items]
+                await dispatch_component(
+                    "select", cid, interaction,
+                    {"selected": selected,
+                     "selected_count": len(items),
+                     "selected_items": items,
+                     "selected_ids": selected_ids}, view=view)
+
+            select.callback = callback
+        return select
+
+    class _ViewCommon:
+        payload: dict[str, Any]
+        owner_id: int | None
+        owner_only: bool
+        message: Any
+        page_index: int
 
         async def interaction_check(self, interaction: Any) -> bool:
             if (self.owner_only and self.owner_id is not None
@@ -364,76 +622,54 @@ def run_bot(program: ast.Program, token: str,
                 return False
             return True
 
+        def _disable_all(self) -> None:
+            stack = list(self.children)  # type: ignore[attr-defined]
+            while stack:
+                item = stack.pop()
+                if hasattr(item, "disabled"):
+                    try:
+                        item.disabled = True
+                    except Exception:
+                        pass
+                stack.extend(getattr(item, "children", []) or [])
+                accessory = getattr(item, "accessory", None)
+                if accessory is not None:
+                    stack.append(accessory)
+
         async def on_timeout(self) -> None:
-            for item in self.children:
-                item.disabled = True
+            self._disable_all()
             if self.message is not None:
                 try:
                     await self.message.edit(view=self)
                 except Exception:
                     pass
 
-        def _make_item(self, component: dict[str, Any]) -> Any:
-            if component["kind"] == "select":
-                return self._make_select(component)
-            return self._make_button(component)
+        def _init_common(self, payload: dict[str, Any],
+                         owner_id: int | None) -> None:
+            self.payload = payload
+            self.owner_id = owner_id
+            self.owner_only = bool(payload.get("owner_only"))
+            self.message = None
+            self.page_index = int(payload.get("page_index", 0))
 
-        def _make_button(self, component: dict[str, Any]) -> Any:
-            style_map = {
-                "primary": discord.ButtonStyle.primary,
-                "secondary": discord.ButtonStyle.secondary,
-                "success": discord.ButtonStyle.success,
-                "danger": discord.ButtonStyle.danger,
-                "link": discord.ButtonStyle.link,
-            }
-            button = discord.ui.Button(
-                label=component.get("label") or None,
-                style=style_map.get(component.get("style"),
-                                    discord.ButtonStyle.primary),
-                url=component.get("url"),
-                emoji=component.get("emoji"),
-                disabled=bool(component.get("disabled")),
-                custom_id=None if component.get("style") == "link"
-                else f"sabalang:{component['id']}",
-            )
-            if component.get("style") != "link":
-                async def callback(interaction: Any,
-                                   cid: str = component["id"]) -> None:
-                    if cid in {"page_prev", "page_next", "page_info"}:
-                        await self._turn_page(interaction, cid)
-                    else:
-                        await dispatch_component(
-                            "button", cid, interaction, view=self)
-                button.callback = callback
-            return button
+        @staticmethod
+        def _timeout_for(payload: dict[str, Any]) -> float | None:
+            components = payload.get("components", [])
+            if any(c.get("persistent") for c in components):
+                return None
+            timeout = payload.get("timeout")
+            return float(timeout) if timeout is not None else 180.0
 
-        def _make_select(self, component: dict[str, Any]) -> Any:
-            options = [
-                discord.SelectOption(
-                    label=option["label"], value=option["value"],
-                    description=option.get("description"),
-                    emoji=option.get("emoji"))
-                for option in component.get("options", [])]
-            select = discord.ui.Select(
-                placeholder=component.get("placeholder"),
-                options=options,
-                min_values=int(component.get("min_values", 1)),
-                max_values=int(component.get("max_values", 1)),
-                disabled=bool(component.get("disabled")),
-                custom_id=f"sabalang:{component['id']}",
-            )
-
-            async def callback(interaction: Any,
-                               cid: str = component["id"],
-                               item: Any = select) -> None:
-                values = list(item.values)
-                await dispatch_component(
-                    "select", cid, interaction,
-                    {"selected": values[0] if values else "",
-                     "selected_count": len(values)}, view=self)
-
-            select.callback = callback
-            return select
+    class SabaView(_ViewCommon, discord.ui.View):
+        def __init__(self, payload: dict[str, Any],
+                     owner_id: int | None = None) -> None:
+            super().__init__(timeout=self._timeout_for(payload))
+            self._init_common(payload, owner_id)
+            for component in payload.get("components", []):
+                if component["kind"] == "select":
+                    self.add_item(make_select(component, self))
+                else:
+                    self.add_item(make_button(component, self))
 
         async def _turn_page(self, interaction: Any, cid: str) -> None:
             pages = self.payload.get("pages") or []
@@ -454,14 +690,70 @@ def run_bot(program: ast.Program, token: str,
                 self.page_index, len(pages))
             new_view = SabaView(new_payload, self.owner_id)
             new_view.message = interaction.message
-            kwargs = payload_kwargs(new_payload)
-            kwargs.setdefault("content", None)
-            if not new_payload.get("embeds"):
-                kwargs["embeds"] = []
-            await interaction.response.edit_message(view=new_view, **kwargs)
+            kwargs = edit_kwargs(new_payload)
+            await interaction.response.edit_message(
+                view=new_view, **kwargs)
+
+    class SabaLayoutView(_ViewCommon, discord.ui.LayoutView):
+        """Components V2 のレイアウト。"""
+
+        def __init__(self, payload: dict[str, Any],
+                     owner_id: int | None = None) -> None:
+            super().__init__(timeout=self._timeout_for(payload))
+            self._init_common(payload, owner_id)
+            layout = payload.get("layout") or {"items": []}
+            for item in layout.get("items", []):
+                self.add_item(self._build(item))
+
+        def _build(self, item: dict[str, Any]) -> Any:
+            kind = item["kind"]
+            if kind == "container":
+                return discord.ui.Container(
+                    *[self._build(child) for child in item["children"]],
+                    accent_colour=item.get("color"),
+                    spoiler=bool(item.get("spoiler")))
+            if kind == "text":
+                return discord.ui.TextDisplay(item["content"])
+            if kind == "separator":
+                spacing = (discord.SeparatorSpacing.large
+                           if item.get("spacing") == "large"
+                           else discord.SeparatorSpacing.small)
+                return discord.ui.Separator(
+                    visible=bool(item.get("visible", True)),
+                    spacing=spacing)
+            if kind == "section":
+                accessory = item["accessory"]
+                if accessory.get("kind") == "button":
+                    accessory_item = make_button(accessory, self)
+                else:
+                    accessory_item = self._build(accessory)
+                return discord.ui.Section(
+                    *[self._build(child) for child in item["children"]],
+                    accessory=accessory_item)
+            if kind == "thumbnail":
+                return discord.ui.Thumbnail(
+                    item["url"],
+                    description=item.get("description"),
+                    spoiler=bool(item.get("spoiler")))
+            if kind == "gallery":
+                return discord.ui.MediaGallery(*[
+                    discord.MediaGalleryItem(
+                        child["url"],
+                        description=child.get("description"),
+                        spoiler=bool(child.get("spoiler")))
+                    for child in item["children"]])
+            if kind == "action_row":
+                children = [make_button(b, self)
+                            for b in item.get("buttons", [])]
+                children.extend(make_select(sel, self)
+                                for sel in item.get("selects", []))
+                return discord.ui.ActionRow(*children)
+            raise SabaError(f"知らない layout 部品 {kind} です。")
 
     def make_view(payload: dict[str, Any],
                   owner_id: int | None = None) -> Any:
+        if payload.get("layout"):
+            return SabaLayoutView(payload, owner_id)
         if not payload.get("components"):
             return None
         return SabaView(payload, owner_id)
@@ -473,9 +765,19 @@ def run_bot(program: ast.Program, token: str,
                                  custom_id=f"sabalang:{data['id']}",
                                  timeout=900)
                 self.inputs: dict[str, Any] = {}
+                self.field_data = {f["name"]: f for f in data["fields"]}
                 for field_data in data["fields"]:
-                    text_input = discord.ui.TextInput(
-                        label=field_data["label"],
+                    item = self._make_field(field_data)
+                    self.inputs[field_data["name"]] = item
+                    self.add_item(discord.ui.Label(
+                        text=field_data["label"],
+                        description=field_data.get("description") or None,
+                        component=item))
+
+            def _make_field(self, field_data: dict[str, Any]) -> Any:
+                kind = field_data.get("kind", "text")
+                if kind == "text":
+                    return discord.ui.TextInput(
                         style=discord.TextStyle.paragraph
                         if field_data["style"] == "paragraph"
                         else discord.TextStyle.short,
@@ -486,17 +788,92 @@ def run_bot(program: ast.Program, token: str,
                         max_length=field_data.get("max_length"),
                         custom_id=field_data["name"],
                     )
-                    self.inputs[field_data["name"]] = text_input
-                    self.add_item(text_input)
+                if kind == "file_upload":
+                    return discord.ui.FileUpload(
+                        custom_id=field_data["name"],
+                        required=field_data["required"],
+                        min_values=field_data.get("min_values"),
+                        max_values=field_data.get("max_values"),
+                    )
+                select_kind = {
+                    "select": "string", "user_select": "user",
+                    "role_select": "role", "channel_select": "channel",
+                    "mentionable_select": "mentionable",
+                }[kind]
+                component = {
+                    "id": field_data["name"], "select_kind": select_kind,
+                    "placeholder": field_data.get("placeholder"),
+                    "options": field_data.get("options", []),
+                    "channel_types": field_data.get("channel_types", []),
+                    "default_values": field_data.get("default_values", []),
+                    "min_values": field_data.get("min_values") or 0,
+                    "max_values": field_data.get("max_values") or 1,
+                    "disabled": False,
+                }
+                return make_select(component, in_modal=True)
 
             async def on_submit(self, interaction: Any) -> None:
-                values = {name: str(item.value)
-                          for name, item in self.inputs.items()}
+                values: dict[str, Any] = {}
+                for name, item in self.inputs.items():
+                    field_data = self.field_data[name]
+                    kind = field_data.get("kind", "text")
+                    if kind == "text":
+                        values[name] = str(item.value)
+                        continue
+                    raw_values = list(getattr(item, "values", []) or [])
+                    max_values = int(field_data.get("max_values") or 1)
+                    if kind == "file_upload":
+                        attachments = [_AttachmentView(v)
+                                       for v in raw_values]
+                        problem = self._file_problem(
+                            field_data, attachments)
+                        if problem:
+                            await interaction.response.send_message(
+                                problem, ephemeral=True,
+                                allowed_mentions=(
+                                    discord.AllowedMentions.none()))
+                            return
+                        values[f"{name}_values"] = attachments
+                        values[name] = (
+                            attachments[0]
+                            if max_values == 1 and attachments
+                            else attachments if max_values != 1 else None)
+                        continue
+                    select_kind = {
+                        "select": "string", "user_select": "user",
+                        "role_select": "role",
+                        "channel_select": "channel",
+                        "mentionable_select": "mentionable",
+                    }[kind]
+                    items = wrap_selected(select_kind, raw_values)
+                    values[f"{name}_values"] = items
+                    values[name] = (
+                        items[0] if max_values == 1 and items
+                        else items if max_values != 1 else "")
                 await dispatch_component(
                     "modal", data["id"], interaction, values)
 
-        return SabaModal()
+            @staticmethod
+            def _file_problem(field_data: dict[str, Any],
+                              attachments: list[Any]) -> str | None:
+                # 💡 サイズと拡張子は安全側に検査してから渡す
+                max_size = field_data.get("max_size") or 10_000_000
+                extensions = field_data.get("extensions") or []
+                for attachment in attachments:
+                    if attachment.size > max_size:
+                        return (f"{field_data['label']} のファイルが"
+                                f"大きすぎます（{max_size}バイトまで）。")
+                    if extensions:
+                        suffix = (attachment.filename.rsplit(".", 1)[-1]
+                                  .lower()
+                                  if "." in attachment.filename else "")
+                        if suffix not in extensions:
+                            return (f"{field_data['label']} は "
+                                    + "、".join(extensions)
+                                    + " のファイルだけ受け付けます。")
+                return None
 
+        return SabaModal()
 
     # 📌 音声接続と再生キュー（サーバーごと）
     tts_engine = TextToSpeech.from_env()
@@ -811,7 +1188,95 @@ def run_bot(program: ast.Program, token: str,
 
         async def delete_message(self, message: Any,
                                  options: dict[str, Any]) -> None:
-            await _unwrap(message).delete()
+            delay = options.get("delay")
+            await _unwrap(message).delete(
+                delay=float(delay) if delay else None)
+
+        async def edit_message(self, message: Any,
+                               payload: Any) -> None:
+            if isinstance(payload, str):
+                payload = {"content": payload, "embeds": [],
+                           "components": []}
+            view = make_view(payload)
+            sent = await _unwrap(message).edit(
+                view=view, **edit_kwargs(payload))
+            if view is not None:
+                view.message = sent
+            payload["message"] = _MessageView(sent)
+
+        async def typing(self, channel: Any) -> None:
+            await _unwrap(channel).typing()
+
+        async def fetch_message(self, channel: Any,
+                                message_id: str) -> Any:
+            try:
+                found = await _unwrap(channel).fetch_message(
+                    int(message_id))
+            except Exception as exc:
+                if type(exc).__name__ == "NotFound":
+                    return None
+                raise
+            return _MessageView(found)
+
+        async def fetch_messages(self, channel: Any, limit: int,
+                                 options: dict[str, Any]) -> list[Any]:
+            raw_channel = _unwrap(channel)
+            kwargs: dict[str, Any] = {}
+            for key in ("before", "after"):
+                if options.get(key) is not None:
+                    kwargs[key] = _unwrap(options[key])
+            # 💡 絞り込みがあるときは多めに読んでから絞る（上限200件）
+            scan = 200 if (options.get("from")
+                           or options.get("contains")) else limit
+            found = []
+            async for message in raw_channel.history(
+                    limit=scan, **kwargs):
+                sender = options.get("from")
+                if sender is not None and str(
+                        message.author.id) != str(
+                        getattr(sender, "id", "")):
+                    continue
+                contains = options.get("contains")
+                if contains and contains not in (
+                        getattr(message, "content", "") or ""):
+                    continue
+                found.append(_MessageView(message))
+                if len(found) >= limit:
+                    break
+            return found
+
+        async def purge_messages(self, channel: Any,
+                                 options: dict[str, Any]) -> int:
+            raw_channel = _unwrap(channel)
+            limit = int(options["limit"])
+
+            def check(message: Any) -> bool:
+                # 💡 ピン留めは安全側として残す
+                if getattr(message, "pinned", False):
+                    return False
+                sender = options.get("from")
+                if sender is not None and str(
+                        message.author.id) != str(
+                        getattr(sender, "id", "")):
+                    return False
+                contains = options.get("contains")
+                if contains and contains not in (
+                        getattr(message, "content", "") or ""):
+                    return False
+                return True
+
+            kwargs: dict[str, Any] = {
+                "limit": limit, "check": check,
+                "reason": self._reason(options)}
+            for key in ("before", "after"):
+                if options.get(key) is not None:
+                    kwargs[key] = _unwrap(options[key])
+            deleted = await raw_channel.purge(**kwargs)
+            return len(deleted)
+
+        async def end_poll(self, message: Any,
+                           options: dict[str, Any]) -> None:
+            await _unwrap(message).end_poll()
 
         async def add_reaction(self, message: Any, emoji: str,
                                options: dict[str, Any]) -> None:
@@ -831,9 +1296,10 @@ def run_bot(program: ast.Program, token: str,
                            "components": []}
             view = make_view(payload)
             sent = await _unwrap(member).send(
-                view=view, **payload_kwargs(payload))
+                view=view, **payload_kwargs(payload, reference=True))
             if view is not None:
                 view.message = sent
+            payload["message"] = _MessageView(sent)
 
         async def create_role(self, guild: Any, name: str,
                               color: str) -> Any:
@@ -914,19 +1380,38 @@ def run_bot(program: ast.Program, token: str,
             if isinstance(payload, str):
                 payload = {"content": payload, "embeds": [], "components": []}
             view = make_view(payload, self.message.author.id)
-            sent = await self.message.reply(
-                view=view, **payload_kwargs(payload))
+            if payload.get("reference") is not None:
+                sent = await self.message.channel.send(
+                    view=view, **payload_kwargs(payload, reference=True))
+            else:
+                allowed = payload.get("allowed_mentions") or {}
+                sent = await self.message.reply(
+                    view=view, mention_author=bool(
+                        allowed.get("replied_user")),
+                    **payload_kwargs(payload))
             if view is not None:
                 view.message = sent
+            payload["message"] = _MessageView(sent)
 
         async def send(self, channel: Any, payload: Any) -> None:
             if isinstance(payload, str):
                 payload = {"content": payload, "embeds": [], "components": []}
             view = make_view(payload, self.message.author.id)
             sent = await _unwrap(channel).send(
-                view=view, **payload_kwargs(payload))
+                view=view, **payload_kwargs(payload, reference=True))
             if view is not None:
                 view.message = sent
+            payload["message"] = _MessageView(sent)
+
+        async def defer(self, ephemeral: bool = False,
+                        thinking: bool = False) -> None:
+            raise SabaError(
+                "defer はコマンドや部品の応答でだけ使えます。")
+
+        async def followup(self, payload: Any,
+                           ephemeral: bool = False) -> None:
+            raise SabaError(
+                "followup はコマンドや部品の応答でだけ使えます。")
 
         async def show_modal(self, modal: dict[str, Any]) -> None:
             print("モーダルはコマンドかボタンから開いてください。")
@@ -942,9 +1427,41 @@ def run_bot(program: ast.Program, token: str,
         def _guild_raw(self) -> Any:
             return getattr(self.interaction, "guild", None)
 
+        async def defer(self, ephemeral: bool = False,
+                        thinking: bool = False) -> None:
+            if self.interaction.response.is_done():
+                raise SabaError(
+                    "defer は最初の応答として1回だけ使えます。")
+            await self.interaction.response.defer(
+                ephemeral=ephemeral, thinking=thinking)
+
+        async def followup(self, payload: Any,
+                           ephemeral: bool = False) -> None:
+            if not self.interaction.response.is_done():
+                raise SabaError(
+                    "followup の前に defer か reply が必要です。")
+            if isinstance(payload, str):
+                payload = {"content": payload, "embeds": [],
+                           "components": []}
+            if payload.get("reference") is not None:
+                raise SabaError(
+                    "followup に reply_to は使えません。"
+                    "send で送ってください。")
+            view = make_view(payload, self.interaction.user.id)
+            sent = await self.interaction.followup.send(
+                ephemeral=ephemeral, view=view, wait=True,
+                **payload_kwargs(payload))
+            if view is not None:
+                view.message = sent
+            payload["message"] = _MessageView(sent)
+
         async def reply(self, payload: Any, ephemeral: bool = False) -> None:
             if isinstance(payload, str):
                 payload = {"content": payload, "embeds": [], "components": []}
+            if payload.get("reference") is not None:
+                raise SabaError(
+                    "コマンドや部品の reply に reply_to は使えません。"
+                    "send で送ってください。")
             view = make_view(payload, self.interaction.user.id)
             if self.interaction.response.is_done():
                 sent = await self.interaction.followup.send(
@@ -957,24 +1474,23 @@ def run_bot(program: ast.Program, token: str,
                 sent = await self.interaction.original_response()
             if view is not None:
                 view.message = sent
+            payload["message"] = _MessageView(sent)
 
         async def send(self, channel: Any, payload: Any) -> None:
             if isinstance(payload, str):
                 payload = {"content": payload, "embeds": [], "components": []}
             view = make_view(payload, self.interaction.user.id)
             sent = await _unwrap(channel).send(
-                view=view, **payload_kwargs(payload))
+                view=view, **payload_kwargs(payload, reference=True))
             if view is not None:
                 view.message = sent
+            payload["message"] = _MessageView(sent)
 
         async def update(self, payload: Any) -> None:
             if isinstance(payload, str):
                 payload = {"content": payload, "embeds": [], "components": []}
             view = make_view(payload, self.interaction.user.id)
-            kwargs = payload_kwargs(payload)
-            kwargs.setdefault("content", None)
-            if not payload.get("embeds"):
-                kwargs["embeds"] = []
+            kwargs = edit_kwargs(payload)
             if self.interaction.response.is_done():
                 message = getattr(self.interaction, "message", None)
                 if message is not None:
@@ -986,13 +1502,21 @@ def run_bot(program: ast.Program, token: str,
                 view.message = getattr(self.interaction, "message", None)
 
         async def show_modal(self, modal: dict[str, Any]) -> None:
+            if self.interaction.response.is_done():
+                raise SabaError(
+                    "モーダルは最初の応答として開いてください。"
+                    "defer や reply の後には開けません。")
             await self.interaction.response.send_modal(build_modal(modal))
 
         async def disable_components(self) -> None:
             if self.view is None:
                 return
-            for item in self.view.children:
-                item.disabled = True
+            disable = getattr(self.view, "_disable_all", None)
+            if disable is not None:
+                disable()
+            else:
+                for item in self.view.children:
+                    item.disabled = True
             message = getattr(self.interaction, "message", None)
             if message is not None:
                 await message.edit(view=self.view)
@@ -1019,10 +1543,16 @@ def run_bot(program: ast.Program, token: str,
                     payload = {"content": payload, "embeds": [],
                                "components": []}
                 view = make_view(payload)
-                sent = await self.message.reply(
-                    view=view, **payload_kwargs(payload))
+                if payload.get("reference") is not None:
+                    sent = await self.message.channel.send(
+                        view=view,
+                        **payload_kwargs(payload, reference=True))
+                else:
+                    sent = await self.message.reply(
+                        view=view, **payload_kwargs(payload))
                 if view is not None:
                     view.message = sent
+                payload["message"] = _MessageView(sent)
                 return
             print(payload.get("content", "") if isinstance(payload, dict)
                   else payload)
@@ -1032,9 +1562,20 @@ def run_bot(program: ast.Program, token: str,
                 payload = {"content": payload, "embeds": [], "components": []}
             view = make_view(payload)
             sent = await _unwrap(channel).send(
-                view=view, **payload_kwargs(payload))
+                view=view, **payload_kwargs(payload, reference=True))
             if view is not None:
                 view.message = sent
+            payload["message"] = _MessageView(sent)
+
+        async def defer(self, ephemeral: bool = False,
+                        thinking: bool = False) -> None:
+            raise SabaError(
+                "defer はコマンドや部品の応答でだけ使えます。")
+
+        async def followup(self, payload: Any,
+                           ephemeral: bool = False) -> None:
+            raise SabaError(
+                "followup はコマンドや部品の応答でだけ使えます。")
 
         def log(self, text: str) -> None:
             print(text)
@@ -1049,8 +1590,11 @@ def run_bot(program: ast.Program, token: str,
         _persistent_registered = True
         bodies = [h.body for h in program.handlers]
         bodies.extend(c.body for c in program.all_commands())
+        bodies.extend(f.body for f in program.functions)
+        bodies.extend(d.body for d in program.schedules)
         stack: list[Any] = [stmt for body in bodies for stmt in body]
         components: list[dict[str, Any]] = []
+        layout_payloads: list[dict[str, Any]] = []
         seen: set[str] = set()
         # 💡 永続部品は固定ラベルだけなので、文脈なしで組み立てられる
         helper = Runtime(program, LogAdapter(), {}, "ready")
@@ -1058,20 +1602,48 @@ def run_bot(program: ast.Program, token: str,
             node = stack.pop()
             payload_decl = getattr(node, "payload", None)
             if payload_decl is not None:
-                for button in payload_decl.buttons:
-                    if button.persistent and button.id not in seen:
-                        seen.add(button.id)
-                        components.append(await helper._button(button))
-                for select in payload_decl.selects:
-                    if select.persistent and select.id not in seen:
-                        seen.add(select.id)
-                        components.append(await helper._select(select))
-            for attr in ("then_body", "else_body"):
+                if getattr(payload_decl, "layout", None) is not None:
+                    layout = payload_decl.layout
+                    layout_stack = list(layout.items)
+                    has_persistent = False
+                    while layout_stack:
+                        item = layout_stack.pop()
+                        layout_stack.extend(item.children)
+                        accessory = getattr(item, "accessory", None)
+                        if accessory is not None and hasattr(
+                                accessory, "persistent"):
+                            has_persistent = has_persistent or bool(
+                                accessory.persistent)
+                        elif accessory is not None:
+                            layout_stack.append(accessory)
+                        has_persistent = has_persistent or any(
+                            b.persistent for b in item.buttons) or any(
+                            sel.persistent for sel in item.selects)
+                    if has_persistent:
+                        payload = await helper._payload(
+                            payload_decl, None, payload_decl.line)
+                        key = ",".join(sorted(
+                            c["id"] for c in payload["components"]))
+                        if key not in seen:
+                            seen.add(key)
+                            layout_payloads.append(payload)
+                else:
+                    for button in payload_decl.buttons:
+                        if button.persistent and button.id not in seen:
+                            seen.add(button.id)
+                            components.append(await helper._button(button))
+                    for select in payload_decl.selects:
+                        if select.persistent and select.id not in seen:
+                            seen.add(select.id)
+                            components.append(await helper._select(select))
+            for attr in ("then_body", "else_body", "body"):
                 stack.extend(getattr(node, attr, []) or [])
         if components:
             client.add_view(SabaView({
                 "content": "", "embeds": [], "components": components,
                 "timeout": None, "owner_only": False, "pages": []}))
+        for payload in layout_payloads:
+            client.add_view(SabaLayoutView(payload))
 
     # 📌 定時実行
     _schedules_started = False

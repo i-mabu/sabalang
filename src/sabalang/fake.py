@@ -122,6 +122,7 @@ class FakeChannel:
     topic: str = ""
     guild: Any = None
     deleted: bool = False
+    messages: list[Any] = field(default_factory=list)
 
     @property
     def mention(self) -> str:
@@ -161,6 +162,38 @@ class FakeGuild:
 
 
 @dataclass
+class FakePollAnswer:
+    text: str = ""
+    emoji: str | None = None
+    votes: int = 0
+    id: int = 1
+
+
+@dataclass
+class FakePoll:
+    question: str = ""
+    answers: list[FakePollAnswer] = field(default_factory=list)
+    multiple: bool = False
+    duration_hours: int = 24
+    expires_at: str = ""
+    finalized: bool = False
+
+    @property
+    def total_votes(self) -> int:
+        return sum(answer.votes for answer in self.answers)
+
+    @property
+    def answer_count(self) -> int:
+        return len(self.answers)
+
+    @property
+    def victor(self) -> str:
+        if not self.answers or self.total_votes == 0:
+            return ""
+        return max(self.answers, key=lambda a: a.votes).text
+
+
+@dataclass
 class FakeMessage:
     content: str = ""
     author: FakeMember = field(default_factory=FakeMember)
@@ -172,11 +205,54 @@ class FakeMessage:
     deleted: bool = False
     reactions: list[str] = field(default_factory=list)
     attachments: list[FakeAttachment] = field(default_factory=list)
+    created_at: str = "2026-01-01T00:00:00+00:00"
+    edited_at: str = ""
+    reference: Any = None
+    mentions: list[Any] = field(default_factory=list)
+    role_mentions: list[Any] = field(default_factory=list)
+    channel_mentions: list[Any] = field(default_factory=list)
+    mention_everyone: bool = False
+    type: str = "default"
+    system: bool = False
+    tts: bool = False
+    webhook_id: str = ""
+    embeds: list[dict[str, Any]] = field(default_factory=list)
+    poll: FakePoll | None = None
+    layout: dict[str, Any] | None = None
+    components: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def jump_url(self) -> str:
         return (f"https://discord.com/channels/{self.guild.id}/"
                 f"{self.channel.id}/{self.id}")
+
+    @property
+    def clean_content(self) -> str:
+        return self.content
+
+    @property
+    def edited(self) -> bool:
+        return bool(self.edited_at)
+
+    @property
+    def reference_id(self) -> str:
+        return str(getattr(self.reference, "id", "") or "")
+
+    @property
+    def attachment_count(self) -> int:
+        return len(self.attachments)
+
+    @property
+    def embed_count(self) -> int:
+        return len(self.embeds)
+
+    @property
+    def reaction_count(self) -> int:
+        return len(self.reactions)
+
+    @property
+    def mention_count(self) -> int:
+        return len(self.mentions)
 
 
 @dataclass
@@ -233,32 +309,133 @@ class _RecordingAdapter:
         self.actions: list[Action] = []
         # 💡 サーバーごとの音声状態
         self.voice_states: dict[str, dict[str, Any]] = {}
+        # 💡 チャンネルごとのメッセージ履歴（古い順）
+        self.histories: dict[str, list[FakeMessage]] = {}
+        self.current_channel: Any = None
+        self.current_guild: Any = None
+        self.current_author: Any = None
+        self.bot_member = FakeMember(
+            id="100000000000000000", name="sabalang",
+            display_name="SabaLang", bot=True)
+        self._next_message_id = 400000000000000100
+        # 💡 インタラクションの応答状態（defer / followup の確認用）
+        self.deferred = False
+        self.responded = False
+
+    def set_context(self, context: dict[str, Any]) -> None:
+        self.current_channel = context.get("channel")
+        self.current_guild = context.get("guild")
+        self.current_author = context.get("author") or context.get("member")
+        self.deferred = False
+        self.responded = False
+
+    # 📌 履歴への登録
+    def register_message(self, message: FakeMessage) -> FakeMessage:
+        channel_id = str(getattr(message.channel, "id", "") or "")
+        history = self.histories.setdefault(channel_id, [])
+        if all(known.id != message.id for known in history):
+            history.append(message)
+        channel_messages = getattr(message.channel, "messages", None)
+        if isinstance(channel_messages, list) and all(
+                known.id != message.id for known in channel_messages):
+            channel_messages.append(message)
+        return message
+
+    def _sent_message(self, payload: dict[str, Any], channel: Any,
+                      guild: Any = None) -> FakeMessage:
+        self._next_message_id += 1
+        poll = None
+        if payload.get("poll"):
+            data = payload["poll"]
+            poll = FakePoll(
+                question=data["question"],
+                answers=[FakePollAnswer(
+                    text=answer["text"], emoji=answer.get("emoji"),
+                    id=index + 1)
+                    for index, answer in enumerate(data["answers"])],
+                multiple=bool(data.get("multiple")),
+                duration_hours=int(data.get("duration_hours", 24)))
+        message = FakeMessage(
+            content=payload.get("content", ""),
+            author=self.bot_member,
+            channel=channel if isinstance(channel, FakeChannel)
+            else FakeChannel(id=str(getattr(channel, "id", "") or ""),
+                             name="dm", type="private"),
+            guild=guild or self.current_guild or FakeGuild(),
+            id=str(self._next_message_id),
+            is_self=True,
+            reference=payload.get("reference"),
+            embeds=list(payload.get("embeds", [])),
+            poll=poll,
+            layout=payload.get("layout"),
+            components=list(payload.get("components", [])),
+        )
+        payload["message"] = message
+        return self.register_message(message)
+
+    def _payload_action(self, kind: str, payload: Any,
+                        channel: Any = None,
+                        ephemeral: bool = False) -> dict[str, Any]:
+        if isinstance(payload, str):
+            payload = {"content": payload, "embeds": [], "components": []}
+        self.actions.append(Action(
+            kind=kind, text=payload.get("content", ""),
+            ephemeral=ephemeral, channel=channel,
+            embeds=payload.get("embeds", []),
+            components=payload.get("components", []), payload=payload))
+        return payload
 
     def reply(self, payload: Any, ephemeral: bool = False) -> None:
-        if isinstance(payload, str):
-            payload = {"content": payload, "embeds": [], "components": []}
+        payload = self._payload_action("reply", payload,
+                                       ephemeral=ephemeral)
+        self.responded = True
+        if not ephemeral:
+            self._sent_message(
+                payload, self.current_channel or FakeChannel())
+
+    def followup(self, payload: Any, ephemeral: bool = False) -> None:
+        if not (self.deferred or self.responded):
+            raise SabaError(
+                "followup の前に defer か reply が必要です。")
+        payload = self._payload_action("followup", payload,
+                                       ephemeral=ephemeral)
+        self.responded = True
+        if not ephemeral:
+            self._sent_message(
+                payload, self.current_channel or FakeChannel())
+
+    def defer(self, ephemeral: bool = False,
+              thinking: bool = False) -> None:
+        if self.deferred or self.responded:
+            raise SabaError("defer は最初の応答として1回だけ使えます。")
+        self.deferred = True
         self.actions.append(Action(
-            kind="reply", text=payload.get("content", ""),
-            ephemeral=ephemeral, embeds=payload.get("embeds", []),
-            components=payload.get("components", []), payload=payload))
+            kind="defer", ephemeral=ephemeral,
+            details={"thinking": thinking}))
 
     def send(self, channel: Any, payload: Any) -> None:
-        if isinstance(payload, str):
-            payload = {"content": payload, "embeds": [], "components": []}
-        self.actions.append(Action(
-            kind="send", text=payload.get("content", ""), channel=channel,
-            embeds=payload.get("embeds", []),
-            components=payload.get("components", []), payload=payload))
+        payload = self._payload_action("send", payload, channel=channel)
+        self._sent_message(payload, channel)
 
     def update(self, payload: Any) -> None:
-        if isinstance(payload, str):
-            payload = {"content": payload, "embeds": [], "components": []}
+        payload = self._payload_action("update", payload)
+        self.responded = True
+
+    def edit_message(self, message: Any, payload: Any) -> None:
+        payload = self._payload_action("edit_message", payload)
+        message.content = payload.get("content", "")
+        message.embeds = list(payload.get("embeds", []))
+        message.layout = payload.get("layout")
+        message.components = list(payload.get("components", []))
+        message.edited_at = "2026-01-01T00:00:01+00:00"
+        payload["message"] = message
+
+    def typing(self, channel: Any) -> None:
         self.actions.append(Action(
-            kind="update", text=payload.get("content", ""),
-            embeds=payload.get("embeds", []),
-            components=payload.get("components", []), payload=payload))
+            kind="typing", channel=channel, target=channel))
 
     def show_modal(self, modal: dict[str, Any]) -> None:
+        self.responded = True
         self.actions.append(Action(kind="modal", modal=modal))
 
     def disable_components(self) -> None:
@@ -266,6 +443,78 @@ class _RecordingAdapter:
 
     def log(self, text: str) -> None:
         self.actions.append(Action(kind="log", text=text))
+
+    # 📌 履歴取得と一括削除
+    def _history(self, channel: Any) -> list[FakeMessage]:
+        channel_id = str(getattr(channel, "id", "") or "")
+        history = self.histories.get(channel_id)
+        if history is None:
+            history = list(getattr(channel, "messages", []) or [])
+            self.histories[channel_id] = history
+        return history
+
+    def fetch_message(self, channel: Any,
+                      message_id: str) -> FakeMessage | None:
+        for message in self._history(channel):
+            if message.id == str(message_id) and not message.deleted:
+                return message
+        return None
+
+    def fetch_messages(self, channel: Any, limit: int,
+                       options: dict[str, Any]) -> list[FakeMessage]:
+        messages = [m for m in self._history(channel) if not m.deleted]
+        before = options.get("before")
+        after = options.get("after")
+        if before is not None:
+            messages = [m for m in messages
+                        if int(m.id) < int(getattr(before, "id", 0))]
+        if after is not None:
+            messages = [m for m in messages
+                        if int(m.id) > int(getattr(after, "id", 0))]
+        # 💡 絞り込みがあるときは新しい順に最大200件を走査する
+        scan = 200 if (options.get("from")
+                       or options.get("contains")) else limit
+        messages = list(reversed(messages))[:scan]
+        sender = options.get("from")
+        if sender is not None:
+            messages = [m for m in messages
+                        if m.author.id == str(getattr(sender, "id", ""))]
+        contains = options.get("contains")
+        if contains:
+            messages = [m for m in messages if contains in m.content]
+        # 💡 新しい順に返す
+        return messages[:limit]
+
+    def purge_messages(self, channel: Any,
+                       options: dict[str, Any]) -> int:
+        limit = int(options["limit"])
+        # 💡 limit は走査件数の上限でもある（実Discordの purge と同じ）
+        candidates = self.fetch_messages(channel, limit, {
+            key: options[key] for key in ("before", "after")
+            if key in options})
+        deleted = 0
+        for message in candidates:
+            sender = options.get("from")
+            if sender is not None and message.author.id != str(
+                    getattr(sender, "id", "")):
+                continue
+            contains = options.get("contains")
+            if contains and contains not in message.content:
+                continue
+            # 💡 ピン留めは安全側として残す
+            if message.pinned:
+                continue
+            message.deleted = True
+            deleted += 1
+        self._record("purge_messages", channel,
+                     {**options, "deleted_count": deleted},
+                     text=str(deleted))
+        return deleted
+
+    def end_poll(self, message: Any, options: dict[str, Any]) -> None:
+        if getattr(message, "poll", None) is not None:
+            message.poll.finalized = True
+        self._record("end_poll", message, options)
 
     # 📌 サーバー管理操作（偽の状態へ反映する）
     def _record(self, kind: str, target: Any, options: dict[str, Any],
@@ -360,6 +609,7 @@ class _RecordingAdapter:
             channel=member, target=member,
             embeds=payload.get("embeds", []),
             components=payload.get("components", []), payload=payload))
+        self._sent_message(payload, member)
 
     # 📌 音声操作（偽の状態へ反映する）
     def _voice_state(self, guild: Any) -> dict[str, Any]:
@@ -548,6 +798,53 @@ class FakeDiscord:
         path = Path(path)
         return cls.from_source(
             path.read_text(encoding="utf-8"), str(path), **kwargs)
+
+    # 📌 履歴の種まきと投票の再現
+    def add_message(self, content: str = "", *,
+                    author: FakeMember | None = None,
+                    channel: FakeChannel | None = None,
+                    guild: FakeGuild | None = None,
+                    **kwargs: Any) -> FakeMessage:
+        """履歴へメッセージを1件足す（fetch / purge の検証用）。"""
+        author = author or FakeMember()
+        channel = channel or FakeChannel()
+        guild = guild or FakeGuild()
+        self._register_guild(guild)
+        if "id" not in kwargs:
+            self.adapter._next_message_id += 1
+            kwargs["id"] = str(self.adapter._next_message_id)
+        message = FakeMessage(
+            content=content, author=author, channel=channel,
+            guild=guild, **kwargs)
+        return self.adapter.register_message(message)
+
+    def messages(self, channel: FakeChannel | None = None
+                 ) -> list[FakeMessage]:
+        """チャンネル履歴（古い順、削除済みを除く）を返す。"""
+        channel = channel or FakeChannel()
+        return [m for m in self.adapter._history(channel)
+                if not m.deleted]
+
+    def vote_poll(self, message: FakeMessage,
+                  answer: str | int, *,
+                  member: FakeMember | None = None) -> FakePoll:
+        """投票へ1票入れる。answer は本文か1始まりの番号。"""
+        if message.poll is None:
+            raise SabaError("このメッセージには投票がありません。",
+                            None, self.program.filename)
+        if message.poll.finalized:
+            raise SabaError("この投票は終了しています。",
+                            None, self.program.filename)
+        target = None
+        for index, candidate in enumerate(message.poll.answers):
+            if answer == candidate.text or answer == index + 1:
+                target = candidate
+                break
+        if target is None:
+            raise SabaError("投票の選択肢がありません。",
+                            None, self.program.filename)
+        target.votes += 1
+        return message.poll
 
     # 📌 イベント投入
     def dispatch_ready(self) -> ExecutionResult:
@@ -874,6 +1171,7 @@ class FakeDiscord:
             is_self=is_self,
             attachments=list(attachments or []),
         )
+        self.adapter.register_message(message)
         # 💡 Bot自身のメッセージは既定で処理しない
         if is_self:
             return ExecutionResult(stopped=True)
@@ -1452,6 +1750,7 @@ class FakeDiscord:
                     "expires_at": self.now + 900.0,
                     "persistent": False,
                     "payload": payload,
+                    "modal": action.modal,
                     "component": {"kind": "modal", "id": action.modal["id"]},
                 }
 
@@ -1459,14 +1758,35 @@ class FakeDiscord:
         found: set[str] = set()
         bodies = [h.body for h in self.program.handlers]
         bodies.extend(c.body for c in self.program.all_commands())
+        bodies.extend(f.body for f in self.program.functions)
+        bodies.extend(d.body for d in self.program.schedules)
         stack: list[Any] = [stmt for body in bodies for stmt in body]
         while stack:
             node = stack.pop()
             payload = getattr(node, "payload", None)
             if payload is not None:
-                items = payload.buttons if kind == "button" else payload.selects
+                items = (payload.buttons if kind == "button"
+                         else payload.selects)
                 found.update(item.id for item in items if item.persistent)
-            for attr in ("then_body", "else_body"):
+                layout = getattr(payload, "layout", None)
+                if layout is not None:
+                    layout_stack = list(layout.items)
+                    while layout_stack:
+                        item = layout_stack.pop()
+                        layout_stack.extend(item.children)
+                        accessory = getattr(item, "accessory", None)
+                        if accessory is not None and hasattr(
+                                accessory, "persistent"):
+                            if kind == "button" and accessory.persistent:
+                                found.add(accessory.id)
+                        elif accessory is not None:
+                            layout_stack.append(accessory)
+                        layout_items = (item.buttons if kind == "button"
+                                        else item.selects)
+                        found.update(
+                            entry.id for entry in layout_items
+                            if entry.persistent)
+            for attr in ("then_body", "else_body", "body"):
                 stack.extend(getattr(node, attr, []) or [])
         return found
 
@@ -1493,6 +1813,43 @@ class FakeDiscord:
                 kind="notice",
                 text="この操作は実行した人だけが使えます。")])
         return session, None
+
+    def _select_decl_component(self, component_id: str) -> dict[str, Any]:
+        # 💡 再起動後相当（セッションなし）でも宣言から種類を引く
+        bodies = [h.body for h in self.program.handlers]
+        bodies.extend(c.body for c in self.program.all_commands())
+        bodies.extend(f.body for f in self.program.functions)
+        bodies.extend(d.body for d in self.program.schedules)
+        stack: list[Any] = [stmt for body in bodies for stmt in body]
+        while stack:
+            node = stack.pop()
+            payload = getattr(node, "payload", None)
+            if payload is not None:
+                selects = list(payload.selects)
+                layout = getattr(payload, "layout", None)
+                if layout is not None:
+                    layout_stack = list(layout.items)
+                    while layout_stack:
+                        item = layout_stack.pop()
+                        layout_stack.extend(item.children)
+                        accessory = getattr(item, "accessory", None)
+                        if accessory is not None and not hasattr(
+                                accessory, "persistent"):
+                            layout_stack.append(accessory)
+                        selects.extend(item.selects)
+                for decl in selects:
+                    if decl.id == component_id:
+                        return {
+                            "select_kind": decl.kind,
+                            "options": [{"value": o.value}
+                                        for o in decl.options],
+                            "channel_types": list(decl.channel_types),
+                            "min_values": decl.min_values,
+                            "max_values": decl.max_values,
+                        }
+            for attr in ("then_body", "else_body", "body"):
+                stack.extend(getattr(node, attr, []) or [])
+        return {}
 
     def dispatch_button(self, component_id: str, *,
                         member: FakeMember | None = None,
@@ -1545,7 +1902,7 @@ class FakeDiscord:
         return ExecutionResult(actions=[action])
 
     def dispatch_select(self, component_id: str,
-                        values: str | list[str], *,
+                        values: Any, *,
                         member: FakeMember | None = None,
                         channel: FakeChannel | None = None,
                         guild: FakeGuild | None = None) -> ExecutionResult:
@@ -1553,8 +1910,53 @@ class FakeDiscord:
             component_id, values, member=member, channel=channel,
             guild=guild))
 
+    def _resolve_selected(self, kind: str, raw: Any,
+                          guild: FakeGuild) -> Any:
+        """選択値を対象オブジェクトへ解決する。"""
+        import re as _re
+
+        if kind == "string":
+            return str(raw)
+        if not isinstance(raw, str):
+            if kind == "mentionable" and isinstance(
+                    raw, (FakeMember, FakeRole)):
+                return (FakeMentionable.from_role(raw)
+                        if isinstance(raw, FakeRole)
+                        else FakeMentionable.from_member(raw))
+            return raw
+        text = raw.strip()
+        member_match = _re.fullmatch(r"<@!?([0-9]+)>", text)
+        role_match = _re.fullmatch(r"<@&([0-9]+)>", text)
+        channel_match = _re.fullmatch(r"<#([0-9]+)>", text)
+        if kind == "user":
+            wanted = member_match.group(1) if member_match else text
+            return next((m for m in guild.members if m.id == wanted),
+                        FakeMember(id=wanted))
+        if kind == "role":
+            wanted = role_match.group(1) if role_match else text
+            return next((r for r in guild.roles if r.id == wanted),
+                        FakeRole(id=wanted))
+        if kind == "channel":
+            wanted = channel_match.group(1) if channel_match else text
+            return next((c for c in guild.channels if c.id == wanted),
+                        FakeChannel(id=wanted))
+        # 💡 mentionable
+        if role_match:
+            role = next((r for r in guild.roles
+                         if r.id == role_match.group(1)),
+                        FakeRole(id=role_match.group(1)))
+            return FakeMentionable.from_role(role)
+        wanted = member_match.group(1) if member_match else text
+        member = next((m for m in guild.members if m.id == wanted), None)
+        if member is not None:
+            return FakeMentionable.from_member(member)
+        role = next((r for r in guild.roles if r.id == wanted), None)
+        if role is not None:
+            return FakeMentionable.from_role(role)
+        return FakeMentionable(id=wanted, mention=f"<@{wanted}>")
+
     async def _dispatch_select(self, component_id: str,
-                               values: str | list[str], *,
+                               values: Any, *,
                                member: FakeMember | None = None,
                                channel: FakeChannel | None = None,
                                guild: FakeGuild | None = None
@@ -1566,34 +1968,65 @@ class FakeDiscord:
         if notice is not None:
             return notice
         assert session is not None
-        selected_values = [values] if isinstance(values, str) else list(values)
+        if isinstance(values, (str, FakeMember, FakeRole, FakeChannel,
+                               FakeMentionable)):
+            raw_values = [values]
+        else:
+            raw_values = list(values)
         component = session.get("component") or {}
-        options = component.get("options") or []
-        known = {option["value"] for option in options}
-        if known and any(value not in known for value in selected_values):
-            raise SabaError("選択肢に無い値が選ばれました。",
+        if not component:
+            component = self._select_decl_component(component_id)
+        kind = component.get("select_kind", "string")
+        if kind == "string":
+            selected_values = [str(v) for v in raw_values]
+            options = component.get("options") or []
+            known = {option["value"] for option in options}
+            if known and any(value not in known
+                             for value in selected_values):
+                raise SabaError("選択肢に無い値が選ばれました。",
+                                None, self.program.filename)
+            selected_items: list[Any] = list(selected_values)
+            selected_ids = list(selected_values)
+            selected_text = selected_values[0] if selected_values else ""
+        else:
+            selected_items = [self._resolve_selected(kind, raw, guild)
+                              for raw in raw_values]
+            channel_types = component.get("channel_types") or []
+            if kind == "channel" and channel_types:
+                for item in selected_items:
+                    if getattr(item, "type", "text") not in channel_types:
+                        raise SabaError(
+                            "選べない種類のチャンネルが選ばれました。",
                             None, self.program.filename)
+            selected_ids = [str(getattr(item, "id", ""))
+                            for item in selected_items]
+            first = selected_items[0] if selected_items else None
+            selected_text = str(getattr(first, "mention", "")
+                                or getattr(first, "name", "") or "")
         min_values = int(component.get("min_values", 1))
         max_values = int(component.get("max_values", 1))
-        if not min_values <= len(selected_values) <= max_values:
+        if not min_values <= len(raw_values) <= max_values:
             raise SabaError(
                 f"選択は{min_values}〜{max_values}件にしてください。",
                 None, self.program.filename)
         extra = {
-            "selected": selected_values[0] if selected_values else "",
-            "selected_count": len(selected_values),
+            "selected": selected_text,
+            "selected_count": len(raw_values),
+            "selected_items": selected_items,
+            "selected_ids": selected_ids,
         }
         return await self._run_component_handler(
             "select", component_id, member, channel, guild, extra)
 
-    def submit_modal(self, modal_id: str, fields: dict[str, str], *,
+    def submit_modal(self, modal_id: str, fields: dict[str, Any], *,
                      member: FakeMember | None = None,
                      channel: FakeChannel | None = None,
                      guild: FakeGuild | None = None) -> ExecutionResult:
         return asyncio.run(self._submit_modal(
             modal_id, fields, member=member, channel=channel, guild=guild))
 
-    async def _submit_modal(self, modal_id: str, fields: dict[str, str], *,
+    async def _submit_modal(self, modal_id: str,
+                            fields: dict[str, Any], *,
                             member: FakeMember | None = None,
                             channel: FakeChannel | None = None,
                             guild: FakeGuild | None = None
@@ -1608,23 +2041,101 @@ class FakeDiscord:
         if modal is None:
             raise SabaError(f"モーダル {modal_id} がありません。",
                             None, self.program.filename)
+        shown = {}
+        if session is not None and session.get("modal"):
+            shown = {f["name"]: f for f in session["modal"]["fields"]}
         values: dict[str, Any] = {}
         for field_decl in modal.fields:
-            value = fields.get(field_decl.name, field_decl.default)
-            if field_decl.required and not str(value).strip():
-                raise SabaError(f"{field_decl.label} が必要です。",
+            shown_field = shown.get(field_decl.name, {})
+            if field_decl.name in fields:
+                raw = fields[field_decl.name]
+            elif field_decl.kind == "text":
+                raw = shown_field.get("default", field_decl.default)
+            else:
+                raw = shown_field.get("default_values", [])
+            if field_decl.kind == "text":
+                value = str(raw)
+                if field_decl.required and not value.strip():
+                    raise SabaError(f"{field_decl.label} が必要です。",
+                                    field_decl.line, self.program.filename)
+                if field_decl.min_length is not None and len(value) < field_decl.min_length:
+                    raise SabaError(
+                        f"{field_decl.label} は{field_decl.min_length}文字以上"
+                        "にしてください。", field_decl.line,
+                        self.program.filename)
+                if field_decl.max_length is not None and len(value) > field_decl.max_length:
+                    raise SabaError(
+                        f"{field_decl.label} は{field_decl.max_length}文字以内"
+                        "にしてください。", field_decl.line,
+                        self.program.filename)
+                values[field_decl.name] = sanitize_mentions(value)
+                continue
+            raw_values = raw if isinstance(raw, list) else (
+                [] if raw in (None, "") else [raw])
+            min_values = field_decl.min_values or 0
+            max_values = field_decl.max_values or 1
+            if not min_values <= len(raw_values) <= max_values:
+                raise SabaError(
+                    f"{field_decl.label} は{min_values}〜{max_values}件に"
+                    "してください。", field_decl.line,
+                    self.program.filename)
+            if field_decl.kind == "file_upload":
+                attachments = []
+                max_size = field_decl.max_size or 10_000_000
+                for item in raw_values:
+                    if not isinstance(item, FakeAttachment):
+                        raise SabaError(
+                            f"{field_decl.label} にはファイルが必要です。",
+                            field_decl.line, self.program.filename)
+                    if item.size > max_size:
+                        raise SabaError(
+                            f"{field_decl.label} のファイルが大きすぎます"
+                            f"（{max_size}バイトまで）。",
+                            field_decl.line, self.program.filename)
+                    if field_decl.extensions:
+                        suffix = (item.filename.rsplit(".", 1)[-1].lower()
+                                  if "." in item.filename else "")
+                        if suffix not in field_decl.extensions:
+                            raise SabaError(
+                                f"{field_decl.label} は "
+                                + "、".join(field_decl.extensions)
+                                + " のファイルだけ受け付けます。",
                                 field_decl.line, self.program.filename)
-            if field_decl.min_length is not None and len(value) < field_decl.min_length:
-                raise SabaError(
-                    f"{field_decl.label} は{field_decl.min_length}文字以上"
-                    "にしてください。", field_decl.line,
-                    self.program.filename)
-            if field_decl.max_length is not None and len(value) > field_decl.max_length:
-                raise SabaError(
-                    f"{field_decl.label} は{field_decl.max_length}文字以内"
-                    "にしてください。", field_decl.line,
-                    self.program.filename)
-            values[field_decl.name] = sanitize_mentions(str(value))
+                    attachments.append(item)
+                values[f"{field_decl.name}_values"] = attachments
+                values[field_decl.name] = (
+                    attachments[0] if max_values == 1 and attachments
+                    else attachments if max_values != 1 else None)
+                continue
+            kind_map = {
+                "select": "string", "user_select": "user",
+                "role_select": "role", "channel_select": "channel",
+                "mentionable_select": "mentionable",
+            }
+            kind = kind_map[field_decl.kind]
+            items = [self._resolve_selected(kind, item, guild)
+                     for item in raw_values]
+            if kind == "string":
+                known = {str(o.value.value) for o in field_decl.options
+                         if hasattr(o.value, "value")}
+                if known and any(item not in known for item in items):
+                    raise SabaError(
+                        f"{field_decl.label} に選択肢に無い値が"
+                        "選ばれました。", field_decl.line,
+                        self.program.filename)
+                items = [sanitize_mentions(item) for item in items]
+            if kind == "channel" and field_decl.channel_types:
+                for item in items:
+                    if getattr(item, "type", "text") not in (
+                            field_decl.channel_types):
+                        raise SabaError(
+                            f"{field_decl.label} に選べない種類の"
+                            "チャンネルが選ばれました。",
+                            field_decl.line, self.program.filename)
+            values[f"{field_decl.name}_values"] = items
+            values[field_decl.name] = (
+                items[0] if max_values == 1 and items
+                else items if max_values != 1 else "")
         return await self._run_component_handler(
             "modal", modal_id, member, channel, guild, values)
 

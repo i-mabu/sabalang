@@ -126,6 +126,7 @@ class SelectOptionDecl:
     line: int
     description: Any = None
     emoji: Any = None
+    default: bool = False
 
 
 @dataclass
@@ -138,6 +139,45 @@ class SelectDecl:
     max_values: int = 1
     disabled: bool = False
     persistent: bool = False
+    # 💡 kind は string / user / role / channel / mentionable
+    kind: str = "string"
+    # 💡 channel 種別だけに書ける絞り込み（text / voice など）
+    channel_types: list[str] = field(default_factory=list)
+    # 💡 初期選択（対象か対象のリスト、文字列選択では値か値のリスト）
+    default: Any = None
+
+
+# 📌 Components V2 レイアウト
+@dataclass
+class LayoutItem:
+    # 💡 kind は container / text / separator / section / gallery /
+    # action_row / thumbnail / image
+    kind: str
+    line: int
+    value: Any = None
+    children: list["LayoutItem"] = field(default_factory=list)
+    buttons: list[ButtonDecl] = field(default_factory=list)
+    selects: list[SelectDecl] = field(default_factory=list)
+    # 💡 section のアクセサリ（thumbnail か button）
+    accessory: Any = None
+    options: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class LayoutDecl:
+    line: int
+    items: list[LayoutItem] = field(default_factory=list)
+
+
+# 📌 投票
+@dataclass
+class PollDecl:
+    line: int
+    question: Any = None
+    # 💡 answers は (本文, emoji式かNone, 行) の並び
+    answers: list[tuple[Any, Any, int]] = field(default_factory=list)
+    duration_hours: Any = None
+    multiple: bool = False
 
 
 @dataclass
@@ -157,6 +197,15 @@ class PayloadDecl:
     pages: list[PageDecl] = field(default_factory=list)
     timeout: float | None = None
     owner_only: bool = False
+    layout: LayoutDecl | None = None
+    poll: PollDecl | None = None
+    # 💡 個別に許可するメンション種別（users / roles / everyone /
+    # replied_user）。既定は全部無効
+    allow_mentions: list[str] = field(default_factory=list)
+    # 💡 個別に許可するメンション対象（メンバー・ロール等）の式
+    allow_targets: list[Any] = field(default_factory=list)
+    # 💡 返信参照にするメッセージの式
+    reference: Any = None
 
 
 @dataclass
@@ -165,6 +214,7 @@ class Reply:
     ephemeral: bool
     line: int
     payload: PayloadDecl | None = None
+    options: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -173,6 +223,7 @@ class Send:
     value: Any
     line: int
     payload: PayloadDecl | None = None
+    options: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -180,12 +231,55 @@ class Update:
     value: Any
     line: int
     payload: PayloadDecl | None = None
+    options: dict[str, Any] = field(default_factory=dict)
+
+
+# 📌 考え中表示と追加送信
+@dataclass
+class Defer:
+    line: int
+    ephemeral: bool = False
+    thinking: bool = False
+
+
+@dataclass
+class Followup:
+    value: Any
+    ephemeral: bool
+    line: int
+    payload: PayloadDecl | None = None
+    options: dict[str, Any] = field(default_factory=dict)
+
+
+# 📌 メッセージ編集・タイピング・一括削除
+@dataclass
+class EditMessage:
+    target: Any
+    value: Any
+    line: int
+    payload: PayloadDecl | None = None
+    options: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class Typing:
+    line: int
+    channel: Any = None
+
+
+@dataclass
+class PurgeMessages:
+    channel: Any
+    line: int
+    options: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
 class ShowModal:
     modal_id: str
     line: int
+    # 💡 初期値の動的指定（レコード式）。宣言側の default より優先
+    defaults: Any = None
 
 
 @dataclass
@@ -291,6 +385,19 @@ class ModalField:
     default: str = ""
     min_length: int | None = None
     max_length: int | None = None
+    # 💡 kind は text / select / user_select / role_select /
+    # channel_select / mentionable_select / file_upload
+    kind: str = "text"
+    description: str = ""
+    options: list[SelectOptionDecl] = field(default_factory=list)
+    min_values: int | None = None
+    max_values: int | None = None
+    channel_types: list[str] = field(default_factory=list)
+    # 💡 動的な初期値の式（表示する文脈で評価する）
+    default_expr: Any = None
+    # 💡 file_upload の受け取り制限
+    max_size: int | None = None
+    extensions: list[str] = field(default_factory=list)
 
 
 @dataclass

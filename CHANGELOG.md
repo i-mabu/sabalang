@@ -1,5 +1,63 @@
 # 📝 更新履歴
 
+## v0.9.0 - 2026-12-23
+
+第9段階（メッセージ・Embed・部品・モーダル）。対応範囲表
+「2. メッセージ」「3. Embed」「4. 部品」「5. モーダル」の
+未対応・一部対応をまとめて実装した（#7）。
+
+- defer / followup: `defer ephemeral thinking`、
+  `followup "本文"` / ブロック形式。defer は最初の応答として
+  1回だけ、followup は defer か reply の後だけ
+- typing: `typing` / `typing channel`
+- メッセージ編集・削除の一般化: `edit_message`（単文・
+  ブロック）、`delete_message delay 秒数`（0〜3600）
+- 履歴取得: `fetch_message` / `fetch_messages` /
+  `search_messages`（`permission read_message_history` 必須、
+  件数1〜100、絞り込み時は新しい順に最大200件を走査）
+- 一括削除: `purge_messages channel limit 上限 ...` と
+  組み込み形式。上限必須（1〜100、走査件数の上限でもある）、
+  `from` / `contains` / `reason` / `before` / `after` 修飾、
+  ピン留めは残す。`permission manage_messages` 必須
+- メンション個別許可: `allow_mention 対象` /
+  `allow_mentions users, roles, everyone, replied_user`。
+  既定は従来どおりメンション無効
+- 返信参照: `reply_to メッセージ`（send とメッセージ文脈の
+  reply / send_dm のみ）
+- メッセージのプロパティ拡充: `clean_content`、`edited`、
+  `reference`、`attachment_count`、`embed_count`、
+  `reaction_count`、`mention_count`、`poll` など
+- 投票: `poll` ブロック（質問・回答・期間・複数選択、
+  `permission send_polls` 必須）と管理操作 `end_poll`。
+  `message.poll` から結果を読める
+- Embed 拡張: `url`、`author`（url / icon）、`thumbnail`、
+  `image`、`footer` の icon、`timestamp`（now / ISO 8601）、
+  複数Embed（合計6000文字まで）
+- 対象選択メニュー: `select user|role|channel|mentionable`
+  （`channel_types`、初期選択 `default`）。文字列選択の
+  初期値も追加。ハンドラで `selected_items` /
+  `selected_ids` / `selected_count` が使える
+- Components V2: `layout`（container / text / separator /
+  section / gallery / action_row）。本文・Embed・投票とは
+  併用不可。永続部品を含む layout は固定文字列のみ
+- モーダル拡張: 動的初期値（宣言側 `default` の式と
+  `show_modal ... with {...}` の上書き）、`description`、
+  `type select|user_select|role_select|channel_select|
+  mentionable_select|file_upload`。ファイルは件数・
+  `max_size`・`extensions` で制限し、受け取りだけを行う
+- 偽Discord: `add_message` / `messages` / `vote_poll`、
+  履歴・一括削除・投票・レイアウト・対象選択・モーダル
+  選択／ファイルの再現、結果の `followups` / `polls` /
+  `layouts`
+- `saba test` の仮メンバー権限へ `read_message_history` /
+  `send_polls` を追加し、投票・レイアウト・followup も
+  期待文字列の対象にした。CLI dry-run は対象選択を
+  ID文字列、モーダルのファイル欄をファイル名で受け取る
+- discord.py の任意依存を `>=2.7` へ引き上げ
+  （Components V2 は 2.6、モーダル内ファイルアップロードは
+  2.7 で追加されたため）
+- サンプル `examples/messages.saba`
+
 ## v0.8.0 - 2026-12-23
 
 第8段階（コマンド拡張）。対応範囲表「1. コマンド」の

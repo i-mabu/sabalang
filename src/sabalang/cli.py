@@ -74,6 +74,10 @@ def _print_actions(label: str, result) -> None:
             title = embed.get("title", "")
             description = embed.get("description", "")
             print(f"[{label}:embed] {title} {description}".rstrip())
+        if action.poll is not None:
+            print(f"[{label}:poll] {action.poll['question']}")
+        if action.layout is not None:
+            print(f"[{label}:layout] Components V2")
         for component in action.components:
             if component["kind"] == "button":
                 print(f"[{label}:button] {component['id']}: "
@@ -185,7 +189,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
                     "kick_members", "ban_members", "moderate_members",
                     "manage_roles", "manage_channels",
                     "manage_messages", "manage_guild",
-                    "connect", "speak"},
+                    "connect", "speak", "read_message_history",
+                    "send_polls"},
                     voice_channel=FakeChannel(
                         id="200000000000000003", name="vc", type="voice")),
                 guild=FakeGuild(channels=[
@@ -230,11 +235,20 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 "select", fake.dispatch_select(select_id, value.split(",")))
         if args.modal is not None:
             fields = {}
+            decl = next(
+                (m for m in program.modals if m.id == args.modal), None)
+            kinds = {f.name: f.kind for f in decl.fields} if decl else {}
             for item in args.field or []:
                 if "=" not in item:
                     raise SabaError("--field は key=value の形で書いてください。")
                 key, value = item.split("=", 1)
-                fields[key] = value
+                # 💡 ファイル欄はファイル名として受け取る（dry-run 用）
+                if kinds.get(key) == "file_upload":
+                    fields[key] = [FakeAttachment(filename=value)]
+                elif kinds.get(key) not in (None, "text"):
+                    fields[key] = value.split(",") if value else []
+                else:
+                    fields[key] = value
             _print_actions("modal", fake.submit_modal(args.modal, fields))
         if args.event is not None:
             guild = FakeGuild(channels=[
@@ -245,7 +259,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
             member = FakeMember(permissions={
                 "kick_members", "ban_members", "moderate_members",
                 "manage_roles", "manage_channels", "manage_messages",
-                "connect", "speak"},
+                "connect", "speak", "read_message_history",
+                "send_polls"},
                 voice_channel=FakeChannel(
                     id="200000000000000003", name="vc", type="voice"))
             dispatchers = {

@@ -63,11 +63,43 @@ PROPERTIES: dict[str, dict[str, str]] = {
     "message": {
         "id": "string",
         "content": "string",
+        "clean_content": "string",
         "author": "member",
         "channel": "channel",
         "guild": "guild",
         "pinned": "boolean",
         "jump_url": "string",
+        "created_at": "string",
+        "edited_at": "string",
+        "edited": "boolean",
+        "reference": "message",
+        "reference_id": "string",
+        "attachments": "list",
+        "attachment_count": "number",
+        "embeds": "list",
+        "embed_count": "number",
+        "reactions": "list",
+        "reaction_count": "number",
+        "mentions": "list",
+        "mention_count": "number",
+        "role_mentions": "list",
+        "channel_mentions": "list",
+        "mention_everyone": "boolean",
+        "type": "string",
+        "system": "boolean",
+        "tts": "boolean",
+        "webhook_id": "string",
+        "poll": "poll",
+    },
+    "poll": {
+        "question": "string",
+        "answers": "list",
+        "answer_count": "number",
+        "total_votes": "number",
+        "multiple": "boolean",
+        "expires_at": "string",
+        "finalized": "boolean",
+        "victor": "string",
     },
     "member": {
         "id": "string",
@@ -210,6 +242,7 @@ CONTEXTS: dict[str, dict[str, str]] = {
         "author": "member", "channel": "channel", "guild": "guild",
         "bot": "bot", "message": "message", "component": "component",
         "selected": "string", "selected_count": "number",
+        "selected_items": "list", "selected_ids": "list",
     },
     "modal": {
         "interaction": "interaction", "member": "member",
@@ -272,6 +305,8 @@ PERMISSIONS = {
     "manage_guild": "サーバーの管理",
     "connect": "ボイスチャンネルへの接続",
     "speak": "ボイスチャンネルでの発言",
+    "read_message_history": "メッセージ履歴の閲覧",
+    "send_polls": "投票の作成",
     "administrator": "管理者",
 }
 ACTION_PERMISSIONS = {
@@ -291,6 +326,8 @@ ACTION_PERMISSIONS = {
     "pin": "manage_messages",
     "unpin": "manage_messages",
     "delete_message": "manage_messages",
+    "purge_messages": "manage_messages",
+    "end_poll": "manage_messages",
     "clear_reactions": "manage_messages",
     "join_voice": "connect",
     "leave_voice": "connect",
@@ -360,6 +397,7 @@ _TYPE_NAMES_JA = {
     "voice_state": "VC状態",
     "voice": "音声",
     "track": "再生中の曲",
+    "poll": "投票",
     "none": "値なし",
     "unknown": "不明",
     "list": "リスト",
@@ -368,6 +406,38 @@ _TYPE_NAMES_JA = {
     "store_member": "メンバーの保存領域",
     "store_global": "全体の保存領域",
 }
+
+
+# 📌 選択メニューの種類とチャンネル種別
+SELECT_KINDS = {"string", "user", "role", "channel", "mentionable"}
+CHANNEL_TYPES = {
+    "text", "voice", "category", "news", "stage_voice", "forum",
+    "media", "public_thread", "private_thread", "news_thread",
+}
+MODAL_FIELD_KINDS = {
+    "text", "select", "user_select", "role_select", "channel_select",
+    "mentionable_select", "file_upload",
+}
+MENTION_KINDS = {"users", "roles", "everyone", "replied_user"}
+# 💡 モーダル内ファイルの既定上限（10MB）。宣言で下げられる
+MODAL_FILE_DEFAULT_MAX_SIZE = 10_000_000
+MODAL_FILE_MAX_SIZE = 25_000_000
+
+
+def _modal_value_type(field_decl: ast.ModalField) -> str:
+    """モーダル送信値の型。複数選択はリストになる。"""
+    if field_decl.kind == "text":
+        return "string"
+    single = {
+        "select": "string", "user_select": "member",
+        "role_select": "role", "channel_select": "channel",
+        "mentionable_select": "mentionable",
+        "file_upload": "attachment",
+    }.get(field_decl.kind, "string")
+    max_values = field_decl.max_values
+    if max_values is None:
+        max_values = 1
+    return single if max_values == 1 else "list"
 
 
 @dataclass
@@ -466,7 +536,9 @@ class Checker:
                         f"モーダル {handler.target_id} が宣言されていません。",
                         handler.line)
                 for field_decl in modal.fields:
-                    scope[field_decl.name] = "string"
+                    scope[field_decl.name] = _modal_value_type(field_decl)
+                    if field_decl.kind != "text":
+                        scope[f"{field_decl.name}_values"] = "list"
             self._check_body(handler.body, scope, handler.event,
                              frozenset(handler.permissions),
                              handler.guild_only)
@@ -547,6 +619,8 @@ class Checker:
             "store_sum", "store_count", "top_members",
             "append_record", "recent_records", "count_records",
             "find_channel", "find_role", "create_role",
+            "fetch_message", "fetch_messages", "search_messages",
+            "purge_messages",
             "create_channel", "member_store_for", "guild_store_for",
         }
         for decl in self.program.functions:
@@ -653,41 +727,184 @@ class Checker:
                     "モーダルの field は1〜5件にしてください。", modal.line)
             seen: set[str] = set()
             for field_decl in modal.fields:
-                if field_decl.name in seen or field_decl.name in CONTEXTS["modal"]:
+                if (field_decl.name in seen
+                        or field_decl.name in CONTEXTS["modal"]
+                        or f"{field_decl.name}_values" in seen):
                     raise self.error(
                         f"フィールド {field_decl.name} が重なっています。",
                         field_decl.line)
                 seen.add(field_decl.name)
-                if not field_decl.label.strip() or len(field_decl.label) > 45:
+                seen.add(f"{field_decl.name}_values")
+                self._check_modal_field(field_decl)
+
+    def _check_modal_field(self, field_decl: ast.ModalField) -> None:
+        line = field_decl.line
+        if not field_decl.label.strip() or len(field_decl.label) > 45:
+            raise self.error(
+                "フィールドの label は1〜45文字にしてください。", line)
+        if len(field_decl.description) > 100:
+            raise self.error(
+                "フィールドの description は100文字以内にしてください。",
+                line)
+        if field_decl.kind not in MODAL_FIELD_KINDS:
+            raise self.error(
+                "フィールドの type は text、select、user_select、"
+                "role_select、channel_select、mentionable_select、"
+                "file_upload のどれかです。", line)
+        self._warn_token_like(field_decl.label, line)
+        self._warn_token_like(field_decl.description, line)
+        self._warn_token_like(field_decl.placeholder, line)
+        if len(field_decl.placeholder) > 100:
+            raise self.error(
+                "placeholder は100文字以内にしてください。", line)
+        # 💡 動的な初期値は表示する文脈の変数で書ける
+        if field_decl.default_expr is not None:
+            scope = {
+                "bot": "bot", "guild": "guild", "member": "member",
+                "author": "member", "channel": "channel",
+                "message": "message", "interaction": "interaction",
+            }
+            self._inject_store_scope(scope)
+            self._check_expr(field_decl.default_expr, scope, "function")
+        if field_decl.kind == "text":
+            if field_decl.style not in {"short", "paragraph"}:
+                raise self.error(
+                    "フィールドの style は short か paragraph です。", line)
+            if field_decl.options or field_decl.channel_types:
+                raise self.error(
+                    "テキスト入力に option / channel_types は"
+                    "書けません。", line)
+            if (field_decl.min_values is not None
+                    or field_decl.max_values is not None
+                    or field_decl.max_size is not None
+                    or field_decl.extensions):
+                raise self.error(
+                    "テキスト入力に min_values / max_values / max_size / "
+                    "extensions は書けません。", line)
+            for value in (field_decl.min_length, field_decl.max_length):
+                if value is not None and not 0 <= value <= 4000:
                     raise self.error(
-                        "フィールドの label は1〜45文字にしてください。",
-                        field_decl.line)
-                if field_decl.style not in {"short", "paragraph"}:
+                        "min_length と max_length は0〜4000です。", line)
+            if (field_decl.min_length is not None
+                    and field_decl.max_length is not None
+                    and field_decl.min_length > field_decl.max_length):
+                raise self.error(
+                    "min_length が max_length より大きくなっています。",
+                    line)
+            if (field_decl.max_length is not None
+                    and len(field_decl.default) > field_decl.max_length):
+                raise self.error(
+                    "default が max_length を超えています。", line)
+            if len(field_decl.default) > 4000:
+                raise self.error(
+                    "default は4000文字以内にしてください。", line)
+            return
+        # 💡 選択メニューとファイルアップロード
+        if field_decl.style != "short":
+            raise self.error(
+                "style はテキスト入力だけに書けます。", line)
+        if (field_decl.min_length is not None
+                or field_decl.max_length is not None):
+            raise self.error(
+                "min_length / max_length はテキスト入力だけに"
+                "書けます。", line)
+        min_values = field_decl.min_values
+        max_values = field_decl.max_values
+        if field_decl.kind == "file_upload":
+            if field_decl.placeholder:
+                raise self.error(
+                    "file_upload に placeholder は書けません。", line)
+            if field_decl.options or field_decl.channel_types:
+                raise self.error(
+                    "file_upload に option / channel_types は"
+                    "書けません。", line)
+            if field_decl.default or field_decl.default_expr is not None:
+                raise self.error(
+                    "file_upload に default は書けません。", line)
+            if min_values is None:
+                min_values = 1 if field_decl.required else 0
+            if max_values is None:
+                max_values = 1
+            if not 0 <= min_values <= 10 or not 1 <= max_values <= 10:
+                raise self.error(
+                    "file_upload の min_values は0〜10、max_values は"
+                    "1〜10です。", line)
+            if min_values > max_values:
+                raise self.error(
+                    "min_values が max_values より大きくなっています。",
+                    line)
+            if field_decl.required and min_values < 1:
+                raise self.error(
+                    "required の file_upload は min_values を1以上に"
+                    "してください。", line)
+            if (field_decl.max_size is not None
+                    and not 1 <= field_decl.max_size
+                    <= MODAL_FILE_MAX_SIZE):
+                raise self.error(
+                    "file_upload の max_size は1〜25000000バイトに"
+                    "してください。", line)
+            for ext in field_decl.extensions:
+                if not re.fullmatch(r"[A-Za-z0-9]{1,16}", ext):
                     raise self.error(
-                        "フィールドの style は short か paragraph です。",
-                        field_decl.line)
-                if len(field_decl.placeholder) > 100:
-                    raise self.error(
-                        "placeholder は100文字以内にしてください。",
-                        field_decl.line)
-                for value in (field_decl.min_length, field_decl.max_length):
-                    if value is not None and not 0 <= value <= 4000:
+                        f"拡張子 {ext} の書き方が正しくありません。",
+                        line)
+            field_decl.min_values = min_values
+            field_decl.max_values = max_values
+            return
+        if field_decl.max_size is not None or field_decl.extensions:
+            raise self.error(
+                "max_size / extensions は file_upload だけに書けます。",
+                line)
+        if min_values is None:
+            min_values = 1 if field_decl.required else 0
+        if max_values is None:
+            max_values = 1
+        if not 0 <= min_values <= 25 or not 1 <= max_values <= 25:
+            raise self.error(
+                "min_values は0〜25、max_values は1〜25です。", line)
+        if min_values > max_values:
+            raise self.error(
+                "min_values が max_values より大きくなっています。", line)
+        if field_decl.required and min_values < 1:
+            raise self.error(
+                "required の選択メニューは min_values を1以上に"
+                "してください。", line)
+        field_decl.min_values = min_values
+        field_decl.max_values = max_values
+        if field_decl.kind == "select":
+            if field_decl.channel_types:
+                raise self.error(
+                    "channel_types は channel_select だけに書けます。",
+                    line)
+            self._check_select_options(
+                field_decl.options, line, {}, "function",
+                frozenset(), False, persistent=False)
+            if max_values > len(field_decl.options):
+                raise self.error(
+                    "max_values は option の件数以下にしてください。",
+                    line)
+            defaults = [o for o in field_decl.options if o.default]
+            if len(defaults) > max_values:
+                raise self.error(
+                    "default の option が max_values を超えています。",
+                    line)
+        else:
+            if field_decl.options:
+                raise self.error(
+                    "対象を選ぶ選択メニューに option は書けません。",
+                    line)
+            if field_decl.kind == "channel_select":
+                for channel_type in field_decl.channel_types:
+                    if channel_type not in CHANNEL_TYPES:
                         raise self.error(
-                            "min_length と max_length は0〜4000です。",
-                            field_decl.line)
-                if (field_decl.min_length is not None
-                        and field_decl.max_length is not None
-                        and field_decl.min_length > field_decl.max_length):
-                    raise self.error(
-                        "min_length が max_length より大きくなっています。",
-                        field_decl.line)
-                if (field_decl.max_length is not None
-                        and len(field_decl.default) > field_decl.max_length):
-                    raise self.error(
-                        "default が max_length を超えています。",
-                        field_decl.line)
-                self._warn_token_like(field_decl.label, field_decl.line)
-                self._warn_token_like(field_decl.placeholder, field_decl.line)
+                            f"知らないチャンネルの種類 {channel_type} "
+                            "です。使えるのは "
+                            + "、".join(sorted(CHANNEL_TYPES))
+                            + " です。", line)
+            elif field_decl.channel_types:
+                raise self.error(
+                    "channel_types は channel_select だけに書けます。",
+                    line)
 
     def _check_component_handlers(
             self, seen_handlers: set[tuple[str, str | None]]) -> None:
@@ -1358,8 +1575,17 @@ class Checker:
                 raise self.error("if の条件は真偽値にしてください。", stmt.line)
             self._check_body(stmt.then_body, scope, context, permissions, guild_only)
             self._check_body(stmt.else_body, scope, context, permissions, guild_only)
-        elif isinstance(stmt, ast.Reply):
-            if context not in {
+        elif isinstance(stmt, (ast.Reply, ast.Followup)):
+            name = "reply" if isinstance(stmt, ast.Reply) else "followup"
+            if name == "followup":
+                if context not in {
+                        "command", "button", "select", "modal",
+                        "function"}:
+                    raise self.error(
+                        "followup は command、on button、on select、"
+                        "on modal の中だけで使えます。defer の後で"
+                        "追加送信するときに使ってください。", stmt.line)
+            elif context not in {
                     "message", "command", "prefix_command", "button",
                     "select", "modal",
                     "message_edit", "reaction_add", "reaction_remove",
@@ -1373,20 +1599,84 @@ class Checker:
             if stmt.ephemeral and context not in {
                     "command", "button", "select", "modal", "function"}:
                 raise self.error(
-                    "reply ephemeral は command、button、select、modal の"
-                    "中だけで使えます。", stmt.line
+                    f"{name} ephemeral は command、button、select、"
+                    "modal の中だけで使えます。", stmt.line
                 )
+            self._check_send_options(
+                stmt.options, scope, context, permissions, guild_only,
+                stmt.line, allow_reference=(
+                    name == "reply" and context in {
+                        "message", "prefix_command", "message_edit",
+                        "reaction_add", "reaction_remove", "function"}))
             if stmt.payload is not None:
-                self._check_payload(stmt.payload, scope, context, permissions, guild_only)
+                if stmt.options:
+                    raise self.error(
+                        "ブロック形式では allow_mentions などを"
+                        "ブロックの中へ書いてください。", stmt.line)
+                self._check_payload(
+                    stmt.payload, scope, context, permissions, guild_only,
+                    ephemeral=stmt.ephemeral,
+                    allow_reference=context in {
+                        "message", "prefix_command", "message_edit",
+                        "reaction_add", "reaction_remove", "function"})
             else:
                 self._check_expr(stmt.value, scope, context, permissions, guild_only)
+        elif isinstance(stmt, ast.Defer):
+            if context not in {
+                    "command", "button", "select", "modal", "function"}:
+                raise self.error(
+                    "defer は command、on button、on select、on modal の"
+                    "中だけで使えます。", stmt.line)
+        elif isinstance(stmt, ast.EditMessage):
+            target_type = self._check_expr(
+                stmt.target, scope, context, permissions, guild_only)
+            if target_type not in {"message", "unknown"}:
+                raise self.error(
+                    "edit_message の最初にはメッセージが必要です。",
+                    stmt.line)
+            self._check_send_options(
+                stmt.options, scope, context, permissions, guild_only,
+                stmt.line, allow_reference=False)
+            if stmt.payload is not None:
+                if stmt.options:
+                    raise self.error(
+                        "ブロック形式では allow_mentions などを"
+                        "ブロックの中へ書いてください。", stmt.line)
+                self._check_payload(
+                    stmt.payload, scope, context, permissions, guild_only,
+                    allow_poll=False, allow_reference=False)
+            else:
+                self._check_expr(stmt.value, scope, context, permissions, guild_only)
+        elif isinstance(stmt, ast.Typing):
+            if stmt.channel is not None:
+                channel_type = self._check_expr(
+                    stmt.channel, scope, context, permissions, guild_only)
+                if channel_type not in {"channel", "unknown"}:
+                    raise self.error(
+                        "typing の後ろにはチャンネルが必要です。",
+                        stmt.line)
+            elif "channel" not in scope:
+                raise self.error(
+                    "この場所では typing にチャンネルが必要です"
+                    "（例: typing channel）。", stmt.line)
+        elif isinstance(stmt, ast.PurgeMessages):
+            self._check_purge(
+                stmt.channel, stmt.options, scope, context, permissions,
+                guild_only, stmt.line)
         elif isinstance(stmt, ast.Send):
             channel_type = self._check_expr(stmt.channel, scope, context, permissions, guild_only)
             if channel_type not in {"channel", "unknown"}:
                 raise self.error(
                     "send の最初にはチャンネルが必要です。", stmt.line
                 )
+            self._check_send_options(
+                stmt.options, scope, context, permissions, guild_only,
+                stmt.line, allow_reference=True)
             if stmt.payload is not None:
+                if stmt.options:
+                    raise self.error(
+                        "ブロック形式では allow_mentions などを"
+                        "ブロックの中へ書いてください。", stmt.line)
                 self._check_payload(stmt.payload, scope, context, permissions, guild_only)
             else:
                 self._check_expr(stmt.value, scope, context, permissions, guild_only)
@@ -1395,8 +1685,17 @@ class Checker:
                 raise self.error(
                     "update は on button と on select の中だけで使えます。",
                     stmt.line)
+            self._check_send_options(
+                stmt.options, scope, context, permissions, guild_only,
+                stmt.line, allow_reference=False)
             if stmt.payload is not None:
-                self._check_payload(stmt.payload, scope, context, permissions, guild_only)
+                if stmt.options:
+                    raise self.error(
+                        "ブロック形式では allow_mentions などを"
+                        "ブロックの中へ書いてください。", stmt.line)
+                self._check_payload(
+                    stmt.payload, scope, context, permissions, guild_only,
+                    allow_poll=False, allow_reference=False)
             else:
                 self._check_expr(stmt.value, scope, context, permissions, guild_only)
         elif isinstance(stmt, ast.ShowModal):
@@ -1413,6 +1712,27 @@ class Checker:
                        for h in self.program.handlers):
                 raise self.error(
                     f"on modal {stmt.modal_id} が必要です。", stmt.line)
+            if stmt.defaults is not None:
+                defaults_type = self._check_expr(
+                    stmt.defaults, scope, context, permissions, guild_only)
+                if defaults_type not in {"record", "unknown"}:
+                    raise self.error(
+                        "show_modal の with の後ろにはレコードが必要です"
+                        "（例: show_modal feedback with "
+                        "{name: member.display_name}）。", stmt.line)
+                if isinstance(stmt.defaults, ast.RecordLiteral):
+                    modal = next(
+                        (m for m in self.program.modals
+                         if m.id == stmt.modal_id), None)
+                    known = ({f.name for f in modal.fields}
+                             if modal else set())
+                    for key, _value in stmt.defaults.items:
+                        if key not in known:
+                            raise self.error(
+                                f"モーダル {stmt.modal_id} にフィールド "
+                                f"{key} がありません。使えるのは "
+                                + "、".join(sorted(known)) + " です。",
+                                stmt.line)
         elif isinstance(stmt, ast.DisableComponents):
             if context not in {"button", "select", "function"}:
                 raise self.error(
@@ -1546,7 +1866,7 @@ class Checker:
             "rename_channel": ["channel", "string"],
             "set_topic": ["channel", "string"],
             "pin": ["message"], "unpin": ["message"],
-            "delete_message": ["message"],
+            "delete_message": ["message"], "end_poll": ["message"],
             "add_reaction": ["message", "string"],
             "remove_reaction": ["message", "string"],
             "clear_reactions": ["message"], "send_dm": ["member"],
@@ -1570,6 +1890,11 @@ class Checker:
                     f"{_TYPE_NAMES_JA.get(expected, expected)}に"
                     "してください。", stmt.line)
         if stmt.kind == "send_dm":
+            self._check_send_options(
+                {k: v for k, v in stmt.options.items()
+                 if k in {"allow_mentions", "allow_targets", "reference"}},
+                scope, context, permissions, guild_only, stmt.line,
+                allow_reference=True)
             if stmt.payload is not None:
                 self._check_payload(stmt.payload, scope, context,
                                     permissions, guild_only)
@@ -1577,16 +1902,24 @@ class Checker:
                 self._check_text_expr(stmt.args[1], scope, context,
                                       "send_dm の本文", permissions,
                                       guild_only)
+        if stmt.kind == "send_dm":
+            # 💡 メンション許可は上で検査済み
+            stmt_options = {k: v for k, v in stmt.options.items()
+                            if k not in {"allow_mentions",
+                                         "allow_targets", "reference"}}
+        else:
+            stmt_options = stmt.options
         allowed_options = {
             "kick": {"reason"}, "ban": {"reason", "delete_days"},
             "unban": {"reason"},
             "timeout": {"reason", "minutes", "hours", "days"},
             "remove_timeout": {"reason"}, "delete_role": {"reason"},
             "delete_channel": {"reason"}, "rename_channel": {"reason"},
+            "delete_message": {"delay"},
             "play": {"volume", "loop"},
             "speak": {"speaker", "rate", "volume"},
         }.get(stmt.kind, set())
-        for key, expr in stmt.options.items():
+        for key, expr in stmt_options.items():
             if key not in allowed_options:
                 raise self.error(
                     f"{stmt.kind} に {key} は書けません。", stmt.line)
@@ -1623,6 +1956,10 @@ class Checker:
                             and 0 <= value <= 10000):
                         raise self.error(
                             "speaker は0〜10000の整数にしてください。",
+                            stmt.line)
+                    if key == "delay" and not 0 <= value <= 3600:
+                        raise self.error(
+                            "delay は0〜3600秒にしてください。",
                             stmt.line)
         if stmt.kind in {"play", "speak"} and stmt.args:
             expr = stmt.args[0]
@@ -1668,11 +2005,104 @@ class Checker:
                 "play できるのは mp3、wav、ogg、opus、m4a、flac、"
                 "webm ファイルです。", line)
 
+    # 📌 送信オプションの検査
+    def _check_send_options(self, options: dict, scope: dict[str, str],
+                            context: str, permissions: frozenset,
+                            guild_only: bool, line: int, *,
+                            allow_reference: bool) -> None:
+        for kind in options.get("allow_mentions", []):
+            if kind not in MENTION_KINDS:
+                raise self.error(
+                    f"知らないメンション種別 {kind} です。使えるのは "
+                    "users、roles、everyone、replied_user です。", line)
+        for expr in options.get("allow_targets", []):
+            target_type = self._check_expr(
+                expr, scope, context, permissions, guild_only)
+            if target_type not in {
+                    "member", "user", "role", "mentionable", "unknown"}:
+                raise self.error(
+                    "allow_mention の後ろにはメンバー・ユーザー・"
+                    "ロール・mentionable が必要です。", line)
+        reference = options.get("reference")
+        if reference is not None:
+            if not allow_reference:
+                raise self.error(
+                    "reply_to は send と、メッセージへの reply でだけ"
+                    "使えます。コマンドや部品の返信には使えません。",
+                    line)
+            reference_type = self._check_expr(
+                reference, scope, context, permissions, guild_only)
+            if reference_type not in {"message", "unknown"}:
+                raise self.error(
+                    "reply_to の後ろにはメッセージが必要です。", line)
+
+    # 📌 一括削除の検査
+    def _check_purge(self, channel_expr: object, options: dict,
+                     scope: dict[str, str], context: str,
+                     permissions: frozenset, guild_only: bool,
+                     line: int) -> None:
+        self._require_permission(
+            "purge_messages", permissions, guild_only, context, line)
+        channel_type = self._check_expr(
+            channel_expr, scope, context, permissions, guild_only)
+        if channel_type not in {"channel", "unknown"}:
+            raise self.error(
+                "purge_messages の最初にはチャンネルが必要です。", line)
+        if "limit" not in options:
+            raise self.error(
+                "purge_messages には上限が必須です"
+                "（例: purge_messages channel limit 50）。", line)
+        for key, expr in options.items():
+            if key not in {"limit", "from", "contains", "reason",
+                           "before", "after"}:
+                raise self.error(
+                    f"purge_messages に {key} は書けません。", line)
+            value_type = self._check_expr(
+                expr, scope, context, permissions, guild_only)
+            if key == "limit":
+                if value_type not in {"number", "unknown"}:
+                    raise self.error(
+                        "purge_messages の limit は整数にしてください。",
+                        line)
+                if isinstance(expr, ast.Literal):
+                    value = expr.value
+                    if (not isinstance(value, (int, float))
+                            or isinstance(value, bool)
+                            or not float(value).is_integer()
+                            or not 1 <= value <= 100):
+                        raise self.error(
+                            "purge_messages の limit は1〜100の整数に"
+                            "してください。", line)
+            elif key == "from":
+                if value_type not in {"member", "user", "unknown"}:
+                    raise self.error(
+                        "purge_messages の from にはメンバーが"
+                        "必要です。", line)
+            elif key in {"contains", "reason"}:
+                if value_type not in {"string", "unknown"}:
+                    raise self.error(
+                        f"purge_messages の {key} は文字列に"
+                        "してください。", line)
+                if key == "contains" and (
+                        self.program.bot is not None
+                        and "message_content" not in self.program.bot.intents):
+                    raise self.error(
+                        "purge_messages の contains には bot 宣言の "
+                        "intents に message_content が必要です。", line)
+            elif key in {"before", "after"}:
+                if value_type not in {"message", "unknown"}:
+                    raise self.error(
+                        f"purge_messages の {key} にはメッセージが"
+                        "必要です。", line)
+
     # 📌 画面部品の検査
     def _check_payload(self, payload: ast.PayloadDecl,
                        scope: dict[str, str], context: str,
                        permissions: frozenset = frozenset(),
-                       guild_only: bool = False) -> None:
+                       guild_only: bool = False, *,
+                       ephemeral: bool = False,
+                       allow_poll: bool = True,
+                       allow_reference: bool = True) -> None:
         if payload.content is not None:
             self._check_text_expr(payload.content, scope, context, "content", permissions, guild_only)
         if len(payload.embeds) > 10:
@@ -1691,100 +2121,52 @@ class Checker:
             raise self.error(
                 "pages と buttons / select は同じ返信に書けません。",
                 payload.line)
+        if payload.layout is not None:
+            if (payload.content is not None or payload.embeds
+                    or payload.pages or payload.buttons
+                    or payload.selects or payload.poll is not None):
+                raise self.error(
+                    "layout と content / embed / pages / buttons / "
+                    "select / poll は同じ返信に書けません。ボタンと"
+                    "選択メニューは layout の action_row の中へ"
+                    "書いてください。", payload.line)
+            self._check_layout(payload.layout, scope, context,
+                               permissions, guild_only)
+        if payload.poll is not None:
+            if not allow_poll:
+                raise self.error(
+                    "poll は reply / followup / send / send_dm でだけ"
+                    "使えます。", payload.line)
+            if ephemeral:
+                raise self.error(
+                    "poll は ephemeral 返信には使えません。",
+                    payload.line)
+            if (payload.embeds or payload.pages or payload.buttons
+                    or payload.selects):
+                raise self.error(
+                    "poll と embed / pages / buttons / select は"
+                    "同じ返信に書けません。", payload.line)
+            self._check_poll(payload.poll, scope, context, permissions,
+                             guild_only)
+        self._check_send_options(
+            {"allow_mentions": payload.allow_mentions,
+             "allow_targets": payload.allow_targets,
+             "reference": payload.reference},
+            scope, context, permissions, guild_only, payload.line,
+            allow_reference=allow_reference)
         if payload.timeout is not None and not 1 <= payload.timeout <= 86400:
             raise self.error("timeout は1〜86400秒にしてください。", payload.line)
         seen_buttons: set[str] = set()
         for button in payload.buttons:
-            if button.id in seen_buttons:
-                raise self.error(
-                    f"ボタン {button.id} が重なっています。", button.line)
-            seen_buttons.add(button.id)
-            self._check_text_expr(button.label, scope, context, "button のラベル", permissions, guild_only)
-            if button.style not in {
-                    "primary", "secondary", "success", "danger", "link"}:
-                raise self.error(
-                    "button の style は primary、secondary、success、"
-                    "danger、link のどれかです。", button.line)
-            if button.style == "link":
-                if button.url is None:
-                    raise self.error(
-                        "link ボタンには url が必要です。", button.line)
-                self._check_text_expr(button.url, scope, context, "url", permissions, guild_only)
-                if button.persistent:
-                    raise self.error(
-                        "link ボタンに persistent は書けません。", button.line)
-            elif button.url is not None:
-                raise self.error(
-                    "url は link ボタンだけに書けます。", button.line)
-            if button.emoji is not None:
-                self._check_text_expr(button.emoji, scope, context, "emoji", permissions, guild_only)
-            if button.persistent:
-                self._require_literal(button.label, button.line,
-                                      "persistent ボタンのラベル")
-                if button.emoji is not None:
-                    self._require_literal(button.emoji, button.line,
-                                          "persistent ボタンの emoji")
-            self.component_ids["button"].append(
-                (button.id, button.line, button.style != "link"))
+            self._check_button(button, scope, context, permissions,
+                               guild_only, seen_buttons)
         seen_selects: set[str] = set()
         for select in payload.selects:
-            if select.id in seen_selects:
-                raise self.error(
-                    f"選択メニュー {select.id} が重なっています。", select.line)
-            seen_selects.add(select.id)
-            self._check_text_expr(
-                select.placeholder, scope, context, "placeholder",
-                permissions, guild_only)
-            if not 1 <= len(select.options) <= 25:
-                raise self.error(
-                    "select の option は1〜25件にしてください。", select.line)
-            if not 0 <= select.min_values <= 25 or not 1 <= select.max_values <= 25:
-                raise self.error(
-                    "min_values と max_values の範囲が正しくありません。",
-                    select.line)
-            if select.min_values > select.max_values:
-                raise self.error(
-                    "min_values が max_values より大きくなっています。",
-                    select.line)
-            if select.max_values > len(select.options):
-                raise self.error(
-                    "max_values は option の件数以下にしてください。",
-                    select.line)
-            seen_values: set[str] = set()
-            for option in select.options:
-                self._check_text_expr(option.value, scope, context, "option の値", permissions, guild_only)
-                self._check_text_expr(option.label, scope, context, "option のラベル", permissions, guild_only)
-                if option.description is not None:
-                    self._check_text_expr(
-                        option.description, scope, context, "option の説明",
-                        permissions, guild_only)
-                if option.emoji is not None:
-                    self._check_text_expr(option.emoji, scope, context, "emoji", permissions, guild_only)
-                if isinstance(option.value, ast.Literal):
-                    value = str(option.value.value)
-                    if value in seen_values:
-                        raise self.error(
-                            "select の option の値が重なっています。",
-                            option.line)
-                    seen_values.add(value)
-                    if len(value) > 100:
-                        raise self.error(
-                            "option の値は100文字以内にしてください。",
-                            option.line)
-                if select.persistent:
-                    for expr, what in (
-                            (option.value, "値"), (option.label, "ラベル"),
-                            (option.description, "説明"),
-                            (option.emoji, "emoji")):
-                        if expr is not None:
-                            self._require_literal(
-                                expr, option.line,
-                                f"persistent select の option の{what}")
-            if select.persistent:
-                self._require_literal(
-                    select.placeholder, select.line,
-                    "persistent select の placeholder")
-            self.component_ids["select"].append((select.id, select.line, True))
+            self._check_select(select, scope, context, permissions,
+                               guild_only, seen_selects)
+        if len(payload.buttons) + len(payload.selects) > 25:
+            raise self.error(
+                "button と select は合わせて25件までです。", payload.line)
         if payload.pages:
             if len(payload.pages) > 25:
                 raise self.error("page は25件までです。", payload.line)
@@ -1802,8 +2184,402 @@ class Checker:
                     self._check_embed(embed, scope, context, permissions, guild_only)
         if (payload.content is None and not payload.embeds
                 and not payload.pages and not payload.buttons
-                and not payload.selects):
+                and not payload.selects and payload.layout is None
+                and payload.poll is None):
             raise self.error("返信ブロックが空です。", payload.line)
+
+    def _check_button(self, button: ast.ButtonDecl,
+                      scope: dict[str, str], context: str,
+                      permissions: frozenset, guild_only: bool,
+                      seen: set[str]) -> None:
+        if button.id in seen:
+            raise self.error(
+                f"ボタン {button.id} が重なっています。", button.line)
+        seen.add(button.id)
+        self._check_text_expr(button.label, scope, context, "button のラベル", permissions, guild_only)
+        if button.style not in {
+                "primary", "secondary", "success", "danger", "link"}:
+            raise self.error(
+                "button の style は primary、secondary、success、"
+                "danger、link のどれかです。", button.line)
+        if button.style == "link":
+            if button.url is None:
+                raise self.error(
+                    "link ボタンには url が必要です。", button.line)
+            self._check_text_expr(button.url, scope, context, "url", permissions, guild_only)
+            self._check_url(button.url, button.line, "link ボタンの url")
+            if button.persistent:
+                raise self.error(
+                    "link ボタンに persistent は書けません。", button.line)
+        elif button.url is not None:
+            raise self.error(
+                "url は link ボタンだけに書けます。", button.line)
+        if button.emoji is not None:
+            self._check_text_expr(button.emoji, scope, context, "emoji", permissions, guild_only)
+        if button.persistent:
+            self._require_literal(button.label, button.line,
+                                  "persistent ボタンのラベル")
+            if button.emoji is not None:
+                self._require_literal(button.emoji, button.line,
+                                      "persistent ボタンの emoji")
+        self.component_ids["button"].append(
+            (button.id, button.line, button.style != "link"))
+
+    def _check_select(self, select: ast.SelectDecl,
+                      scope: dict[str, str], context: str,
+                      permissions: frozenset, guild_only: bool,
+                      seen: set[str]) -> None:
+        if select.id in seen:
+            raise self.error(
+                f"選択メニュー {select.id} が重なっています。", select.line)
+        seen.add(select.id)
+        if select.kind not in SELECT_KINDS:
+            raise self.error(
+                "select の種類は user、role、channel、mentionable の"
+                "どれかです（文字列選択は種類を書きません）。",
+                select.line)
+        self._check_text_expr(
+            select.placeholder, scope, context, "placeholder",
+            permissions, guild_only)
+        if not 0 <= select.min_values <= 25 or not 1 <= select.max_values <= 25:
+            raise self.error(
+                "min_values と max_values の範囲が正しくありません。",
+                select.line)
+        if select.min_values > select.max_values:
+            raise self.error(
+                "min_values が max_values より大きくなっています。",
+                select.line)
+        if select.kind == "string":
+            if select.channel_types:
+                raise self.error(
+                    "channel_types は channel 選択だけに書けます。",
+                    select.line)
+            self._check_select_options(
+                select.options, select.line, scope, context,
+                permissions, guild_only, persistent=select.persistent)
+            if select.max_values > len(select.options):
+                raise self.error(
+                    "max_values は option の件数以下にしてください。",
+                    select.line)
+            defaults = [o for o in select.options if o.default]
+            if select.default is not None and defaults:
+                raise self.error(
+                    "select の default と option の default は"
+                    "どちらかだけ書いてください。", select.line)
+            if len(defaults) > select.max_values:
+                raise self.error(
+                    "default の option が max_values を超えています。",
+                    select.line)
+        else:
+            if select.options:
+                raise self.error(
+                    "対象を選ぶ選択メニューに option は書けません。",
+                    select.line)
+            if select.kind == "channel":
+                for channel_type in select.channel_types:
+                    if channel_type not in CHANNEL_TYPES:
+                        raise self.error(
+                            f"知らないチャンネルの種類 {channel_type} "
+                            "です。使えるのは "
+                            + "、".join(sorted(CHANNEL_TYPES))
+                            + " です。", select.line)
+            elif select.channel_types:
+                raise self.error(
+                    "channel_types は channel 選択だけに書けます。",
+                    select.line)
+        if select.default is not None:
+            default_type = self._check_expr(
+                select.default, scope, context, permissions, guild_only)
+            expected = {
+                "string": {"string", "list"},
+                "user": {"member", "user", "list"},
+                "role": {"role", "list"},
+                "channel": {"channel", "list"},
+                "mentionable": {"mentionable", "member", "user",
+                                "role", "list"},
+            }[select.kind]
+            if default_type not in expected | {"unknown"}:
+                raise self.error(
+                    "select の default の型が選択の種類と"
+                    "合っていません。", select.line)
+            if select.persistent:
+                raise self.error(
+                    "persistent select に default は書けません"
+                    "（再起動後に復元できないためです）。",
+                    select.line)
+        if select.persistent:
+            self._require_literal(
+                select.placeholder, select.line,
+                "persistent select の placeholder")
+        self.component_ids["select"].append((select.id, select.line, True))
+
+    def _check_select_options(self, options: list, line: int,
+                              scope: dict[str, str], context: str,
+                              permissions: frozenset, guild_only: bool,
+                              *, persistent: bool) -> None:
+        if not 1 <= len(options) <= 25:
+            raise self.error(
+                "select の option は1〜25件にしてください。", line)
+        seen_values: set[str] = set()
+        for option in options:
+            if scope:
+                self._check_text_expr(option.value, scope, context, "option の値", permissions, guild_only)
+                self._check_text_expr(option.label, scope, context, "option のラベル", permissions, guild_only)
+                if option.description is not None:
+                    self._check_text_expr(
+                        option.description, scope, context, "option の説明",
+                        permissions, guild_only)
+                if option.emoji is not None:
+                    self._check_text_expr(option.emoji, scope, context, "emoji", permissions, guild_only)
+            else:
+                # 💡 モーダル宣言の option は固定文字列だけ
+                for expr, what in (
+                        (option.value, "値"), (option.label, "ラベル"),
+                        (option.description, "説明"),
+                        (option.emoji, "emoji")):
+                    if expr is not None and not isinstance(
+                            expr, ast.Literal):
+                        raise self.error(
+                            f"モーダルの option の{what}は固定の文字列に"
+                            "してください。", option.line)
+            if isinstance(option.value, ast.Literal):
+                value = str(option.value.value)
+                if value in seen_values:
+                    raise self.error(
+                        "select の option の値が重なっています。",
+                        option.line)
+                seen_values.add(value)
+                if len(value) > 100:
+                    raise self.error(
+                        "option の値は100文字以内にしてください。",
+                        option.line)
+            if isinstance(option.label, ast.Literal) and len(
+                    str(option.label.value)) > 100:
+                raise self.error(
+                    "option のラベルは100文字以内にしてください。",
+                    option.line)
+            if persistent:
+                for expr, what in (
+                        (option.value, "値"), (option.label, "ラベル"),
+                        (option.description, "説明"),
+                        (option.emoji, "emoji")):
+                    if expr is not None:
+                        self._require_literal(
+                            expr, option.line,
+                            f"persistent select の option の{what}")
+
+    # 📌 投票の検査
+    def _check_poll(self, poll: ast.PollDecl, scope: dict[str, str],
+                    context: str, permissions: frozenset,
+                    guild_only: bool) -> None:
+        if "send_polls" not in permissions and (
+                "administrator" not in permissions):
+            raise self.error(
+                "poll には permission send_polls（投票の作成）の"
+                "宣言が必要です。", poll.line)
+        if poll.question is None:
+            raise self.error("poll には question が必要です。", poll.line)
+        self._check_text_expr(
+            poll.question, scope, context, "poll の question",
+            permissions, guild_only)
+        if isinstance(poll.question, ast.Literal) and not (
+                1 <= len(str(poll.question.value)) <= 300):
+            raise self.error(
+                "poll の question は1〜300文字にしてください。",
+                poll.line)
+        if not 2 <= len(poll.answers) <= 10:
+            raise self.error(
+                "poll の answer は2〜10件にしてください。", poll.line)
+        for text, emoji, line in poll.answers:
+            self._check_text_expr(
+                text, scope, context, "poll の answer",
+                permissions, guild_only)
+            if isinstance(text, ast.Literal) and not (
+                    1 <= len(str(text.value)) <= 55):
+                raise self.error(
+                    "poll の answer は1〜55文字にしてください。", line)
+            if emoji is not None:
+                self._check_text_expr(
+                    emoji, scope, context, "poll の emoji",
+                    permissions, guild_only)
+        if poll.duration_hours is not None:
+            duration_type = self._check_expr(
+                poll.duration_hours, scope, context, permissions,
+                guild_only)
+            if duration_type not in {"number", "unknown"}:
+                raise self.error(
+                    "poll の duration は数値にしてください。", poll.line)
+            if isinstance(poll.duration_hours, ast.Literal):
+                value = poll.duration_hours.value
+                if (not float(value).is_integer()
+                        or not 1 <= value <= 768):
+                    raise self.error(
+                        "poll の期間は1〜768時間（32日）に"
+                        "してください。", poll.line)
+
+    # 📌 Components V2 レイアウトの検査
+    def _check_layout(self, layout: ast.LayoutDecl,
+                      scope: dict[str, str], context: str,
+                      permissions: frozenset, guild_only: bool) -> None:
+        if not layout.items:
+            raise self.error("layout が空です。", layout.line)
+        seen_buttons: set[str] = set()
+        seen_selects: set[str] = set()
+        count = 0
+        text_total = 0
+        # 💡 永続部品を含む layout は再起動後に復元するため固定文字列だけ
+        persistent_layout = False
+        scan = list(layout.items)
+        while scan:
+            entry = scan.pop()
+            scan.extend(entry.children)
+            accessory = getattr(entry, "accessory", None)
+            if accessory is not None and hasattr(accessory, "persistent"):
+                persistent_layout = persistent_layout or bool(
+                    accessory.persistent)
+            elif accessory is not None:
+                scan.append(accessory)
+            persistent_layout = persistent_layout or any(
+                b.persistent for b in entry.buttons) or any(
+                sel.persistent for sel in entry.selects)
+
+        def walk(item: ast.LayoutItem, inside_container: bool) -> None:
+            nonlocal count, text_total
+            count += 1
+            if item.kind == "container":
+                if inside_container:
+                    raise self.error(
+                        "container の中に container は書けません。",
+                        item.line)
+                color = item.options.get("color")
+                if color is not None and persistent_layout:
+                    self._require_literal(
+                        color, item.line, "persistent layout の color")
+                if color is not None:
+                    self._check_text_expr(
+                        color, scope, context, "container の color",
+                        permissions, guild_only)
+                    if isinstance(color, ast.Literal) and not re.fullmatch(
+                            r"#[0-9A-Fa-f]{6}", str(color.value)):
+                        raise self.error(
+                            "color は #RRGGBB の形で書いてください。",
+                            item.line)
+                if not item.children:
+                    raise self.error(
+                        "container が空です。", item.line)
+                for child in item.children:
+                    walk(child, True)
+            elif item.kind == "text":
+                if persistent_layout:
+                    self._require_literal(
+                        item.value, item.line, "persistent layout の text")
+                self._check_text_expr(
+                    item.value, scope, context, "layout の text",
+                    permissions, guild_only)
+                if isinstance(item.value, ast.Literal):
+                    text_total += len(str(item.value.value))
+            elif item.kind == "separator":
+                pass
+            elif item.kind == "section":
+                if not 1 <= len(item.children) <= 3:
+                    raise self.error(
+                        "section の text は1〜3件にしてください。",
+                        item.line)
+                if item.accessory is None:
+                    raise self.error(
+                        "section には thumbnail か button が必要です。",
+                        item.line)
+                for child in item.children:
+                    walk(child, inside_container)
+                accessory = item.accessory
+                if isinstance(accessory, ast.ButtonDecl):
+                    count += 1
+                    self._check_button(
+                        accessory, scope, context, permissions,
+                        guild_only, seen_buttons)
+                else:
+                    walk(accessory, inside_container)
+            elif item.kind == "thumbnail":
+                if persistent_layout:
+                    self._require_literal(
+                        item.value, item.line,
+                        "persistent layout の thumbnail")
+                self._check_text_expr(
+                    item.value, scope, context, "thumbnail",
+                    permissions, guild_only)
+                self._check_url(item.value, item.line, "thumbnail")
+                description = item.options.get("description")
+                if description is not None:
+                    self._check_text_expr(
+                        description, scope, context,
+                        "thumbnail の description", permissions, guild_only)
+            elif item.kind == "gallery":
+                if not 1 <= len(item.children) <= 10:
+                    raise self.error(
+                        "gallery の image は1〜10件にしてください。",
+                        item.line)
+                for child in item.children:
+                    walk(child, inside_container)
+            elif item.kind == "image":
+                if persistent_layout:
+                    self._require_literal(
+                        item.value, item.line,
+                        "persistent layout の image")
+                self._check_text_expr(
+                    item.value, scope, context, "gallery の image",
+                    permissions, guild_only)
+                self._check_url(item.value, item.line, "gallery の image")
+                description = item.options.get("description")
+                if description is not None:
+                    self._check_text_expr(
+                        description, scope, context,
+                        "image の description", permissions, guild_only)
+            elif item.kind == "action_row":
+                if item.selects and item.buttons:
+                    raise self.error(
+                        "action_row には button か select のどちらか"
+                        "だけ書けます。", item.line)
+                if len(item.selects) > 1:
+                    raise self.error(
+                        "action_row の select は1件だけです。", item.line)
+                if len(item.buttons) > 5:
+                    raise self.error(
+                        "action_row の button は5件までです。", item.line)
+                if not item.buttons and not item.selects:
+                    raise self.error(
+                        "action_row が空です。", item.line)
+                for button in item.buttons:
+                    count += 1
+                    self._check_button(
+                        button, scope, context, permissions, guild_only,
+                        seen_buttons)
+                for select in item.selects:
+                    count += 1
+                    self._check_select(
+                        select, scope, context, permissions, guild_only,
+                        seen_selects)
+            else:  # pragma: no cover - 内部エラー
+                raise self.error("知らない layout 部品です。", item.line)
+
+        for item in layout.items:
+            walk(item, False)
+        if count > 40:
+            raise self.error(
+                "layout の部品は合計40件までです。", layout.line)
+        if text_total > 4000:
+            raise self.error(
+                "layout の text は合計4000文字以内にしてください。",
+                layout.line)
+
+    def _check_url(self, expr: object, line: int, what: str) -> None:
+        if isinstance(expr, ast.Literal):
+            text = str(expr.value)
+            if not (text.startswith(("https://", "http://",
+                                      "attachment://"))
+                    and len(text) <= 2048):
+                raise self.error(
+                    f"{what} は https:// か http:// で始まるURLに"
+                    "してください。", line)
 
     def _check_embed(self, embed: ast.EmbedDecl,
                      scope: dict[str, str], context: str,
@@ -1826,6 +2602,18 @@ class Checker:
                 if not re.fullmatch(r"#[0-9A-Fa-f]{6}", str(expr.value)):
                     raise self.error(
                         "color は #RRGGBB の形で書いてください。", line)
+            if key in {"url", "thumbnail", "image", "author_url",
+                       "author_icon", "footer_icon"}:
+                self._check_url(expr, line, f"embed の {key}")
+            if key == "timestamp" and isinstance(expr, ast.Literal):
+                text = str(expr.value)
+                if text != "now" and not re.fullmatch(
+                        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?"
+                        r"(\.\d+)?(Z|[+-]\d{2}:?\d{2})?", text):
+                    raise self.error(
+                        "timestamp は now か ISO 8601 形式"
+                        "（例: \"2026-12-23T12:00:00+09:00\"）で"
+                        "書いてください。", line)
         if len(embed.fields) > 25:
             raise self.error("embed の field は25件までです。", embed.line)
         for field_decl in embed.fields:
@@ -1947,7 +2735,7 @@ class Checker:
                     expr.line, "member.voice_channel")
             if (
                 target_type == "message"
-                and expr.name == "content"
+                and expr.name in {"content", "clean_content"}
                 and self.program.bot is not None
                 and "message_content" not in self.program.bot.intents
             ):
@@ -2342,7 +3130,160 @@ class Checker:
                     "count_records の2番目はメンバーにしてください。",
                     expr.line)
             return "number"
+        if name in {"fetch_message", "fetch_messages",
+                    "search_messages", "purge_messages"}:
+            return self._check_message_builtin(
+                name, expr, scope, context, permissions, guild_only)
         return None
+
+    # 📌 メッセージ履歴・一括削除の組み込み検査
+    def _check_message_builtin(self, name: str, expr: ast.Call,
+                               scope: dict[str, str], context: str,
+                               permissions: frozenset,
+                               guild_only: bool) -> str:
+        def types() -> list[str]:
+            return [self._check_expr(arg, scope, context, permissions,
+                                     guild_only) for arg in expr.args]
+
+        if name == "purge_messages":
+            # 💡 purge_messages(channel, limit) / (channel, limit, {from: member})
+            if len(expr.args) not in {2, 3}:
+                raise self.error(
+                    "purge_messages は (channel, 上限) の形で"
+                    "書いてください。上限は必須です。", expr.line)
+            found = types()
+            if found[0] not in {"channel", "unknown"}:
+                raise self.error(
+                    "purge_messages の1番目はチャンネルに"
+                    "してください。", expr.line)
+            if found[1] not in {"number", "unknown"}:
+                raise self.error(
+                    "purge_messages の上限は整数にしてください。",
+                    expr.line)
+            limit_arg = expr.args[1]
+            if isinstance(limit_arg, ast.Literal):
+                value = limit_arg.value
+                if (not isinstance(value, (int, float))
+                        or isinstance(value, bool)
+                        or not float(value).is_integer()
+                        or not 1 <= value <= 100):
+                    raise self.error(
+                        "purge_messages の上限は1〜100の整数に"
+                        "してください。", expr.line)
+            options: dict[str, object] = {"limit": limit_arg}
+            if len(expr.args) == 3:
+                record = expr.args[2]
+                if not isinstance(record, ast.RecordLiteral):
+                    raise self.error(
+                        "purge_messages の3番目はレコードにしてください"
+                        "（例: {from: member, contains: \"x\"}）。",
+                        expr.line)
+                for key, value_expr in record.items:
+                    if key == "limit":
+                        raise self.error(
+                            "purge_messages の上限は2番目に書いて"
+                            "ください。", expr.line)
+                    options[key] = value_expr
+            # 💡 型は上で確認済みのため、権限と絞り込みだけ再確認する
+            self._require_permission(
+                "purge_messages", permissions, guild_only, context,
+                expr.line)
+            for key, value_expr in options.items():
+                if key == "limit":
+                    continue
+                if key not in {"from", "contains", "reason",
+                               "before", "after"}:
+                    raise self.error(
+                        f"purge_messages に {key} は書けません。",
+                        expr.line)
+                # 💡 レコード内の式は types() で確認済み
+                if key == "contains" and (
+                        self.program.bot is not None
+                        and "message_content" not in self.program.bot.intents):
+                    raise self.error(
+                        "purge_messages の contains には bot 宣言の "
+                        "intents に message_content が必要です。",
+                        expr.line)
+            return "number"
+        # 💡 履歴の閲覧は権限宣言が必須（サーバー外でも使える）
+        if ("read_message_history" not in permissions
+                and "administrator" not in permissions):
+            raise self.error(
+                f"{name} には permission read_message_history"
+                "（メッセージ履歴の閲覧）の宣言が必要です。", expr.line)
+        if name == "fetch_message":
+            if len(expr.args) != 2:
+                raise self.error(
+                    "fetch_message は (channel, メッセージID) の形で"
+                    "書いてください。", expr.line)
+            found = types()
+            if found[0] not in {"channel", "unknown"} or found[1] not in {
+                    "string", "unknown"}:
+                raise self.error(
+                    "fetch_message は (channel, メッセージID) の形で"
+                    "書いてください。", expr.line)
+            return "message"
+        if name == "fetch_messages":
+            if len(expr.args) not in {2, 3}:
+                raise self.error(
+                    "fetch_messages は (channel, 件数) の形で"
+                    "書いてください。件数は必須です。", expr.line)
+            found = types()
+            if found[0] not in {"channel", "unknown"}:
+                raise self.error(
+                    "fetch_messages の1番目はチャンネルに"
+                    "してください。", expr.line)
+            self._check_history_limit(expr.args[1], found[1], expr.line)
+            if len(expr.args) == 3:
+                self._check_history_options(expr.args[2], expr.line)
+            return "list"
+        # 💡 search_messages(channel, キーワード, 件数)
+        if len(expr.args) != 3:
+            raise self.error(
+                "search_messages は (channel, キーワード, 件数) の形で"
+                "書いてください。件数は必須です。", expr.line)
+        if (self.program.bot is not None
+                and "message_content" not in self.program.bot.intents):
+            raise self.error(
+                "search_messages には bot 宣言の intents に "
+                "message_content が必要です。", expr.line)
+        found = types()
+        if found[0] not in {"channel", "unknown"}:
+            raise self.error(
+                "search_messages の1番目はチャンネルにしてください。",
+                expr.line)
+        if found[1] not in {"string", "unknown"}:
+            raise self.error(
+                "search_messages のキーワードは文字列にしてください。",
+                expr.line)
+        self._check_history_limit(expr.args[2], found[2], expr.line)
+        return "list"
+
+    def _check_history_limit(self, arg: object, arg_type: str,
+                             line: int) -> None:
+        if arg_type not in {"number", "unknown"}:
+            raise self.error(
+                "履歴取得の件数は整数にしてください。", line)
+        if isinstance(arg, ast.Literal):
+            value = arg.value
+            if (not isinstance(value, (int, float))
+                    or isinstance(value, bool)
+                    or not float(value).is_integer()
+                    or not 1 <= value <= 100):
+                raise self.error(
+                    "履歴取得の件数は1〜100の整数にしてください。",
+                    line)
+
+    def _check_history_options(self, arg: object, line: int) -> None:
+        if not isinstance(arg, ast.RecordLiteral):
+            raise self.error(
+                "fetch_messages の3番目はレコードにしてください"
+                "（例: {before: message}）。", line)
+        for key, _value in arg.items:
+            if key not in {"before", "after", "from"}:
+                raise self.error(
+                    f"fetch_messages に {key} は書けません。"
+                    "before、after、from だけ書けます。", line)
 
     def _check_binary(
         self, expr: ast.Binary, scope: dict[str, str], context: str,

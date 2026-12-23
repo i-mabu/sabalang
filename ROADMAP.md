@@ -109,3 +109,28 @@
 - コマンド同期・ギルド単位の出し分け（`guilds "ID"`、
   bot宣言の `command_sync global / guilds / manual`、`saba sync`）
 - サンプル `examples/commands.saba`
+
+## ✅ 第9段階: メッセージ・Embed・部品・モーダル（v0.9.0）
+
+対応範囲表「2. メッセージ」「3. Embed」「4. 部品」
+「5. モーダル」の未対応・一部対応への対応。
+
+- defer / followup、typing、メッセージ編集・削除の一般化
+  （`edit_message`、`delete_message delay`）
+- 履歴取得（`fetch_message` / `fetch_messages` /
+  `search_messages`、`read_message_history` 権限必須）と
+  一括削除（`purge_messages`、上限必須・ピン留め保持）
+- メンション個別許可（`allow_mention` / `allow_mentions`）と
+  返信参照（`reply_to`）、メッセージのプロパティ拡充
+- 投票（`poll`、`send_polls` 権限必須、`end_poll`）
+- Embed の author / thumbnail / image / timestamp / url と
+  複数Embed
+- ユーザー／ロール／チャンネル／mentionable 選択メニュー
+  （初期選択、`selected_items` / `selected_ids`）
+- Components V2（`layout`。discord.py 2.6 以上で可能な範囲）
+- モーダルの動的初期値（宣言側 `default` と
+  `show_modal ... with {...}`）、モーダル内選択メニュー、
+  モーダル内ファイルアップロード（discord.py 2.7 以上で
+  可能な範囲。件数・サイズ・拡張子で制限）
+- discord.py の任意依存を `>=2.7` へ引き上げ
+- サンプル `examples/messages.saba`
