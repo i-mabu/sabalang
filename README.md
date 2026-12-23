@@ -4,8 +4,8 @@ Discordbot専用言語。拡張子は `.saba`、コマンドは `saba` です。
 
 | 項目 | 内容 |
 |---|---|
-| バージョン | v0.5.0 |
-| 状態 | 第5段階（運用まわり） |
+| バージョン | v0.6.0 |
+| 状態 | 第6段階（音声） |
 | 実装 | Python 3.11+ |
 | ライセンス | MIT |
 
@@ -100,7 +100,8 @@ on message {
 使えるイベントは `ready`、`message`、`button`、`select`、`modal` に加え、
 第3段階で `member_join`、`member_leave`、`member_update`、
 `message_edit`、`message_delete`、`reaction_add`、`reaction_remove`、
-`voice_state`、`channel_create`、`channel_delete`、`channel_update`、
+`voice_state`、`playback_end`、`channel_create`、`channel_delete`、
+`channel_update`、
 `role_create`、`role_delete`、`role_update`、`guild_join`、
 `guild_leave` が使えます。イベントごとに必須の intent があり、
 足りないと検査エラーになります（例: `member_join` には
@@ -124,6 +125,7 @@ Bot自身のメッセージは、既定で `on message` の対象になりませ
 | `on channel_create` など | `channel`, `guild`, `bot`（更新系は `before`, `after` も） |
 | `on role_create` など | `role`, `guild`, `bot`（更新系は `before`, `after` も） |
 | `on guild_join` など | `guild`, `bot` |
+| `on playback_end` | `guild`, `bot`, `voice`, `track` |
 
 主なプロパティ:
 
@@ -135,6 +137,10 @@ Bot自身のメッセージは、既定で `on message` の対象になりませ
 - `role.name` / `role.mention` / `role.color` / `role.position` / `role.id`
 - `reaction.emoji` / `reaction.count` / `reaction.message`
 - `before.channel` / `after.channel` / `after.self_mute`（VC状態）
+- `member.voice_channel`（参加中のVC。いなければ `none`）
+- `voice.connected` / `voice.playing` / `voice.paused` /
+  `voice.channel` / `voice.queue_count` / `voice.current`
+- `track.title` / `track.kind`（`on playback_end` の中）
 - `bot.name`
 
 存在しないプロパティは、実行前に日本語エラーになります。
@@ -161,7 +167,8 @@ command echo {
 }
 ```
 
-- オプション型: `string` / `number` / `boolean` / `member` / `channel` / `role` / `user`
+- オプション型: `string` / `number` / `boolean` / `member` / `channel` /
+  `voice_channel` / `role` / `user`（`voice_channel` はVCだけ選べます）
 - `member` / `channel` オプションは、文脈変数を対象として上書きできます。実行者は `author` で取れます。
 - `required` のオプションは、任意のオプションより前に書きます。
 - `default` は固定値だけ書けます。`required` とは併用できません。
@@ -572,6 +579,8 @@ saba test examples
 
 ```bash
 saba doctor bot.saba
+saba run --dry-run examples/voice.saba --command join
+saba run --dry-run examples/voice.saba --command join --finish-playback
 ```
 
 接続せずに、Python と discord.py の有無、Botファイルの検査、
@@ -597,6 +606,138 @@ saba doctor bot.saba
 ログイン失敗や特権intent未有効化で起動できない場合も、
 日本語で対処方法を出して終了します。
 
+## 音声（第6段階）
+
+サンプルは `examples/voice.saba` です。VCへ参加して、
+音声ファイルの再生と読み上げができます。再生はサーバーごとに
+キューで順番に流れます。
+
+```saba
+command join {
+  description "あなたのいるVCへ参加します"
+  permission connect
+  guild_only
+  if author.voice_channel exists {
+    join_voice author.voice_channel
+    reply ephemeral "{voice.channel.name} に参加しました"
+  } else {
+    reply ephemeral "先にVCへ入ってから実行してください"
+  }
+}
+
+command chime {
+  description "チャイムを再生します"
+  permission speak
+  guild_only
+  play "audio/chime.mp3" volume 0.8
+  reply ephemeral "再生します"
+}
+
+command say {
+  description "文章を読み上げます"
+  permission speak
+  guild_only
+  option text: string {
+    description "読み上げる文章"
+    required
+  }
+  speak text rate 1.0
+  reply ephemeral "読み上げます"
+}
+```
+
+### 音声操作
+
+```saba
+join_voice author.voice_channel
+leave_voice
+play "audio/chime.mp3"
+play "audio/loop.ogg" loop volume 0.5
+speak "こんにちは"
+speak text speaker 3 rate 1.1 volume 1
+pause_playback
+resume_playback
+stop_playback
+```
+
+- `join_voice` / `leave_voice` には `permission connect`、
+  `play` / `speak` には `permission speak` の宣言が必要です。
+  どれもサーバー内だけの操作なので `guild_only` も必要です
+  （サーバー内イベントでは不要です）。bot 宣言の intents には
+  `guild_voice_states` が必要です。
+- 参加先は `member.voice_channel`（その人が今いるVC）か、
+  `voice_channel` 型のオプションで指定します。別のVCを指定すると
+  移動します。参加時は音声を受け取らない `self_deaf` で入ります。
+- `play` / `speak` は、参加していないと日本語エラーになります。
+  再生中に実行するとキューへ入り、順番に流れます
+  （キューは20件まで）。`pause_playback` / `resume_playback` /
+  `stop_playback` は、再生していないときは何もしません。
+  `stop_playback` はキューも空にします。`leave_voice` は
+  再生とキューを止めて退出します。
+- `volume` は0〜2（既定1）。`loop` を付けた `play` は
+  繰り返し再生します（`stop_playback` / `leave_voice` で止まります）。
+- 状態は `voice.connected`、`voice.playing`、`voice.paused`、
+  `voice.channel`、`voice.queue_count`、`voice.current` で読めます。
+- 1件の再生が終わると `on playback_end` が呼ばれ、
+  `track.title` と `track.kind`（`play` / `speak`）が使えます。
+  `stop_playback` / `leave_voice` で止めた分では呼ばれません。
+
+### 再生ファイル
+
+`play` は、Botフォルダ（`.saba` ファイルの隣）の中の
+音声ファイルだけを再生します。相対パスで指定してください
+（例: `audio/chime.mp3`）。URL、絶対パス、`..` を含むパスは
+検査・実行時にエラーになります。使える拡張子は mp3、wav、ogg、
+opus、m4a、flac、webm です。置き場所は環境変数
+`SABA_AUDIO_DIR` でも変えられます。実接続には `ffmpeg` と
+PyNaCl（`pip install 'sabalang[discord]'` に含まれます）が必要です。
+足りない場合は日本語で案内します。`saba doctor` でも確認できます。
+
+### 読み上げ連携（speak）
+
+`speak` は、外部の読み上げエンジンで合成してから再生します。
+エンジンは環境変数で選びます（値は表示しません）。
+
+VOICEVOX互換エンジン:
+
+```bash
+SABA_TTS_URL="http://127.0.0.1:50021" DISCORD_TOKEN="..." saba run bot.saba
+```
+
+- 話者は `speak text speaker 3` のように指定でき、省略時は
+  環境変数 `SABA_TTS_SPEAKER`（既定1）を使います。
+- `rate` は0.5〜2（既定1）で、エンジンの速度へ反映します。
+
+外部コマンド:
+
+```bash
+SABA_TTS_COMMAND="my-tts --text {text} --out {output} --speaker {speaker}" saba run bot.saba
+```
+
+- `{text}`、`{output}`、`{speaker}`、`{rate}` を置き換えます。
+  `{output}` は必須です。シェルは使わず、文章は1つの引数として
+  渡すため、文章の中身でコマンドが変わることはありません。
+
+どちらも未設定のまま `speak` を実行すると、設定方法を
+日本語エラーで案内します。読み上げる文章は200文字までで、
+長い文章は省略して読みます。メンションやURLはそのまま読まず、
+「メンション」「リンク」と読み替えます。
+
+メッセージの読み上げは、参加中だけ行う形がおすすめです。
+
+```saba
+on message {
+  permission speak
+  guild_only
+  if message.author.bot {
+    stop
+  }
+  if voice.connected {
+    speak message.content
+  }
+}
+```
+
 ## 安全側の既定値
 
 - トークンは環境変数 `DISCORD_TOKEN` のみ。値は表示しません。
@@ -616,6 +757,10 @@ saba doctor bot.saba
   再実行しません。
 - エラーは行番号付き日本語で表示します。
 - エラー通知はメンション無効で、同じ通知は60秒に1回までです。
+- 音声は `self_deaf` で参加し、再生はBotフォルダ内の
+  音声ファイルだけです。URL再生はできません。
+- 読み上げエンジンの設定値は表示せず、外部コマンドは
+  シェルを使わずに実行します。
 - `saba new` はトークンを生成せず、`.env` を `.gitignore` へ入れます。
 
 ## CLI
@@ -670,12 +815,15 @@ Botの権限不足も再現できます。
 第4段階では、store は既定でメモリ内に保存されます。
 `FakeDiscord.from_file(path, store_path="...")` で SQLite への
 永続化も再現でき、`fake.close()` で閉じます。
+音声は `fake.voice_status(guild)` で状態を確認でき、
+`fake.finish_playback(guild)` で再生終了を再現できます。
 定時実行は `fake.dispatch_schedule(名前)` で手動実行でき、
 `fake.set_clock(日時)` と `fake.advance_time(秒数)` で
 時刻を進めて発火を確認できます。`advance_time` は
 定時実行の結果も返します。
 結果の `replies` / `sends` / `logs` / `updates` / `notices` /
-`embeds` / `components` / `modals` / `moderations` / `store_writes` /
+`embeds` / `components` / `modals` / `moderations` / `voice_actions` /
+`store_writes` /
 `actions` で
 内容を確認できます。
 
@@ -690,9 +838,7 @@ python -m unittest discover -s tests -v
 
 ## 未実装範囲
 
-次は未実装です。
-
-- 音声（VC）
+第1〜6段階の範囲は実装済みです。次の段階は未定です。
 
 今後の計画は [ROADMAP.md](ROADMAP.md)、構成は
 [ARCHITECTURE.md](ARCHITECTURE.md) を参照してください。

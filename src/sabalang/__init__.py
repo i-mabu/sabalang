@@ -11,6 +11,7 @@ from .fake import (
     FakeMessage,
     FakeReaction,
     FakeRole,
+    FakeTrack,
     FakeUser,
     FakeVoiceState,
 )
@@ -25,8 +26,9 @@ from .ops import (
 )
 from .parser import parse_source
 from .store import MemoryStore, SqliteStore
+from .tts import TextToSpeech
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 __all__ = [
     "CheckResult",
@@ -37,11 +39,13 @@ __all__ = [
     "FakeMessage",
     "FakeReaction",
     "FakeRole",
+    "FakeTrack",
     "FakeUser",
     "FakeVoiceState",
     "MemoryStore",
     "SabaError",
     "SqliteStore",
+    "TextToSpeech",
     "__version__",
     "DoctorCheck",
     "check_program",

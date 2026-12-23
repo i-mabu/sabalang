@@ -1,0 +1,99 @@
+# 📌 音声のサンプル
+# 💡 読み上げには SABA_TTS_URL（VOICEVOX互換）か
+# 💡 SABA_TTS_COMMAND の設定が必要です。再生ファイルは
+# 💡 このファイルの隣の audio/ フォルダへ置いてください。
+bot "voicebot" {
+  intents guilds, guild_messages, message_content, guild_voice_states
+}
+
+on ready {
+  log "音声Botが起動しました"
+}
+
+# 💡 VCへ参加している間、メッセージを読み上げます
+on message {
+  permission speak
+  guild_only
+  if message.author.bot {
+    stop
+  }
+  if voice.connected {
+    speak message.content
+  }
+}
+
+on voice_state {
+  if before.channel == none and after.channel exists {
+    log "{member.name} が {after.channel.name} に入りました"
+  }
+}
+
+on playback_end {
+  log "再生が終わりました: {track.title}"
+}
+
+command join {
+  description "あなたのいるVCへ参加します"
+  permission connect
+  guild_only
+  if author.voice_channel exists {
+    join_voice author.voice_channel
+    reply ephemeral "{voice.channel.name} に参加しました"
+  } else {
+    reply ephemeral "先にVCへ入ってから実行してください"
+  }
+}
+
+command chime {
+  description "チャイムを再生します"
+  permission speak
+  guild_only
+  play "audio/chime.mp3" volume 0.8
+  reply ephemeral "再生します（キュー {voice.queue_count} 件）"
+}
+
+command say {
+  description "文章を読み上げます"
+  permission speak
+  guild_only
+
+  option text: string {
+    description "読み上げる文章"
+    required
+  }
+
+  speak text rate 1.0
+  reply ephemeral "読み上げます"
+}
+
+command pause {
+  description "再生を一時停止します"
+  permission speak
+  guild_only
+  pause_playback
+  reply ephemeral "一時停止しました"
+}
+
+command resume {
+  description "再生を再開します"
+  permission speak
+  guild_only
+  resume_playback
+  reply ephemeral "再開しました"
+}
+
+command stop_music {
+  description "再生とキューを止めます"
+  permission speak
+  guild_only
+  stop_playback
+  reply ephemeral "止めました"
+}
+
+command leave {
+  description "VCから退出します"
+  permission connect
+  guild_only
+  leave_voice
+  reply ephemeral "退出しました"
+}

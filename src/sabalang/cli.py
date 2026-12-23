@@ -138,6 +138,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
                             options[option.name] = FakeChannel(
                                 name=str(options[option.name])
                             )
+                        elif option.type_name == "voice_channel":
+                            options[option.name] = FakeChannel(
+                                name=str(options[option.name]),
+                                type="voice"
+                            )
                         elif option.type_name == "role":
                             options[option.name] = FakeRole(
                                 name=str(options[option.name])
@@ -151,10 +156,15 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 member=FakeMember(permissions={
                     "kick_members", "ban_members", "moderate_members",
                     "manage_roles", "manage_channels",
-                    "manage_messages", "manage_guild"}),
+                    "manage_messages", "manage_guild",
+                    "connect", "speak"},
+                    voice_channel=FakeChannel(
+                        id="200000000000000003", name="vc", type="voice")),
                 guild=FakeGuild(channels=[
                     FakeChannel(name="ようこそ"), FakeChannel(
-                        id="200000000000000002", name="general")],
+                        id="200000000000000002", name="general"),
+                    FakeChannel(id="200000000000000003", name="vc",
+                                type="voice")],
                     roles=[FakeRole(name="member"), FakeRole(
                         id="600000000000000002", name="運営")]))
             _print_actions("command", result)
@@ -182,7 +192,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
                     id="600000000000000002", name="運営")])
             member = FakeMember(permissions={
                 "kick_members", "ban_members", "moderate_members",
-                "manage_roles", "manage_channels", "manage_messages"})
+                "manage_roles", "manage_channels", "manage_messages",
+                "connect", "speak"},
+                voice_channel=FakeChannel(
+                    id="200000000000000003", name="vc", type="voice"))
             dispatchers = {
                 "member_join": lambda: fake.dispatch_member_join(
                     member, guild),
@@ -215,6 +228,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
                     "--event は " + "、".join(dispatchers)
                     + " のどれかです。")
             _print_actions(args.event, dispatchers[args.event]())
+        if args.finish_playback:
+            _print_actions("playback_end", fake.finish_playback())
         if args.schedule is not None:
             guild = FakeGuild(channels=[
                 FakeChannel(name="ようこそ"), FakeChannel(
@@ -342,6 +357,8 @@ def build_parser() -> argparse.ArgumentParser:
                      help="dry-runで流す追加イベント名")
     run.add_argument("--emoji", default="📌",
                      help="dry-runのリアクション絵文字")
+    run.add_argument("--finish-playback", action="store_true",
+                     help="dry-runで再生中の1件を終えたことにする")
     run.add_argument("--schedule", default=None,
                      help="dry-runで手動実行する schedule 名")
     run.add_argument("--store", default=None,

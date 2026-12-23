@@ -1,5 +1,32 @@
 # 📝 更新履歴
 
+## v0.6.0 - 2026-12-23
+
+第6段階（音声）。
+
+- `join_voice` / `leave_voice` でVCへ参加・退出・移動。
+  参加時は音声を受け取らない `self_deaf`。参加先は
+  `member.voice_channel` か `voice_channel` 型オプションで指定
+- `play` で音声ファイルを再生。Botフォルダ内の相対パスだけを
+  許可し、URL・絶対パス・`..` はエラー。`volume`（0〜2）と
+  `loop` に対応。置き場所は `SABA_AUDIO_DIR` で変更可能
+- `speak` で読み上げ。VOICEVOX互換HTTP（`SABA_TTS_URL`、
+  話者は `SABA_TTS_SPEAKER`）と外部コマンド
+  （`SABA_TTS_COMMAND`、シェル不使用）の受け口を用意。
+  `speaker` / `rate` / `volume` に対応し、文章は200文字まで、
+  メンションやURLは読み替える
+- サーバーごとの再生キュー（20件まで）、`pause_playback` /
+  `resume_playback` / `stop_playback`、`voice` 状態
+  （connected / playing / paused / channel / queue_count / current）、
+  `on playback_end`（track.title / track.kind）
+- 権限宣言 `connect` / `speak` と `guild_voice_states` intent を
+  実行前に検査。未参加での再生やキュー満杯は日本語エラー
+- 偽Discordの音声状態（`voice_status` / `finish_playback`）、
+  CLI dry-run の `--finish-playback`、`saba doctor` の
+  ffmpeg / PyNaCl / 読み上げエンジン診断
+- discord 任意依存へ PyNaCl を追加。実接続には ffmpeg も必要
+- サンプル `examples/voice.saba`
+
 ## v0.5.0 - 2026-12-23
 
 第5段階（運用まわり）。

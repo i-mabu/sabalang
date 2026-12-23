@@ -62,8 +62,14 @@
 - 再接続の案内（切断・再開・再接続回数、ログイン失敗と
   特権intent未有効化の対処案内）
 
-## 📌 第6段階: 音声
+## ✅ 第6段階: 音声（v0.6.0）
 
-- VC参加・退出
-- 音声再生
-- 読み上げ連携
+- VC参加・退出・移動（join_voice / leave_voice、self_deaf）
+- 音声再生（Botフォルダ内のファイルだけ、volume、loop、
+  サーバーごとのキュー20件、一時停止・再開・停止）
+- 読み上げ連携（speak。VOICEVOX互換HTTPの SABA_TTS_URL と、
+  外部コマンドの SABA_TTS_COMMAND。speaker / rate / volume）
+- voice 状態、member.voice_channel、voice_channel オプション型、
+  on playback_end
+- 権限宣言（connect / speak）と guild_voice_states intent の検査、
+  saba doctor の ffmpeg / PyNaCl / 読み上げエンジン診断

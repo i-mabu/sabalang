@@ -4,8 +4,12 @@
 import asyncio
 import inspect
 import os
+import shutil
 import sys
+from collections import deque
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from . import ast_nodes as ast
@@ -16,8 +20,9 @@ from .ops import (
     format_error_notice,
     reconnect_guidance,
 )
-from .runtime import Runtime
+from .runtime import VOICE_QUEUE_LIMIT, Runtime
 from .scheduling import next_run
+from .tts import TextToSpeech
 from .store import MemoryStore, SqliteStore
 
 
@@ -37,6 +42,11 @@ class _MemberView:
         self.top_role = _RoleView(top) if top is not None else None
         joined = getattr(raw, "joined_at", None)
         self.joined_at = joined.isoformat() if joined is not None else ""
+        voice = getattr(raw, "voice", None)
+        voice_channel = getattr(voice, "channel", None)
+        self.voice_channel = (
+            _ChannelView(voice_channel) if voice_channel is not None
+            else None)
 
 
 class _RoleView:
@@ -61,6 +71,7 @@ class _ChannelView:
         self.mention = str(getattr(raw, "mention", f"<#{self.id}>"))
         self.type = str(getattr(raw, "type", "text"))
         self.topic = str(getattr(raw, "topic", "") or "")
+        self.voice = self.type in {"voice", "stage_voice"}
         guild = getattr(raw, "guild", None)
         self.guild = _GuildView(guild) if guild is not None else None
 
@@ -440,6 +451,249 @@ def run_bot(program: ast.Program, token: str,
         return SabaModal()
 
 
+    # 📌 音声接続と再生キュー（サーバーごと）
+    tts_engine = TextToSpeech.from_env()
+    _audio_base_text = os.environ.get("SABA_AUDIO_DIR", "").strip()
+    if _audio_base_text:
+        audio_base = Path(_audio_base_text).expanduser().resolve()
+    elif program.filename:
+        audio_base = Path(program.filename).resolve().parent
+    else:
+        audio_base = Path.cwd().resolve()
+
+    class VoiceManager:
+        """VC参加・退出と、再生・読み上げのキューを管理する。"""
+
+        def __init__(self) -> None:
+            self.states: dict[int, dict[str, Any]] = {}
+            self.on_track_end: Any = None
+            self.loop: Any = None
+
+        def _state(self, guild_id: int) -> dict[str, Any]:
+            state = self.states.get(guild_id)
+            if state is None:
+                state = {"queue": deque(), "current": None}
+                self.states[guild_id] = state
+            return state
+
+        def _voice_client(self, guild_id: int) -> Any:
+            for voice_client in client.voice_clients:
+                guild = getattr(voice_client, "guild", None)
+                if guild is not None and int(guild.id) == guild_id:
+                    return voice_client
+            return None
+
+        @staticmethod
+        def _guild_id(guild: Any) -> int:
+            return int(getattr(guild, "id", 0) or 0)
+
+        def voice_status(self, guild: Any) -> dict[str, Any]:
+            guild_id = self._guild_id(guild)
+            if not guild_id:
+                return {"connected": False, "playing": False,
+                        "paused": False, "channel": None,
+                        "queue_count": 0, "current": ""}
+            state = self._state(guild_id)
+            voice_client = self._voice_client(guild_id)
+            connected = bool(
+                voice_client is not None
+                and voice_client.is_connected())
+            current = state["current"]
+            return {
+                "connected": connected,
+                "playing": bool(connected and voice_client.is_playing()),
+                "paused": bool(connected and voice_client.is_paused()),
+                "channel": _ChannelView(voice_client.channel)
+                if connected else None,
+                "queue_count": len(state["queue"]),
+                "current": current["title"] if current else "",
+            }
+
+        async def join_voice(self, channel: Any, guild: Any,
+                             options: dict[str, Any]) -> None:
+            # 💡 再生スレッドから戻るため、ループを保持しておく
+            self.loop = asyncio.get_running_loop()
+            raw_channel = _unwrap(channel)
+            guild_id = self._guild_id(guild)
+            voice_client = self._voice_client(guild_id)
+            try:
+                if voice_client is not None and voice_client.is_connected():
+                    if int(voice_client.channel.id) != int(raw_channel.id):
+                        await voice_client.move_to(raw_channel)
+                    return
+                # 💡 音声を受け取らない安全側既定値
+                await raw_channel.connect(self_deaf=True, reconnect=True)
+            except RuntimeError as exc:
+                raise SabaError(
+                    "音声接続に必要な PyNaCl が入っていません。"
+                    "pip install 'sabalang[discord]' で入れてください。"
+                    ) from exc
+            except Exception as exc:
+                raise SabaError(
+                    "ボイスチャンネルへ参加できませんでした。"
+                    "Botの接続権限と、チャンネルの定員を確認して"
+                    "ください。") from exc
+
+        async def leave_voice(self, guild: Any,
+                              options: dict[str, Any]) -> None:
+            guild_id = self._guild_id(guild)
+            state = self._state(guild_id)
+            current = state["current"]
+            state["current"] = None
+            state["queue"].clear()
+            voice_client = self._voice_client(guild_id)
+            if voice_client is not None:
+                if not voice_client.is_playing():
+                    self._cleanup(current)
+                await voice_client.disconnect(force=False)
+
+        def _resolve_audio(self, source: str) -> Path:
+            path = (audio_base / source).resolve()
+            if not path.is_relative_to(audio_base):
+                raise SabaError(
+                    "play のパスはBotフォルダ内の相対パスに"
+                    "してください。")
+            if not path.is_file():
+                raise SabaError(
+                    f"音声ファイル {source} が見つかりません。"
+                    "Botフォルダからの相対パスを確認してください。")
+            return path
+
+        def _require_ffmpeg(self) -> None:
+            if shutil.which("ffmpeg") is None:
+                raise SabaError(
+                    "音声再生に必要な ffmpeg が見つかりません。"
+                    "ffmpeg を入れてから再起動してください。"
+                    "saba doctor でも確認できます。")
+
+        async def play(self, guild: Any, source: str,
+                       options: dict[str, Any]) -> None:
+            self._require_ffmpeg()
+            path = self._resolve_audio(source)
+            await self._enqueue(guild, {
+                "kind": "play", "title": source, "path": path,
+                "volume": float(options.get("volume", 1)),
+                "loop": bool(options.get("loop", False)),
+                "cleanup": False})
+
+        async def speak(self, guild: Any, text: str,
+                        options: dict[str, Any]) -> None:
+            self._require_ffmpeg()
+            # 💡 合成は時間のかかる処理なので別スレッドで行う
+            path = await asyncio.to_thread(
+                tts_engine.synthesize, text,
+                options.get("speaker"),
+                float(options.get("rate", 1)))
+            try:
+                await self._enqueue(guild, {
+                    "kind": "speak", "title": text, "path": path,
+                    "volume": float(options.get("volume", 1)),
+                    "loop": False, "cleanup": True})
+            except Exception:
+                path.unlink(missing_ok=True)
+                raise
+
+        async def _enqueue(self, guild: Any,
+                           track: dict[str, Any]) -> None:
+            self.loop = asyncio.get_running_loop()
+            guild_id = self._guild_id(guild)
+            state = self._state(guild_id)
+            if len(state["queue"]) >= VOICE_QUEUE_LIMIT:
+                raise SabaError(
+                    f"再生キューがいっぱいです"
+                    f"（{VOICE_QUEUE_LIMIT}件まで）。")
+            if state["current"] is None:
+                self._start(guild_id, track)
+            else:
+                state["queue"].append(track)
+
+        def _start(self, guild_id: int, track: dict[str, Any]) -> None:
+            voice_client = self._voice_client(guild_id)
+            if voice_client is None or not voice_client.is_connected():
+                raise SabaError(
+                    "まだVCに参加していません。"
+                    "先に join_voice で参加してください。")
+            state = self._state(guild_id)
+            state["current"] = track
+            source = discord.PCMVolumeTransformer(
+                discord.FFmpegPCMAudio(str(track["path"])),
+                volume=track["volume"])
+
+            loop = self.loop
+
+            def after(error: Exception | None) -> None:
+                # 💡 再生スレッドからイベントループへ戻す
+                if loop is not None:
+                    asyncio.run_coroutine_threadsafe(
+                        self._track_finished(guild_id, track, error),
+                        loop)
+
+            voice_client.play(source, after=after)
+
+        async def _track_finished(self, guild_id: int,
+                                  track: dict[str, Any],
+                                  error: Exception | None) -> None:
+            state = self._state(guild_id)
+            if state["current"] is not track:
+                # 💡 stop / leave で止めた分は終了イベントを出さない
+                self._cleanup(track)
+                return
+            state["current"] = None
+            if error is not None:
+                await report_error(
+                    "音声再生",
+                    SabaError("音声の再生中にエラーが発生しました。"
+                              "ffmpeg と音声ファイルを確認してください。"))
+            if track.get("loop"):
+                state["queue"].appendleft(track)
+            elif track.get("cleanup"):
+                self._cleanup(track)
+            if state["queue"]:
+                next_track = state["queue"].popleft()
+                try:
+                    self._start(guild_id, next_track)
+                except SabaError as exc:
+                    await report_error("音声再生", exc)
+                    self._cleanup(next_track)
+            if self.on_track_end is not None:
+                guild = client.get_guild(guild_id)
+                if guild is not None:
+                    await self.on_track_end(guild, track)
+
+        @staticmethod
+        def _cleanup(track: dict[str, Any] | None) -> None:
+            if track and track.get("cleanup"):
+                Path(track["path"]).unlink(missing_ok=True)
+
+        async def pause_playback(self, guild: Any,
+                                 options: dict[str, Any]) -> None:
+            voice_client = self._voice_client(self._guild_id(guild))
+            if voice_client is not None and voice_client.is_playing():
+                voice_client.pause()
+
+        async def resume_playback(self, guild: Any,
+                                  options: dict[str, Any]) -> None:
+            voice_client = self._voice_client(self._guild_id(guild))
+            if voice_client is not None and voice_client.is_paused():
+                voice_client.resume()
+
+        async def stop_playback(self, guild: Any,
+                                options: dict[str, Any]) -> None:
+            guild_id = self._guild_id(guild)
+            state = self._state(guild_id)
+            current = state["current"]
+            state["current"] = None
+            state["queue"].clear()
+            voice_client = self._voice_client(guild_id)
+            if voice_client is not None and (
+                    voice_client.is_playing()
+                    or voice_client.is_paused()):
+                voice_client.stop()
+            else:
+                self._cleanup(current)
+
+    voice_manager = VoiceManager()
+
     # 📌 サーバー管理操作（実Discord）
     class ModerationMixin:
         def _guild_raw(self) -> Any:
@@ -552,6 +806,38 @@ def run_bot(program: ast.Program, token: str,
             else:
                 created = await raw_guild.create_text_channel(name)
             return _ChannelView(created)
+
+        # 📌 音声操作（共有マネージャへ委ねる）
+        def voice_status(self, guild: Any) -> dict[str, Any]:
+            return voice_manager.voice_status(guild)
+
+        async def join_voice(self, channel: Any, guild: Any,
+                             options: dict[str, Any]) -> None:
+            await voice_manager.join_voice(channel, guild, options)
+
+        async def leave_voice(self, guild: Any,
+                              options: dict[str, Any]) -> None:
+            await voice_manager.leave_voice(guild, options)
+
+        async def play(self, guild: Any, source: str,
+                       options: dict[str, Any]) -> None:
+            await voice_manager.play(guild, source, options)
+
+        async def speak(self, guild: Any, text: str,
+                        options: dict[str, Any]) -> None:
+            await voice_manager.speak(guild, text, options)
+
+        async def pause_playback(self, guild: Any,
+                                 options: dict[str, Any]) -> None:
+            await voice_manager.pause_playback(guild, options)
+
+        async def resume_playback(self, guild: Any,
+                                  options: dict[str, Any]) -> None:
+            await voice_manager.resume_playback(guild, options)
+
+        async def stop_playback(self, guild: Any,
+                                options: dict[str, Any]) -> None:
+            await voice_manager.stop_playback(guild, options)
 
         def find_channel(self, guild: Any, name: str) -> Any:
             found = discord.utils.get(
@@ -790,6 +1076,17 @@ def run_bot(program: ast.Program, token: str,
         _schedules_started = True
         for decl in program.schedules:
             asyncio.create_task(schedule_loop(decl))
+
+    async def _dispatch_playback_end(guild: Any,
+                                     track: dict[str, Any]) -> None:
+        await dispatch_event(
+            "playback_end",
+            {"guild": _GuildView(guild),
+             "track": SimpleNamespace(title=track["title"],
+                                      kind=track["kind"])},
+            LogAdapter(guild=guild), guild)
+
+    voice_manager.on_track_end = _dispatch_playback_end
 
     @client.event
     async def on_ready() -> None:
@@ -1031,6 +1328,7 @@ def run_bot(program: ast.Program, token: str,
         "boolean": bool,
         "member": discord.Member,
         "channel": discord.TextChannel,
+        "voice_channel": discord.VoiceChannel,
         "role": discord.Role,
         "user": discord.User,
     }
@@ -1052,7 +1350,8 @@ def run_bot(program: ast.Program, token: str,
                     value = option.default
                 if option.type_name == "member" and value is not None:
                     value = _MemberView(value)
-                elif option.type_name == "channel" and value is not None:
+                elif option.type_name in {
+                        "channel", "voice_channel"} and value is not None:
                     value = _ChannelView(value)
                 elif option.type_name == "role" and value is not None:
                     value = _RoleView(value)

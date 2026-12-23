@@ -34,13 +34,15 @@ KNOWN_INTENTS = {
 }
 
 # 📌 オプション型
-OPTION_TYPES = {"string", "number", "boolean", "member", "channel", "role", "user"}
+OPTION_TYPES = {"string", "number", "boolean", "member", "channel",
+                "voice_channel", "role", "user"}
 OPTION_TYPE_MAP = {
     "string": "string",
     "number": "number",
     "boolean": "boolean",
     "member": "member",
     "channel": "channel",
+    "voice_channel": "channel",
     "role": "role",
     "user": "user",
 }
@@ -64,6 +66,7 @@ PROPERTIES: dict[str, dict[str, str]] = {
         "bot": "boolean",
         "top_role": "role",
         "joined_at": "string",
+        "voice_channel": "channel",
     },
     "user": {
         "id": "string",
@@ -77,6 +80,7 @@ PROPERTIES: dict[str, dict[str, str]] = {
         "name": "string",
         "mention": "string",
         "type": "string",
+        "voice": "boolean",
         "topic": "string",
         "guild": "guild",
     },
@@ -126,6 +130,18 @@ PROPERTIES: dict[str, dict[str, str]] = {
     },
     "component": {
         "id": "string",
+    },
+    "voice": {
+        "connected": "boolean",
+        "playing": "boolean",
+        "paused": "boolean",
+        "channel": "channel",
+        "queue_count": "number",
+        "current": "string",
+    },
+    "track": {
+        "title": "string",
+        "kind": "string",
     },
 }
 
@@ -200,7 +216,14 @@ CONTEXTS: dict[str, dict[str, str]] = {
         "guild": "guild", "bot": "bot"},
     "guild_join": {"guild": "guild", "bot": "bot"},
     "guild_leave": {"guild": "guild", "bot": "bot"},
+    "playback_end": {
+        "guild": "guild", "bot": "bot", "track": "track"},
 }
+
+# 💡 サーバーがある文脈では音声状態 voice も使える
+for _context in CONTEXTS.values():
+    if "guild" in _context:
+        _context["voice"] = "voice"
 
 # 📌 権限一覧と操作ごとの必須権限
 PERMISSIONS = {
@@ -211,6 +234,8 @@ PERMISSIONS = {
     "manage_channels": "チャンネルの管理",
     "manage_messages": "メッセージの管理",
     "manage_guild": "サーバーの管理",
+    "connect": "ボイスチャンネルへの接続",
+    "speak": "ボイスチャンネルでの発言",
     "administrator": "管理者",
 }
 ACTION_PERMISSIONS = {
@@ -231,6 +256,10 @@ ACTION_PERMISSIONS = {
     "unpin": "manage_messages",
     "delete_message": "manage_messages",
     "clear_reactions": "manage_messages",
+    "join_voice": "connect",
+    "leave_voice": "connect",
+    "play": "speak",
+    "speak": "speak",
 }
 # 📌 イベントごとの必須intent
 EVENT_INTENTS = {
@@ -251,6 +280,7 @@ EVENT_INTENTS = {
     "role_update": "guilds",
     "guild_join": "guilds",
     "guild_leave": "guilds",
+    "playback_end": "guild_voice_states",
 }
 # 📌 サーバー内が保証される文脈
 GUILD_CONTEXTS = {
@@ -258,8 +288,16 @@ GUILD_CONTEXTS = {
     "member_join", "member_leave", "member_update", "reaction_add",
     "reaction_remove", "voice_state", "channel_create", "channel_delete",
     "channel_update", "role_create", "role_delete", "role_update",
-    "guild_join", "guild_leave",
+    "guild_join", "guild_leave", "playback_end",
 }
+
+# 📌 音声操作と再生できる拡張子
+VOICE_ACTIONS = {
+    "join_voice", "leave_voice", "play", "speak",
+    "pause_playback", "resume_playback", "stop_playback",
+}
+AUDIO_EXTENSIONS = {".mp3", ".wav", ".ogg", ".opus", ".m4a", ".flac",
+                    ".webm"}
 
 _COMMAND_NAME = re.compile(r"^[a-z0-9_-]{1,32}$")
 _TOKEN_LIKE = re.compile(
@@ -282,6 +320,8 @@ _TYPE_NAMES_JA = {
     "user": "ユーザー",
     "reaction": "リアクション",
     "voice_state": "VC状態",
+    "voice": "音声",
+    "track": "再生中の曲",
     "none": "値なし",
     "unknown": "不明",
     "store_guild": "サーバーの保存領域",
@@ -472,7 +512,7 @@ class Checker:
                         "every の間隔は1分〜7日にしてください。",
                         decl.line)
             if decl.per_guild:
-                scope = {"guild": "guild", "bot": "bot"}
+                scope = {"guild": "guild", "bot": "bot", "voice": "voice"}
                 context = "schedule"
             else:
                 scope = {"bot": "bot"}
@@ -586,7 +626,7 @@ class Checker:
                 )
             seen_options.add(option.name)
             # 💡 member / channel は対象として上書きを許可する
-            if option.name in {"interaction", "author", "bot"}:
+            if option.name in {"interaction", "author", "bot", "voice"}:
                 raise self.error(
                     f"オプション名 {option.name} は文脈変数と重なっています。",
                     option.line,
@@ -595,7 +635,7 @@ class Checker:
                 raise self.error(
                     f"知らないオプション型 {option.type_name} です。"
                     "使えるのは string、number、boolean、member、channel、"
-                    "role、user です。",
+                    "voice_channel、role、user です。",
                     option.line,
                 )
             if not option.description.strip():
@@ -651,6 +691,7 @@ class Checker:
             "boolean": isinstance(value, bool),
             "member": False,
             "channel": False,
+            "voice_channel": False,
             "role": False,
             "user": False,
         }[option.type_name]
@@ -706,6 +747,13 @@ class Checker:
             raise self.error(
                 f"{action} はサーバー内だけの操作です。"
                 "guild_only を宣言してください。", line)
+
+    def _require_voice_intent(self, line: int, what: str) -> None:
+        if (self.program.bot is not None
+                and "guild_voice_states" not in self.program.bot.intents):
+            raise self.error(
+                f"{what} には bot 宣言の intents に "
+                "guild_voice_states が必要です。", line)
 
     # 📌 文の検査
     def _check_body(
@@ -874,6 +922,12 @@ class Checker:
                       guild_only: bool) -> None:
         self._require_permission(stmt.kind, permissions, guild_only,
                                  context, stmt.line)
+        if stmt.kind in VOICE_ACTIONS:
+            self._require_voice_intent(stmt.line, stmt.kind)
+            if context not in GUILD_CONTEXTS and not guild_only:
+                raise self.error(
+                    f"{stmt.kind} はサーバー内だけの操作です。"
+                    "guild_only を宣言してください。", stmt.line)
         arg_types = {
             "kick": ["member"], "ban": ["member"], "unban": ["user"],
             "timeout": ["member"], "remove_timeout": ["member"],
@@ -887,6 +941,10 @@ class Checker:
             "add_reaction": ["message", "string"],
             "remove_reaction": ["message", "string"],
             "clear_reactions": ["message"], "send_dm": ["member"],
+            "join_voice": ["channel"], "leave_voice": [],
+            "play": ["string"], "speak": ["string"],
+            "pause_playback": [], "resume_playback": [],
+            "stop_playback": [],
         }[stmt.kind]
         # 💡 unban はメンバーでもユーザーでも受け付ける
         for expr, expected in zip(stmt.args, arg_types):
@@ -916,6 +974,8 @@ class Checker:
             "timeout": {"reason", "minutes", "hours", "days"},
             "remove_timeout": {"reason"}, "delete_role": {"reason"},
             "delete_channel": {"reason"}, "rename_channel": {"reason"},
+            "play": {"volume", "loop"},
+            "speak": {"speaker", "rate", "volume"},
         }.get(stmt.kind, set())
         for key, expr in stmt.options.items():
             if key not in allowed_options:
@@ -928,6 +988,8 @@ class Checker:
                         str(expr.value)) > 512:
                     raise self.error(
                         "reason は512文字以内にしてください。", stmt.line)
+            elif key == "loop":
+                continue
             else:
                 value_type = self._check_expr(
                     expr, scope, context, permissions, guild_only)
@@ -941,6 +1003,30 @@ class Checker:
                         raise self.error(
                             "delete_days は0〜7の整数にしてください。",
                             stmt.line)
+                    if key == "volume" and not 0 <= value <= 2:
+                        raise self.error(
+                            "volume は0〜2にしてください。", stmt.line)
+                    if key == "rate" and not 0.5 <= value <= 2:
+                        raise self.error(
+                            "rate は0.5〜2にしてください。", stmt.line)
+                    if key == "speaker" and not (
+                            float(value).is_integer()
+                            and 0 <= value <= 10000):
+                        raise self.error(
+                            "speaker は0〜10000の整数にしてください。",
+                            stmt.line)
+        if stmt.kind in {"play", "speak"} and stmt.args:
+            expr = stmt.args[0]
+            if isinstance(expr, ast.Literal) and isinstance(
+                    expr.value, str):
+                text = expr.value
+                if stmt.kind == "play":
+                    self._check_audio_path(text, stmt.line)
+                elif len(text) > 200:
+                    raise self.error(
+                        "speak の文章は200文字以内にしてください。"
+                        "長い文章は分けて読み上げてください。",
+                        stmt.line)
         if stmt.kind == "timeout":
             durations = [key for key in ("minutes", "hours", "days")
                          if key in stmt.options]
@@ -956,6 +1042,22 @@ class Checker:
                 if not 1 <= minutes <= 40320:
                     raise self.error(
                         "timeout は1分〜28日にしてください。", stmt.line)
+
+    def _check_audio_path(self, text: str, line: int) -> None:
+        # 💡 安全側として、Botフォルダ内の相対パスだけを許可する
+        if "://" in text or text.startswith(("http:", "https:")):
+            raise self.error(
+                "play ではURLを再生できません。Botフォルダへ置いた"
+                "音声ファイルの相対パスを指定してください。", line)
+        if text.startswith(("/", "~")) or ".." in text.split("/"):
+            raise self.error(
+                "play のパスはBotフォルダ内の相対パスにしてください"
+                "（例: audio/chime.mp3）。", line)
+        suffix = "." + text.rsplit(".", 1)[-1].lower() if "." in text else ""
+        if suffix not in AUDIO_EXTENSIONS:
+            raise self.error(
+                "play できるのは mp3、wav、ogg、opus、m4a、flac、"
+                "webm ファイルです。", line)
 
     # 📌 画面部品の検査
     def _check_payload(self, payload: ast.PayloadDecl,
@@ -1187,10 +1289,15 @@ class Checker:
                         f"この場所では {expr.name} を使えません。",
                         expr.line)
                 raise self.error(f"変数 {expr.name} がありません。", expr.line)
+            if expr.name == "voice":
+                self._require_voice_intent(expr.line, "voice")
             return scope[expr.name]
         if isinstance(expr, ast.Property):
             target_type = self._check_expr(expr.target, scope, context, permissions, guild_only)
             # 💡 message.content は特権 intent が必須
+            if target_type == "member" and expr.name == "voice_channel":
+                self._require_voice_intent(
+                    expr.line, "member.voice_channel")
             if (
                 target_type == "message"
                 and expr.name == "content"

@@ -4,6 +4,7 @@
 import json
 import os
 import re
+import shutil
 import stat
 import sys
 import time
@@ -292,6 +293,8 @@ def _dummy_options(command: Any) -> dict[str, Any]:
             options[option.name] = False
         elif option.type_name == "channel":
             options[option.name] = FakeChannel(name="general")
+        elif option.type_name == "voice_channel":
+            options[option.name] = FakeChannel(name="vc", type="voice")
         elif option.type_name == "role":
             options[option.name] = FakeRole(name="member")
         else:  # 💡 member / user
@@ -335,13 +338,18 @@ def run_tests(path_text: str = ".") -> TestReport:
         report.cases.append(TestCaseResult(f"{label}:check", True))
 
         fake = FakeDiscord(program)
+        # 💡 音声コマンドも流せるよう、仮のVCへ入った状態にする
         member = FakeMember(permissions={
             "kick_members", "ban_members", "moderate_members",
             "manage_roles", "manage_channels", "manage_messages",
-            "manage_guild"})
+            "manage_guild", "connect", "speak"},
+            voice_channel=FakeChannel(
+                id="200000000000000003", name="vc", type="voice"))
         guild = FakeGuild(
             channels=[FakeChannel(name="ようこそ"),
-                      FakeChannel(id="200000000000000002", name="general")],
+                      FakeChannel(id="200000000000000002", name="general"),
+                      FakeChannel(id="200000000000000003", name="vc",
+                                  type="voice")],
             roles=[FakeRole(name="member"),
                    FakeRole(id="600000000000000002", name="運営")])
 
@@ -512,6 +520,42 @@ def run_doctor(path_text: str = "bot.saba",
                         f"{store_path} が所有者以外にも読める"
                         "権限です。chmod 600 を勧めます"))
 
+    if program is not None:
+        voice_kinds = _program_action_kinds(program)
+        if voice_kinds & {"join_voice", "leave_voice", "play", "speak",
+                          "pause_playback", "resume_playback",
+                          "stop_playback"}:
+            if shutil.which("ffmpeg"):
+                checks.append(DoctorCheck(
+                    "ffmpeg", "ok", "入っています（音声再生に必要です）"))
+            else:
+                checks.append(DoctorCheck(
+                    "ffmpeg", "warn",
+                    "見つかりません。play / speak の実接続には "
+                    "ffmpeg が必要です"))
+            try:
+                import nacl  # noqa: F401
+                checks.append(DoctorCheck(
+                    "PyNaCl", "ok", "入っています（VC接続に必要です）"))
+            except ImportError:
+                checks.append(DoctorCheck(
+                    "PyNaCl", "warn",
+                    "入っていません。VC接続には "
+                    "pip install 'sabalang[discord]' が必要です"))
+        if "speak" in voice_kinds:
+            if environ.get("SABA_TTS_COMMAND") or environ.get(
+                    "SABA_TTS_URL"):
+                checks.append(DoctorCheck(
+                    "読み上げエンジン", "ok",
+                    "設定されています（値は表示しません）"))
+            else:
+                checks.append(DoctorCheck(
+                    "読み上げエンジン", "warn",
+                    "speak を使いますが未設定です。"
+                    "VOICEVOX互換エンジンなら SABA_TTS_URL"
+                    "（例: http://127.0.0.1:50021）、外部コマンドなら"
+                    "SABA_TTS_COMMAND を設定してください"))
+
     env_file = path.parent / ".env"
     if env_file.is_file():
         message = (".env があります。Gitへ入れないでください"
@@ -521,6 +565,23 @@ def run_doctor(path_text: str = "bot.saba",
             message += "。所有者以外にも読める権限なので chmod 600 を勧めます"
         checks.append(DoctorCheck(".env", "warn", message))
     return checks
+
+
+def _program_action_kinds(program: Any) -> set[str]:
+    """プログラム中の管理・音声操作の種類を集める。"""
+    bodies = [h.body for h in program.handlers]
+    bodies.extend(c.body for c in program.commands)
+    bodies.extend(d.body for d in program.schedules)
+    kinds: set[str] = set()
+    stack: list[Any] = [stmt for body in bodies for stmt in body]
+    while stack:
+        node = stack.pop()
+        kind = getattr(node, "kind", None)
+        if isinstance(kind, str):
+            kinds.add(kind)
+        for attr in ("then_body", "else_body"):
+            stack.extend(getattr(node, attr, []) or [])
+    return kinds
 
 
 # 📌 エラー通知の抑制

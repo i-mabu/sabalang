@@ -16,6 +16,7 @@ src/sabalang/
   discord_adapter.py  discord.py による実接続（任意依存）
   cli.py              saba コマンド
   ops.py              運用（new / test / doctor、エラー通知）
+  tts.py              読み上げ連携（VOICEVOX互換 / 外部コマンド）
   errors.py           行番号付き日本語エラー
 ```
 
@@ -42,14 +43,17 @@ src/sabalang/
      ボタン・選択・モーダル送信を再現する。管理操作は
      偽メンバー・偽ロール・偽チャンネルの状態へ反映する。
      store はメモリ内（store_path 指定時は SQLite）、
-     定時実行は偽の時計で発火を再現する
+     定時実行は偽の時計で発火を再現する。音声はサーバーごとの
+     接続・キュー状態を保持し、finish_playback で再生終了を再現する
    - 実Discord: discord.py で送信する。Embed は discord.Embed、
      ボタン・選択は discord.ui.View、モーダルは discord.ui.Modal
      へ変換する。永続部品は起動時に add_view で登録する。
      管理操作は discord.py のメンバー・ロール・チャンネル
      操作へ変換し、権限不足は日本語エラーへそろえる。
      store は SQLite ファイルへ永続化し、定時実行は
-     asyncio タスクで次回時刻まで待って実行する
+     asyncio タスクで次回時刻まで待って実行する。音声は
+     サーバーごとの VoiceClient とキューをマネージャが持ち、
+     再生終了コールバックから次曲と on playback_end へつなぐ
 
 ## 設計判断
 
@@ -94,6 +98,13 @@ src/sabalang/
   （メンション無効、同じ通知は60秒に1回まで）。利用者には詳細を
   出さない。切断・再開・再接続は案内を出し、取りこぼした
   定時実行は再実行しない。
+- **音声**: VC参加は `self_deaf` で音声を受け取らない。
+  再生はBotフォルダ内の音声ファイルだけに限ってURL再生を
+  許可せず、キューはサーバーごとに20件まで。読み上げは
+  VOICEVOX互換HTTPか外部コマンドへ委ね、設定値は表示せず、
+  外部コマンドはシェルを使わない。文章は200文字までで、
+  メンションやURLは読み替える。参加・再生には connect / speak
+  権限宣言と guild_voice_states intent が必要。
 - **定時実行**: daily はタイムゾーン付きの壁時計、every は間隔で
   次回を計算する。既定はサーバーごとに実行し、global は全体で
   1回だけ。止まっていた間の取りこぼしは再実行せず、再起動後の

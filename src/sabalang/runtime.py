@@ -13,6 +13,32 @@ from .store import MemoryStore, StoreScopeView
 # 📌 メンション無効化
 _ROLE_MENTION = re.compile(r"<@&(\d+)>")
 
+# 📌 音声操作
+VOICE_ACTIONS = {
+    "join_voice", "leave_voice", "play", "speak",
+    "pause_playback", "resume_playback", "stop_playback",
+}
+AUDIO_EXTENSIONS = {".mp3", ".wav", ".ogg", ".opus", ".m4a", ".flac",
+                    ".webm"}
+VOICE_QUEUE_LIMIT = 20
+SPEECH_LIMIT = 200
+
+_MENTION_MARKUP = re.compile(r"<@[!&]?\d+>|<#\d+>")
+_URL_TEXT = re.compile(r"https?://\S+")
+_CUSTOM_EMOJI = re.compile(r"<a?:([A-Za-z0-9_]+):\d+>")
+
+
+def clean_speech_text(text: str) -> str:
+    """読み上げ用に文章を整える。メンションやURLはそのまま読まない。"""
+    text = _CUSTOM_EMOJI.sub(r"\1", text)
+    text = _MENTION_MARKUP.sub("メンション", text)
+    text = _URL_TEXT.sub("リンク", text)
+    text = text.replace("@everyone", "全員").replace("@here", "ここにいる人")
+    text = " ".join(text.split())
+    if len(text) > SPEECH_LIMIT:
+        text = text[:SPEECH_LIMIT] + "、以下省略"
+    return text
+
 
 def sanitize_mentions(text: str) -> str:
     """@everyone / @here / ロールメンションを既定で無効化する。"""
@@ -98,6 +124,10 @@ class ExecutionResult:
                 if a.kind in {"store_set", "store_reset"}]
 
     @property
+    def voice_actions(self) -> list[Action]:
+        return [a for a in self.actions if a.kind in VOICE_ACTIONS]
+
+    @property
     def moderations(self) -> list[Action]:
         kinds = {
             "kick", "ban", "unban", "timeout", "remove_timeout",
@@ -107,6 +137,48 @@ class ExecutionResult:
             "clear_reactions", "create_role", "create_channel",
         }
         return [a for a in self.actions if a.kind in kinds]
+
+
+class VoiceView:
+    """サーバーの音声状態。アダプタの voice_status へ委ねる。"""
+
+    def __init__(self, adapter: Any, guild: Any) -> None:
+        self._adapter = adapter
+        self._guild = guild
+
+    def _status(self) -> dict[str, Any]:
+        func = getattr(self._adapter, "voice_status", None)
+        if func is None:
+            return {}
+        try:
+            status = func(self._guild)
+        except Exception:
+            return {}
+        return status if isinstance(status, dict) else {}
+
+    @property
+    def connected(self) -> bool:
+        return bool(self._status().get("connected"))
+
+    @property
+    def playing(self) -> bool:
+        return bool(self._status().get("playing"))
+
+    @property
+    def paused(self) -> bool:
+        return bool(self._status().get("paused"))
+
+    @property
+    def channel(self) -> Any:
+        return self._status().get("channel")
+
+    @property
+    def queue_count(self) -> int:
+        return int(self._status().get("queue_count", 0) or 0)
+
+    @property
+    def current(self) -> str:
+        return str(self._status().get("current", "") or "")
 
 
 class _StopSignal(Exception):
@@ -134,6 +206,8 @@ class Runtime:
         self.context_kind = context_kind
         self.result = ExecutionResult()
         self.store = store if store is not None else MemoryStore()
+        if "guild" in context:
+            self.env["voice"] = VoiceView(adapter, context.get("guild"))
         self._inject_stores(context)
 
     # 📌 store の注入
@@ -446,6 +520,9 @@ class Runtime:
 
     # 📌 サーバー管理操作の実行
     async def _exec_action(self, stmt: Any) -> None:
+        if stmt.kind in VOICE_ACTIONS:
+            await self._exec_voice_action(stmt)
+            return
         args = [await self.eval_expr(arg) for arg in stmt.args]
         options: dict[str, Any] = {}
         for key, expr in stmt.options.items():
@@ -499,6 +576,110 @@ class Runtime:
             details={**options, "args": args[1:]})
         self.result.actions.append(action)
         await self._call_adapter(stmt.kind, *args, options, line=stmt.line)
+
+    # 📌 音声操作の実行
+    async def _exec_voice_action(self, stmt: Any) -> None:
+        args = [await self.eval_expr(arg) for arg in stmt.args]
+        options: dict[str, Any] = {}
+        for key, expr in stmt.options.items():
+            options[key] = await self.eval_expr(expr)
+        guild = self.env.get("guild")
+        if guild is None or not str(getattr(guild, "id", "") or ""):
+            raise self.error(
+                f"{stmt.kind} はサーバー内だけで使えます。", stmt.line)
+        view = VoiceView(self.adapter, guild)
+        text = ""
+        target: Any = guild
+        if stmt.kind == "join_voice":
+            channel = args[0] if args else None
+            if channel is None:
+                raise self.error(
+                    "参加先のボイスチャンネルがありません。"
+                    "先にVCへ入ってから実行してください。", stmt.line)
+            channel_type = str(getattr(channel, "type", "") or "")
+            is_voice = bool(getattr(channel, "voice", False)) or (
+                channel_type in {"voice", "stage_voice"})
+            if not is_voice:
+                raise self.error(
+                    "join_voice にはボイスチャンネルが必要です。"
+                    "member.voice_channel や voice_channel 型の"
+                    "オプションを使ってください。", stmt.line)
+            target = channel
+            text = str(getattr(channel, "name", "") or "")
+            self.result.actions.append(Action(
+                kind=stmt.kind, text=text, target=target,
+                details={**options, "guild": guild}))
+            await self._call_adapter(
+                "join_voice", channel, guild, options, line=stmt.line)
+            return
+        if stmt.kind in {"play", "speak"}:
+            if not view.connected:
+                raise self.error(
+                    "まだVCに参加していません。"
+                    "先に join_voice で参加してください。", stmt.line)
+            if view.queue_count >= VOICE_QUEUE_LIMIT:
+                raise self.error(
+                    f"再生キューがいっぱいです"
+                    f"（{VOICE_QUEUE_LIMIT}件まで）。"
+                    "stop_playback で止めるか、終わるまで"
+                    "待ってください。", stmt.line)
+            volume = options.get("volume", 1)
+            if not self._is_number(volume) or not 0 <= volume <= 2:
+                raise self.error(
+                    "volume は0〜2にしてください。", stmt.line)
+            options["volume"] = float(volume)
+            if stmt.kind == "play":
+                text = to_text(args[0]).strip()
+                self._check_audio_path(text, stmt.line)
+                options["loop"] = bool(options.get("loop", False))
+            else:
+                text = sanitize_mentions(
+                    clean_speech_text(to_text(args[0])))
+                if not text:
+                    raise self.error(
+                        "speak の文章が空です。", stmt.line)
+                rate = options.get("rate", 1)
+                if not self._is_number(rate) or not 0.5 <= rate <= 2:
+                    raise self.error(
+                        "rate は0.5〜2にしてください。", stmt.line)
+                options["rate"] = float(rate)
+                speaker = options.get("speaker")
+                if speaker is not None:
+                    if (not self._is_number(speaker)
+                            or not float(speaker).is_integer()
+                            or not 0 <= speaker <= 10000):
+                        raise self.error(
+                            "speaker は0〜10000の整数にしてください。",
+                            stmt.line)
+                    options["speaker"] = int(speaker)
+            self.result.actions.append(Action(
+                kind=stmt.kind, text=text, target=target,
+                details={**options, "guild": guild}))
+            await self._call_adapter(
+                stmt.kind, guild, text, options, line=stmt.line)
+            return
+        # 💡 leave_voice / pause_playback / resume_playback / stop_playback
+        self.result.actions.append(Action(
+            kind=stmt.kind, text=text, target=target,
+            details={**options, "guild": guild}))
+        await self._call_adapter(stmt.kind, guild, options, line=stmt.line)
+
+    def _check_audio_path(self, text: str, line: int) -> None:
+        # 💡 安全側として、Botフォルダ内の相対パスだけを許可する
+        if "://" in text or text.startswith(("http:", "https:")):
+            raise self.error(
+                "play ではURLを再生できません。Botフォルダへ置いた"
+                "音声ファイルの相対パスを指定してください。", line)
+        if (not text or text.startswith(("/", "~"))
+                or ".." in text.replace("\\", "/").split("/")):
+            raise self.error(
+                "play のパスはBotフォルダ内の相対パスにしてください"
+                "（例: audio/chime.mp3）。", line)
+        suffix = "." + text.rsplit(".", 1)[-1].lower() if "." in text else ""
+        if suffix not in AUDIO_EXTENSIONS:
+            raise self.error(
+                "play できるのは mp3、wav、ogg、opus、m4a、flac、"
+                "webm ファイルです。", line)
 
     async def _call_adapter(self, method: str, *args: Any,
                             line: int | None = None) -> Any:

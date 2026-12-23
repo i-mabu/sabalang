@@ -44,6 +44,7 @@ class FakeMember:
     kicked: bool = False
     banned: bool = False
     timeout_minutes: float | None = None
+    voice_channel: Any = None
 
     @property
     def mention(self) -> str:
@@ -74,6 +75,16 @@ class FakeChannel:
     @property
     def mention(self) -> str:
         return f"<#{self.id}>"
+
+    @property
+    def voice(self) -> bool:
+        return self.type in {"voice", "stage_voice"}
+
+
+@dataclass
+class FakeTrack:
+    title: str = ""
+    kind: str = ""  # 💡 play / speak
 
 
 @dataclass
@@ -164,6 +175,8 @@ class _RecordingAdapter:
 
     def __init__(self) -> None:
         self.actions: list[Action] = []
+        # 💡 サーバーごとの音声状態
+        self.voice_states: dict[str, dict[str, Any]] = {}
 
     def reply(self, payload: Any, ephemeral: bool = False) -> None:
         if isinstance(payload, str):
@@ -291,6 +304,114 @@ class _RecordingAdapter:
             channel=member, target=member,
             embeds=payload.get("embeds", []),
             components=payload.get("components", []), payload=payload))
+
+    # 📌 音声操作（偽の状態へ反映する）
+    def _voice_state(self, guild: Any) -> dict[str, Any]:
+        guild_id = str(getattr(guild, "id", "") or "")
+        state = self.voice_states.get(guild_id)
+        if state is None:
+            state = {"guild": guild, "channel": None, "current": None,
+                     "queue": [], "paused": False}
+            self.voice_states[guild_id] = state
+        state["guild"] = guild
+        return state
+
+    def voice_status(self, guild: Any) -> dict[str, Any]:
+        if guild is None or not str(getattr(guild, "id", "") or ""):
+            return {"connected": False, "playing": False,
+                    "paused": False, "channel": None,
+                    "queue_count": 0, "current": ""}
+        state = self._voice_state(guild)
+        current = state["current"]
+        return {
+            "connected": state["channel"] is not None,
+            "playing": current is not None and not state["paused"],
+            "paused": bool(state["paused"] and current is not None),
+            "channel": state["channel"],
+            "queue_count": len(state["queue"]),
+            "current": current["title"] if current else "",
+        }
+
+    def join_voice(self, channel: Any, guild: Any,
+                   options: dict[str, Any]) -> None:
+        state = self._voice_state(guild)
+        state["channel"] = channel
+        self._record("join_voice", channel, options,
+                     text=getattr(channel, "name", ""))
+
+    def leave_voice(self, guild: Any, options: dict[str, Any]) -> None:
+        state = self._voice_state(guild)
+        state["channel"] = None
+        state["current"] = None
+        state["queue"] = []
+        state["paused"] = False
+        self._record("leave_voice", guild, options)
+
+    def _enqueue(self, guild: Any, track: dict[str, Any]) -> None:
+        state = self._voice_state(guild)
+        if state["current"] is None:
+            state["current"] = track
+            state["paused"] = False
+        else:
+            state["queue"].append(track)
+
+    def play(self, guild: Any, source: str,
+             options: dict[str, Any]) -> None:
+        self._enqueue(guild, {
+            "kind": "play", "title": source, "source": source,
+            "options": dict(options)})
+        self._record("play", guild, options, text=source)
+
+    def speak(self, guild: Any, text: str,
+              options: dict[str, Any]) -> None:
+        # 💡 偽環境では読み上げエンジンなしで記録だけする
+        self._enqueue(guild, {
+            "kind": "speak", "title": text, "source": text,
+            "options": dict(options)})
+        self._record("speak", guild, options, text=text)
+
+    def pause_playback(self, guild: Any,
+                       options: dict[str, Any]) -> None:
+        state = self._voice_state(guild)
+        if state["current"] is not None:
+            state["paused"] = True
+        self._record("pause_playback", guild, options)
+
+    def resume_playback(self, guild: Any,
+                        options: dict[str, Any]) -> None:
+        state = self._voice_state(guild)
+        state["paused"] = False
+        self._record("resume_playback", guild, options)
+
+    def stop_playback(self, guild: Any,
+                      options: dict[str, Any]) -> None:
+        state = self._voice_state(guild)
+        state["current"] = None
+        state["queue"] = []
+        state["paused"] = False
+        self._record("stop_playback", guild, options)
+
+    def finish_playback(self, guild: Any = None
+                        ) -> tuple[dict[str, Any], Any] | None:
+        """再生中の1件を終えたことにする。終わった曲とサーバーを返す。"""
+        if guild is not None:
+            state = self._voice_state(guild)
+        else:
+            state = next(
+                (st for st in self.voice_states.values()
+                 if st["current"] is not None), None)
+            if state is None:
+                return None
+        finished = state["current"]
+        if finished is None:
+            return None
+        state["current"] = None
+        state["paused"] = False
+        if finished.get("options", {}).get("loop"):
+            state["queue"].insert(0, finished)
+        if state["queue"]:
+            state["current"] = state["queue"].pop(0)
+        return finished, state["guild"]
 
     def create_role(self, guild: Any, name: str, color: str) -> FakeRole:
         role = FakeRole(
@@ -556,6 +677,7 @@ class FakeDiscord:
             streaming: bool = False) -> ExecutionResult:
         member = member or FakeMember()
         guild = guild or FakeGuild()
+        member.voice_channel = after_channel
         before = FakeVoiceState(channel=before_channel)
         after = FakeVoiceState(
             channel=after_channel, self_mute=self_mute,
@@ -565,6 +687,30 @@ class FakeDiscord:
             {"member": member, "before": before, "after": after,
              "channel": after_channel, "guild": guild},
             member=member, guild=guild)
+
+    def voice_status(self, guild: FakeGuild | None = None
+                     ) -> dict[str, Any]:
+        """偽の音声状態を返す。guild 省略時は接続中のサーバーを探す。"""
+        if guild is not None:
+            return self.adapter.voice_status(guild)
+        for state in self.adapter.voice_states.values():
+            if state["channel"] is not None:
+                return self.adapter.voice_status(state["guild"])
+        return self.adapter.voice_status(None)
+
+    def finish_playback(self, guild: FakeGuild | None = None
+                        ) -> ExecutionResult:
+        """再生中の1件を終えたことにし、on playback_end を流す。"""
+        finished = self.adapter.finish_playback(guild)
+        if finished is None:
+            return ExecutionResult()
+        track, target_guild = finished
+        return self.dispatch_event(
+            "playback_end",
+            {"guild": target_guild,
+             "track": FakeTrack(title=track["title"],
+                                kind=track["kind"])},
+            guild=target_guild)
 
     def dispatch_channel_create(self, channel: FakeChannel | None = None,
                                 guild: FakeGuild | None = None
@@ -1103,6 +1249,8 @@ class FakeDiscord:
             "boolean": isinstance(value, bool),
             "member": isinstance(value, FakeMember),
             "channel": isinstance(value, FakeChannel),
+            "voice_channel": isinstance(value, FakeChannel)
+            and value.voice,
             "role": isinstance(value, FakeRole),
             "user": isinstance(value, FakeMember),
         }[option.type_name]

@@ -36,7 +36,7 @@ RESERVED = {
     "persistent", "owner_only", "style", "url", "emoji",
     "disabled", "placeholder", "label", "paragraph", "short",
     "min_length", "max_length", "footer", "color", "thumbnail",
-    "image", "author", "inline", "min_values", "max_values",
+    "image", "inline", "min_values", "max_values",
     "permission", "guild_only", "none", "exists", "components",
     "store", "schedule", "reset",
     "guild_store", "member_store", "global_store",
@@ -772,7 +772,9 @@ class Parser:
                 "add_role", "remove_role", "delete_role", "delete_channel",
                 "rename_channel", "set_topic", "pin", "unpin",
                 "delete_message", "add_reaction", "remove_reaction",
-                "clear_reactions", "send_dm"}:
+                "clear_reactions", "send_dm",
+                "join_voice", "leave_voice", "play", "speak",
+                "pause_playback", "resume_playback", "stop_playback"}:
             return self.parse_action_statement()
         if self._is_ident("log"):
             self.advance()
@@ -783,7 +785,7 @@ class Parser:
             return ast.Stop(line=token.line)
         raise self.error(
             "文の先頭では let、if、reply、send、update、show_modal、"
-            "disable、log、stop、reset、管理操作、または代入が必要です。",
+            "disable、log、stop、reset、管理操作、音声操作、または代入が必要です。",
             token,
         )
 
@@ -802,6 +804,9 @@ class Parser:
             "set_topic": 2, "pin": 1, "unpin": 1, "delete_message": 1,
             "add_reaction": 2, "remove_reaction": 2,
             "clear_reactions": 1, "send_dm": 1,
+            "join_voice": 1, "leave_voice": 0, "play": 1, "speak": 1,
+            "pause_playback": 0, "resume_playback": 0,
+            "stop_playback": 0,
         }[kind]
         for _ in range(arity):
             args.append(self.parse_expression())
@@ -810,12 +815,18 @@ class Parser:
         elif kind == "send_dm":
             args.append(self.parse_expression())
         # 💡 同じ文の修飾（reason / delete_days / minutes など）
-        modifiers = {"reason", "delete_days", "minutes", "hours", "days"}
+        modifiers = {"reason", "delete_days", "minutes", "hours", "days",
+                     "volume", "rate", "speaker", "loop"}
         while self.peek().kind == "IDENT" and self.peek().value in modifiers:
-            key = str(self.advance().value)
+            key_token = self.advance()
+            key = str(key_token.value)
             if key in options:
                 raise self.error(f"{key} が重なっています。", start)
-            options[key] = self.parse_expression()
+            if key == "loop":
+                # 💡 loop は値なしの旗
+                options[key] = ast.Literal(value=True, line=key_token.line)
+            else:
+                options[key] = self.parse_expression()
         return ast.ActionStmt(kind=kind, args=args, line=start.line,
                               options=options, payload=payload)
 
