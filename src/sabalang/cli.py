@@ -9,7 +9,16 @@ from pathlib import Path
 from . import __version__
 from .checker import check_program
 from .errors import SabaError
-from .fake import FakeChannel, FakeDiscord, FakeGuild, FakeMember, FakeRole
+from .commands import sync_plan
+from .fake import (
+    FakeAttachment,
+    FakeChannel,
+    FakeDiscord,
+    FakeGuild,
+    FakeMember,
+    FakeMentionable,
+    FakeRole,
+)
 from .ops import TEMPLATE_NAMES, create_project, run_doctor, run_tests
 from .parser import parse_source
 
@@ -45,7 +54,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
     assert program.bot is not None
     print(
         f"OK: {program.bot.name}"
-        f"（コマンド {len(program.commands)} 件、"
+        f"（コマンド {len(program.all_commands())} 件、"
         f"ハンドラ {len(program.handlers)} 件、"
         f"モーダル {len(program.modals)} 件、"
         f"store {len(program.stores)} 件、"
@@ -89,8 +98,22 @@ def _cmd_run(args: argparse.Namespace) -> int:
         print(f"Bot: {program.bot.name}")
         intents = ", ".join(program.bot.intents) or "なし"
         print(f"intents: {intents}")
-        for command in program.commands:
-            print(f"command /{command.name}: {command.description}")
+        for command in program.slash_commands():
+            print(f"command /{command.qualified_name}: "
+                  f"{command.description}")
+        for command in program.context_menus:
+            kind = "user" if command.kind == "context_user" else "message"
+            print(f"context_menu {kind} {command.name}")
+        for command in program.prefix_commands:
+            prefix = command.prefix or program.bot.prefix or ""
+            print(f"prefix_command {prefix}{command.name}: "
+                  f"{command.description}")
+        plan = sync_plan(program)
+        print(f"command_sync: {plan['mode']}")
+        if plan["global"]:
+            print("  global: " + ", ".join(plan["global"]))
+        for guild_id, names in plan["guilds"].items():
+            print(f"  guild {guild_id}: " + ", ".join(names))
         for handler in program.handlers:
             suffix = f" {handler.target_id}" if handler.target_id else ""
             print(f"on {handler.event}{suffix}")
@@ -112,9 +135,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
         result = fake.dispatch_ready()
         _print_actions("ready", result)
         if args.message is not None:
-            result = fake.dispatch_message(args.message)
+            result = fake.dispatch_message(args.message, dm=args.dm)
             _print_actions("message", result)
-        if args.command is not None:
+        if args.command is not None and args.autocomplete is None:
             options = {}
             for item in args.option or []:
                 if "=" not in item:
@@ -124,9 +147,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 key, value = item.split("=", 1)
                 options[key] = _parse_option_value(value)
             # 💡 member / channel オプションは偽オブジェクトで補う
-            command = next(
-                (c for c in program.commands if c.name == args.command), None
-            )
+            command = fake.find_command(args.command)
             if command is not None:
                 for option in command.options:
                     if option.name in options:
@@ -151,6 +172,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
                             options[option.name] = FakeMember(
                                 name=str(options[option.name])
                             )
+                        elif option.type_name == "mentionable":
+                            options[option.name] = (
+                                FakeMentionable.from_member(FakeMember(
+                                    name=str(options[option.name]))))
+                        elif option.type_name == "attachment":
+                            options[option.name] = FakeAttachment(
+                                filename=str(options[option.name]))
             result = fake.run_command(
                 args.command, options,
                 member=FakeMember(permissions={
@@ -166,8 +194,32 @@ def _cmd_run(args: argparse.Namespace) -> int:
                     FakeChannel(id="200000000000000003", name="vc",
                                 type="voice")],
                     roles=[FakeRole(name="member"), FakeRole(
-                        id="600000000000000002", name="運営")]))
+                        id="600000000000000002", name="運営")]),
+                dm=args.dm, install=args.install)
             _print_actions("command", result)
+        if args.context_user is not None:
+            result = fake.run_context_menu(
+                "user", args.context_user, dm=args.dm,
+                install=args.install)
+            _print_actions("context_user", result)
+        if args.context_message is not None:
+            result = fake.run_context_menu(
+                "message", args.context_message, dm=args.dm,
+                install=args.install)
+            _print_actions("context_message", result)
+        if args.autocomplete is not None:
+            if args.command is None or "=" not in args.autocomplete:
+                raise SabaError(
+                    "--autocomplete は --command と一緒に "
+                    "option=入力中 の形で書いてください。")
+            option_name, current = args.autocomplete.split("=", 1)
+            choices = fake.autocomplete(
+                args.command, option_name, current)
+            for choice in choices:
+                print(f"[autocomplete] {choice['name']} "
+                      f"({choice['value']})")
+            if not choices:
+                print("[autocomplete] 候補はありませんでした。")
         if args.button is not None:
             _print_actions("button", fake.dispatch_button(args.button))
         if args.select is not None:
@@ -257,6 +309,30 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 
 
+def _cmd_sync(args: argparse.Namespace) -> int:
+    program = _load(args.file)
+    plan = sync_plan(program)
+    print(f"command_sync: {plan['mode']}")
+    if plan["global"]:
+        print("  global: " + ", ".join(plan["global"]))
+    for guild_id, names in plan["guilds"].items():
+        print(f"  guild {guild_id}: " + ", ".join(names))
+    if args.dry_run:
+        print("dry-run: Discordへ接続しません。")
+        return 0
+    token = os.environ.get("DISCORD_TOKEN", "")
+    if not token:
+        raise SabaError(
+            "環境変数 DISCORD_TOKEN が設定されていません。"
+            "トークンはコードへ書かず、環境変数で渡してください。")
+    from .discord_adapter import run_bot
+
+    store_path = str(Path(args.file).with_suffix(".store.db"))
+    run_bot(program, token, store_path=store_path, sync_only=True)
+    print("コマンド同期が終わりました。")
+    return 0
+
+
 def _cmd_new(args: argparse.Namespace) -> int:
     created = create_project(args.name, args.template, force=args.force)
     print(f"{args.name} を作りました（テンプレート: {args.template}）。")
@@ -322,6 +398,13 @@ def build_parser() -> argparse.ArgumentParser:
     doctor.add_argument("file", nargs="?", default="bot.saba",
                         help=".saba ファイル（既定: bot.saba）")
 
+    sync = sub.add_parser(
+        "sync", help="コマンド登録だけを同期する")
+    sync.add_argument("file", help=".saba ファイル")
+    sync.add_argument(
+        "--dry-run", action="store_true",
+        help="Discordへ接続せず、同期計画だけを表示する")
+
     run = sub.add_parser("run", help="Botを実行する")
     run.add_argument("file", help=".saba ファイル")
     run.add_argument(
@@ -339,6 +422,22 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="dry-runで実行するコマンド名",
     )
+    run.add_argument(
+        "--context-user", default=None,
+        help="dry-runで実行するユーザー用コンテキストメニュー名")
+    run.add_argument(
+        "--context-message", default=None,
+        help="dry-runで実行するメッセージ用コンテキストメニュー名")
+    run.add_argument(
+        "--autocomplete", default=None,
+        help="dry-runのオートコンプリート（option=入力中、"
+             "--command と一緒に使う）")
+    run.add_argument(
+        "--dm", action="store_true",
+        help="dry-runをDM文脈で実行する")
+    run.add_argument(
+        "--install", choices=["guild", "user"], default="guild",
+        help="dry-runのインストール種別（既定: guild）")
     run.add_argument(
         "--option",
         action="append",
@@ -382,6 +481,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_test(args)
         if args.subcommand == "doctor":
             return _cmd_doctor(args)
+        if args.subcommand == "sync":
+            return _cmd_sync(args)
         if args.subcommand == "run":
             return _cmd_run(args)
     except SabaError as exc:

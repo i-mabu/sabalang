@@ -882,6 +882,15 @@ class Runtime:
         raise self.error("知らない式です。", getattr(expr, "line", 1))
 
     # 📌 関数呼び出し
+    async def call_function(self, name: str, args: list[Any],
+                            line: int = 1) -> Any:
+        """名前でユーザー定義関数を呼ぶ（オートコンプリート用）。"""
+        decl = next((d for d in self.program.functions
+                     if d.name == name), None)
+        if decl is None:
+            raise self.error(f"関数 {name} がありません。", line)
+        return await self._call_function(decl, args, line)
+
     async def _call_function(self, decl: Any, args: list[Any],
                              line: int) -> Any:
         if len(args) != len(decl.params):

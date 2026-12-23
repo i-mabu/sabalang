@@ -86,3 +86,26 @@
 - 履歴（history 宣言、append_record / recent_records /
   count_records、保持上限、SQLite永続化）
 - ハイフン付きコマンド名（game-logs 等）
+
+## ✅ 第8段階: コマンド拡張（v0.8.0）
+
+対応範囲表「1. コマンド」の未対応・一部対応への対応。
+ハイブリッドコマンドは意図的に対応しない。
+
+- サブコマンド／グループ（`command_group`、2階層まで。
+  グループ設定は配下へ伝播）
+- コンテキストメニュー（`context_menu user` / `message`、`target`）
+- オートコンプリート（`autocomplete 関数名`）、固定選択肢
+  （`choices`）、文字列長制限（`min_length` / `max_length`）
+- オプション型 `mentionable` / `attachment`
+  （添付は受け取りの土台まで。`max_size` / `extensions` で制限）
+- 実行文脈（`contexts guild, bot_dm, private_channel`）と
+  ユーザーインストール（`installs guild, user`）
+- コマンド名・説明・オプション・選択肢の多言語化
+  （`name_localization` / `description_localization`）
+- クールダウン（`cooldown 数値 単位 per 範囲 rate 回数`）
+- プレフィックスコマンド専用構文（`prefix_command`、別名、
+  型付きオプション、使い方の返信）
+- コマンド同期・ギルド単位の出し分け（`guilds "ID"`、
+  bot宣言の `command_sync global / guilds / manual`、`saba sync`）
+- サンプル `examples/commands.saba`

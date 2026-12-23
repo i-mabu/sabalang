@@ -4,10 +4,12 @@
 from .checker import CheckResult, check_program
 from .errors import SabaError
 from .fake import (
+    FakeAttachment,
     FakeChannel,
     FakeDiscord,
     FakeGuild,
     FakeMember,
+    FakeMentionable,
     FakeMessage,
     FakeReaction,
     FakeRole,
@@ -28,14 +30,16 @@ from .parser import parse_source
 from .store import MemoryStore, SqliteStore
 from .tts import TextToSpeech
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"
 
 __all__ = [
     "CheckResult",
+    "FakeAttachment",
     "FakeChannel",
     "FakeDiscord",
     "FakeGuild",
     "FakeMember",
+    "FakeMentionable",
     "FakeMessage",
     "FakeReaction",
     "FakeRole",

@@ -1,0 +1,1 @@
+{"expect":{"autocomplete:config find:query":["apple","banana"],"command:config set":["apple"],"command:hello":["こんにちは"],"context_user:プロフィール":["target"],"prefix:echo":["echo:"]}}

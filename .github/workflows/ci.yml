@@ -28,6 +28,7 @@ jobs:
           saba check examples/points.saba
           saba check examples/voice.saba
           saba check examples/games.saba
+          saba check examples/commands.saba
           saba run --dry-run examples/ping.saba --command ping
           saba run --dry-run examples/greeting.saba --message "おはよう"
           saba run --dry-run examples/panel.saba --command panel --button yes
@@ -35,5 +36,10 @@ jobs:
           saba run --dry-run examples/points.saba --message "おはよう" --command points --schedule morning
           saba run --dry-run examples/voice.saba --command join
           saba run --dry-run examples/games.saba --command dice --command ranking --command game-logs
+          saba run --dry-run examples/commands.saba --command "config set" --option fruit=banana
+          saba run --dry-run examples/commands.saba --command "config find" --autocomplete query=ap
+          saba run --dry-run examples/commands.saba --context-user プロフィール
+          saba run --dry-run examples/commands.saba --message "!echo こんにちは"
+          saba sync --dry-run examples/commands.saba
           saba test examples
           saba doctor examples/ping.saba

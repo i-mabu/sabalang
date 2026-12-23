@@ -2,6 +2,7 @@
 """SabaLang の構文解析。"""
 
 from . import ast_nodes as ast
+from .commands import resolve_commands
 from .errors import SabaError
 from .lexer import Token, tokenize
 
@@ -41,6 +42,7 @@ RESERVED = {
     "store", "schedule", "reset", "fn", "return", "for", "in",
     "break", "continue", "history", "limit",
     "guild_store", "member_store", "global_store",
+    "command_group", "context_menu", "prefix_command",
 }
 
 
@@ -78,6 +80,14 @@ class Parser:
         token = self.peek()
         return token.kind == "IDENT" and token.value == value
 
+    def _peek_at(self, offset: int) -> Token:
+        index = min(self.pos + offset, len(self.tokens) - 1)
+        return self.tokens[index]
+
+    def _next_is_symbol(self, value: str) -> bool:
+        token = self._peek_at(1)
+        return token.kind == "SYMBOL" and token.value == value
+
     def expect_symbol(self, value: str, what: str) -> Token:
         if not self._is_symbol(value):
             raise self.error(f"{what}には {value} が必要です。")
@@ -108,6 +118,13 @@ class Parser:
                 program.handlers.append(self.parse_handler())
             elif self._is_ident("command"):
                 program.commands.append(self.parse_command())
+            elif self._is_ident("command_group"):
+                program.command_groups.append(self.parse_command_group())
+            elif self._is_ident("context_menu"):
+                program.context_menus.append(self.parse_context_menu())
+            elif self._is_ident("prefix_command"):
+                program.prefix_commands.append(
+                    self.parse_prefix_command())
             elif self._is_ident("modal"):
                 program.modals.append(self.parse_modal())
             elif self._is_ident("store"):
@@ -121,10 +138,13 @@ class Parser:
             else:
                 token = self.peek()
                 raise self.error(
-                    "ここには bot、on、command、modal、store、schedule、"
-                    "fn、history のどれかが必要です。", token
+                    "ここには bot、on、command、command_group、"
+                    "context_menu、prefix_command、modal、store、"
+                    "schedule、fn、history のどれかが必要です。", token
                 )
             self.skip_separators()
+        # 💡 グループの設定を配下へ伝播しておく
+        resolve_commands(program)
         return program
 
     def parse_bot(self) -> ast.BotDecl:
@@ -136,24 +156,58 @@ class Parser:
         name = self._plain_string(name_token)
         self.skip_separators()
         self.expect_symbol("{", "bot 宣言")
-        intents: list[str] = []
+        decl = ast.BotDecl(name=name, intents=[], line=start.line)
         self.skip_separators()
         while not self._is_symbol("}"):
             if self.peek().kind == "EOF":
                 raise self.error("bot 宣言が閉じていません。", start)
-            if not self._is_ident("intents"):
-                raise self.error("bot 宣言の中には intents だけ書けます。")
-            self.advance()
-            while True:
-                intent = self.expect_ident("intent")
-                intents.append(str(intent.value))
-                if self._is_symbol(","):
-                    self.advance()
-                    continue
-                break
+            if self._is_ident("intents"):
+                self.advance()
+                while True:
+                    intent = self.expect_ident("intent")
+                    decl.intents.append(str(intent.value))
+                    if self._is_symbol(","):
+                        self.advance()
+                        continue
+                    break
+            elif self._is_ident("prefix"):
+                self.advance()
+                if decl.prefix is not None:
+                    raise self.error("prefix は1つだけ書けます。", start)
+                decl.prefix = self._plain_string(
+                    self._expect_string("prefix"))
+            elif self._is_ident("command_sync"):
+                self.advance()
+                mode = str(self.expect_ident("command_sync の方式").value)
+                if mode not in {"global", "guilds", "manual"}:
+                    raise self.error(
+                        "command_sync は global、guilds、manual の"
+                        "どれかです。", start)
+                decl.sync_mode = mode
+                if mode == "guilds":
+                    decl.sync_guild_ids = self._parse_string_list(
+                        "command_sync guilds")
+            else:
+                raise self.error(
+                    "bot 宣言の中には intents、prefix、command_sync "
+                    "だけ書けます。")
             self.skip_separators()
         self.advance()  # 💡 }
-        return ast.BotDecl(name=name, intents=intents, line=start.line)
+        return decl
+
+    def _parse_string_list(self, what: str) -> list[str]:
+        values = [self._plain_string(self._expect_string(what))]
+        while self._is_symbol(","):
+            self.advance()
+            values.append(self._plain_string(self._expect_string(what)))
+        return values
+
+    def _parse_ident_list(self, what: str) -> list[str]:
+        values = [str(self.expect_ident(what).value)]
+        while self._is_symbol(","):
+            self.advance()
+            values.append(str(self.expect_ident(what).value))
+        return values
 
     def parse_handler(self) -> ast.Handler:
         start = self.advance()  # 💡 on
@@ -444,9 +498,9 @@ class Parser:
         self.advance()
         return decl
 
-    def parse_command(self) -> ast.Command:
-        start = self.advance()  # 💡 command
-        name = self.expect_new_name("コマンド名")
+    # 📌 コマンド宣言
+    def _parse_command_name(self, what: str) -> str:
+        name = self.expect_new_name(what)
         command_name = str(name.value)
         # 💡 コマンド名のハイフン（例: game-points）を受け付ける
         while self._is_symbol("-"):
@@ -461,44 +515,243 @@ class Parser:
             else:
                 raise self.error(
                     "コマンド名の - の後ろには名前が必要です。", part)
-        command = ast.Command(name=command_name, line=start.line)
+        return command_name
+
+    def _parse_locale(self) -> str:
+        # 💡 ja、en-US、es-419 のようなロケール名
+        token = self.expect_ident("ロケール")
+        locale = str(token.value)
+        while self._is_symbol("-"):
+            self.advance()
+            part = self.peek()
+            if part.kind == "IDENT":
+                locale += "-" + str(part.value)
+                self.advance()
+            elif part.kind == "NUMBER" and float(part.value).is_integer():
+                locale += "-" + str(int(part.value))
+                self.advance()
+            else:
+                raise self.error(
+                    "ロケールの - の後ろには名前が必要です。", part)
+        return locale
+
+    def _parse_localization(self, target: object, kind: str) -> None:
+        # 💡 name_localization ja "..." の形
+        start = self.advance()
+        locale = self._parse_locale()
+        text = self._plain_string(
+            self._expect_string(f"{kind}_localization"))
+        table = getattr(target, f"{kind}_localizations")
+        if locale in table:
+            raise self.error(
+                f"{kind}_localization {locale} が重なっています。", start)
+        table[locale] = text
+
+    def _parse_cooldown(self, target: object) -> None:
+        # 💡 cooldown 10 seconds per user rate 3 の形
+        start = self.advance()
+        token = self.peek()
+        if token.kind != "NUMBER":
+            raise self.error("cooldown の後ろには数値が必要です。")
+        self.advance()
+        unit = str(self.expect_ident("cooldown の単位").value)
+        factors = {"seconds": 1, "minutes": 60, "hours": 3600}
+        if unit not in factors:
+            raise self.error(
+                "cooldown の単位は seconds、minutes、hours の"
+                "どれかです。", start)
+        target.cooldown_seconds = float(token.value) * factors[unit]  # type: ignore[attr-defined]
+        while self.peek().kind == "IDENT" and self.peek().value in {
+                "per", "rate"}:
+            key = str(self.advance().value)
+            if key == "per":
+                target.cooldown_scope = str(  # type: ignore[attr-defined]
+                    self.expect_ident("cooldown の範囲").value)
+            else:
+                rate = self.peek()
+                if rate.kind != "NUMBER" or not float(
+                        rate.value).is_integer():
+                    raise self.error("rate の後ろには整数が必要です。")
+                self.advance()
+                target.cooldown_rate = int(rate.value)  # type: ignore[attr-defined]
+
+    def _parse_command_header(self, target: object, *,
+                              in_group: bool = False,
+                              allow_description: bool = True) -> bool:
+        """コマンド先頭の宣言を1つ読む。読めたら True。
+
+        本文が始まった後の宣言は受け付けない（呼び出し側で制御する）。
+        """
+        if self._is_ident("permission"):
+            self.advance()
+            target.permissions.extend(  # type: ignore[attr-defined]
+                self._parse_ident_list("権限名"))
+            return True
+        if self._is_ident("guild_only"):
+            self.advance()
+            target.guild_only = True  # type: ignore[attr-defined]
+            return True
+        if self._is_ident("description") and allow_description:
+            self.advance()
+            text = self._plain_string(self._expect_string("description"))
+            if target.description:  # type: ignore[attr-defined]
+                raise self.error("description は1つだけ書けます。")
+            target.description = text  # type: ignore[attr-defined]
+            return True
+        if self._is_ident("name_localization"):
+            self._parse_localization(target, "name")
+            return True
+        if self._is_ident("description_localization"):
+            if not allow_description:
+                raise self.error(
+                    "ここには description_localization を書けません。")
+            self._parse_localization(target, "description")
+            return True
+        if self._is_ident("contexts") and not self._next_is_symbol("="):
+            if in_group:
+                raise self.error(
+                    "グループ内のコマンドには contexts を書けません。"
+                    "command_group へ書いてください。")
+            self.advance()
+            if target.contexts is not None:  # type: ignore[attr-defined]
+                raise self.error("contexts は1つだけ書けます。")
+            target.contexts = self._parse_ident_list(  # type: ignore[attr-defined]
+                "実行文脈")
+            return True
+        if self._is_ident("installs") and not self._next_is_symbol("="):
+            if in_group:
+                raise self.error(
+                    "グループ内のコマンドには installs を書けません。"
+                    "command_group へ書いてください。")
+            self.advance()
+            if target.installs is not None:  # type: ignore[attr-defined]
+                raise self.error("installs は1つだけ書けます。")
+            target.installs = self._parse_ident_list(  # type: ignore[attr-defined]
+                "インストール種別")
+            return True
+        if (self._is_ident("guilds")
+                and self._peek_at(1).kind == "STRING"):
+            if in_group:
+                raise self.error(
+                    "グループ内のコマンドには guilds を書けません。"
+                    "command_group へ書いてください。")
+            self.advance()
+            if target.guild_ids:  # type: ignore[attr-defined]
+                raise self.error("guilds は1つだけ書けます。")
+            target.guild_ids = self._parse_string_list("guilds")  # type: ignore[attr-defined]
+            return True
+        if (self._is_ident("cooldown")
+                and self._peek_at(1).kind == "NUMBER"):
+            if target.cooldown_seconds is not None:  # type: ignore[attr-defined]
+                raise self.error("cooldown は1つだけ書けます。")
+            self._parse_cooldown(target)
+            return True
+        return False
+
+    def parse_command(self, in_group: bool = False) -> ast.Command:
+        start = self.advance()  # 💡 command
+        command = ast.Command(
+            name=self._parse_command_name("コマンド名"), line=start.line)
+        self._parse_command_body(command, start, in_group=in_group)
+        return command
+
+    def _parse_command_body(self, command: ast.Command, start: Token, *,
+                            in_group: bool = False,
+                            allow_options: bool = True,
+                            allow_description: bool = True) -> None:
         self.skip_separators()
         self.expect_symbol("{", "command 宣言")
         self.skip_separators()
         while not self._is_symbol("}"):
             if self.peek().kind == "EOF":
                 raise self.error("command 宣言が閉じていません。", start)
-            if self._is_ident("permission") and not command.body:
+            if not command.body and self._parse_command_header(
+                    command, in_group=in_group,
+                    allow_description=allow_description):
+                pass
+            elif (not command.body and self._is_ident("option")
+                    and allow_options):
+                command.options.append(self.parse_option())
+            elif (not command.body and command.kind == "prefix"
+                    and self._is_ident("aliases")
+                    and not self._next_is_symbol("=")):
                 self.advance()
                 while True:
-                    command.permissions.append(
-                        str(self.expect_ident("権限名").value))
+                    command.aliases.append(
+                        self._parse_command_name("別名"))
                     if self._is_symbol(","):
                         self.advance()
                         continue
                     break
-                self.skip_separators()
-            elif self._is_ident("guild_only") and not command.body:
+            elif (not command.body and command.kind == "prefix"
+                    and self._is_ident("prefix")
+                    and self._peek_at(1).kind == "STRING"):
                 self.advance()
-                command.guild_only = True
-                self.skip_separators()
-            elif self._is_ident("description") and not command.body:
-                self.advance()
-                token = self.peek()
-                if token.kind != "STRING":
-                    raise self.error("description の後ろには文字列が必要です。")
-                self.advance()
-                if command.description:
-                    raise self.error("description は1つだけ書けます。", token)
-                command.description = self._plain_string(token)
-                self.skip_separators()
-            elif self._is_ident("option") and not command.body:
-                command.options.append(self.parse_option())
-                self.skip_separators()
+                if command.prefix is not None:
+                    raise self.error("prefix は1つだけ書けます。", start)
+                command.prefix = self._plain_string(
+                    self._expect_string("prefix"))
+            elif not command.body and self._is_ident("option"):
+                raise self.error(
+                    "ここには option を書けません。", start)
+            elif not command.body and self._is_ident("description"):
+                raise self.error(
+                    "ここには description を書けません。", start)
             else:
                 command.body.append(self.parse_statement())
-                self.skip_separators()
+            self.skip_separators()
         self.advance()  # 💡 }
+
+    def parse_command_group(self, depth: int = 1) -> ast.CommandGroup:
+        start = self.advance()  # 💡 command_group
+        group = ast.CommandGroup(
+            name=self._parse_command_name("グループ名"), line=start.line)
+        self.skip_separators()
+        self.expect_symbol("{", "command_group 宣言")
+        self.skip_separators()
+        while not self._is_symbol("}"):
+            if self.peek().kind == "EOF":
+                raise self.error(
+                    "command_group 宣言が閉じていません。", start)
+            if self._is_ident("command"):
+                group.commands.append(self.parse_command(in_group=True))
+            elif self._is_ident("command_group"):
+                if depth >= 2:
+                    raise self.error(
+                        "command_group は2階層までです"
+                        "（例: /config admin reset）。", start)
+                group.groups.append(
+                    self.parse_command_group(depth=depth + 1))
+            elif not self._parse_command_header(
+                    group, in_group=depth > 1):
+                raise self.error(
+                    "command_group の中には description、permission、"
+                    "guild_only、contexts、installs、guilds、"
+                    "cooldown、command、command_group だけ書けます。")
+            self.skip_separators()
+        self.advance()  # 💡 }
+        return group
+
+    def parse_context_menu(self) -> ast.Command:
+        start = self.advance()  # 💡 context_menu
+        kind_token = self.expect_ident("context_menu の種類")
+        kind = str(kind_token.value)
+        if kind not in {"user", "message"}:
+            raise self.error(
+                "context_menu の種類は user か message です。", kind_token)
+        name = self._plain_string(self._expect_string("context_menu 名"))
+        command = ast.Command(
+            name=name, line=start.line, kind=f"context_{kind}")
+        self._parse_command_body(
+            command, start, allow_options=False, allow_description=False)
+        return command
+
+    def parse_prefix_command(self) -> ast.Command:
+        start = self.advance()  # 💡 prefix_command
+        command = ast.Command(
+            name=self._parse_command_name("コマンド名"), line=start.line,
+            kind="prefix")
+        self._parse_command_body(command, start)
         return command
 
     def parse_option(self) -> ast.Option:
@@ -507,8 +760,8 @@ class Parser:
         self.expect_symbol(":", "option 宣言")
         type_token = self.expect_ident("オプションの型")
         option = ast.Option(
-            name=str(name.value), type_name=str(type_token.value), line=start.line
-        )
+            name=str(name.value), type_name=str(type_token.value),
+            line=start.line)
         self.skip_separators()
         self.expect_symbol("{", "option 宣言")
         self.skip_separators()
@@ -517,20 +770,26 @@ class Parser:
                 raise self.error("option 宣言が閉じていません。", start)
             if self._is_ident("description"):
                 self.advance()
-                token = self.peek()
-                if token.kind != "STRING":
-                    raise self.error("description の後ろには文字列が必要です。")
-                self.advance()
-                option.description = self._plain_string(token)
+                option.description = self._plain_string(
+                    self._expect_string("description"))
+            elif self._is_ident("name_localization"):
+                self._parse_localization(option, "name")
+            elif self._is_ident("description_localization"):
+                self._parse_localization(option, "description")
             elif self._is_ident("required"):
                 self.advance()
                 option.required = True
             elif self._is_ident("default"):
                 self.advance()
+                sign = 1
+                if self._is_symbol("-"):
+                    self.advance()
+                    sign = -1
                 value = self.parse_expression()
                 if not isinstance(value, ast.Literal):
                     raise self.error("default には固定の値が必要です。")
-                option.default = value.value
+                option.default = (
+                    sign * value.value if sign < 0 else value.value)
                 option.has_default = True
             elif self._is_ident("min") or self._is_ident("max"):
                 key = str(self.advance().value)
@@ -546,16 +805,92 @@ class Parser:
                     option.minimum = sign * token.value  # type: ignore[operator]
                 else:
                     option.maximum = sign * token.value  # type: ignore[operator]
+            elif (self._is_ident("min_length")
+                    or self._is_ident("max_length")):
+                key = str(self.advance().value)
+                token = self.peek()
+                if token.kind != "NUMBER" or not float(
+                        token.value).is_integer():
+                    raise self.error(f"{key} の後ろには整数が必要です。")
+                self.advance()
+                setattr(option, key, int(token.value))
+            elif self._is_ident("choices"):
+                self.advance()
+                if option.choices:
+                    raise self.error("choices は1つだけ書けます。", start)
+                option.choices = self._parse_choices()
+            elif self._is_ident("autocomplete"):
+                self.advance()
+                if option.autocomplete is not None:
+                    raise self.error(
+                        "autocomplete は1つだけ書けます。", start)
+                option.autocomplete = str(
+                    self.expect_new_name("候補を返す関数名").value)
+            elif self._is_ident("max_size"):
+                self.advance()
+                token = self.peek()
+                if token.kind != "NUMBER" or not float(
+                        token.value).is_integer():
+                    raise self.error("max_size の後ろには整数が必要です。")
+                self.advance()
+                option.max_size = int(token.value)
+            elif self._is_ident("extensions"):
+                self.advance()
+                if option.extensions:
+                    raise self.error("extensions は1つだけ書けます。", start)
+                option.extensions = self._parse_ident_list("拡張子")
             else:
                 raise self.error(
                     "option の中には description、required、default、"
-                    "min、max だけ書けます。"
-                )
+                    "min、max、min_length、max_length、choices、"
+                    "autocomplete、max_size、extensions、"
+                    "name_localization、description_localization "
+                    "だけ書けます。")
             self.skip_separators()
         self.advance()  # 💡 }
         return option
 
-    # 📌 画面部品
+    def _parse_choices(self) -> list[ast.ChoiceDecl]:
+        self.skip_separators()
+        self.expect_symbol("{", "choices")
+        choices: list[ast.ChoiceDecl] = []
+        self.skip_separators()
+        while not self._is_symbol("}"):
+            if self.peek().kind == "EOF":
+                raise self.error("choices が閉じていません。")
+            if not self._is_ident("choice"):
+                raise self.error("choices の中には choice だけ書けます。")
+            start = self.advance()
+            name = self._plain_string(self._expect_string("choice の表示名"))
+            sign = 1
+            if self._is_symbol("-"):
+                self.advance()
+                sign = -1
+            value = self.parse_expression()
+            if not isinstance(value, ast.Literal):
+                raise self.error("choice の値には固定の値が必要です。")
+            choice = ast.ChoiceDecl(
+                name=name,
+                value=sign * value.value if sign < 0 else value.value,
+                line=start.line)
+            # 💡 choice "表示名" 値 { name_localization ja "..." } も可
+            self.skip_separators()
+            if self._is_symbol("{"):
+                self.advance()
+                self.skip_separators()
+                while not self._is_symbol("}"):
+                    if not self._is_ident("name_localization"):
+                        raise self.error(
+                            "choice の中には name_localization だけ"
+                            "書けます。")
+                    self._parse_localization(choice, "name")
+                    self.skip_separators()
+                self.advance()
+            choices.append(choice)
+            self.skip_separators()
+        self.advance()  # 💡 }
+        return choices
+
     def parse_payload(self) -> ast.PayloadDecl:
         start = self.expect_symbol("{", "返信ブロック")
         payload = ast.PayloadDecl(line=start.line)

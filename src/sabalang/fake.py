@@ -10,6 +10,16 @@ from typing import Any
 
 from . import ast_nodes as ast
 from .checker import check_program
+from .commands import (
+    CooldownTracker,
+    context_notice,
+    cooldown_notice,
+    normalize_autocomplete,
+    registered_names,
+    split_prefix_args,
+    sync_plan,
+    usage_text,
+)
 from .errors import SabaError
 from .parser import parse_source
 from .runtime import Action, ExecutionResult, Runtime, sanitize_mentions
@@ -62,6 +72,46 @@ class FakeMember:
 @dataclass
 class FakeUser(FakeMember):
     pass
+
+
+@dataclass
+class FakeAttachment:
+    # 💡 attachment オプション用。受け取りの土台だけを持つ
+    id: str = "700000000000000001"
+    filename: str = "file.png"
+    size: int = 1024
+    content_type: str = "image/png"
+    url: str = "https://cdn.discordapp.com/attachments/example/file.png"
+    width: int = 0
+    height: int = 0
+    description: str = ""
+
+    def __str__(self) -> str:
+        return self.filename
+
+
+@dataclass
+class FakeMentionable:
+    # 💡 mentionable オプション用。メンバーかロールのどちらか
+    id: str = "100000000000000001"
+    name: str = "tester"
+    mention: str = "<@100000000000000001>"
+    kind: str = "member"  # 💡 member / user / role
+    target: Any = None
+
+    @classmethod
+    def from_member(cls, member: "FakeMember",
+                    kind: str = "member") -> "FakeMentionable":
+        return cls(id=member.id, name=member.name,
+                   mention=member.mention, kind=kind, target=member)
+
+    @classmethod
+    def from_role(cls, role: "FakeRole") -> "FakeMentionable":
+        return cls(id=role.id, name=role.name, mention=role.mention,
+                   kind="role", target=role)
+
+    def __str__(self) -> str:
+        return self.mention
 
 
 @dataclass
@@ -121,6 +171,7 @@ class FakeMessage:
     pinned: bool = False
     deleted: bool = False
     reactions: list[str] = field(default_factory=list)
+    attachments: list[FakeAttachment] = field(default_factory=list)
 
     @property
     def jump_url(self) -> str:
@@ -164,6 +215,10 @@ class FakeInteraction:
 @dataclass
 class FakeComponent:
     id: str = ""
+
+
+# 💡 プレフィックス引数の変換失敗を表す印
+_PREFIX_INVALID = object()
 
 
 @dataclass
@@ -454,6 +509,7 @@ class FakeDiscord:
         self.bot_info = FakeBotInfo(name=bot_name)
         self.sessions: dict[str, dict[str, Any]] = {}
         self.now = 0.0
+        self.cooldowns = CooldownTracker()
         # 💡 偽Botの権限。既定は全部あり、テストで絞れる
         self.bot_permissions: set[str] | None = None
         # 💡 store は既定でメモリ内。store_path で永続化を再現できる
@@ -776,6 +832,8 @@ class FakeDiscord:
         channel: FakeChannel | None = None,
         guild: FakeGuild | None = None,
         is_self: bool = False,
+        dm: bool = False,
+        attachments: list[FakeAttachment] | None = None,
     ) -> ExecutionResult:
         return asyncio.run(
             self._dispatch_message(
@@ -784,6 +842,8 @@ class FakeDiscord:
                 channel=channel,
                 guild=guild,
                 is_self=is_self,
+                dm=dm,
+                attachments=attachments,
             )
         )
 
@@ -795,21 +855,33 @@ class FakeDiscord:
         channel: FakeChannel | None = None,
         guild: FakeGuild | None = None,
         is_self: bool = False,
+        dm: bool = False,
+        attachments: list[FakeAttachment] | None = None,
     ) -> ExecutionResult:
         author = author or FakeMember()
         channel = channel or FakeChannel()
         guild = guild or FakeGuild()
-        self._register_guild(guild)
+        if dm:
+            guild = FakeGuild(id="", name="", channels=[], roles=[],
+                              members=[])
+        else:
+            self._register_guild(guild)
         message = FakeMessage(
             content=content,
             author=author,
             channel=channel,
             guild=guild,
             is_self=is_self,
+            attachments=list(attachments or []),
         )
         # 💡 Bot自身のメッセージは既定で処理しない
         if is_self:
             return ExecutionResult(stopped=True)
+        # 💡 プレフィックスコマンドが一致したら、そちらだけを実行する
+        prefix_result = await self._dispatch_prefix(
+            message, author, channel, guild, dm=dm)
+        if prefix_result is not None:
+            return prefix_result
         merged = ExecutionResult()
         for handler in self.program.handlers:
             if handler.event != "message":
@@ -830,6 +902,177 @@ class FakeDiscord:
         self._register_sessions(merged, author)
         return merged
 
+    # 📌 プレフィックスコマンド
+    async def _dispatch_prefix(
+            self, message: FakeMessage, author: FakeMember,
+            channel: FakeChannel, guild: FakeGuild, *,
+            dm: bool) -> ExecutionResult | None:
+        bot = self.program.bot
+        matched: tuple[ast.Command, str, str] | None = None
+        for command in self.program.prefix_commands:
+            prefix = command.prefix or (bot.prefix if bot else None)
+            if not prefix or not message.content.startswith(prefix):
+                continue
+            rest = message.content[len(prefix):]
+            head, _, tail = rest.partition(" ")
+            head = head.strip()
+            names = [command.name, *command.aliases]
+            if head.lower() in {name.lower() for name in names}:
+                if matched is None or len(prefix) > len(matched[1]):
+                    matched = (command, prefix, tail.strip())
+        if matched is None:
+            return None
+        command, prefix, arg_text = matched
+        usage = usage_text(command, prefix)
+
+        def reply_notice(text: str) -> ExecutionResult:
+            return ExecutionResult(actions=[Action(
+                kind="reply", text=f"{text}\n使い方: {usage}")])
+
+        tokens = split_prefix_args(arg_text) if arg_text else []
+        if tokens is None:
+            return reply_notice("引数の引用符が閉じていません。")
+        values: dict[str, Any] = {}
+        attachments = list(message.attachments)
+        index = 0
+        for position, option in enumerate(command.options):
+            last = position == len(command.options) - 1
+            if option.type_name == "attachment":
+                if attachments:
+                    values[option.name] = attachments.pop(0)
+                elif option.required:
+                    return reply_notice(
+                        f"オプション {option.name} にはファイルの"
+                        "添付が必要です。")
+                continue
+            if index >= len(tokens):
+                if option.required:
+                    return reply_notice(
+                        f"オプション {option.name} が必要です。")
+                continue
+            if option.type_name == "string" and last:
+                # 💡 最後の文字列オプションは残り全部を受け取る
+                raw = " ".join(tokens[index:])
+                values[option.name] = raw
+                index = len(tokens)
+                continue
+            token = tokens[index]
+            index += 1
+            converted = self._convert_prefix_value(
+                option, token, guild)
+            if converted is _PREFIX_INVALID:
+                return reply_notice(
+                    f"オプション {option.name} の値が正しく"
+                    "ありません。")
+            values[option.name] = converted
+        if index < len(tokens):
+            return reply_notice("引数が多すぎます。")
+        # 💡 値の制限に反したら、エラーではなく使い方を返す
+        for option in command.options:
+            if option.name in values:
+                try:
+                    self._validate_option_value(
+                        command, option, values[option.name])
+                except SabaError as exc:
+                    return reply_notice(exc.message)
+        context_name = "bot_dm" if dm else "guild"
+        result = await self._execute_command(
+            command, values, member=author, channel=channel,
+            guild=guild, context=context_name, install="guild",
+            extra={"message": message}, context_kind="prefix_command")
+        # 💡 プレフィックスでは案内も通常の返信として見せる
+        for action in result.actions:
+            if action.kind == "notice":
+                action.kind = "reply"
+                if "使い方:" not in action.text:
+                    action.text = f"{action.text}\n使い方: {usage}"
+        return result
+
+    def _convert_prefix_value(self, option: ast.Option, token: str,
+                              guild: FakeGuild) -> Any:
+        kind = option.type_name
+        if kind == "string":
+            return token
+        if kind == "number":
+            try:
+                value = float(token)
+            except ValueError:
+                return _PREFIX_INVALID
+            return int(value) if value.is_integer() else value
+        if kind == "boolean":
+            lowered = token.lower()
+            if lowered in {"true", "yes", "on", "1", "はい"}:
+                return True
+            if lowered in {"false", "no", "off", "0", "いいえ"}:
+                return False
+            return _PREFIX_INVALID
+        if kind in {"member", "user", "mentionable", "role", "channel",
+                    "voice_channel"}:
+            return self._resolve_prefix_target(kind, token, guild)
+        return _PREFIX_INVALID
+
+    def _resolve_prefix_target(self, kind: str, token: str,
+                               guild: FakeGuild) -> Any:
+        import re as _re
+
+        member_match = _re.fullmatch(r"<@!?([0-9]+)>", token)
+        role_match = _re.fullmatch(r"<@&([0-9]+)>", token)
+        channel_match = _re.fullmatch(r"<#([0-9]+)>", token)
+
+        def find_member() -> FakeMember | None:
+            if member_match:
+                found = next((m for m in guild.members
+                              if m.id == member_match.group(1)), None)
+                return found or FakeMember(id=member_match.group(1))
+            return next((m for m in guild.members
+                         if token in {m.name, m.display_name}), None)
+
+        def find_role() -> FakeRole | None:
+            if role_match:
+                found = next((r for r in guild.roles
+                              if r.id == role_match.group(1)), None)
+                return found or FakeRole(id=role_match.group(1))
+            return next((r for r in guild.roles if r.name == token), None)
+
+        if kind in {"member", "user"}:
+            return find_member() or _PREFIX_INVALID
+        if kind == "role":
+            return find_role() or _PREFIX_INVALID
+        if kind in {"channel", "voice_channel"}:
+            if channel_match:
+                found = next((c for c in guild.channels
+                              if c.id == channel_match.group(1)), None)
+                channel = found or FakeChannel(
+                    id=channel_match.group(1),
+                    type="voice" if kind == "voice_channel" else "text")
+            else:
+                channel = next(
+                    (c for c in guild.channels if c.name == token), None)
+                if channel is None:
+                    return _PREFIX_INVALID
+            if kind == "voice_channel" and not channel.voice:
+                return _PREFIX_INVALID
+            return channel
+        # 💡 mentionable はメンバー優先、次にロール
+        if role_match:
+            role = find_role()
+            return (FakeMentionable.from_role(role) if role
+                    else _PREFIX_INVALID)
+        member = find_member()
+        if member is not None:
+            return FakeMentionable.from_member(member)
+        role = find_role()
+        if role is not None:
+            return FakeMentionable.from_role(role)
+        return _PREFIX_INVALID
+
+    # 📌 スラッシュコマンド実行
+    def find_command(self, name: str) -> ast.Command | None:
+        """名前（"config set" 形式）でスラッシュコマンドを探す。"""
+        normalized = " ".join(name.replace("/", " ").split())
+        return next((c for c in self.program.slash_commands()
+                     if c.qualified_name == normalized), None)
+
     def run_command(
         self,
         name: str,
@@ -839,11 +1082,13 @@ class FakeDiscord:
         channel: FakeChannel | None = None,
         guild: FakeGuild | None = None,
         dm: bool = False,
+        context: str | None = None,
+        install: str = "guild",
     ) -> ExecutionResult:
         return asyncio.run(
             self._run_command(
-                name, options, member=member, channel=channel, guild=guild,
-                dm=dm,
+                name, options, member=member, channel=channel,
+                guild=guild, dm=dm, context=context, install=install,
             )
         )
 
@@ -856,42 +1101,192 @@ class FakeDiscord:
         channel: FakeChannel | None = None,
         guild: FakeGuild | None = None,
         dm: bool = False,
+        context: str | None = None,
+        install: str = "guild",
     ) -> ExecutionResult:
-        command = next(
-            (c for c in self.program.commands if c.name == name), None
-        )
+        command = self.find_command(name)
         if command is None:
             raise SabaError(
-                f"コマンド {name} がありません。", None, self.program.filename
-            )
-        values = dict(options or {})
-        known = {option.name for option in command.options}
-        for key in values:
-            if key not in known:
-                raise SabaError(
-                    f"コマンド {name} にオプション {key} がありません。",
-                    command.line,
-                    self.program.filename,
-                )
+                f"コマンド {name} がありません。", None,
+                self.program.filename)
         member = member or FakeMember()
         channel = channel or FakeChannel()
         guild = guild or FakeGuild()
-        if dm:
-            # 💡 DMではサーバーが無い状態を再現する
+        context_name = context or ("bot_dm" if dm else "guild")
+        if context_name != "guild":
             guild = FakeGuild(id="", name="", channels=[], roles=[],
                               members=[])
         else:
             self._register_guild(guild)
-        if dm and command.guild_only:
+        return await self._execute_command(
+            command, dict(options or {}), member=member,
+            channel=channel, guild=guild, context=context_name,
+            install=install)
+
+    # 📌 コンテキストメニュー実行
+    def run_context_menu(
+        self,
+        kind: str,
+        name: str,
+        target: Any = None,
+        *,
+        member: FakeMember | None = None,
+        channel: FakeChannel | None = None,
+        guild: FakeGuild | None = None,
+        dm: bool = False,
+        context: str | None = None,
+        install: str = "guild",
+    ) -> ExecutionResult:
+        return asyncio.run(self._run_context_menu(
+            kind, name, target, member=member, channel=channel,
+            guild=guild, dm=dm, context=context, install=install))
+
+    async def _run_context_menu(
+        self,
+        kind: str,
+        name: str,
+        target: Any = None,
+        *,
+        member: FakeMember | None = None,
+        channel: FakeChannel | None = None,
+        guild: FakeGuild | None = None,
+        dm: bool = False,
+        context: str | None = None,
+        install: str = "guild",
+    ) -> ExecutionResult:
+        wanted = kind if kind.startswith("context_") else f"context_{kind}"
+        command = next(
+            (c for c in self.program.context_menus
+             if c.kind == wanted and c.name == name), None)
+        if command is None:
+            raise SabaError(
+                f"コンテキストメニュー {name} がありません。", None,
+                self.program.filename)
+        member = member or FakeMember()
+        channel = channel or FakeChannel()
+        guild = guild or FakeGuild()
+        context_name = context or ("bot_dm" if dm else "guild")
+        if context_name != "guild":
+            guild = FakeGuild(id="", name="", channels=[], roles=[],
+                              members=[])
+        else:
+            self._register_guild(guild)
+        if target is None:
+            target = (FakeMember(name="target")
+                      if wanted == "context_user"
+                      else FakeMessage(content="対象メッセージ",
+                                       channel=channel, guild=guild))
+        extra: dict[str, Any] = {"target": target}
+        if wanted == "context_message":
+            extra["message"] = target
+        return await self._execute_command(
+            command, {}, member=member, channel=channel, guild=guild,
+            context=context_name, install=install, extra=extra)
+
+    # 📌 オートコンプリート
+    def autocomplete(
+        self,
+        command_name: str,
+        option_name: str,
+        current: str = "",
+        *,
+        member: FakeMember | None = None,
+        channel: FakeChannel | None = None,
+        guild: FakeGuild | None = None,
+    ) -> list[dict[str, Any]]:
+        return asyncio.run(self._autocomplete(
+            command_name, option_name, current, member=member,
+            channel=channel, guild=guild))
+
+    async def _autocomplete(
+        self,
+        command_name: str,
+        option_name: str,
+        current: str = "",
+        *,
+        member: FakeMember | None = None,
+        channel: FakeChannel | None = None,
+        guild: FakeGuild | None = None,
+    ) -> list[dict[str, Any]]:
+        command = self.find_command(command_name)
+        if command is None:
+            raise SabaError(
+                f"コマンド {command_name} がありません。", None,
+                self.program.filename)
+        option = next((o for o in command.options
+                       if o.name == option_name), None)
+        if option is None or option.autocomplete is None:
+            raise SabaError(
+                f"オプション {option_name} に autocomplete が"
+                "ありません。", command.line, self.program.filename)
+        member = member or FakeMember()
+        channel = channel or FakeChannel()
+        guild = guild or FakeGuild()
+        self._register_guild(guild)
+        interaction = FakeInteraction(
+            member=member, channel=channel, guild=guild)
+        context = {
+            "interaction": interaction, "member": member,
+            "author": member, "channel": channel, "guild": guild,
+            "bot": self.bot_info,
+        }
+        runtime = Runtime(self.program, self.adapter, context, "command",
+                          store=self.store)
+        value = await runtime.call_function(
+            option.autocomplete, [current], option.line)
+        return normalize_autocomplete(value, option)
+
+    # 📌 同期計画の確認
+    def command_sync_plan(self) -> dict[str, Any]:
+        """コマンド登録の計画（全体用とサーバー専用）を返す。"""
+        return sync_plan(self.program)
+
+    def registered_commands(
+            self, guild_id: str | None = None) -> list[str]:
+        """指定サーバー（省略時は全体）へ登録されるコマンド名。"""
+        return registered_names(self.program, guild_id)
+
+    # 📌 コマンド実行の共通処理
+    async def _execute_command(
+        self,
+        command: ast.Command,
+        values: dict[str, Any],
+        *,
+        member: FakeMember,
+        channel: FakeChannel,
+        guild: FakeGuild,
+        context: str,
+        install: str,
+        extra: dict[str, Any] | None = None,
+        context_kind: str = "command",
+    ) -> ExecutionResult:
+        known = {option.name for option in command.options}
+        for key in values:
+            if key not in known:
+                raise SabaError(
+                    f"コマンド {command.qualified_name} にオプション "
+                    f"{key} がありません。",
+                    command.line,
+                    self.program.filename,
+                )
+        notice_text = context_notice(
+            command, context=context, install=install,
+            guild_id=guild.id if context == "guild" else "")
+        if notice_text is not None:
+            return ExecutionResult(actions=[Action(
+                kind="notice", text=notice_text, ephemeral=True)])
+        if command.permissions and context != "guild":
             return ExecutionResult(actions=[Action(
                 kind="notice",
-                text="このコマンドはサーバー内だけで使えます。")])
+                text="このコマンドを使う権限がありません。",
+                ephemeral=True)])
         notice = self._permission_notice(
             command.permissions, actor=member, check_actor=True)
         if notice is not None:
             return notice
-        interaction = FakeInteraction(member=member, channel=channel, guild=guild)
-        context: dict[str, Any] = {
+        interaction = FakeInteraction(
+            member=member, channel=channel, guild=guild)
+        context_vars: dict[str, Any] = {
             "interaction": interaction,
             "member": member,
             "author": member,
@@ -899,13 +1294,19 @@ class FakeDiscord:
             "guild": guild,
             "bot": self.bot_info,
         }
+        context_vars.update(extra or {})
         for option in command.options:
             if option.name in values:
                 value = values[option.name]
                 self._validate_option_value(command, option, value)
-                context[option.name] = value
+                if option.type_name == "mentionable":
+                    if isinstance(value, FakeRole):
+                        value = FakeMentionable.from_role(value)
+                    elif isinstance(value, FakeMember):
+                        value = FakeMentionable.from_member(value)
+                context_vars[option.name] = value
             elif option.has_default:
-                context[option.name] = option.default
+                context_vars[option.name] = option.default
             elif option.required:
                 raise SabaError(
                     f"オプション {option.name} が必要です。",
@@ -913,9 +1314,18 @@ class FakeDiscord:
                     self.program.filename,
                 )
             else:
-                context[option.name] = None
-        runtime = Runtime(self.program, self.adapter, context, "command",
-                          store=self.store)
+                context_vars[option.name] = None
+        remaining = self.cooldowns.check(
+            command, user_id=member.id,
+            guild_id=guild.id if context == "guild" else "",
+            channel_id=channel.id, now=self.now)
+        if remaining > 0:
+            return ExecutionResult(actions=[Action(
+                kind="notice", text=cooldown_notice(remaining),
+                ephemeral=True)])
+        runtime = Runtime(
+            self.program, self.adapter, context_vars, context_kind,
+            store=self.store)
         result = await runtime.run_body(command.body)
         self._register_sessions(result, member)
         return result
@@ -1048,7 +1458,7 @@ class FakeDiscord:
     def _persistent_ids(self, kind: str) -> set[str]:
         found: set[str] = set()
         bodies = [h.body for h in self.program.handlers]
-        bodies.extend(c.body for c in self.program.commands)
+        bodies.extend(c.body for c in self.program.all_commands())
         stack: list[Any] = [stmt for body in bodies for stmt in body]
         while stack:
             node = stack.pop()
@@ -1257,6 +1667,9 @@ class FakeDiscord:
             and value.voice,
             "role": isinstance(value, FakeRole),
             "user": isinstance(value, FakeMember),
+            "mentionable": isinstance(
+                value, (FakeMentionable, FakeMember, FakeRole)),
+            "attachment": isinstance(value, FakeAttachment),
         }[option.type_name]
         if not ok:
             raise SabaError(
@@ -1279,3 +1692,48 @@ class FakeDiscord:
                     option.line,
                     self.program.filename,
                 )
+        if option.choices and value not in {
+                choice.value for choice in option.choices}:
+            raise SabaError(
+                f"オプション {option.name} は選択肢の中から"
+                "選んでください。",
+                option.line,
+                self.program.filename,
+            )
+        if option.type_name == "string":
+            if (option.min_length is not None
+                    and len(value) < option.min_length):
+                raise SabaError(
+                    f"オプション {option.name} は "
+                    f"{option.min_length} 文字以上にしてください。",
+                    option.line,
+                    self.program.filename,
+                )
+            if (option.max_length is not None
+                    and len(value) > option.max_length):
+                raise SabaError(
+                    f"オプション {option.name} は "
+                    f"{option.max_length} 文字以内にしてください。",
+                    option.line,
+                    self.program.filename,
+                )
+        if option.type_name == "attachment":
+            if (option.max_size is not None
+                    and value.size > option.max_size):
+                raise SabaError(
+                    f"オプション {option.name} のファイルが大きすぎます"
+                    f"（{option.max_size}バイトまで）。",
+                    option.line,
+                    self.program.filename,
+                )
+            if option.extensions:
+                suffix = value.filename.rsplit(".", 1)[-1].lower() \
+                    if "." in value.filename else ""
+                if suffix not in option.extensions:
+                    raise SabaError(
+                        f"オプション {option.name} は "
+                        + "、".join(option.extensions)
+                        + " のファイルだけ受け付けます。",
+                        option.line,
+                        self.program.filename,
+                    )

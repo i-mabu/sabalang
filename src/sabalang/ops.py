@@ -15,7 +15,15 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .checker import check_program
 from .errors import SabaError
-from .fake import FakeChannel, FakeDiscord, FakeGuild, FakeMember, FakeRole
+from .fake import (
+    FakeAttachment,
+    FakeChannel,
+    FakeDiscord,
+    FakeGuild,
+    FakeMember,
+    FakeMentionable,
+    FakeRole,
+)
 from .parser import parse_source
 
 # 💡 特権intentは開発者ポータル側の有効化も必要になる
@@ -282,8 +290,15 @@ def _load_expectations(saba_path: Path) -> dict[str, list[str]]:
 def _dummy_options(command: Any) -> dict[str, Any]:
     options: dict[str, Any] = {}
     for option in command.options:
-        if option.type_name == "string":
-            options[option.name] = "テスト"
+        if option.choices:
+            options[option.name] = option.choices[0].value
+        elif option.type_name == "string":
+            value = "テスト"
+            if option.min_length and len(value) < option.min_length:
+                value = value + "あ" * (option.min_length - len(value))
+            if option.max_length and len(value) > option.max_length:
+                value = value[:option.max_length]
+            options[option.name] = value
         elif option.type_name == "number":
             value = option.minimum if option.minimum is not None else 1
             if option.maximum is not None:
@@ -297,6 +312,16 @@ def _dummy_options(command: Any) -> dict[str, Any]:
             options[option.name] = FakeChannel(name="vc", type="voice")
         elif option.type_name == "role":
             options[option.name] = FakeRole(name="member")
+        elif option.type_name == "mentionable":
+            options[option.name] = FakeMentionable.from_member(
+                FakeMember(name="target"))
+        elif option.type_name == "attachment":
+            ext = option.extensions[0] if option.extensions else "png"
+            size = 1024
+            if option.max_size is not None:
+                size = min(size, option.max_size)
+            options[option.name] = FakeAttachment(
+                filename=f"test.{ext}", size=size)
         else:  # 💡 member / user
             options[option.name] = FakeMember(name="target")
     return options
@@ -304,6 +329,9 @@ def _dummy_options(command: Any) -> dict[str, Any]:
 
 def _result_text(result: Any) -> str:
     parts: list[str] = []
+    for choice in getattr(result, "choices", []) or []:
+        parts.append(str(choice.get("name", "")))
+        parts.append(str(choice.get("value", "")))
     for action in result.actions:
         if action.text:
             parts.append(action.text)
@@ -311,6 +339,49 @@ def _result_text(result: Any) -> str:
             parts.append(str(embed.get("title", "")))
             parts.append(str(embed.get("description", "")))
     return "\n".join(parts)
+
+
+class _AutocompleteResult:
+    """オートコンプリート結果を期待文字列確認へ渡すための包み。"""
+
+    def __init__(self, choices: list[dict[str, Any]]) -> None:
+        self.actions: list[Any] = []
+        self.choices = choices
+
+
+def _run_prefix_case(fake: FakeDiscord, command: Any,
+                     member: FakeMember, guild: FakeGuild) -> Any:
+    """プレフィックスコマンドへ仮の引数を付けて流す。"""
+    bot = fake.program.bot
+    prefix = command.prefix or (bot.prefix if bot else "!")
+    dummy = _dummy_options(command)
+    tokens: list[str] = []
+    attachments: list[FakeAttachment] = []
+    for option in command.options:
+        value = dummy[option.name]
+        if option.type_name == "attachment":
+            attachments.append(value)
+        elif option.type_name in {"member", "user", "mentionable"}:
+            tokens.append(f"<@{member.id}>")
+        elif option.type_name == "role":
+            tokens.append(f"<@&{guild.roles[0].id}>")
+        elif option.type_name in {"channel", "voice_channel"}:
+            channel = next(
+                (c for c in guild.channels
+                 if option.type_name != "voice_channel" or c.voice),
+                guild.channels[0])
+            tokens.append(f"<#{channel.id}>")
+        elif option.type_name == "boolean":
+            tokens.append("true" if value else "false")
+        else:
+            tokens.append(str(value))
+    content = prefix + command.name
+    if tokens:
+        content += " " + " ".join(tokens)
+    dm = bool(command.contexts and "guild" not in command.contexts)
+    return fake.dispatch_message(
+        content, author=member, guild=guild, dm=dm,
+        attachments=attachments)
 
 
 def run_tests(path_text: str = ".") -> TestReport:
@@ -353,16 +424,62 @@ def run_tests(path_text: str = ".") -> TestReport:
             roles=[FakeRole(name="member"),
                    FakeRole(id="600000000000000002", name="運営")])
 
+        guild.members.append(member)
         cases: list[tuple[str, Any]] = [
             ("ready", lambda: fake.dispatch_ready()),
             ("message", lambda: fake.dispatch_message(
                 "おはよう", author=member, guild=guild)),
         ]
-        for command in program.commands:
+
+        def run_slash(command: Any) -> Any:
+            # 💡 登録先・文脈・インストール種別に合わせて流す
+            target_guild = guild
+            if command.guild_ids:
+                target_guild = FakeGuild(
+                    id=command.guild_ids[0], channels=guild.channels,
+                    roles=guild.roles, members=guild.members)
+            context = "guild"
+            if command.contexts and "guild" not in command.contexts:
+                context = command.contexts[0]
+            install = "guild"
+            if command.installs and "guild" not in command.installs:
+                install = "user"
+            elif context == "private_channel":
+                install = "user"
+            return fake.run_command(
+                command.qualified_name, _dummy_options(command),
+                member=member, guild=target_guild, context=context,
+                install=install)
+
+        for command in program.slash_commands():
             cases.append((
-                f"command:{command.name}",
-                lambda c=command: fake.run_command(
-                    c.name, _dummy_options(c), member=member, guild=guild)))
+                f"command:{command.qualified_name}",
+                lambda c=command: run_slash(c)))
+            for option in command.options:
+                if option.autocomplete is not None:
+                    cases.append((
+                        f"autocomplete:{command.qualified_name}:"
+                        f"{option.name}",
+                        lambda c=command, o=option: _AutocompleteResult(
+                            fake.autocomplete(
+                                c.qualified_name, o.name, "",
+                                member=member, guild=guild))))
+        for command in program.context_menus:
+            cases.append((
+                f"{command.kind}:{command.name}",
+                lambda c=command: fake.run_context_menu(
+                    c.kind, c.name, member=member, guild=guild,
+                    context=("guild" if not c.contexts
+                             or "guild" in c.contexts
+                             else c.contexts[0]),
+                    install=("user" if c.installs
+                             and "guild" not in c.installs
+                             else "guild"))))
+        for command in program.prefix_commands:
+            cases.append((
+                f"prefix:{command.name}",
+                lambda c=command: _run_prefix_case(
+                    fake, c, member, guild)))
         for decl in program.schedules:
             cases.append((
                 f"schedule:{decl.name}",
@@ -446,7 +563,7 @@ def run_doctor(path_text: str = "bot.saba",
             checks.append(DoctorCheck(
                 "Botファイル", "ok",
                 f"{path} は検査を通りました"
-                f"（コマンド {len(program.commands)} 件、"
+                f"（コマンド {len(program.all_commands())} 件、"
                 f"ハンドラ {len(program.handlers)} 件）"))
             for warning in result.warnings:
                 checks.append(DoctorCheck("検査の警告", "warn", warning))
@@ -489,6 +606,23 @@ def run_doctor(path_text: str = "bot.saba",
                 "、".join(privileged)
                 + " を使います。Discord開発者ポータル側でも"
                   "有効化してください。無効だと接続時に弾かれます"))
+        if any(c.installs and "user" in c.installs
+               for c in program.all_commands()):
+            checks.append(DoctorCheck(
+                "ユーザーインストール", "warn",
+                "installs に user を含むコマンドがあります。"
+                "Discord開発者ポータルで User Install を有効化し、"
+                "インストールリンクの設定を確認してください"))
+        if program.bot.sync_mode == "manual":
+            checks.append(DoctorCheck(
+                "コマンド同期", "warn",
+                "command_sync manual のため起動時に同期しません。"
+                "変更後は saba sync で同期してください"))
+        elif program.bot.sync_mode == "guilds":
+            checks.append(DoctorCheck(
+                "コマンド同期", "ok",
+                "指定サーバーへ同期します（全体への反映は"
+                "しません）"))
         for decl in program.schedules:
             if decl.kind == "daily":
                 try:
@@ -570,7 +704,7 @@ def run_doctor(path_text: str = "bot.saba",
 def _program_action_kinds(program: Any) -> set[str]:
     """プログラム中の管理・音声操作の種類を集める。"""
     bodies = [h.body for h in program.handlers]
-    bodies.extend(c.body for c in program.commands)
+    bodies.extend(c.body for c in program.all_commands())
     bodies.extend(d.body for d in program.schedules)
     kinds: set[str] = set()
     stack: list[Any] = [stmt for body in bodies for stmt in body]

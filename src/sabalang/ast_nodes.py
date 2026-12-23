@@ -263,6 +263,11 @@ class BotDecl:
     name: str
     intents: list[str]
     line: int
+    # 💡 プレフィックスコマンドの既定の接頭辞（未指定はなし）
+    prefix: str | None = None
+    # 💡 command_sync は global / guilds / manual
+    sync_mode: str = "global"
+    sync_guild_ids: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -297,6 +302,15 @@ class ModalDecl:
 
 
 @dataclass
+class ChoiceDecl:
+    # 💡 固定選択肢。name は表示名、value は渡される値
+    name: str
+    value: Any
+    line: int
+    name_localizations: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
 class Option:
     name: str
     type_name: str
@@ -307,6 +321,18 @@ class Option:
     has_default: bool = False
     minimum: float | int | None = None
     maximum: float | int | None = None
+    # 💡 文字列長制限（string 型のみ）
+    min_length: int | None = None
+    max_length: int | None = None
+    choices: list[ChoiceDecl] = field(default_factory=list)
+    # 💡 オートコンプリート候補を返す関数名（string / number 型のみ）
+    autocomplete: str | None = None
+    # 💡 添付ファイルの受け取り制限（attachment 型のみ）
+    max_size: int | None = None
+    extensions: list[str] = field(default_factory=list)
+    name_localizations: dict[str, str] = field(default_factory=dict)
+    description_localizations: dict[str, str] = field(
+        default_factory=dict)
 
 
 @dataclass
@@ -318,6 +344,68 @@ class Command:
     body: list[Any] = field(default_factory=list)
     permissions: list[str] = field(default_factory=list)
     guild_only: bool = False
+    # 💡 kind は slash / context_user / context_message / prefix
+    kind: str = "slash"
+    # 💡 サブコマンドの経路（例: ("config", "admin", "reset")）
+    path: tuple[str, ...] = ()
+    # 💡 実行文脈（guild / bot_dm / private_channel）。未指定は既定
+    contexts: list[str] | None = None
+    # 💡 インストール種別（guild / user）。未指定はサーバー用のみ
+    installs: list[str] | None = None
+    # 💡 特定サーバーだけへ登録する場合のサーバーID
+    guild_ids: list[str] = field(default_factory=list)
+    # 💡 クールダウン（秒数、範囲、窓あたりの回数）
+    cooldown_seconds: float | None = None
+    cooldown_scope: str = "user"
+    cooldown_rate: int = 1
+    name_localizations: dict[str, str] = field(default_factory=dict)
+    description_localizations: dict[str, str] = field(
+        default_factory=dict)
+    # 💡 プレフィックスコマンド用（別名と接頭辞の上書き）
+    aliases: list[str] = field(default_factory=list)
+    prefix: str | None = None
+
+    @property
+    def qualified_name(self) -> str:
+        """表示・検索用の名前。サブコマンドは空白区切り。"""
+        if self.path:
+            return " ".join(self.path)
+        return self.name
+
+    @property
+    def guild_guaranteed(self) -> bool:
+        """サーバー内での実行が保証されるかどうか。"""
+        if self.guild_only or self.guild_ids:
+            return True
+        return self.contexts is not None and self.contexts == ["guild"]
+
+
+@dataclass
+class CommandGroup:
+    # 💡 サブコマンド／グループの入れ物。自身は実行できない
+    name: str
+    line: int
+    description: str = ""
+    commands: list[Command] = field(default_factory=list)
+    groups: list["CommandGroup"] = field(default_factory=list)
+    permissions: list[str] = field(default_factory=list)
+    guild_only: bool = False
+    contexts: list[str] | None = None
+    installs: list[str] | None = None
+    guild_ids: list[str] = field(default_factory=list)
+    cooldown_seconds: float | None = None
+    cooldown_scope: str = "user"
+    cooldown_rate: int = 1
+    name_localizations: dict[str, str] = field(default_factory=dict)
+    description_localizations: dict[str, str] = field(
+        default_factory=dict)
+    path: tuple[str, ...] = ()
+
+    @property
+    def qualified_name(self) -> str:
+        if self.path:
+            return " ".join(self.path)
+        return self.name
 
 
 @dataclass
@@ -379,3 +467,21 @@ class Program:
     functions: list[FunctionDecl] = field(default_factory=list)
     histories: list[HistoryDecl] = field(default_factory=list)
     filename: str | None = None
+    command_groups: list[CommandGroup] = field(default_factory=list)
+    context_menus: list[Command] = field(default_factory=list)
+    prefix_commands: list[Command] = field(default_factory=list)
+
+    def slash_commands(self) -> list[Command]:
+        """グループ配下を含むスラッシュコマンドをすべて返す。"""
+        found = list(self.commands)
+        stack = list(self.command_groups)
+        while stack:
+            group = stack.pop(0)
+            found.extend(group.commands)
+            stack.extend(group.groups)
+        return found
+
+    def all_commands(self) -> list[Command]:
+        """実行できるコマンド宣言をすべて返す。"""
+        return (self.slash_commands() + list(self.context_menus)
+                + list(self.prefix_commands))

@@ -5,6 +5,14 @@ import re
 from dataclasses import dataclass, field
 
 from . import ast_nodes as ast
+from .commands import (
+    CONTEXT_NAMES,
+    COOLDOWN_SCOPES,
+    INSTALL_NAMES,
+    LOCALES,
+    is_guild_id,
+    resolve_commands,
+)
 from .errors import SabaError
 from .scheduling import load_timezone, parse_daily_time
 
@@ -35,7 +43,8 @@ KNOWN_INTENTS = {
 
 # 📌 オプション型
 OPTION_TYPES = {"string", "number", "boolean", "member", "channel",
-                "voice_channel", "role", "user"}
+                "voice_channel", "role", "user", "mentionable",
+                "attachment"}
 OPTION_TYPE_MAP = {
     "string": "string",
     "number": "number",
@@ -45,6 +54,8 @@ OPTION_TYPE_MAP = {
     "voice_channel": "channel",
     "role": "role",
     "user": "user",
+    "mentionable": "mentionable",
+    "attachment": "attachment",
 }
 
 # 📌 プロパティの型表
@@ -118,6 +129,23 @@ PROPERTIES: dict[str, dict[str, str]] = {
         "streaming": "boolean",
         "video": "boolean",
     },
+    "mentionable": {
+        "id": "string",
+        "name": "string",
+        "mention": "string",
+        # 💡 kind は member / user / role
+        "kind": "string",
+    },
+    "attachment": {
+        "id": "string",
+        "filename": "string",
+        "size": "number",
+        "content_type": "string",
+        "url": "string",
+        "width": "number",
+        "height": "number",
+        "description": "string",
+    },
     "interaction": {
         "id": "string",
         "member": "member",
@@ -160,6 +188,14 @@ CONTEXTS: dict[str, dict[str, str]] = {
         "interaction": "interaction",
         "member": "member",
         "author": "member",
+        "channel": "channel",
+        "guild": "guild",
+        "bot": "bot",
+    },
+    "prefix_command": {
+        "message": "message",
+        "author": "member",
+        "member": "member",
         "channel": "channel",
         "guild": "guild",
         "bot": "bot",
@@ -318,6 +354,8 @@ _TYPE_NAMES_JA = {
     "component": "部品",
     "role": "ロール",
     "user": "ユーザー",
+    "mentionable": "メンション対象",
+    "attachment": "添付ファイル",
     "reaction": "リアクション",
     "voice_state": "VC状態",
     "voice": "音声",
@@ -370,8 +408,10 @@ class Checker:
                 raise self.error(f"intent {intent} が重なっています。", bot.line)
             seen_intents.add(intent)
         self._warn_token_like(bot.name, bot.line)
+        self._check_bot_settings(bot)
+        resolve_commands(program)
 
-        if (not program.handlers and not program.commands
+        if (not program.handlers and not program.all_commands()
                 and not program.schedules):
             raise self.error(
                 "on ハンドラ、command、schedule のどれかが1つ以上"
@@ -384,12 +424,14 @@ class Checker:
         self._check_modals()
         seen_handlers: set[tuple[str, str | None]] = set()
         for handler in program.handlers:
-            if handler.event not in CONTEXTS or handler.event == "command":
+            if (handler.event not in CONTEXTS
+                    or handler.event in {"command", "prefix_command"}):
                 raise self.error(
                     f"on {handler.event} は使えません。使えるイベントは "
                     + "、".join(
                         f"on {name}" for name in CONTEXTS
-                        if name != "command") + " です。",
+                        if name not in {"command", "prefix_command"})
+                    + " です。",
                     handler.line,
                 )
             self._check_permissions(
@@ -429,9 +471,7 @@ class Checker:
                              frozenset(handler.permissions),
                              handler.guild_only)
 
-        seen_commands: set[str] = set()
-        for command in program.commands:
-            self._check_command(command, seen_commands)
+        self._check_all_commands()
 
         self._check_schedules()
 
@@ -539,7 +579,8 @@ class Checker:
                 if type_name not in {
                         "unknown", "string", "number", "boolean",
                         "list", "record", "member", "user", "channel",
-                        "guild", "role", "message"}:
+                        "guild", "role", "message", "mentionable",
+                        "attachment"}:
                     raise self.error(
                         f"知らない引数の型 {type_name} です。",
                         decl.line)
@@ -666,96 +707,533 @@ class Checker:
                         "このファイルにありません。")
 
 
+    # 📌 bot 宣言の追加設定検査
+    def _check_bot_settings(self, bot: ast.BotDecl) -> None:
+        if bot.prefix is not None:
+            self._check_prefix_text(bot.prefix, bot.line)
+        if bot.sync_mode not in {"global", "guilds", "manual"}:
+            raise self.error(
+                "command_sync は global、guilds、manual のどれかです。",
+                bot.line)
+        seen: set[str] = set()
+        for guild_id in bot.sync_guild_ids:
+            if not is_guild_id(guild_id):
+                raise self.error(
+                    "command_sync guilds にはサーバーID"
+                    "（17〜20桁の数字）を書いてください。", bot.line)
+            if guild_id in seen:
+                raise self.error(
+                    "command_sync guilds のサーバーIDが重なっています。",
+                    bot.line)
+            seen.add(guild_id)
+        if bot.sync_mode == "guilds" and not bot.sync_guild_ids:
+            raise self.error(
+                "command_sync guilds にはサーバーIDが必要です。",
+                bot.line)
+
+    def _check_prefix_text(self, prefix: str, line: int) -> None:
+        if not prefix or len(prefix) > 5 or any(
+                ch.isspace() for ch in prefix):
+            raise self.error(
+                "prefix は空白を含まない1〜5文字にしてください"
+                '（例: prefix "!"）。', line)
+        if prefix.startswith("/") or prefix.startswith("<@"):
+            raise self.error(
+                "prefix に / やメンションは使えません。", line)
+        self._warn_token_like(prefix, line)
+
     # 📌 コマンド検査
-    def _check_command(self, command: ast.Command, seen: set[str]) -> None:
-        if not _COMMAND_NAME.match(command.name):
+    def _check_all_commands(self) -> None:
+        program = self.program
+        # 💡 最上位のスラッシュコマンド名はグループと共通の名前空間
+        seen_top: set[str] = set()
+        for command in program.commands:
+            self._check_command_name(command.name, command.line)
+            if command.name in seen_top:
+                raise self.error(
+                    f"コマンド {command.name} が重なっています。",
+                    command.line)
+            seen_top.add(command.name)
+            self._check_command(command)
+        for group in program.command_groups:
+            self._check_command_name(group.name, group.line)
+            if group.name in seen_top:
+                raise self.error(
+                    f"コマンド {group.name} が重なっています。",
+                    group.line)
+            seen_top.add(group.name)
+            self._check_group(group)
+        if len(seen_top) > 100:
             raise self.error(
-                "コマンド名は小文字の英数字、-、_ の1〜32文字にしてください。",
-                command.line,
-            )
-        if command.name in seen:
+                "スラッシュコマンドは100件までです。",
+                program.bot.line if program.bot else 1)
+        # 💡 コンテキストメニューは種類ごとに名前が重ならないこと
+        for kind in ("context_user", "context_message"):
+            seen: set[str] = set()
+            for command in program.context_menus:
+                if command.kind != kind:
+                    continue
+                if command.name in seen:
+                    raise self.error(
+                        f"コンテキストメニュー {command.name} が"
+                        "重なっています。", command.line)
+                seen.add(command.name)
+                self._check_command(command)
+            if len(seen) > 15:
+                raise self.error(
+                    "コンテキストメニューは種類ごとに15件までです。",
+                    program.bot.line if program.bot else 1)
+        # 💡 プレフィックスコマンドは名前と別名が重ならないこと
+        seen_prefix: set[str] = set()
+        for command in program.prefix_commands:
+            self._check_command_name(command.name, command.line)
+            for alias in [command.name, *command.aliases]:
+                self._check_command_name(alias, command.line)
+                if alias in seen_prefix:
+                    raise self.error(
+                        f"プレフィックスコマンド {alias} が"
+                        "重なっています。", command.line)
+                seen_prefix.add(alias)
+            self._check_command(command)
+
+    def _check_command_name(self, name: str, line: int) -> None:
+        if not _COMMAND_NAME.match(name):
             raise self.error(
-                f"コマンド {command.name} が重なっています。", command.line
-            )
-        seen.add(command.name)
-        if not command.description.strip():
+                "コマンド名は小文字の英数字、-、_ の1〜32文字に"
+                "してください。", line)
+
+    def _check_group(self, group: ast.CommandGroup) -> None:
+        if not group.description.strip():
             raise self.error(
-                f"コマンド {command.name} には description が必要です。",
-                command.line,
-            )
-        if len(command.description) > 100:
+                f"command_group {group.name} には description が"
+                "必要です。", group.line)
+        if len(group.description) > 100:
             raise self.error(
-                "コマンドの description は100文字以内にしてください。",
-                command.line,
-            )
+                "description は100文字以内にしてください。", group.line)
+        self._warn_token_like(group.description, group.line)
+        self._check_permissions(group.permissions, group.line)
+        self._check_command_settings(group)
+        self._check_localizations(group, name_is_command=True)
+        children = len(group.commands) + len(group.groups)
+        if children == 0:
+            raise self.error(
+                f"command_group {group.name} には command が"
+                "1つ以上必要です。", group.line)
+        if children > 25:
+            raise self.error(
+                "command_group の中身は25件までです。", group.line)
+        seen: set[str] = set()
+        for command in group.commands:
+            self._check_command_name(command.name, command.line)
+            if command.name in seen:
+                raise self.error(
+                    f"コマンド {command.qualified_name} が"
+                    "重なっています。", command.line)
+            seen.add(command.name)
+            self._check_command(command)
+        for subgroup in group.groups:
+            self._check_command_name(subgroup.name, subgroup.line)
+            if subgroup.name in seen:
+                raise self.error(
+                    f"コマンド {subgroup.qualified_name} が"
+                    "重なっています。", subgroup.line)
+            seen.add(subgroup.name)
+            self._check_group(subgroup)
+
+    def _check_command_settings(self, target: object) -> None:
+        """contexts / installs / guilds / cooldown の共通検査。"""
+        line = target.line  # type: ignore[attr-defined]
+        contexts = target.contexts  # type: ignore[attr-defined]
+        installs = target.installs  # type: ignore[attr-defined]
+        guild_ids = target.guild_ids  # type: ignore[attr-defined]
+        if contexts is not None:
+            if not contexts or len(set(contexts)) != len(contexts):
+                raise self.error(
+                    "contexts は重ならないよう1つ以上書いてください。",
+                    line)
+            for context in contexts:
+                if context not in CONTEXT_NAMES:
+                    raise self.error(
+                        f"知らない実行文脈 {context} です。使えるのは "
+                        "guild、bot_dm、private_channel です。", line)
+            if (target.guild_only and contexts != ["guild"]):  # type: ignore[attr-defined]
+                raise self.error(
+                    "guild_only と contexts が食い違っています。"
+                    "どちらかだけ書いてください。", line)
+        if installs is not None:
+            if not installs or len(set(installs)) != len(installs):
+                raise self.error(
+                    "installs は重ならないよう1つ以上書いてください。",
+                    line)
+            for install in installs:
+                if install not in INSTALL_NAMES:
+                    raise self.error(
+                        f"知らないインストール種別 {install} です。"
+                        "使えるのは guild、user です。", line)
+        effective_installs = installs if installs is not None else ["guild"]
+        if (contexts is not None and "private_channel" in contexts
+                and "user" not in effective_installs):
+            raise self.error(
+                "private_channel で使うには installs に user が"
+                "必要です（ユーザーインストール）。", line)
+        seen_guilds: set[str] = set()
+        for guild_id in guild_ids:
+            if not is_guild_id(guild_id):
+                raise self.error(
+                    "guilds にはサーバーID（17〜20桁の数字）を"
+                    "書いてください。", line)
+            if guild_id in seen_guilds:
+                raise self.error(
+                    "guilds のサーバーIDが重なっています。", line)
+            seen_guilds.add(guild_id)
+        if guild_ids and "user" in effective_installs:
+            raise self.error(
+                "guilds で指定したサーバー専用コマンドは、"
+                "ユーザーインストールでは使えません。", line)
+        if guild_ids and contexts is not None and contexts != ["guild"]:
+            raise self.error(
+                "guilds で指定したコマンドの contexts は guild "
+                "だけにしてください。", line)
+        seconds = target.cooldown_seconds  # type: ignore[attr-defined]
+        if seconds is not None:
+            if not 1 <= seconds <= 7 * 86400:
+                raise self.error(
+                    "cooldown は1秒〜7日にしてください。", line)
+            if target.cooldown_scope not in COOLDOWN_SCOPES:  # type: ignore[attr-defined]
+                raise self.error(
+                    "cooldown の per は user、guild、channel、global "
+                    "のどれかです。", line)
+            if not 1 <= target.cooldown_rate <= 100:  # type: ignore[attr-defined]
+                raise self.error(
+                    "cooldown の rate は1〜100にしてください。", line)
+
+    def _check_localizations(self, target: object, *,
+                             name_is_command: bool = False,
+                             name_allows_space: bool = False) -> None:
+        line = target.line  # type: ignore[attr-defined]
+        for locale, text in target.name_localizations.items():  # type: ignore[attr-defined]
+            if locale not in LOCALES:
+                raise self.error(
+                    f"知らないロケール {locale} です。"
+                    "例: ja、en-US、zh-CN", line)
+            if not text.strip() or len(text) > 32:
+                raise self.error(
+                    "name_localization は1〜32文字にしてください。", line)
+            if name_is_command and not name_allows_space:
+                if any(ch.isspace() for ch in text):
+                    raise self.error(
+                        "コマンド名の多言語化に空白は使えません。", line)
+                if text != text.lower():
+                    raise self.error(
+                        "コマンド名の多言語化は小文字にしてください。",
+                        line)
+            self._warn_token_like(text, line)
+        for locale, text in target.description_localizations.items():  # type: ignore[attr-defined]
+            if locale not in LOCALES:
+                raise self.error(
+                    f"知らないロケール {locale} です。"
+                    "例: ja、en-US、zh-CN", line)
+            if not text.strip() or len(text) > 100:
+                raise self.error(
+                    "description_localization は1〜100文字に"
+                    "してください。", line)
+            self._warn_token_like(text, line)
+
+    def _check_command(self, command: ast.Command) -> None:
+        bot = self.program.bot
+        assert bot is not None
+        if command.kind in {"context_user", "context_message"}:
+            if not command.name.strip() or len(command.name) > 32:
+                raise self.error(
+                    "context_menu の名前は1〜32文字にしてください。",
+                    command.line)
+            if command.description or command.options:
+                raise self.error(
+                    "context_menu には description と option を"
+                    "書けません。", command.line)
+        elif command.kind == "prefix":
+            if len(command.description) > 100:
+                raise self.error(
+                    "description は100文字以内にしてください。",
+                    command.line)
+            prefix = command.prefix or bot.prefix
+            if not prefix:
+                raise self.error(
+                    "prefix_command には接頭辞が必要です。bot 宣言に "
+                    'prefix "!" を書くか、prefix_command の中に '
+                    'prefix "!" を書いてください。', command.line)
+            self._check_prefix_text(prefix, command.line)
+            if command.installs is not None:
+                raise self.error(
+                    "prefix_command には installs を書けません"
+                    "（メッセージで受け取るため）。", command.line)
+            if command.guild_ids:
+                raise self.error(
+                    "prefix_command には guilds を書けません。",
+                    command.line)
+            if command.contexts is not None and any(
+                    c not in {"guild", "bot_dm"}
+                    for c in command.contexts):
+                raise self.error(
+                    "prefix_command の contexts は guild と bot_dm "
+                    "だけです。", command.line)
+            if "message_content" not in bot.intents:
+                raise self.error(
+                    "prefix_command には bot 宣言の intents に "
+                    "message_content が必要です。", command.line)
+            contexts = command.contexts or (
+                ["guild"] if command.guild_only
+                else ["guild", "bot_dm"])
+            if "guild" in contexts and "guild_messages" not in bot.intents:
+                raise self.error(
+                    "prefix_command には bot 宣言の intents に "
+                    "guild_messages が必要です。", command.line)
+            if "bot_dm" in contexts and "direct_messages" not in bot.intents:
+                raise self.error(
+                    "DMで使う prefix_command には bot 宣言の intents "
+                    "に direct_messages が必要です。", command.line)
+            if command.name_localizations or (
+                    command.description_localizations):
+                raise self.error(
+                    "prefix_command には多言語化を書けません"
+                    "（別名 aliases を使ってください）。", command.line)
+        else:
+            if not command.description.strip():
+                raise self.error(
+                    f"コマンド {command.qualified_name} には "
+                    "description が必要です。", command.line)
+            if len(command.description) > 100:
+                raise self.error(
+                    "コマンドの description は100文字以内に"
+                    "してください。", command.line)
         self._warn_token_like(command.description, command.line)
         self._check_permissions(command.permissions, command.line)
+        self._check_command_settings(command)
+        self._check_localizations(
+            command,
+            name_is_command=command.kind == "slash",
+            name_allows_space=command.kind != "slash")
+        if (command.permissions and command.contexts is not None
+                and command.contexts != ["guild"]):
+            self.warnings.append(
+                f"コマンド {command.qualified_name} の permission は"
+                "サーバー内だけの制限です。DMなどでは実行できません。")
+        if len(command.options) > 25:
+            raise self.error(
+                "オプションは25件までです。", command.line)
 
-        scope = dict(CONTEXTS["command"])
+        if command.kind == "prefix":
+            scope = dict(CONTEXTS["prefix_command"])
+            context_kind = "prefix_command"
+        else:
+            scope = dict(CONTEXTS["command"])
+            context_kind = "command"
+            if command.kind == "context_user":
+                scope["target"] = "user"
+            elif command.kind == "context_message":
+                scope["target"] = "message"
+                scope["message"] = "message"
         seen_options: set[str] = set()
         seen_optional = False
         for option in command.options:
             if option.name in seen_options:
                 raise self.error(
-                    f"オプション {option.name} が重なっています。", option.line
-                )
+                    f"オプション {option.name} が重なっています。",
+                    option.line)
             seen_options.add(option.name)
             # 💡 member / channel は対象として上書きを許可する
-            if option.name in {"interaction", "author", "bot", "voice"}:
+            reserved_names = {"interaction", "author", "bot", "voice"}
+            if command.kind == "prefix":
+                reserved_names.add("message")
+            if option.name in reserved_names:
                 raise self.error(
-                    f"オプション名 {option.name} は文脈変数と重なっています。",
-                    option.line,
-                )
+                    f"オプション名 {option.name} は文脈変数と"
+                    "重なっています。", option.line)
             if option.type_name not in OPTION_TYPES:
                 raise self.error(
                     f"知らないオプション型 {option.type_name} です。"
-                    "使えるのは string、number、boolean、member、channel、"
-                    "voice_channel、role、user です。",
-                    option.line,
-                )
+                    "使えるのは string、number、boolean、member、"
+                    "channel、voice_channel、role、user、mentionable、"
+                    "attachment です。", option.line)
             if not option.description.strip():
                 raise self.error(
-                    f"オプション {option.name} には description が必要です。",
-                    option.line,
-                )
+                    f"オプション {option.name} には description が"
+                    "必要です。", option.line)
             if len(option.description) > 100:
                 raise self.error(
-                    "オプションの description は100文字以内にしてください。",
-                    option.line,
-                )
+                    "オプションの description は100文字以内に"
+                    "してください。", option.line)
             if option.required and seen_optional:
                 raise self.error(
                     "required のオプションは、任意のオプションより前に"
-                    "書いてください。",
-                    option.line,
-                )
+                    "書いてください。", option.line)
             if not option.required:
                 seen_optional = True
             if option.required and option.has_default:
                 raise self.error(
                     "required のオプションには default を書けません。",
-                    option.line,
-                )
-            if (option.minimum is not None or option.maximum is not None) and (
-                option.type_name != "number"
-            ):
-                raise self.error(
-                    "min と max は number 型のオプションだけに書けます。",
-                    option.line,
-                )
-            if (
-                option.minimum is not None
-                and option.maximum is not None
-                and option.minimum > option.maximum
-            ):
-                raise self.error("min が max より大きくなっています。", option.line)
+                    option.line)
+            self._check_option(command, option)
             if option.has_default:
                 self._check_default(option)
             scope[option.name] = OPTION_TYPE_MAP[option.type_name]
 
         self._inject_store_scope(scope)
-        self._check_body(command.body, scope, "command",
-                         frozenset(command.permissions), command.guild_only)
+        self._check_body(command.body, scope, context_kind,
+                         frozenset(command.permissions),
+                         command.guild_guaranteed)
+
+    def _check_option(self, command: ast.Command,
+                      option: ast.Option) -> None:
+        self._check_localizations(option, name_is_command=True)
+        if command.kind == "prefix" and (
+                option.name_localizations
+                or option.description_localizations):
+            raise self.error(
+                "prefix_command のオプションには多言語化を"
+                "書けません。", option.line)
+        if (option.minimum is not None or option.maximum is not None) and (
+                option.type_name != "number"):
+            raise self.error(
+                "min と max は number 型のオプションだけに書けます。",
+                option.line)
+        if (option.minimum is not None and option.maximum is not None
+                and option.minimum > option.maximum):
+            raise self.error(
+                "min が max より大きくなっています。", option.line)
+        if (option.min_length is not None
+                or option.max_length is not None):
+            if option.type_name != "string":
+                raise self.error(
+                    "min_length と max_length は string 型の"
+                    "オプションだけに書けます。", option.line)
+            for value in (option.min_length, option.max_length):
+                if value is not None and not 0 <= value <= 6000:
+                    raise self.error(
+                        "min_length と max_length は0〜6000です。",
+                        option.line)
+            if option.max_length is not None and option.max_length < 1:
+                raise self.error(
+                    "max_length は1以上にしてください。", option.line)
+            if (option.min_length is not None
+                    and option.max_length is not None
+                    and option.min_length > option.max_length):
+                raise self.error(
+                    "min_length が max_length より大きくなっています。",
+                    option.line)
+        if option.choices:
+            if option.type_name not in {"string", "number"}:
+                raise self.error(
+                    "choices は string 型か number 型のオプションだけに"
+                    "書けます。", option.line)
+            if len(option.choices) > 25:
+                raise self.error(
+                    "choices は25件までです。", option.line)
+            seen_names: set[str] = set()
+            seen_values: set[object] = set()
+            for choice in option.choices:
+                if not choice.name.strip() or len(choice.name) > 100:
+                    raise self.error(
+                        "choice の表示名は1〜100文字にしてください。",
+                        choice.line)
+                if choice.name in seen_names:
+                    raise self.error(
+                        "choice の表示名が重なっています。", choice.line)
+                seen_names.add(choice.name)
+                value = choice.value
+                ok = (isinstance(value, str)
+                      if option.type_name == "string"
+                      else isinstance(value, (int, float))
+                      and not isinstance(value, bool))
+                if not ok:
+                    raise self.error(
+                        "choice の値がオプションの型と合っていません。",
+                        choice.line)
+                if isinstance(value, str) and len(value) > 100:
+                    raise self.error(
+                        "choice の文字列は100文字以内にしてください。",
+                        choice.line)
+                if value in seen_values:
+                    raise self.error(
+                        "choice の値が重なっています。", choice.line)
+                seen_values.add(value)
+                if option.type_name == "string":
+                    if (option.min_length is not None
+                            and len(str(value)) < option.min_length):
+                        raise self.error(
+                            "choice の値が min_length より短いです。",
+                            choice.line)
+                    if (option.max_length is not None
+                            and len(str(value)) > option.max_length):
+                        raise self.error(
+                            "choice の値が max_length を超えています。",
+                            choice.line)
+                if option.type_name == "number":
+                    if (option.minimum is not None
+                            and float(value) < option.minimum):
+                        raise self.error(
+                            "choice の値が min より小さいです。",
+                            choice.line)
+                    if (option.maximum is not None
+                            and float(value) > option.maximum):
+                        raise self.error(
+                            "choice の値が max を超えています。",
+                            choice.line)
+                for locale, text in choice.name_localizations.items():
+                    if locale not in LOCALES:
+                        raise self.error(
+                            f"知らないロケール {locale} です。",
+                            choice.line)
+                    if not text.strip() or len(text) > 100:
+                        raise self.error(
+                            "choice の name_localization は1〜100文字に"
+                            "してください。", choice.line)
+        if option.autocomplete is not None:
+            if command.kind != "slash":
+                raise self.error(
+                    "autocomplete はスラッシュコマンドだけに書けます。",
+                    option.line)
+            if option.type_name not in {"string", "number"}:
+                raise self.error(
+                    "autocomplete は string 型か number 型の"
+                    "オプションだけに書けます。", option.line)
+            if option.choices:
+                raise self.error(
+                    "choices と autocomplete は一緒に書けません。",
+                    option.line)
+            decl = self.function_decls.get(option.autocomplete)
+            if decl is None:
+                raise self.error(
+                    f"autocomplete の関数 {option.autocomplete} が"
+                    "ありません。fn で宣言してください。", option.line)
+            if len(decl.params) != 1:
+                raise self.error(
+                    "autocomplete の関数は引数を1つだけ受け取ります"
+                    "（入力中の文字列）。", option.line)
+            if decl.permissions:
+                raise self.error(
+                    "autocomplete の関数に permission は書けません。",
+                    option.line)
+        if option.max_size is not None or option.extensions:
+            if option.type_name != "attachment":
+                raise self.error(
+                    "max_size と extensions は attachment 型の"
+                    "オプションだけに書けます。", option.line)
+            if option.max_size is not None and not (
+                    1 <= option.max_size <= 500 * 1024 * 1024):
+                raise self.error(
+                    "max_size は1〜524288000バイトにしてください。",
+                    option.line)
+            seen_ext: set[str] = set()
+            for ext in option.extensions:
+                if not re.fullmatch(r"[a-z0-9]{1,10}", ext):
+                    raise self.error(
+                        "extensions は小文字の英数字で書いてください"
+                        "（例: extensions png, jpg）。", option.line)
+                if ext in seen_ext:
+                    raise self.error(
+                        "extensions が重なっています。", option.line)
+                seen_ext.add(ext)
 
     def _check_default(self, option: ast.Option) -> None:
         value = option.default
@@ -769,23 +1247,36 @@ class Checker:
             "voice_channel": False,
             "role": False,
             "user": False,
+            "mentionable": False,
+            "attachment": False,
         }[option.type_name]
         if not ok:
             raise self.error(
-                f"オプション {option.name} の default が型と合っていません。",
-                option.line,
-            )
+                f"オプション {option.name} の default が型と"
+                "合っていません。", option.line)
         if isinstance(value, str):
             self._warn_token_like(value, option.line)
+            if (option.min_length is not None
+                    and len(value) < option.min_length):
+                raise self.error(
+                    "default が min_length より短いです。", option.line)
+            if (option.max_length is not None
+                    and len(value) > option.max_length):
+                raise self.error(
+                    "default が max_length を超えています。", option.line)
         if option.type_name == "number":
             if option.minimum is not None and value < option.minimum:
                 raise self.error(
-                    "default が min より小さくなっています。", option.line
-                )
+                    "default が min より小さくなっています。", option.line)
             if option.maximum is not None and value > option.maximum:
                 raise self.error(
-                    "default が max より大きくなっています。", option.line
-                )
+                    "default が max より大きくなっています。", option.line)
+        if option.choices and value not in {
+                choice.value for choice in option.choices}:
+            raise self.error(
+                "default は choices の中から選んでください。",
+                option.line)
+
 
     # 📌 権限宣言の検査
     def _check_permissions(self, permissions: list[str], line: int) -> None:
@@ -869,7 +1360,8 @@ class Checker:
             self._check_body(stmt.else_body, scope, context, permissions, guild_only)
         elif isinstance(stmt, ast.Reply):
             if context not in {
-                    "message", "command", "button", "select", "modal",
+                    "message", "command", "prefix_command", "button",
+                    "select", "modal",
                     "message_edit", "reaction_add", "reaction_remove",
                     "function"}:
                 where = ("schedule の中" if context.startswith("schedule")
@@ -1888,6 +2380,7 @@ class Checker:
                 and right not in {"unknown", "none"}
                 and left != right
                 and {left, right} != {"member", "user"}
+                and "mentionable" not in {left, right}
                 and "list" not in {left, right}
                 and "record" not in {left, right}
             ):

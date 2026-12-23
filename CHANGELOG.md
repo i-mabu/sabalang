@@ -1,5 +1,53 @@
 # 📝 更新履歴
 
+## v0.8.0 - 2026-12-23
+
+第8段階（コマンド拡張）。対応範囲表「1. コマンド」の
+未対応・一部対応をまとめて実装した（#7）。
+ハイブリッドコマンドは意図的に対応しない。
+
+- サブコマンド／グループ: `command_group`（2階層まで、
+  中身25件まで）。グループの `permission` / `guild_only` /
+  `contexts` / `installs` / `guilds` / `cooldown` は配下へ伝播
+- コンテキストメニュー: `context_menu user "名前"` /
+  `context_menu message "名前"`。対象は `target` で取れる。
+  種類ごとに15件まで
+- 固定選択肢 `choices`（string / number、25件まで）、
+  文字列長制限 `min_length` / `max_length`（0〜6000）、
+  オートコンプリート `autocomplete 関数名`
+  （入力中の文字列を受け取り候補リストを返す、25件で打ち切り）
+- オプション型 `mentionable`（`kind` / `name` / `mention`）と
+  `attachment`（`filename` / `size` / `content_type` / `url` など。
+  受け取りの土台までで、`max_size` / `extensions` で絞れる。
+  ダウンロード・画像処理・送信は後段階）
+- 実行文脈 `contexts guild, bot_dm, private_channel` と
+  ユーザーインストール `installs guild, user`。
+  `guild_only` は従来表記として残る。permission 宣言のある
+  コマンドはサーバー外では実行できない
+- 多言語化: `name_localization` / `description_localization`
+  （コマンド・グループ・オプション・選択肢・コンテキストメニュー）。
+  ロケールは Discord の対応一覧だけ受け付ける
+- クールダウン: `cooldown 数値 単位 per user|guild|channel|global
+  rate 回数`。残り時間の案内を返し、弾かれた実行は数えない
+- プレフィックスコマンド: bot宣言の `prefix "!"` と
+  `prefix_command`（別名 `aliases`、型付きオプション、
+  メンション・名前・添付での受け取り、使い方の返信）。
+  一致したメッセージでは `on message` を実行しない
+- コマンド同期: `guilds "サーバーID"` でサーバー専用登録、
+  bot宣言の `command_sync global / guilds / manual`、
+  `saba sync`（`--dry-run` で計画表示）で登録だけを同期
+- 偽Discord: サブコマンド実行、`run_context_menu`、
+  `autocomplete`、`command_sync_plan` / `registered_commands`、
+  文脈・インストール種別の指定、プレフィックス実行、
+  クールダウン（`advance_time` で進む）
+- `saba test` はサブコマンド・コンテキストメニュー・
+  プレフィックス・オートコンプリートも流す。
+  CLI dry-run に `--context-user` / `--context-message` /
+  `--autocomplete` / `--dm` / `--install` を追加
+- discord.py の任意依存を `>=2.4` へ引き上げ
+  （実行文脈・ユーザーインストール対応のため）
+- サンプル `examples/commands.saba`
+
 ## v0.7.0 - 2026-12-23
 
 第7段階（乱数・リスト・関数・集計・履歴）。

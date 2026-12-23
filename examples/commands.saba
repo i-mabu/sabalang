@@ -1,0 +1,166 @@
+# 📌 コマンド拡張のサンプル（第8段階）
+# サブコマンド、コンテキストメニュー、オートコンプリート、選択肢、
+# mentionable / attachment、実行文脈、ユーザーインストール、多言語化、
+# クールダウン、プレフィックスコマンド、サーバー専用登録の例です。
+
+bot "commandbot" {
+  intents guilds, guild_messages, direct_messages, message_content
+  prefix "!"
+  command_sync global
+}
+
+# 💡 オートコンプリート候補を返す関数。入力中の文字列を受け取る
+fn search_fruit(current: string) {
+  let found = []
+  for fruit in ["apple", "banana", "orange"] {
+    if fruit contains current {
+      append(found, fruit)
+    }
+  }
+  return found
+}
+
+# 💡 サブコマンド／グループ（/config set、/config admin clear）
+command_group config {
+  description "Settings"
+  name_localization ja "設定"
+  description_localization ja "Botの設定です"
+  contexts guild
+
+  command set {
+    description "Set your favorite fruit"
+    name_localization ja "くだもの"
+    description_localization ja "好きな果物を設定します"
+    cooldown 5 seconds per user
+
+    option fruit: string {
+      description "Fruit"
+      name_localization ja "くだもの"
+      description_localization ja "果物を選んでください"
+      required
+      min_length 1
+      max_length 10
+      choices {
+        choice "Apple" "apple" {
+          name_localization ja "りんご"
+        }
+        choice "Banana" "banana" {
+          name_localization ja "バナナ"
+        }
+        choice "Orange" "orange" {
+          name_localization ja "みかん"
+        }
+      }
+    }
+
+    reply ephemeral "好きな果物を {fruit} に設定しました"
+  }
+
+  command find {
+    description "Find a fruit"
+    description_localization ja "果物を探します"
+
+    option query: string {
+      description "Search text"
+      description_localization ja "検索する文字列"
+      required
+      autocomplete search_fruit
+    }
+
+    reply ephemeral "「{query}」を探します"
+  }
+
+  command_group admin {
+    description "Admin settings"
+    description_localization ja "管理者向けの設定です"
+    permission manage_guild
+
+    command clear {
+      description "Clear settings"
+      description_localization ja "設定を消します"
+      reply ephemeral "設定を消しました"
+    }
+  }
+}
+
+# 💡 mentionable と attachment の受け取り
+command upload {
+  description "Receive a file"
+  description_localization ja "ファイルを受け取ります"
+  guild_only
+
+  option file: attachment {
+    description "Image file"
+    description_localization ja "画像ファイル（png / jpg、1MBまで）"
+    required
+    max_size 1048576
+    extensions png, jpg
+  }
+
+  option target: mentionable {
+    description "Member or role"
+    description_localization ja "メンバーかロール"
+  }
+
+  if target exists {
+    reply ephemeral "{file.filename}（{file.size}バイト）を受け取りました。対象: {target.kind} {target.name}"
+  } else {
+    reply ephemeral "{file.filename}（{file.size}バイト）を受け取りました"
+  }
+}
+
+# 💡 ユーザーインストールでも使えるコマンド
+# （開発者ポータルで User Install の有効化も必要です）
+command hello {
+  description "Say hello anywhere"
+  description_localization ja "どこでも挨拶します"
+  contexts guild, private_channel
+  installs guild, user
+  cooldown 10 seconds per user rate 3
+  reply ephemeral "こんにちは、{author.mention} さん"
+}
+
+# 💡 特定サーバーだけへ登録するコマンド
+# サーバーIDは自分のサーバーのものへ書き換えてください
+# （下のIDは偽Discordのテスト用サーバーです）
+command server-info {
+  description "Show this server"
+  description_localization ja "このサーバーを表示します"
+  guilds "300000000000000001"
+  reply ephemeral "サーバー: {guild.name}"
+}
+
+# 💡 コンテキストメニュー（右クリック → アプリ）
+context_menu user "プロフィール" {
+  name_localization en-US "Profile"
+  contexts guild, private_channel
+  installs guild, user
+  reply ephemeral "{target.display_name}（{target.name}）さんです"
+}
+
+context_menu message "引用する" {
+  name_localization en-US "Quote"
+  guild_only
+  reply ephemeral "引用: {target.content}"
+}
+
+# 💡 プレフィックスコマンド（!echo 文章、別名 !e）
+prefix_command echo {
+  description "入力をそのまま返します"
+  aliases e
+  cooldown 3 seconds per user
+
+  option text: string {
+    description "返す文章"
+    required
+    max_length 200
+  }
+
+  reply "echo: {text}"
+}
+
+prefix_command ping {
+  description "応答を確認します"
+  aliases p
+  reply "pong"
+}
