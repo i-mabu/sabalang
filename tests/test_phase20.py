@@ -469,5 +469,50 @@ command c { description "c" reply ephemeral "ok" }
                 MemoryStore())
 
 
+class RealAdapterChannelViewTest(unittest.TestCase):
+    # 💡 実接続時のチャンネル表示生成が落ちないこと（2026-12-23実機で発見）
+    def test_channel_view_construction_and_overwrites(self):
+        from types import SimpleNamespace
+
+        from sabalang.discord_adapter import _ChannelView
+
+        class Overwrite:
+            def pair(self):
+                allow = [("send_messages", True),
+                         ("view_channel", True)]
+                deny = [("send_messages", False)]
+                return allow, deny
+
+        class Role:
+            id = 111
+            name = "運営"
+            mention = "<@&111>"
+
+        role = Role()
+        raw = SimpleNamespace(
+            id=222, name="一般", mention="<#222>", type="text",
+            topic="", position=0, slowmode_delay=0, nsfw=False,
+            created_at=None, jump_url="", guild=None, category=None,
+            category_id=None, parent=None, members=[],
+            overwrites={role: Overwrite()})
+        view = _ChannelView(raw)
+        self.assertEqual(view.id, "222")
+        self.assertEqual(view.name, "一般")
+        entries = view.overwrites
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["target_id"], "111")
+        self.assertEqual(entries[0]["target_type"], "role")
+        self.assertIn("send_messages", entries[0]["allow"])
+
+    def test_channel_view_without_overwrites(self):
+        from types import SimpleNamespace
+
+        from sabalang.discord_adapter import _ChannelView
+
+        raw = SimpleNamespace(id=333, name="dm", type="private")
+        view = _ChannelView(raw)
+        self.assertEqual(view.overwrites, [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -212,24 +212,6 @@ class _ChannelView:
                 and raw.is_nsfw()))
         self.created_at = _iso(getattr(raw, "created_at", None))
         self.jump_url = str(getattr(raw, "jump_url", "") or "")
-        self.overwrites = []
-        for target, overwrite in (
-                getattr(raw, "overwrites", {}) or {}).items():
-            allow, deny = [], []
-            try:
-                pairs = overwrite.pair()
-                allow = [name for name, enabled in pairs[0] if enabled]
-                deny = [name for name, enabled in pairs[1] if enabled]
-            except Exception:
-                pass
-            mention = str(getattr(target, "mention", "") or "")
-            self.overwrites.append({
-                "target_id": str(getattr(target, "id", "") or ""),
-                "target_type": ("role" if mention.startswith("<@&")
-                                else "member"),
-                "target_name": str(getattr(target, "name", "") or ""),
-                "allow": allow, "deny": deny,
-            })
 
     @property
     def guild(self) -> Any:
@@ -243,7 +225,13 @@ class _ChannelView:
         items = (raw_overwrites.items()
                  if hasattr(raw_overwrites, "items") else [])
         for target, overwrite in items:
-            allow, deny = overwrite.pair()
+            # 💡 権限上書きの形が想定と違っても一覧取得で落ちないようにする
+            try:
+                allow, deny = overwrite.pair()
+                allow_names = _permission_names(allow)
+                deny_names = _permission_names(deny)
+            except Exception:
+                allow_names, deny_names = [], []
             entries.append({
                 "target_id": str(getattr(target, "id", "") or ""),
                 "target_type": (
@@ -251,8 +239,8 @@ class _ChannelView:
                     and str(getattr(target, "mention", ""))
                     .startswith("<@&") else "member"),
                 "target_name": str(getattr(target, "name", "") or ""),
-                "allow": _permission_names(allow),
-                "deny": _permission_names(deny),
+                "allow": allow_names,
+                "deny": deny_names,
             })
         return entries
 
