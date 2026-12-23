@@ -71,16 +71,103 @@ class If:
 
 
 @dataclass
+class EmbedField:
+    name: Any
+    value: Any
+    line: int
+    inline: bool = False
+
+
+@dataclass
+class EmbedDecl:
+    items: list[tuple[str, Any, int]] = field(default_factory=list)
+    fields: list[EmbedField] = field(default_factory=list)
+    line: int = 1
+
+
+@dataclass
+class ButtonDecl:
+    id: str
+    label: Any
+    line: int
+    style: str = "primary"
+    url: Any = None
+    emoji: Any = None
+    disabled: bool = False
+    persistent: bool = False
+
+
+@dataclass
+class SelectOptionDecl:
+    value: Any
+    label: Any
+    line: int
+    description: Any = None
+    emoji: Any = None
+
+
+@dataclass
+class SelectDecl:
+    id: str
+    placeholder: Any
+    line: int
+    options: list[SelectOptionDecl] = field(default_factory=list)
+    min_values: int = 1
+    max_values: int = 1
+    disabled: bool = False
+    persistent: bool = False
+
+
+@dataclass
+class PageDecl:
+    line: int
+    content: Any = None
+    embeds: list[EmbedDecl] = field(default_factory=list)
+
+
+@dataclass
+class PayloadDecl:
+    line: int
+    content: Any = None
+    embeds: list[EmbedDecl] = field(default_factory=list)
+    buttons: list[ButtonDecl] = field(default_factory=list)
+    selects: list[SelectDecl] = field(default_factory=list)
+    pages: list[PageDecl] = field(default_factory=list)
+    timeout: float | None = None
+    owner_only: bool = False
+
+
+@dataclass
 class Reply:
     value: Any
     ephemeral: bool
     line: int
+    payload: PayloadDecl | None = None
 
 
 @dataclass
 class Send:
     channel: Any
     value: Any
+    line: int
+    payload: PayloadDecl | None = None
+
+
+@dataclass
+class Update:
+    value: Any
+    line: int
+    payload: PayloadDecl | None = None
+
+
+@dataclass
+class ShowModal:
+    modal_id: str
+    line: int
+
+
+@dataclass
+class DisableComponents:
     line: int
 
 
@@ -108,6 +195,28 @@ class Handler:
     event: str
     body: list[Any]
     line: int
+    target_id: str | None = None
+
+
+@dataclass
+class ModalField:
+    name: str
+    line: int
+    label: str = ""
+    style: str = "short"
+    required: bool = False
+    placeholder: str = ""
+    default: str = ""
+    min_length: int | None = None
+    max_length: int | None = None
+
+
+@dataclass
+class ModalDecl:
+    id: str
+    line: int
+    title: str = ""
+    fields: list[ModalField] = field(default_factory=list)
 
 
 @dataclass
@@ -137,4 +246,5 @@ class Program:
     bot: BotDecl | None
     handlers: list[Handler] = field(default_factory=list)
     commands: list[Command] = field(default_factory=list)
+    modals: list[ModalDecl] = field(default_factory=list)
     filename: str | None = None

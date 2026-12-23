@@ -4,8 +4,8 @@ Discordbot専用言語。拡張子は `.saba`、コマンドは `saba` です。
 
 | 項目 | 内容 |
 |---|---|
-| バージョン | v0.1.0 |
-| 状態 | 第1段階（最小Bot） |
+| バージョン | v0.2.0 |
+| 状態 | 第2段階（画面部品） |
 | 実装 | Python 3.11+ |
 | ライセンス | MIT |
 
@@ -66,7 +66,7 @@ DISCORD_TOKEN="..." saba run examples/ping.saba
 コードへ書かないでください。トークンらしき文字列がコードにあると、
 検査時に警告します。
 
-## 構文（第1段階）
+## 構文
 
 ### bot 宣言
 
@@ -97,7 +97,7 @@ on message {
 }
 ```
 
-第1段階で使えるイベントは `ready` と `message` です。
+使えるイベントは `ready`、`message`、`button`、`select`、`modal` です。
 Bot自身のメッセージは、既定で `on message` の対象になりません。
 
 文脈変数:
@@ -107,6 +107,9 @@ Bot自身のメッセージは、既定で `on message` の対象になりませ
 | `on ready` | `bot` |
 | `on message` | `message`, `author`, `member`, `channel`, `guild`, `bot` |
 | `command` | `interaction`, `member`, `author`, `channel`, `guild`, `bot`, オプション名 |
+| `on button ID` | `interaction`, `member`, `author`, `channel`, `guild`, `bot`, `message`, `component` |
+| `on select ID` | 上記に加え `selected`, `selected_count` |
+| `on modal ID` | `interaction`, `member`, `author`, `channel`, `guild`, `bot`, フィールド名 |
 
 主なプロパティ:
 
@@ -165,7 +168,7 @@ stop
 ```
 
 - 文末のセミコロンは省略できます（書いても構いません）。
-- `reply ephemeral` は `command` の中だけで使えます。
+- `reply ephemeral` は `command`、`on button`、`on select`、`on modal` の中で使えます。
 - `stop` は現在のイベント・コマンド処理だけを終了します。
 
 ### 式
@@ -180,6 +183,114 @@ stop
 - 算術: `+` `-` `*` `/` `%`、単項 `-`
 - `+` は文字列連結にも使えます: `"a" + 1` は `"a1"`
 
+## 画面部品（第2段階）
+
+`reply`、`send`、`update` には、本文だけでなく Embed、ボタン、
+選択メニュー、ページ送りをまとめたブロックを書けます。
+サンプルは `examples/panel.saba` です。
+
+```saba
+command panel {
+  description "操作パネルを表示します"
+
+  reply {
+    content "選んでください"
+    owner_only
+    timeout 180
+    embed {
+      title "操作パネル"
+      description "ボタンか選択メニューを使ってください"
+      color "#5865F2"
+      field "状態" "稼働中" inline
+      footer "SabaLang"
+    }
+    buttons {
+      button yes "はい" style success
+      button docs "資料" style link url "https://example.com"
+    }
+    select fruit "好きな果物を選んでください" {
+      option "apple" "りんご" "赤い果物"
+      option "banana" "バナナ" "黄色い果物"
+    }
+  }
+}
+
+on button yes {
+  update "はいが選ばれました"
+  disable buttons
+}
+
+on select fruit {
+  reply ephemeral "選んだ果物: {selected}"
+}
+```
+
+- ボタンの `style` は `primary` / `secondary` / `success` /
+  `danger` / `link`。`link` には `url` が必要で、ハンドラは不要です。
+  それ以外のボタンと選択メニューには、対応する
+  `on button ID` / `on select ID` が必要です（検査エラー）。
+- `owner_only` を書くと、実行した人だけが操作できます。
+  他の人が押すと、本人だけに見える案内を返します。
+- 一時部品の期限は既定180秒、`timeout 秒数` で変えられます。
+  期限切れの部品を押すと、期限切れの案内を返します。
+- `persistent` を付けたボタン・選択メニューは、Bot再起動後も
+  使えます。再起動後に復元するため、ラベルや選択肢は
+  固定の文字列にしてください。
+- `update` は元のメッセージを書き換えます。`disable buttons` は
+  部品を無効化します。どちらも `on button` / `on select` の中だけです。
+- Embed の `color` は `#RRGGBB` 形式。件数や文字数の上限は
+  実行前に検査します。
+
+### モーダル
+
+```saba
+modal feedback {
+  title "感想を聞かせてください"
+  field message {
+    label "感想"
+    style paragraph
+    required
+    max_length 500
+  }
+}
+
+command feedback {
+  description "感想を書きます"
+  show_modal feedback
+}
+
+on modal feedback {
+  reply ephemeral "ありがとうございます: {message}"
+}
+```
+
+`show_modal` は `command`、`on button`、`on select` の中だけで
+使えます。フィールドは1〜5件、`style` は `short` / `paragraph` です。
+
+### ページ送り
+
+```saba
+command guide {
+  description "案内を表示します"
+
+  reply {
+    owner_only
+    pages {
+      page { content "1ページ目" }
+      page {
+        embed {
+          title "2ページ目"
+        }
+      }
+    }
+  }
+}
+```
+
+前へ・次へボタンとページ番号が自動で付きます。
+`pages` と `content` / `embed` / `buttons` / `select` は
+同じ返信に混ぜられません。
+
 ## 安全側の既定値
 
 - トークンは環境変数 `DISCORD_TOKEN` のみ。値は表示しません。
@@ -189,6 +300,8 @@ stop
   `AllowedMentions.none()` を使います。
 - `message.content` は `message_content` intent の明示が必要です。
 - トークンらしき文字列は検査時に警告します。
+- `owner_only` の部品は実行した人だけが操作でき、一時部品には
+  期限があります。期限切れはエラーではなく案内表示になります。
 - エラーは行番号付き日本語で表示します。
 
 ## CLI
@@ -200,6 +313,9 @@ saba check bot.saba
 saba run --dry-run bot.saba
 saba run --dry-run bot.saba --message "おはよう"
 saba run --dry-run bot.saba --command echo --option text=hello
+saba run --dry-run examples/panel.saba --command panel --button yes
+saba run --dry-run examples/panel.saba --command panel --select fruit=apple
+saba run --dry-run examples/panel.saba --command panel --modal feedback --field message=よい
 saba run bot.saba
 ```
 
@@ -217,8 +333,12 @@ result = fake.run_command("hello")
 assert result.replies
 ```
 
-`dispatch_ready()`、`dispatch_message(...)`、`run_command(...)` が使えます。
-結果の `replies` / `sends` / `logs` / `actions` で送信内容を確認できます。
+`dispatch_ready()`、`dispatch_message(...)`、`run_command(...)` に加え、
+部品操作の `dispatch_button(ID)`、`dispatch_select(ID, 値)`、
+`submit_modal(ID, {フィールド名: 値})`、`advance_time(秒数)`
+（期限切れ確認用）が使えます。
+結果の `replies` / `sends` / `logs` / `updates` / `notices` /
+`embeds` / `components` / `modals` / `actions` で内容を確認できます。
 
 テスト実行:
 
@@ -231,9 +351,8 @@ python -m unittest discover -s tests -v
 
 ## 未実装範囲
 
-第1段階では次は未実装です。
+次は未実装です。
 
-- Embed、ボタン、選択メニュー、モーダル
 - `member_join` などの追加イベント
 - ロール・チャンネル操作、kick / ban / timeout
 - 保存（Store）、定期実行

@@ -1,5 +1,18 @@
 # 📝 更新履歴
 
+## v0.2.0 - 2026-12-23
+
+第2段階（画面部品）。
+
+- Embed、ボタン、選択メニュー、モーダル、ページ送り、永続部品
+- `on button ID` / `on select ID` / `on modal ID` ハンドラ
+- `update`、`disable buttons`、`show_modal`
+- `owner_only` と `timeout`、期限切れ・他人操作の案内表示
+- 偽Discordの部品操作API（dispatch_button / dispatch_select /
+  submit_modal / advance_time）
+- CLI dry-run の `--button` / `--select` / `--modal` / `--field`
+- サンプル `examples/panel.saba`
+
 ## v0.1.0 - 2026-12-23
 
 第1段階（最小Bot）の初版。

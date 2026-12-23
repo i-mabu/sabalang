@@ -1,0 +1,111 @@
+# 📌 画面部品のサンプル
+bot "panelbot" {
+  intents guilds
+}
+
+on ready {
+  log "パネルBotが起動しました"
+}
+
+modal feedback {
+  title "感想を聞かせてください"
+  field message {
+    label "感想"
+    style paragraph
+    required
+    placeholder "自由に書いてください"
+    max_length 500
+  }
+}
+
+command panel {
+  description "操作パネルを表示します"
+
+  reply {
+    content "選んでください、{member.mention} さん"
+    owner_only
+    timeout 180
+    embed {
+      title "操作パネル"
+      description "ボタンか選択メニューを使ってください"
+      color "#5865F2"
+      field "状態" "稼働中" inline
+      footer "SabaLang"
+    }
+    buttons {
+      button yes "はい" style success
+      button no "いいえ" style danger
+      button open_feedback "感想を書く" style primary
+      button docs "ドキュメント" style link url "https://example.com"
+    }
+    select fruit "好きな果物を選んでください" {
+      option "apple" "りんご" "赤い果物"
+      option "banana" "バナナ" "黄色い果物"
+      option "grape" "ぶどう" "紫の果物"
+    }
+  }
+}
+
+command guide {
+  description "ページ送りのサンプルです"
+
+  reply {
+    owner_only
+    pages {
+      page {
+        embed {
+          title "1ページ目"
+          description "最初のページです"
+          color "#57F287"
+        }
+      }
+      page {
+        embed {
+          title "2ページ目"
+          description "次のページです"
+          color "#FEE75C"
+        }
+      }
+      page {
+        content "最後のページです"
+      }
+    }
+  }
+}
+
+command persistent_panel {
+  description "再起動後も使えるパネルを表示します"
+
+  reply {
+    content "永続ボタンです"
+    buttons {
+      button persistent_yes "押す" style success persistent
+    }
+  }
+}
+
+on button yes {
+  update "はいが選ばれました"
+  disable buttons
+}
+
+on button no {
+  update "いいえが選ばれました"
+  disable buttons
+}
+
+on button open_feedback {
+  show_modal feedback
+}
+
+on button persistent_yes {
+  reply ephemeral "永続ボタンが押されました"
+}
+
+on select fruit {
+  reply ephemeral "選んだ果物: {selected}"
+}
+
+on modal feedback {
+  reply ephemeral "ありがとうございます: {message}"
+}

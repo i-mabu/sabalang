@@ -41,10 +41,14 @@ def to_text(value: Any) -> str:
 class Action:
     """送信・返信・ログの記録。"""
 
-    kind: str  # 💡 reply / send / log
-    text: str
+    kind: str  # 💡 reply / send / log / update / modal / notice / disable
+    text: str = ""
     ephemeral: bool = False
     channel: Any = None
+    embeds: list[dict[str, Any]] = field(default_factory=list)
+    components: list[dict[str, Any]] = field(default_factory=list)
+    modal: dict[str, Any] | None = None
+    payload: dict[str, Any] | None = None
 
 
 @dataclass
@@ -63,6 +67,26 @@ class ExecutionResult:
     @property
     def logs(self) -> list[str]:
         return [a.text for a in self.actions if a.kind == "log"]
+
+    @property
+    def updates(self) -> list[str]:
+        return [a.text for a in self.actions if a.kind == "update"]
+
+    @property
+    def notices(self) -> list[str]:
+        return [a.text for a in self.actions if a.kind == "notice"]
+
+    @property
+    def embeds(self) -> list[dict[str, Any]]:
+        return [e for a in self.actions for e in a.embeds]
+
+    @property
+    def components(self) -> list[dict[str, Any]]:
+        return [c for a in self.actions for c in a.components]
+
+    @property
+    def modals(self) -> list[dict[str, Any]]:
+        return [a.modal for a in self.actions if a.modal is not None]
 
 
 class _StopSignal(Exception):
@@ -114,16 +138,28 @@ class Runtime:
             for inner in body:
                 await self.exec_statement(inner)
         elif isinstance(stmt, ast.Reply):
-            text = sanitize_mentions(to_text(self.eval_expr(stmt.value)))
-            action = Action(kind="reply", text=text, ephemeral=stmt.ephemeral)
+            payload = self._payload(stmt.payload, stmt.value, stmt.line)
+            action = self._action("reply", payload, ephemeral=stmt.ephemeral)
             self.result.actions.append(action)
-            await self._call_adapter("reply", text, stmt.ephemeral)
+            await self._call_adapter("reply", payload, stmt.ephemeral)
         elif isinstance(stmt, ast.Send):
             channel = self.eval_expr(stmt.channel)
-            text = sanitize_mentions(to_text(self.eval_expr(stmt.value)))
-            action = Action(kind="send", text=text, channel=channel)
+            payload = self._payload(stmt.payload, stmt.value, stmt.line)
+            action = self._action("send", payload, channel=channel)
             self.result.actions.append(action)
-            await self._call_adapter("send", channel, text)
+            await self._call_adapter("send", channel, payload)
+        elif isinstance(stmt, ast.Update):
+            payload = self._payload(stmt.payload, stmt.value, stmt.line)
+            action = self._action("update", payload)
+            self.result.actions.append(action)
+            await self._call_adapter("update", payload)
+        elif isinstance(stmt, ast.ShowModal):
+            modal = self._modal_payload(stmt.modal_id, stmt.line)
+            self.result.actions.append(Action(kind="modal", modal=modal))
+            await self._call_adapter("show_modal", modal)
+        elif isinstance(stmt, ast.DisableComponents):
+            self.result.actions.append(Action(kind="disable"))
+            await self._call_adapter("disable_components")
         elif isinstance(stmt, ast.Log):
             text = to_text(self.eval_expr(stmt.value))
             self.result.actions.append(Action(kind="log", text=text))
@@ -132,6 +168,140 @@ class Runtime:
             raise _StopSignal()
         else:  # pragma: no cover - 内部エラー
             raise self.error("知らない文です。", getattr(stmt, "line", 1))
+
+    # 📌 画面部品の評価
+    def _action(self, kind: str, payload: dict[str, Any], **kwargs: Any) -> Action:
+        return Action(kind=kind, text=payload.get("content", ""),
+                      embeds=payload.get("embeds", []),
+                      components=payload.get("components", []),
+                      payload=payload, **kwargs)
+
+    def _payload(self, decl: Any, value: Any, line: int) -> dict[str, Any]:
+        if decl is None:
+            text = sanitize_mentions(to_text(self.eval_expr(value)))
+            self._check_length(text, 2000, "本文", line)
+            return {"content": text, "embeds": [], "components": [],
+                    "timeout": None, "owner_only": False, "pages": []}
+        pages = [self._page(page) for page in decl.pages]
+        if pages:
+            content = pages[0]["content"]
+            embeds = pages[0]["embeds"]
+            components = self._page_components(0, len(pages))
+        else:
+            content = ""
+            if decl.content is not None:
+                content = sanitize_mentions(
+                    to_text(self.eval_expr(decl.content)))
+            embeds = [self._embed(e) for e in decl.embeds]
+            components = [self._button(b) for b in decl.buttons]
+            components.extend(self._select(sel) for sel in decl.selects)
+        self._check_length(content, 2000, "本文", line)
+        return {"content": content, "embeds": embeds,
+                "components": components, "timeout": decl.timeout,
+                "owner_only": decl.owner_only, "pages": pages,
+                "page_index": 0}
+
+    def _page(self, page: Any) -> dict[str, Any]:
+        content = ""
+        if page.content is not None:
+            content = sanitize_mentions(to_text(self.eval_expr(page.content)))
+        self._check_length(content, 2000, "本文", page.line)
+        return {"content": content,
+                "embeds": [self._embed(e) for e in page.embeds]}
+
+    @staticmethod
+    def _page_components(index: int, total: int) -> list[dict[str, Any]]:
+        return [
+            {"kind": "button", "id": "page_prev", "label": "前へ",
+             "style": "secondary", "disabled": index <= 0,
+             "persistent": False, "url": None, "emoji": None},
+            {"kind": "button", "id": "page_info",
+             "label": f"{index + 1} / {total}", "style": "secondary",
+             "disabled": True, "persistent": False, "url": None,
+             "emoji": None},
+            {"kind": "button", "id": "page_next", "label": "次へ",
+             "style": "secondary", "disabled": index >= total - 1,
+             "persistent": False, "url": None, "emoji": None},
+        ]
+
+    def _embed(self, decl: Any) -> dict[str, Any]:
+        embed: dict[str, Any] = {"fields": []}
+        limits = {"title": 256, "description": 4096, "footer": 2048,
+                  "author": 256}
+        for key, expr, line in decl.items:
+            text = sanitize_mentions(to_text(self.eval_expr(expr)))
+            if key in limits:
+                self._check_length(text, limits[key], key, line)
+            if key == "color":
+                if not re.fullmatch(r"#[0-9A-Fa-f]{6}", text):
+                    raise self.error(
+                        "color は #RRGGBB の形で書いてください。", line)
+                embed[key] = int(text[1:], 16)
+            else:
+                embed[key] = text
+        for field_decl in decl.fields:
+            name = sanitize_mentions(to_text(self.eval_expr(field_decl.name)))
+            value = sanitize_mentions(to_text(self.eval_expr(field_decl.value)))
+            self._check_length(name, 256, "field 名", field_decl.line)
+            self._check_length(value, 1024, "field の値", field_decl.line)
+            embed["fields"].append({"name": name, "value": value,
+                                    "inline": field_decl.inline})
+        total = sum(len(str(v)) for k, v in embed.items() if k != "fields")
+        total += sum(len(f["name"]) + len(f["value"]) for f in embed["fields"])
+        if total > 6000:
+            raise self.error("embed の合計は6000文字以内です。", decl.line)
+        return embed
+
+    def _button(self, decl: Any) -> dict[str, Any]:
+        label = sanitize_mentions(to_text(self.eval_expr(decl.label)))
+        self._check_length(label, 80, "button のラベル", decl.line)
+        return {"kind": "button", "id": decl.id, "label": label,
+                "style": decl.style,
+                "url": to_text(self.eval_expr(decl.url)) if decl.url else None,
+                "emoji": to_text(self.eval_expr(decl.emoji)) if decl.emoji else None,
+                "disabled": decl.disabled, "persistent": decl.persistent}
+
+    def _select(self, decl: Any) -> dict[str, Any]:
+        placeholder = sanitize_mentions(
+            to_text(self.eval_expr(decl.placeholder)))
+        self._check_length(placeholder, 150, "placeholder", decl.line)
+        options = []
+        for option in decl.options:
+            value = to_text(self.eval_expr(option.value))
+            label = sanitize_mentions(to_text(self.eval_expr(option.label)))
+            self._check_length(value, 100, "option の値", option.line)
+            self._check_length(label, 100, "option のラベル", option.line)
+            description = None
+            if option.description is not None:
+                description = sanitize_mentions(
+                    to_text(self.eval_expr(option.description)))
+                self._check_length(description, 100, "option の説明",
+                                   option.line)
+            options.append({
+                "value": value, "label": label,
+                "description": description,
+                "emoji": to_text(self.eval_expr(option.emoji))
+                if option.emoji else None})
+        return {"kind": "select", "id": decl.id,
+                "placeholder": placeholder, "options": options,
+                "min_values": decl.min_values,
+                "max_values": decl.max_values,
+                "disabled": decl.disabled, "persistent": decl.persistent}
+
+    def _modal_payload(self, modal_id: str, line: int) -> dict[str, Any]:
+        modal = next((m for m in self.program.modals if m.id == modal_id), None)
+        if modal is None:
+            raise self.error(f"モーダル {modal_id} がありません。", line)
+        return {"id": modal.id, "title": modal.title, "fields": [
+            {"name": f.name, "label": f.label, "style": f.style,
+             "required": f.required, "placeholder": f.placeholder,
+             "default": f.default, "min_length": f.min_length,
+             "max_length": f.max_length} for f in modal.fields]}
+
+    def _check_length(self, text: str, limit: int, what: str, line: int) -> None:
+        if len(text) > limit:
+            raise self.error(f"{what}は{limit}文字以内にしてください。", line)
+
 
     async def _call_adapter(self, method: str, *args: Any) -> None:
         func = getattr(self.adapter, method, None)

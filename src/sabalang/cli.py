@@ -45,9 +45,33 @@ def _cmd_check(args: argparse.Namespace) -> int:
     print(
         f"OK: {program.bot.name}"
         f"（コマンド {len(program.commands)} 件、"
-        f"ハンドラ {len(program.handlers)} 件）"
+        f"ハンドラ {len(program.handlers)} 件、"
+        f"モーダル {len(program.modals)} 件）"
     )
     return 0
+
+
+def _print_actions(label: str, result) -> None:
+    for action in result.actions:
+        suffix = " (ephemeral)" if action.ephemeral else ""
+        print(f"[{label}:{action.kind}] {action.text}{suffix}")
+        for embed in action.embeds:
+            title = embed.get("title", "")
+            description = embed.get("description", "")
+            print(f"[{label}:embed] {title} {description}".rstrip())
+        for component in action.components:
+            if component["kind"] == "button":
+                print(f"[{label}:button] {component['id']}: "
+                      f"{component.get('label', '')}")
+            else:
+                options = ", ".join(
+                    option["value"] for option in component.get("options", []))
+                print(f"[{label}:select] {component['id']}: {options}")
+        if action.modal is not None:
+            print(f"[{label}:modal] {action.modal['id']}: "
+                  f"{action.modal['title']}")
+    if not result.actions:
+        print(f"[{label}] 返信はありませんでした。")
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
@@ -62,17 +86,16 @@ def _cmd_run(args: argparse.Namespace) -> int:
         for command in program.commands:
             print(f"command /{command.name}: {command.description}")
         for handler in program.handlers:
-            print(f"on {handler.event}")
+            suffix = f" {handler.target_id}" if handler.target_id else ""
+            print(f"on {handler.event}{suffix}")
+        for modal in program.modals:
+            print(f"modal {modal.id}: {modal.title}")
         fake = FakeDiscord(program)
         result = fake.dispatch_ready()
-        for action in result.actions:
-            print(f"[ready:{action.kind}] {action.text}")
+        _print_actions("ready", result)
         if args.message is not None:
             result = fake.dispatch_message(args.message)
-            for action in result.actions:
-                print(f"[message:{action.kind}] {action.text}")
-            if not result.actions:
-                print("[message] 返信はありませんでした。")
+            _print_actions("message", result)
         if args.command is not None:
             options = {}
             for item in args.option or []:
@@ -100,11 +123,23 @@ def _cmd_run(args: argparse.Namespace) -> int:
                                 name=str(options[option.name])
                             )
             result = fake.run_command(args.command, options)
-            for action in result.actions:
-                suffix = " (ephemeral)" if action.ephemeral else ""
-                print(f"[command:{action.kind}] {action.text}{suffix}")
-            if not result.actions:
-                print("[command] 返信はありませんでした。")
+            _print_actions("command", result)
+        if args.button is not None:
+            _print_actions("button", fake.dispatch_button(args.button))
+        if args.select is not None:
+            if "=" not in args.select:
+                raise SabaError("--select は id=value の形で書いてください。")
+            select_id, value = args.select.split("=", 1)
+            _print_actions(
+                "select", fake.dispatch_select(select_id, value.split(",")))
+        if args.modal is not None:
+            fields = {}
+            for item in args.field or []:
+                if "=" not in item:
+                    raise SabaError("--field は key=value の形で書いてください。")
+                key, value = item.split("=", 1)
+                fields[key] = value
+            _print_actions("modal", fake.submit_modal(args.modal, fields))
         return 0
 
     token = os.environ.get("DISCORD_TOKEN", "")
@@ -155,6 +190,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="dry-runのコマンドオプション（key=value、複数可）",
     )
+    run.add_argument("--button", default=None,
+                     help="dry-runで押すボタンID")
+    run.add_argument("--select", default=None,
+                     help="dry-runの選択（id=value、複数値はカンマ区切り）")
+    run.add_argument("--modal", default=None,
+                     help="dry-runで送信するモーダルID")
+    run.add_argument("--field", action="append", default=None,
+                     help="dry-runのモーダル項目（key=value、複数可）")
     return parser
 
 

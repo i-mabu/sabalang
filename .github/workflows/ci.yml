@@ -23,5 +23,8 @@ jobs:
         run: |
           saba check examples/ping.saba
           saba check examples/greeting.saba
+          saba check examples/panel.saba
           saba run --dry-run examples/ping.saba --command ping
           saba run --dry-run examples/greeting.saba --message "おはよう"
+          saba run --dry-run examples/panel.saba --command panel --button yes
+          saba run --dry-run examples/panel.saba --command guide --button page_next

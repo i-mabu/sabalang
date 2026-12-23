@@ -162,7 +162,7 @@ class CheckerTest(unittest.TestCase):
     def test_unknown_event(self):
         with self.assertRaises(SabaError) as ctx:
             self.check('bot "b" { intents guilds }\non member_join { log "x" }')
-        self.assertIn("第1段階", str(ctx.exception))
+        self.assertIn("on member_join は使えません", str(ctx.exception))
 
     def test_command_name_rules(self):
         with self.assertRaises(SabaError):

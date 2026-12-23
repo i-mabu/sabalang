@@ -31,6 +31,12 @@ RESERVED = {
     "or",
     "not",
     "contains",
+    "embed", "buttons", "button", "select", "modal", "field", "content",
+    "title", "update", "show_modal", "disable", "pages", "page",
+    "persistent", "owner_only", "timeout", "style", "url", "emoji",
+    "disabled", "placeholder", "label", "paragraph", "short",
+    "min_length", "max_length", "footer", "color", "thumbnail",
+    "image", "author", "inline", "min_values", "max_values",
 }
 
 
@@ -98,10 +104,12 @@ class Parser:
                 program.handlers.append(self.parse_handler())
             elif self._is_ident("command"):
                 program.commands.append(self.parse_command())
+            elif self._is_ident("modal"):
+                program.modals.append(self.parse_modal())
             else:
                 token = self.peek()
                 raise self.error(
-                    "ここには bot、on、command のどれかが必要です。", token
+                    "ここには bot、on、command、modal のどれかが必要です。", token
                 )
             self.skip_separators()
         return program
@@ -137,8 +145,85 @@ class Parser:
     def parse_handler(self) -> ast.Handler:
         start = self.advance()  # 💡 on
         event = self.expect_ident("イベント名")
+        target_id = None
+        if str(event.value) in {"button", "select", "modal"}:
+            target = self.expect_new_name("部品ID")
+            target_id = str(target.value)
         body = self.parse_block()
-        return ast.Handler(event=str(event.value), body=body, line=start.line)
+        return ast.Handler(
+            event=str(event.value), body=body, line=start.line,
+            target_id=target_id,
+        )
+
+    # 📌 モーダル宣言
+    def parse_modal(self) -> ast.ModalDecl:
+        start = self.advance()  # 💡 modal
+        name = self.expect_new_name("モーダルID")
+        modal = ast.ModalDecl(id=str(name.value), line=start.line)
+        self.skip_separators()
+        self.expect_symbol("{", "modal 宣言")
+        self.skip_separators()
+        while not self._is_symbol("}"):
+            if self.peek().kind == "EOF":
+                raise self.error("modal 宣言が閉じていません。", start)
+            if self._is_ident("title"):
+                self.advance()
+                modal.title = self._plain_string(self._expect_string("title"))
+            elif self._is_ident("field"):
+                modal.fields.append(self.parse_modal_field())
+            else:
+                raise self.error("modal の中には title と field だけ書けます。")
+            self.skip_separators()
+        self.advance()
+        return modal
+
+    def parse_modal_field(self) -> ast.ModalField:
+        start = self.advance()  # 💡 field
+        name = self.expect_new_name("フィールド名")
+        field_decl = ast.ModalField(name=str(name.value), line=start.line)
+        self.skip_separators()
+        self.expect_symbol("{", "field 宣言")
+        self.skip_separators()
+        while not self._is_symbol("}"):
+            if self.peek().kind == "EOF":
+                raise self.error("field 宣言が閉じていません。", start)
+            if self._is_ident("label"):
+                self.advance()
+                field_decl.label = self._plain_string(self._expect_string("label"))
+            elif self._is_ident("style"):
+                self.advance()
+                field_decl.style = str(self.expect_ident("style").value)
+            elif self._is_ident("required"):
+                self.advance()
+                field_decl.required = True
+            elif self._is_ident("placeholder"):
+                self.advance()
+                field_decl.placeholder = self._plain_string(
+                    self._expect_string("placeholder"))
+            elif self._is_ident("default"):
+                self.advance()
+                field_decl.default = self._plain_string(
+                    self._expect_string("default"))
+            elif self._is_ident("min_length") or self._is_ident("max_length"):
+                key = str(self.advance().value)
+                token = self.peek()
+                if token.kind != "NUMBER" or not float(token.value).is_integer():
+                    raise self.error(f"{key} の後ろには整数が必要です。")
+                self.advance()
+                setattr(field_decl, key, int(token.value))
+            else:
+                raise self.error(
+                    "field の中には label、style、required、placeholder、"
+                    "default、min_length、max_length だけ書けます。")
+            self.skip_separators()
+        self.advance()
+        return field_decl
+
+    def _expect_string(self, what: str) -> Token:
+        token = self.peek()
+        if token.kind != "STRING":
+            raise self.error(f"{what} の後ろには文字列が必要です。")
+        return self.advance()
 
     def parse_command(self) -> ast.Command:
         start = self.advance()  # 💡 command
@@ -223,6 +308,192 @@ class Parser:
         self.advance()  # 💡 }
         return option
 
+    # 📌 画面部品
+    def parse_payload(self) -> ast.PayloadDecl:
+        start = self.expect_symbol("{", "返信ブロック")
+        payload = ast.PayloadDecl(line=start.line)
+        self.skip_separators()
+        while not self._is_symbol("}"):
+            if self.peek().kind == "EOF":
+                raise self.error("返信ブロックが閉じていません。", start)
+            if self._is_ident("content"):
+                self.advance()
+                payload.content = self.parse_expression()
+            elif self._is_ident("embed"):
+                payload.embeds.append(self.parse_embed())
+            elif self._is_ident("buttons"):
+                payload.buttons.extend(self.parse_buttons())
+            elif self._is_ident("select"):
+                payload.selects.append(self.parse_select())
+            elif self._is_ident("pages"):
+                payload.pages.extend(self.parse_pages())
+            elif self._is_ident("timeout"):
+                self.advance()
+                token = self.peek()
+                if token.kind != "NUMBER":
+                    raise self.error("timeout の後ろには秒数が必要です。")
+                self.advance()
+                payload.timeout = float(token.value)
+            elif self._is_ident("owner_only"):
+                self.advance()
+                payload.owner_only = True
+            else:
+                raise self.error(
+                    "返信ブロックには content、embed、buttons、select、"
+                    "pages、timeout、owner_only だけ書けます。")
+            self.skip_separators()
+        self.advance()
+        return payload
+
+    def parse_embed(self) -> ast.EmbedDecl:
+        start = self.advance()  # 💡 embed
+        embed = ast.EmbedDecl(line=start.line)
+        self.skip_separators()
+        self.expect_symbol("{", "embed")
+        self.skip_separators()
+        keys = {"title", "description", "color", "url", "footer",
+                "thumbnail", "image", "author"}
+        while not self._is_symbol("}"):
+            if self.peek().kind == "EOF":
+                raise self.error("embed が閉じていません。", start)
+            if self._is_ident("field"):
+                field_start = self.advance()
+                name = self.parse_expression()
+                value = self.parse_expression()
+                inline = False
+                if self._is_ident("inline"):
+                    self.advance()
+                    inline = True
+                embed.fields.append(ast.EmbedField(
+                    name=name, value=value, line=field_start.line,
+                    inline=inline))
+            elif self.peek().kind == "IDENT" and self.peek().value in keys:
+                key_token = self.advance()
+                embed.items.append((str(key_token.value),
+                                    self.parse_expression(), key_token.line))
+            else:
+                raise self.error(
+                    "embed の中には title、description、color、url、"
+                    "footer、thumbnail、image、author、field だけ書けます。")
+            self.skip_separators()
+        self.advance()
+        return embed
+
+    def parse_buttons(self) -> list[ast.ButtonDecl]:
+        start = self.advance()  # 💡 buttons
+        self.skip_separators()
+        self.expect_symbol("{", "buttons")
+        buttons: list[ast.ButtonDecl] = []
+        self.skip_separators()
+        while not self._is_symbol("}"):
+            if self.peek().kind == "EOF":
+                raise self.error("buttons が閉じていません。", start)
+            if not self._is_ident("button"):
+                raise self.error("buttons の中には button だけ書けます。")
+            button_start = self.advance()
+            name = self.expect_new_name("ボタンID")
+            button = ast.ButtonDecl(id=str(name.value),
+                                    label=self.parse_expression(),
+                                    line=button_start.line)
+            # 💡 同じ行の修飾を読み取る
+            while self.peek().kind == "IDENT" and self.peek().value in {
+                    "style", "url", "emoji", "disabled", "persistent"}:
+                key = str(self.advance().value)
+                if key == "style":
+                    button.style = str(self.expect_ident("style").value)
+                elif key == "url":
+                    button.url = self.parse_expression()
+                elif key == "emoji":
+                    button.emoji = self.parse_expression()
+                elif key == "disabled":
+                    button.disabled = True
+                elif key == "persistent":
+                    button.persistent = True
+            buttons.append(button)
+            self.skip_separators()
+        self.advance()
+        return buttons
+
+    def parse_select(self) -> ast.SelectDecl:
+        start = self.advance()  # 💡 select
+        name = self.expect_new_name("選択メニューID")
+        select = ast.SelectDecl(id=str(name.value),
+                                placeholder=self.parse_expression(),
+                                line=start.line)
+        self.skip_separators()
+        self.expect_symbol("{", "select")
+        self.skip_separators()
+        while not self._is_symbol("}"):
+            if self.peek().kind == "EOF":
+                raise self.error("select が閉じていません。", start)
+            if self._is_ident("option"):
+                option_start = self.advance()
+                value = self.parse_expression()
+                label = self.parse_expression()
+                description = None
+                emoji = None
+                # 💡 説明は同じ行の文字列、emoji は修飾として読む
+                if self.peek().kind == "STRING":
+                    description = self.parse_expression()
+                if self._is_ident("emoji"):
+                    self.advance()
+                    emoji = self.parse_expression()
+                select.options.append(ast.SelectOptionDecl(
+                    value=value, label=label, line=option_start.line,
+                    description=description, emoji=emoji))
+            elif self._is_ident("min_values") or self._is_ident("max_values"):
+                key = str(self.advance().value)
+                token = self.peek()
+                if token.kind != "NUMBER" or not float(token.value).is_integer():
+                    raise self.error(f"{key} の後ろには整数が必要です。")
+                self.advance()
+                setattr(select, key, int(token.value))
+            elif self._is_ident("persistent"):
+                self.advance()
+                select.persistent = True
+            elif self._is_ident("disabled"):
+                self.advance()
+                select.disabled = True
+            else:
+                raise self.error(
+                    "select の中には option、min_values、max_values、"
+                    "persistent、disabled だけ書けます。")
+            self.skip_separators()
+        self.advance()
+        return select
+
+    def parse_pages(self) -> list[ast.PageDecl]:
+        start = self.advance()  # 💡 pages
+        self.skip_separators()
+        self.expect_symbol("{", "pages")
+        pages: list[ast.PageDecl] = []
+        self.skip_separators()
+        while not self._is_symbol("}"):
+            if self.peek().kind == "EOF":
+                raise self.error("pages が閉じていません。", start)
+            if not self._is_ident("page"):
+                raise self.error("pages の中には page だけ書けます。")
+            page_start = self.advance()
+            page = ast.PageDecl(line=page_start.line)
+            self.skip_separators()
+            self.expect_symbol("{", "page")
+            self.skip_separators()
+            while not self._is_symbol("}"):
+                if self._is_ident("content"):
+                    self.advance()
+                    page.content = self.parse_expression()
+                elif self._is_ident("embed"):
+                    page.embeds.append(self.parse_embed())
+                else:
+                    raise self.error("page の中には content と embed だけ書けます。")
+                self.skip_separators()
+            self.advance()
+            pages.append(page)
+            self.skip_separators()
+        self.advance()
+        return pages
+
+
     def parse_block(self) -> list[object]:
         self.skip_separators()
         self.expect_symbol("{", "ブロック")
@@ -270,13 +541,36 @@ class Parser:
             if self._is_ident("ephemeral"):
                 self.advance()
                 ephemeral = True
+            if self._is_symbol("{"):
+                return ast.Reply(value=None, ephemeral=ephemeral,
+                                 line=token.line,
+                                 payload=self.parse_payload())
             value = self.parse_expression()
             return ast.Reply(value=value, ephemeral=ephemeral, line=token.line)
         if self._is_ident("send"):
             self.advance()
             channel = self.parse_expression()
+            if self._is_symbol("{"):
+                return ast.Send(channel=channel, value=None, line=token.line,
+                                payload=self.parse_payload())
             value = self.parse_expression()
             return ast.Send(channel=channel, value=value, line=token.line)
+        if self._is_ident("update"):
+            self.advance()
+            if self._is_symbol("{"):
+                return ast.Update(value=None, line=token.line,
+                                  payload=self.parse_payload())
+            return ast.Update(value=self.parse_expression(), line=token.line)
+        if self._is_ident("show_modal"):
+            self.advance()
+            name = self.expect_new_name("モーダルID")
+            return ast.ShowModal(modal_id=str(name.value), line=token.line)
+        if self._is_ident("disable"):
+            self.advance()
+            if not (self._is_ident("buttons") or self._is_ident("components")):
+                raise self.error("disable の後ろには buttons が必要です。")
+            self.advance()
+            return ast.DisableComponents(line=token.line)
         if self._is_ident("log"):
             self.advance()
             value = self.parse_expression()
@@ -292,12 +586,12 @@ class Parser:
                 value = self.parse_expression()
                 return ast.Assign(name=str(name.value), value=value, line=token.line)
             raise self.error(
-                "文の先頭では let、if、reply、send、log、stop、"
+                "文の先頭では let、if、reply、send、update、show_modal、disable、log、stop、"
                 "または代入が必要です。",
                 token,
             )
         raise self.error(
-            "文の先頭では let、if、reply、send、log、stop、"
+            "文の先頭では let、if、reply、send、update、show_modal、disable、log、stop、"
             "または代入が必要です。",
             token,
         )

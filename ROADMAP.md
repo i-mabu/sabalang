@@ -16,14 +16,16 @@
 - 安全側既定値（Bot自身のメッセージ除外、メンション無効化、
   トークン警告、message_content intent 必須）
 
-## 📌 第2段階: 画面部品
+## ✅ 第2段階: 画面部品（v0.2.0）
 
-- Embed
-- ボタン
-- 選択メニュー
-- モーダル
-- ページ送り
-- 永続部品
+- Embed（title / description / color / field / footer など）
+- ボタン（style、link、emoji、disabled、persistent）
+- 選択メニュー（option、min_values / max_values）
+- モーダル（field、required、min_length / max_length）
+- ページ送り（pages / page、前へ・次へ自動付与）
+- 永続部品（再起動後も使えるボタン・選択メニュー）
+- owner_only と timeout、期限切れ案内
+- update / disable buttons / show_modal
 
 ## 📌 第3段階: サーバー管理
 

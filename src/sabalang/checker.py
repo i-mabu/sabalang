@@ -79,6 +79,9 @@ PROPERTIES: dict[str, dict[str, str]] = {
     "bot": {
         "name": "string",
     },
+    "component": {
+        "id": "string",
+    },
 }
 
 # 📌 文脈変数
@@ -100,6 +103,22 @@ CONTEXTS: dict[str, dict[str, str]] = {
         "guild": "guild",
         "bot": "bot",
     },
+    "button": {
+        "interaction": "interaction", "member": "member",
+        "author": "member", "channel": "channel", "guild": "guild",
+        "bot": "bot", "message": "message", "component": "component",
+    },
+    "select": {
+        "interaction": "interaction", "member": "member",
+        "author": "member", "channel": "channel", "guild": "guild",
+        "bot": "bot", "message": "message", "component": "component",
+        "selected": "string", "selected_count": "number",
+    },
+    "modal": {
+        "interaction": "interaction", "member": "member",
+        "author": "member", "channel": "channel", "guild": "guild",
+        "bot": "bot",
+    },
 }
 
 _COMMAND_NAME = re.compile(r"^[a-z0-9_-]{1,32}$")
@@ -118,6 +137,7 @@ _TYPE_NAMES_JA = {
     "message": "メッセージ",
     "interaction": "インタラクション",
     "bot": "Bot",
+    "component": "部品",
     "unknown": "不明",
 }
 
@@ -133,6 +153,9 @@ class Checker:
     def __init__(self, program: ast.Program) -> None:
         self.program = program
         self.warnings: list[str] = []
+        self.component_ids: dict[str, list[tuple[str, int, bool]]] = {
+            "button": [], "select": []}
+        self.modal_ids: set[str] = set()
 
     def error(self, message: str, line: int) -> SabaError:
         return SabaError(message, line, self.program.filename)
@@ -158,21 +181,117 @@ class Checker:
                 "on ハンドラか command が1つ以上必要です。", bot.line
             )
 
+        self._check_modals()
+        seen_handlers: set[tuple[str, str | None]] = set()
         for handler in program.handlers:
-            if handler.event not in {"ready", "message"}:
+            if handler.event not in {
+                    "ready", "message", "button", "select", "modal"}:
                 raise self.error(
-                    f"第1段階では on {handler.event} は使えません。"
-                    "使えるのは on ready と on message です。",
+                    f"on {handler.event} は使えません。使えるのは "
+                    "on ready、on message、on button、on select、"
+                    "on modal です。",
                     handler.line,
                 )
+            if handler.event in {"button", "select", "modal"}:
+                if not handler.target_id:
+                    raise self.error(
+                        f"on {handler.event} には部品IDが必要です。",
+                        handler.line)
+            elif handler.target_id:
+                raise self.error(
+                    f"on {handler.event} には部品IDを書けません。",
+                    handler.line)
+            key = (handler.event, handler.target_id)
+            if key in seen_handlers:
+                raise self.error("同じハンドラが重なっています。", handler.line)
+            seen_handlers.add(key)
             scope = dict(CONTEXTS[handler.event])
+            if handler.event == "modal":
+                modal = next((m for m in program.modals
+                              if m.id == handler.target_id), None)
+                if modal is None:
+                    raise self.error(
+                        f"モーダル {handler.target_id} が宣言されていません。",
+                        handler.line)
+                for field_decl in modal.fields:
+                    scope[field_decl.name] = "string"
             self._check_body(handler.body, scope, handler.event)
 
         seen_commands: set[str] = set()
         for command in program.commands:
             self._check_command(command, seen_commands)
 
+        self._check_component_handlers(seen_handlers)
         return CheckResult(warnings=self.warnings)
+
+    # 📌 モーダル検査
+    def _check_modals(self) -> None:
+        for modal in self.program.modals:
+            if modal.id in self.modal_ids:
+                raise self.error(
+                    f"モーダル {modal.id} が重なっています。", modal.line)
+            self.modal_ids.add(modal.id)
+            if not modal.title.strip() or len(modal.title) > 45:
+                raise self.error(
+                    "モーダルの title は1〜45文字にしてください。", modal.line)
+            if not 1 <= len(modal.fields) <= 5:
+                raise self.error(
+                    "モーダルの field は1〜5件にしてください。", modal.line)
+            seen: set[str] = set()
+            for field_decl in modal.fields:
+                if field_decl.name in seen or field_decl.name in CONTEXTS["modal"]:
+                    raise self.error(
+                        f"フィールド {field_decl.name} が重なっています。",
+                        field_decl.line)
+                seen.add(field_decl.name)
+                if not field_decl.label.strip() or len(field_decl.label) > 45:
+                    raise self.error(
+                        "フィールドの label は1〜45文字にしてください。",
+                        field_decl.line)
+                if field_decl.style not in {"short", "paragraph"}:
+                    raise self.error(
+                        "フィールドの style は short か paragraph です。",
+                        field_decl.line)
+                if len(field_decl.placeholder) > 100:
+                    raise self.error(
+                        "placeholder は100文字以内にしてください。",
+                        field_decl.line)
+                for value in (field_decl.min_length, field_decl.max_length):
+                    if value is not None and not 0 <= value <= 4000:
+                        raise self.error(
+                            "min_length と max_length は0〜4000です。",
+                            field_decl.line)
+                if (field_decl.min_length is not None
+                        and field_decl.max_length is not None
+                        and field_decl.min_length > field_decl.max_length):
+                    raise self.error(
+                        "min_length が max_length より大きくなっています。",
+                        field_decl.line)
+                if (field_decl.max_length is not None
+                        and len(field_decl.default) > field_decl.max_length):
+                    raise self.error(
+                        "default が max_length を超えています。",
+                        field_decl.line)
+                self._warn_token_like(field_decl.label, field_decl.line)
+                self._warn_token_like(field_decl.placeholder, field_decl.line)
+
+    def _check_component_handlers(
+            self, seen_handlers: set[tuple[str, str | None]]) -> None:
+        for kind, entries in self.component_ids.items():
+            for component_id, line, needs_handler in entries:
+                if needs_handler and (kind, component_id) not in seen_handlers:
+                    raise self.error(
+                        f"{kind} {component_id} に対応する "
+                        f"on {kind} {component_id} が必要です。", line)
+        for event, target_id in seen_handlers:
+            if event in {"button", "select"}:
+                known = {entry[0] for entry in self.component_ids[event]}
+                if target_id not in known:
+                    # 💡 永続部品だけの再起動時ハンドラもあり得るため警告に留める
+                    self.warnings.append(
+                        f"on {event} {target_id} に対応する部品が"
+                        "このファイルにありません。")
+
 
     # 📌 コマンド検査
     def _check_command(self, command: ast.Command, seen: set[str]) -> None:
@@ -334,24 +453,241 @@ class Checker:
                 raise self.error(
                     "on ready の中では reply を使えません。", stmt.line
                 )
-            if stmt.ephemeral and context != "command":
+            if stmt.ephemeral and context not in {
+                    "command", "button", "select", "modal"}:
                 raise self.error(
-                    "reply ephemeral は command の中だけで使えます。", stmt.line
+                    "reply ephemeral は command、button、select、modal の"
+                    "中だけで使えます。", stmt.line
                 )
-            self._check_expr(stmt.value, scope, context)
+            if stmt.payload is not None:
+                self._check_payload(stmt.payload, scope, context)
+            else:
+                self._check_expr(stmt.value, scope, context)
         elif isinstance(stmt, ast.Send):
             channel_type = self._check_expr(stmt.channel, scope, context)
             if channel_type not in {"channel", "unknown"}:
                 raise self.error(
                     "send の最初にはチャンネルが必要です。", stmt.line
                 )
-            self._check_expr(stmt.value, scope, context)
+            if stmt.payload is not None:
+                self._check_payload(stmt.payload, scope, context)
+            else:
+                self._check_expr(stmt.value, scope, context)
+        elif isinstance(stmt, ast.Update):
+            if context not in {"button", "select"}:
+                raise self.error(
+                    "update は on button と on select の中だけで使えます。",
+                    stmt.line)
+            if stmt.payload is not None:
+                self._check_payload(stmt.payload, scope, context)
+            else:
+                self._check_expr(stmt.value, scope, context)
+        elif isinstance(stmt, ast.ShowModal):
+            if context not in {"command", "button", "select"}:
+                raise self.error(
+                    "show_modal は command、on button、on select の中だけで"
+                    "使えます。", stmt.line)
+            if stmt.modal_id not in self.modal_ids:
+                raise self.error(
+                    f"モーダル {stmt.modal_id} が宣言されていません。",
+                    stmt.line)
+            if not any(h.event == "modal" and h.target_id == stmt.modal_id
+                       for h in self.program.handlers):
+                raise self.error(
+                    f"on modal {stmt.modal_id} が必要です。", stmt.line)
+        elif isinstance(stmt, ast.DisableComponents):
+            if context not in {"button", "select"}:
+                raise self.error(
+                    "disable buttons は on button と on select の中だけで"
+                    "使えます。", stmt.line)
         elif isinstance(stmt, ast.Log):
             self._check_expr(stmt.value, scope, context)
         elif isinstance(stmt, ast.Stop):
             pass
         else:  # pragma: no cover - 内部エラー
             raise self.error("知らない文です。", getattr(stmt, "line", 1))
+
+    # 📌 画面部品の検査
+    def _check_payload(self, payload: ast.PayloadDecl,
+                       scope: dict[str, str], context: str) -> None:
+        if payload.content is not None:
+            self._check_text_expr(payload.content, scope, context, "content")
+        if len(payload.embeds) > 10:
+            raise self.error("embed は10件までです。", payload.line)
+        for embed in payload.embeds:
+            self._check_embed(embed, scope, context)
+        if len(payload.buttons) > 25:
+            raise self.error("button は25件までです。", payload.line)
+        if len(payload.selects) > 5:
+            raise self.error("select は5件までです。", payload.line)
+        if payload.pages and (payload.content is not None or payload.embeds):
+            raise self.error(
+                "pages と content / embed は同じ返信に書けません。",
+                payload.line)
+        if payload.pages and (payload.buttons or payload.selects):
+            raise self.error(
+                "pages と buttons / select は同じ返信に書けません。",
+                payload.line)
+        if payload.timeout is not None and not 1 <= payload.timeout <= 86400:
+            raise self.error("timeout は1〜86400秒にしてください。", payload.line)
+        seen_buttons: set[str] = set()
+        for button in payload.buttons:
+            if button.id in seen_buttons:
+                raise self.error(
+                    f"ボタン {button.id} が重なっています。", button.line)
+            seen_buttons.add(button.id)
+            self._check_text_expr(button.label, scope, context, "button のラベル")
+            if button.style not in {
+                    "primary", "secondary", "success", "danger", "link"}:
+                raise self.error(
+                    "button の style は primary、secondary、success、"
+                    "danger、link のどれかです。", button.line)
+            if button.style == "link":
+                if button.url is None:
+                    raise self.error(
+                        "link ボタンには url が必要です。", button.line)
+                self._check_text_expr(button.url, scope, context, "url")
+                if button.persistent:
+                    raise self.error(
+                        "link ボタンに persistent は書けません。", button.line)
+            elif button.url is not None:
+                raise self.error(
+                    "url は link ボタンだけに書けます。", button.line)
+            if button.emoji is not None:
+                self._check_text_expr(button.emoji, scope, context, "emoji")
+            if button.persistent:
+                self._require_literal(button.label, button.line,
+                                      "persistent ボタンのラベル")
+                if button.emoji is not None:
+                    self._require_literal(button.emoji, button.line,
+                                          "persistent ボタンの emoji")
+            self.component_ids["button"].append(
+                (button.id, button.line, button.style != "link"))
+        seen_selects: set[str] = set()
+        for select in payload.selects:
+            if select.id in seen_selects:
+                raise self.error(
+                    f"選択メニュー {select.id} が重なっています。", select.line)
+            seen_selects.add(select.id)
+            self._check_text_expr(
+                select.placeholder, scope, context, "placeholder")
+            if not 1 <= len(select.options) <= 25:
+                raise self.error(
+                    "select の option は1〜25件にしてください。", select.line)
+            if not 0 <= select.min_values <= 25 or not 1 <= select.max_values <= 25:
+                raise self.error(
+                    "min_values と max_values の範囲が正しくありません。",
+                    select.line)
+            if select.min_values > select.max_values:
+                raise self.error(
+                    "min_values が max_values より大きくなっています。",
+                    select.line)
+            if select.max_values > len(select.options):
+                raise self.error(
+                    "max_values は option の件数以下にしてください。",
+                    select.line)
+            seen_values: set[str] = set()
+            for option in select.options:
+                self._check_text_expr(option.value, scope, context, "option の値")
+                self._check_text_expr(option.label, scope, context, "option のラベル")
+                if option.description is not None:
+                    self._check_text_expr(
+                        option.description, scope, context, "option の説明")
+                if option.emoji is not None:
+                    self._check_text_expr(option.emoji, scope, context, "emoji")
+                if isinstance(option.value, ast.Literal):
+                    value = str(option.value.value)
+                    if value in seen_values:
+                        raise self.error(
+                            "select の option の値が重なっています。",
+                            option.line)
+                    seen_values.add(value)
+                    if len(value) > 100:
+                        raise self.error(
+                            "option の値は100文字以内にしてください。",
+                            option.line)
+                if select.persistent:
+                    for expr, what in (
+                            (option.value, "値"), (option.label, "ラベル"),
+                            (option.description, "説明"),
+                            (option.emoji, "emoji")):
+                        if expr is not None:
+                            self._require_literal(
+                                expr, option.line,
+                                f"persistent select の option の{what}")
+            if select.persistent:
+                self._require_literal(
+                    select.placeholder, select.line,
+                    "persistent select の placeholder")
+            self.component_ids["select"].append((select.id, select.line, True))
+        if payload.pages:
+            if len(payload.pages) > 25:
+                raise self.error("page は25件までです。", payload.line)
+            for page in payload.pages:
+                if page.content is None and not page.embeds:
+                    raise self.error(
+                        "page には content か embed が必要です。", page.line)
+                if page.content is not None:
+                    self._check_text_expr(
+                        page.content, scope, context, "content")
+                if len(page.embeds) > 10:
+                    raise self.error("embed は10件までです。", page.line)
+                for embed in page.embeds:
+                    self._check_embed(embed, scope, context)
+        if (payload.content is None and not payload.embeds
+                and not payload.pages and not payload.buttons
+                and not payload.selects):
+            raise self.error("返信ブロックが空です。", payload.line)
+
+    def _check_embed(self, embed: ast.EmbedDecl,
+                     scope: dict[str, str], context: str) -> None:
+        seen: set[str] = set()
+        limits = {"title": 256, "description": 4096, "footer": 2048,
+                  "author": 256}
+        for key, expr, line in embed.items:
+            if key in seen:
+                raise self.error(f"embed の {key} が重なっています。", line)
+            seen.add(key)
+            self._check_text_expr(expr, scope, context, key)
+            if key in limits and isinstance(expr, ast.Literal):
+                if len(str(expr.value)) > limits[key]:
+                    raise self.error(
+                        f"embed の {key} は{limits[key]}文字以内に"
+                        "してください。", line)
+            if key == "color" and isinstance(expr, ast.Literal):
+                if not re.fullmatch(r"#[0-9A-Fa-f]{6}", str(expr.value)):
+                    raise self.error(
+                        "color は #RRGGBB の形で書いてください。", line)
+        if len(embed.fields) > 25:
+            raise self.error("embed の field は25件までです。", embed.line)
+        for field_decl in embed.fields:
+            self._check_text_expr(field_decl.name, scope, context, "field 名")
+            self._check_text_expr(field_decl.value, scope, context, "field の値")
+            if isinstance(field_decl.name, ast.Literal) and len(
+                    str(field_decl.name.value)) > 256:
+                raise self.error(
+                    "field 名は256文字以内にしてください。", field_decl.line)
+            if isinstance(field_decl.value, ast.Literal) and len(
+                    str(field_decl.value.value)) > 1024:
+                raise self.error(
+                    "field の値は1024文字以内にしてください。",
+                    field_decl.line)
+        if not embed.items and not embed.fields:
+            raise self.error("embed が空です。", embed.line)
+
+    def _check_text_expr(self, expr: object, scope: dict[str, str],
+                         context: str, what: str) -> None:
+        value_type = self._check_expr(expr, scope, context)
+        if value_type not in {"string", "number", "boolean", "unknown"}:
+            raise self.error(f"{what} は文字列にしてください。",
+                             getattr(expr, "line", 1))
+
+    def _require_literal(self, expr: object, line: int, what: str) -> None:
+        if not isinstance(expr, ast.Literal):
+            raise self.error(
+                f"{what}は固定の文字列にしてください。再起動後も"
+                "部品を復元するためです。", line)
+
 
     # 📌 式の検査と型推論
     def _check_expr(

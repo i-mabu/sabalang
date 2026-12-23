@@ -6,7 +6,7 @@ from .errors import SabaError
 from .fake import FakeDiscord
 from .parser import parse_source
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "CheckResult",
