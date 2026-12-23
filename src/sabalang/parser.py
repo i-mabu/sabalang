@@ -38,6 +38,8 @@ RESERVED = {
     "min_length", "max_length", "footer", "color", "thumbnail",
     "image", "author", "inline", "min_values", "max_values",
     "permission", "guild_only", "none", "exists", "components",
+    "store", "schedule", "reset",
+    "guild_store", "member_store", "global_store",
 }
 
 
@@ -107,10 +109,15 @@ class Parser:
                 program.commands.append(self.parse_command())
             elif self._is_ident("modal"):
                 program.modals.append(self.parse_modal())
+            elif self._is_ident("store"):
+                program.stores.append(self.parse_store())
+            elif self._is_ident("schedule"):
+                program.schedules.append(self.parse_schedule())
             else:
                 token = self.peek()
                 raise self.error(
-                    "ここには bot、on、command、modal のどれかが必要です。", token
+                    "ここには bot、on、command、modal、store、schedule の"
+                    "どれかが必要です。", token
                 )
             self.skip_separators()
         return program
@@ -255,6 +262,127 @@ class Parser:
         if token.kind != "STRING":
             raise self.error(f"{what} の後ろには文字列が必要です。")
         return self.advance()
+
+    # 📌 store 宣言
+    def parse_store(self) -> ast.StoreDecl:
+        start = self.advance()  # 💡 store
+        scope = self.expect_ident("store の範囲")
+        if str(scope.value) not in {"guild", "member", "global"}:
+            raise self.error(
+                "store の範囲は guild、member、global のどれかです。", scope)
+        decl = ast.StoreDecl(scope=str(scope.value), line=start.line)
+        self.skip_separators()
+        self.expect_symbol("{", "store 宣言")
+        self.skip_separators()
+        while not self._is_symbol("}"):
+            if self.peek().kind == "EOF":
+                raise self.error("store 宣言が閉じていません。", start)
+            name = self.expect_new_name("store の項目名")
+            self.expect_symbol(":", "store の項目")
+            type_token = self.expect_ident("store の型")
+            field_decl = ast.StoreField(
+                name=str(name.value), type_name=str(type_token.value),
+                line=name.line)
+            if self._is_ident("default"):
+                self.advance()
+                sign = 1
+                if self._is_symbol("-"):
+                    self.advance()
+                    sign = -1
+                value = self.parse_expression()
+                if not isinstance(value, ast.Literal):
+                    raise self.error("default には固定の値が必要です。")
+                field_decl.default = (
+                    sign * value.value if sign < 0 else value.value)
+                field_decl.has_default = True
+            decl.fields.append(field_decl)
+            self.skip_separators()
+        self.advance()
+        return decl
+
+    # 📌 schedule 宣言
+    def parse_schedule(self) -> ast.ScheduleDecl:
+        start = self.advance()  # 💡 schedule
+        name = self.expect_new_name("schedule 名")
+        decl = ast.ScheduleDecl(name=str(name.value), line=start.line)
+        self.skip_separators()
+        self.expect_symbol("{", "schedule 宣言")
+        self.skip_separators()
+        seen_timing = False
+        seen_scope = False
+        while not self._is_symbol("}"):
+            if self.peek().kind == "EOF":
+                raise self.error("schedule 宣言が閉じていません。", start)
+            if not decl.body and self._is_ident("permission"):
+                self.advance()
+                while True:
+                    decl.permissions.append(
+                        str(self.expect_ident("権限名").value))
+                    if self._is_symbol(","):
+                        self.advance()
+                        continue
+                    break
+            elif not decl.body and self._is_ident("daily"):
+                if seen_timing:
+                    raise self.error(
+                        "daily と every はどちらか1つだけ書けます。", start)
+                seen_timing = True
+                self.advance()
+                if not self._is_ident("at"):
+                    raise self.error('daily の後ろには at "HH:MM" が必要です。')
+                self.advance()
+                decl.kind = "daily"
+                decl.time_text = self._plain_string(
+                    self._expect_string("daily at"))
+                if self._is_ident("timezone"):
+                    self.advance()
+                    decl.timezone_name = self._plain_string(
+                        self._expect_string("timezone"))
+            elif not decl.body and self._is_ident("every"):
+                if seen_timing:
+                    raise self.error(
+                        "daily と every はどちらか1つだけ書けます。", start)
+                seen_timing = True
+                self.advance()
+                token = self.peek()
+                if token.kind != "NUMBER" or not float(
+                        token.value).is_integer():
+                    raise self.error("every の後ろには整数が必要です。")
+                self.advance()
+                unit = self.expect_ident("every の単位")
+                factors = {"seconds": 1, "minutes": 60, "hours": 3600,
+                           "days": 86400}
+                if str(unit.value) not in factors:
+                    raise self.error(
+                        "every の単位は seconds、minutes、hours、days の"
+                        "どれかです。", unit)
+                decl.kind = "interval"
+                decl.interval_seconds = int(token.value) * factors[
+                    str(unit.value)]
+            elif not decl.body and self._is_ident("global"):
+                if seen_scope:
+                    raise self.error("実行範囲が重なっています。", start)
+                seen_scope = True
+                self.advance()
+                decl.per_guild = False
+            elif not decl.body and self._is_ident("per"):
+                if seen_scope:
+                    raise self.error("実行範囲が重なっています。", start)
+                seen_scope = True
+                self.advance()
+                if not self._is_ident("guild"):
+                    raise self.error("per の後ろには guild が必要です。")
+                self.advance()
+                decl.per_guild = True
+            else:
+                decl.body.append(self.parse_statement())
+            self.skip_separators()
+        self.advance()
+        if not seen_timing:
+            raise self.error(
+                'schedule には daily at "HH:MM" か every のどちらかが'
+                "必要です。", start)
+        return decl
 
     def parse_command(self) -> ast.Command:
         start = self.advance()  # 💡 command
@@ -616,14 +744,29 @@ class Parser:
                 raise self.error("disable の後ろには buttons が必要です。")
             self.advance()
             return ast.DisableComponents(line=token.line)
-        if (token.kind == "IDENT" and token.value not in RESERVED
-                and self.pos + 1 < len(self.tokens)
-                and self.tokens[self.pos + 1].kind == "SYMBOL"
-                and self.tokens[self.pos + 1].value == "="):
-            name = self.advance()
+        if self._is_ident("reset"):
             self.advance()
-            return ast.Assign(name=str(name.value),
-                              value=self.parse_expression(), line=token.line)
+            target = self.parse_expression()
+            if not isinstance(target, ast.Property):
+                raise self.error(
+                    "reset の後ろには store の項目"
+                    "（例: reset member_store.points）が必要です。", token)
+            return ast.Reset(target=target, line=token.line)
+        # 💡 代入（変数 / storeの項目、+= と -= も可）
+        if token.kind == "IDENT" and (
+                token.value not in RESERVED
+                or token.value in {
+                    "guild_store", "member_store", "global_store"}):
+            saved = self.pos
+            target = self.parse_postfix()
+            if (isinstance(target, (ast.Var, ast.Property))
+                    and self.peek().kind == "SYMBOL"
+                    and self.peek().value in {"=", "+=", "-="}):
+                op = str(self.advance().value)
+                return ast.Assign(
+                    target=target, value=self.parse_expression(),
+                    line=token.line, op=op)
+            self.pos = saved
         if token.kind == "IDENT" and token.value in {
                 "kick", "ban", "unban", "timeout", "remove_timeout",
                 "add_role", "remove_role", "delete_role", "delete_channel",
@@ -638,21 +781,9 @@ class Parser:
         if self._is_ident("stop"):
             self.advance()
             return ast.Stop(line=token.line)
-        if token.kind == "IDENT" and token.value not in RESERVED:
-            # 💡 代入だけを式文として許可する
-            name = self.advance()
-            if self._is_symbol("="):
-                self.advance()
-                value = self.parse_expression()
-                return ast.Assign(name=str(name.value), value=value, line=token.line)
-            raise self.error(
-                "文の先頭では let、if、reply、send、update、show_modal、disable、log、stop、管理操作、"
-                "または代入が必要です。",
-                token,
-            )
         raise self.error(
-            "文の先頭では let、if、reply、send、update、show_modal、disable、log、stop、管理操作、"
-            "または代入が必要です。",
+            "文の先頭では let、if、reply、send、update、show_modal、"
+            "disable、log、stop、reset、管理操作、または代入が必要です。",
             token,
         )
 
@@ -811,7 +942,8 @@ class Parser:
             if token.value == "none":
                 self.advance()
                 return ast.Literal(value=None, line=token.line)
-            if token.value in RESERVED:
+            if token.value in RESERVED and token.value not in {
+                    "guild_store", "member_store", "global_store"}:
                 raise self.error(f"{token.value} はここでは使えません。", token)
             self.advance()
             return ast.Var(name=str(token.value), line=token.line)

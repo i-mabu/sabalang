@@ -8,6 +8,7 @@ from typing import Any
 
 from . import ast_nodes as ast
 from .errors import SabaError
+from .store import MemoryStore, StoreScopeView
 
 # 📌 メンション無効化
 _ROLE_MENTION = re.compile(r"<@&(\d+)>")
@@ -92,6 +93,11 @@ class ExecutionResult:
         return [a.modal for a in self.actions if a.modal is not None]
 
     @property
+    def store_writes(self) -> list[Action]:
+        return [a for a in self.actions
+                if a.kind in {"store_set", "store_reset"}]
+
+    @property
     def moderations(self) -> list[Action]:
         kinds = {
             "kick", "ban", "unban", "timeout", "remove_timeout",
@@ -120,12 +126,69 @@ class Runtime:
         adapter: Any,
         context: dict[str, Any],
         context_kind: str,
+        store: Any = None,
     ) -> None:
         self.program = program
         self.adapter = adapter
         self.env: dict[str, Any] = dict(context)
         self.context_kind = context_kind
         self.result = ExecutionResult()
+        self.store = store if store is not None else MemoryStore()
+        self._inject_stores(context)
+
+    # 📌 store の注入
+    def _inject_stores(self, context: dict[str, Any]) -> None:
+        decls = {decl.scope: decl for decl in self.program.stores}
+        if not decls:
+            return
+        guild = context.get("guild")
+        guild_id = str(getattr(guild, "id", "") or "")
+        if "global" in decls:
+            self.env["global_store"] = StoreScopeView(
+                self.store, decls["global"], "global")
+        if "guild" in decls and "guild" in context:
+            if guild_id:
+                self.env["guild_store"] = StoreScopeView(
+                    self.store, decls["guild"], guild_id)
+            else:
+                self.env["guild_store"] = StoreScopeView(
+                    self.store, decls["guild"], "",
+                    unavailable="guild_store はサーバー内だけで使えます。")
+        if "member" in decls and (
+                "author" in context or "member" in context):
+            # 💡 実行している人を対象にする（参加イベントでは参加者）
+            person = context.get("author") or context.get("member")
+            person_id = str(getattr(person, "id", "") or "")
+            if person_id:
+                scope_id = (f"{guild_id}:{person_id}" if guild_id
+                            else f"dm:{person_id}")
+                self.env["member_store"] = StoreScopeView(
+                    self.store, decls["member"], scope_id)
+            else:
+                self.env["member_store"] = StoreScopeView(
+                    self.store, decls["member"], "",
+                    unavailable="member_store の対象がありません。")
+
+    def _store_view_for(self, scope: str, target: Any,
+                        line: int) -> StoreScopeView:
+        decl = next((d for d in self.program.stores if d.scope == scope),
+                    None)
+        if decl is None:
+            raise self.error(
+                f"store {scope} の宣言が必要です。", line)
+        if target is None:
+            raise self.error("store の対象がありません。", line)
+        target_id = str(getattr(target, "id", "") or "")
+        if not target_id:
+            raise self.error("store の対象がありません。", line)
+        if scope == "member":
+            guild = self.env.get("guild")
+            guild_id = str(getattr(guild, "id", "") or "")
+            scope_id = (f"{guild_id}:{target_id}" if guild_id
+                        else f"dm:{target_id}")
+        else:
+            scope_id = target_id
+        return StoreScopeView(self.store, decl, scope_id)
 
     def error(self, message: str, line: int) -> SabaError:
         return SabaError(message, line, self.program.filename)
@@ -143,7 +206,20 @@ class Runtime:
         if isinstance(stmt, ast.Let):
             self.env[stmt.name] = await self.eval_expr(stmt.value)
         elif isinstance(stmt, ast.Assign):
-            self.env[stmt.name] = await self.eval_expr(stmt.value)
+            await self._exec_assign(stmt)
+        elif isinstance(stmt, ast.Reset):
+            view = await self.eval_expr(stmt.target.target)
+            if not isinstance(view, StoreScopeView):
+                raise self.error(
+                    "reset できるのは store の項目だけです。", stmt.line)
+            value = view.reset_field(
+                stmt.target.name, stmt.line, self.program.filename)
+            self.result.actions.append(Action(
+                kind="store_reset",
+                text=f"{view.scope}_store.{stmt.target.name}",
+                details={"scope": view.scope,
+                         "scope_id": view.scope_id,
+                         "field": stmt.target.name, "value": value}))
         elif isinstance(stmt, ast.If):
             condition = await self.eval_expr(stmt.condition)
             if not isinstance(condition, bool):
@@ -319,6 +395,55 @@ class Runtime:
             raise self.error(f"{what}は{limit}文字以内にしてください。", line)
 
 
+    # 📌 代入の実行
+    async def _exec_assign(self, stmt: Any) -> None:
+        value = await self.eval_expr(stmt.value)
+        if isinstance(stmt.target, ast.Var):
+            name = stmt.target.name
+            if stmt.op == "=":
+                self.env[name] = value
+                return
+            current = self.env.get(name)
+            self.env[name] = self._augmented(
+                current, value, stmt.op, stmt.line)
+            return
+        if isinstance(stmt.target, ast.Property):
+            view = await self.eval_expr(stmt.target.target)
+            if not isinstance(view, StoreScopeView):
+                raise self.error(
+                    "代入できるのは変数と store の項目だけです。",
+                    stmt.line)
+            if stmt.op != "=":
+                current = view.get_field(
+                    stmt.target.name, stmt.line, self.program.filename)
+                value = self._augmented(
+                    current, value, stmt.op, stmt.line)
+            saved = view.set_field(
+                stmt.target.name, value, stmt.line,
+                self.program.filename)
+            self.result.actions.append(Action(
+                kind="store_set",
+                text=f"{view.scope}_store.{stmt.target.name}",
+                details={"scope": view.scope,
+                         "scope_id": view.scope_id,
+                         "field": stmt.target.name, "value": saved}))
+            return
+        raise self.error(
+            "代入できるのは変数と store の項目だけです。", stmt.line)
+
+    def _augmented(self, current: Any, value: Any, op: str,
+                   line: int) -> Any:
+        if op == "+=":
+            if isinstance(current, str):
+                return current + to_text(value)
+            if self._is_number(current) and self._is_number(value):
+                return current + value
+            raise self.error(
+                "+= の両側は数値か文字列にしてください。", line)
+        if self._is_number(current) and self._is_number(value):
+            return current - value
+        raise self.error("-= の両側は数値にしてください。", line)
+
     # 📌 サーバー管理操作の実行
     async def _exec_action(self, stmt: Any) -> None:
         args = [await self.eval_expr(arg) for arg in stmt.args]
@@ -446,6 +571,9 @@ class Runtime:
         args = [await self.eval_expr(arg) for arg in expr.args]
         if isinstance(expr.func, ast.Var):
             name = expr.func.name
+            if name in {"member_store_for", "guild_store_for"}:
+                scope = "member" if name == "member_store_for" else "guild"
+                return self._store_view_for(scope, args[0], expr.line)
             if name in {"find_channel", "find_role"}:
                 guild, wanted = args
                 return await self._find_in_guild(
@@ -514,6 +642,8 @@ class Runtime:
         return None
 
     def _get_property(self, target: Any, name: str, line: int) -> Any:
+        if isinstance(target, StoreScopeView):
+            return target.get_field(name, line, self.program.filename)
         if target is None:
             raise self.error(
                 f"値が無いためプロパティ {name} を読めません。", line

@@ -1,13 +1,17 @@
 # 📌 実Discord接続
 """discord.py を使う実接続。任意依存として分離する。"""
 
+import asyncio
 import inspect
-from datetime import timedelta
+import os
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from . import ast_nodes as ast
 from .errors import SabaError
 from .runtime import Runtime
+from .scheduling import next_run
+from .store import MemoryStore, SqliteStore
 
 
 # 📌 値の包み直し
@@ -130,7 +134,8 @@ def _unwrap(value: Any) -> Any:
     return getattr(value, "raw", value)
 
 
-def run_bot(program: ast.Program, token: str) -> None:
+def run_bot(program: ast.Program, token: str,
+            store_path: str | None = None) -> None:
     """実Discordへ接続して Bot を動かす。"""
     try:
         import discord
@@ -143,6 +148,15 @@ def run_bot(program: ast.Program, token: str) -> None:
 
     assert program.bot is not None
     bot_decl = program.bot
+
+    # 💡 store は SQLite へ永続化する。場所は環境変数でも変えられる
+    if program.stores:
+        resolved_store_path = (
+            store_path or os.environ.get("SABA_STORE_PATH")
+            or "sabalang-store.db")
+        store_backend: Any = SqliteStore(resolved_store_path)
+    else:
+        store_backend = MemoryStore()
 
     intents = discord.Intents.none()
     for name in bot_decl.intents:
@@ -216,7 +230,8 @@ def run_bot(program: ast.Program, token: str) -> None:
         }
         context.update(extra or {})
         runtime = Runtime(
-            program, InteractionAdapter(interaction, view), context, event)
+            program, InteractionAdapter(interaction, view), context, event,
+            store=store_backend)
         try:
             await runtime.run_body(handler.body)
         except SabaError as exc:
@@ -687,15 +702,68 @@ def run_bot(program: ast.Program, token: str) -> None:
                 "content": "", "embeds": [], "components": components,
                 "timeout": None, "owner_only": False, "pages": []}))
 
+    # 📌 定時実行
+    _schedules_started = False
+
+    async def run_schedule_once(decl: ast.ScheduleDecl) -> None:
+        if decl.per_guild:
+            guilds = list(client.guilds)
+            if not guilds:
+                print(f"schedule {decl.name}: 参加中のサーバーが"
+                      "ありません。")
+                return
+            for guild in guilds:
+                if not _bot_has_permissions(guild, decl.permissions):
+                    print(f"schedule {decl.name}: Botに必要な権限が"
+                          "ありません。")
+                    continue
+                runtime = Runtime(
+                    program, LogAdapter(guild=guild),
+                    {"guild": _GuildView(guild), "bot": bot_info},
+                    "schedule", store=store_backend)
+                try:
+                    await runtime.run_body(decl.body)
+                except SabaError as exc:
+                    print(exc.format())
+        else:
+            runtime = Runtime(
+                program, LogAdapter(), {"bot": bot_info},
+                "schedule_global", store=store_backend)
+            try:
+                await runtime.run_body(decl.body)
+            except SabaError as exc:
+                print(exc.format())
+
+    async def schedule_loop(decl: ast.ScheduleDecl) -> None:
+        # 💡 取りこぼした分は再実行せず、次回から数える
+        while True:
+            now = datetime.now(timezone.utc)
+            delay = (next_run(now, decl) - now).total_seconds()
+            await asyncio.sleep(max(delay, 0.0))
+            try:
+                await run_schedule_once(decl)
+            except Exception as exc:  # 💡 落ちても次回は続ける
+                print(f"schedule {decl.name}: エラーが発生しました"
+                      f"（{type(exc).__name__}）。")
+
+    def start_schedules() -> None:
+        nonlocal _schedules_started
+        if _schedules_started:
+            return
+        _schedules_started = True
+        for decl in program.schedules:
+            asyncio.create_task(schedule_loop(decl))
+
     @client.event
     async def on_ready() -> None:
         await register_persistent()
+        start_schedules()
         for handler in program.handlers:
             if handler.event != "ready":
                 continue
             runtime = Runtime(
-                program, LogAdapter(), {"bot": bot_info}, "ready"
-            )
+                program, LogAdapter(), {"bot": bot_info}, "ready",
+                store=store_backend)
             try:
                 await runtime.run_body(handler.body)
             except SabaError as exc:
@@ -718,7 +786,8 @@ def run_bot(program: ast.Program, token: str) -> None:
         for handler in program.handlers:
             if handler.event != "message":
                 continue
-            runtime = Runtime(program, MessageAdapter(message), context, "message")
+            runtime = Runtime(program, MessageAdapter(message), context,
+                              "message", store=store_backend)
             try:
                 await runtime.run_body(handler.body)
             except SabaError as exc:
@@ -748,7 +817,8 @@ def run_bot(program: ast.Program, token: str) -> None:
                     f"on {event}: Botに必要な権限がありません。"
                     "Botの権限とロール順位を確認してください。")
                 continue
-            runtime = Runtime(program, adapter, context, event)
+            runtime = Runtime(program, adapter, context, event,
+                              store=store_backend)
             try:
                 await runtime.run_body(handler.body)
             except SabaError as exc:
@@ -952,8 +1022,8 @@ def run_bot(program: ast.Program, token: str) -> None:
                      "embeds": [], "components": []}, ephemeral=True)
                 return
             runtime = Runtime(
-                program, InteractionAdapter(interaction), context, "command"
-            )
+                program, InteractionAdapter(interaction), context, "command",
+                store=store_backend)
             try:
                 await runtime.run_body(command.body)
             except SabaError as exc:
@@ -1012,4 +1082,7 @@ def run_bot(program: ast.Program, token: str) -> None:
             app_command.guild_only = True
         client.tree.add_command(app_command)
 
-    client.run(token)
+    try:
+        client.run(token)
+    finally:
+        store_backend.close()

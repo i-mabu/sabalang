@@ -4,8 +4,8 @@ Discordbot専用言語。拡張子は `.saba`、コマンドは `saba` です。
 
 | 項目 | 内容 |
 |---|---|
-| バージョン | v0.3.0 |
-| 状態 | 第3段階（サーバー管理） |
+| バージョン | v0.4.0 |
+| 状態 | 第4段階（保存と定時実行） |
 | 実装 | Python 3.11+ |
 | ライセンス | MIT |
 
@@ -425,6 +425,102 @@ let voice = create_channel("通話", "voice")
   読むと日本語エラーになります。
 - `create_role` / `create_channel` にも権限宣言が必要です。
 
+## 保存と定時実行（第4段階）
+
+サンプルは `examples/points.saba` です。
+
+### store（保存領域）
+
+再起動しても残る値を、範囲ごとに宣言します。
+
+```saba
+store member {
+  points: number default 0
+  rank: string default "見習い"
+}
+
+store guild {
+  greetings: number default 0
+}
+
+store global {
+  runs: number default 0
+}
+
+on message {
+  if message.content contains "おはよう" {
+    guild_store.greetings += 1
+    member_store.points += 1
+    reply "ポイントは {member_store.points} です"
+  }
+}
+
+command reset_points {
+  description "自分のポイントを初期化します"
+  reset member_store.points
+  reply ephemeral "初期化しました"
+}
+```
+
+- 範囲は3つです。
+  - `member_store`: メンバーごと。サーバーが違えば別の値になります。
+    対象は実行している人です（参加イベントでは参加者）。
+  - `guild_store`: サーバーごと。DMでは使えません（エラーになります）。
+  - `global_store`: Bot全体で1つ。`on ready` でも使えます。
+- 項目の型は `string` / `number` / `boolean` で、`default` が必須です。
+  まだ保存されていない項目は `default` の値を返します。
+  `reset 項目` で `default` の状態へ戻ります。
+- 代入は `=`、`+=`、`-=` が使えます。型が合わない代入や、
+  宣言していない項目の読み書きは検査エラーになります。
+- 他のメンバーの保存領域は `member_store_for(member)` で取れます。
+  サーバー指定は `guild_store_for(guild)` です。
+
+```saba
+let target = member_store_for(member)
+target.points += 5
+```
+
+- 保存先は SQLite ファイルです。実接続では既定で `.saba` ファイルの隣
+  （例: `bot.saba` なら `bot.store.db`）に作ります。
+  `--store パス` か環境変数 `SABA_STORE_PATH` で変えられます。
+- dry-run では既定でメモリ内だけに保存し、ファイルを作りません。
+  `--store パス` を付けたときだけ永続化します。
+- 文字列は4000文字までです。トークンなどの秘密情報は
+  store へ保存しないでください。
+
+### schedule（定時実行）
+
+```saba
+schedule morning {
+  daily at "07:00" timezone "Asia/Tokyo"
+  let channel = guild.channel("general")
+  if channel exists {
+    send channel "おはようございます"
+  }
+}
+
+schedule heartbeat {
+  every 30 minutes
+  global
+  global_store.runs += 1
+  log "稼働確認 {global_store.runs} 回目"
+}
+```
+
+- `daily at "HH:MM"` は毎日その時刻に実行します。
+  `timezone` の既定は `"Asia/Tokyo"` です。
+- `every 数値 単位` は間隔実行です。単位は `minutes` / `hours` /
+  `days`（`seconds` も書けますが、間隔は1分〜7日に限ります）。
+- 既定では、参加中のサーバーごとに1回ずつ実行され、
+  `guild` と `guild_store` が使えます。`global` と書くと
+  全体で1回だけ実行され、`guild` は使えません。
+  `per guild` と明示することもできます。
+- `reply` は使えません。`send` でチャンネルへ送ってください。
+  危険な操作には `permission` 宣言が必要です（サーバーごとの
+  実行では `guild_only` は不要です）。
+- Botが止まっていた間に過ぎた分は、再実行しません。
+  起動後の次回から数えます。
+
 ## 安全側の既定値
 
 - トークンは環境変数 `DISCORD_TOKEN` のみ。値は表示しません。
@@ -438,6 +534,10 @@ let voice = create_channel("通話", "voice")
   期限があります。期限切れはエラーではなく案内表示になります。
 - 危険な操作は権限宣言が必須で、実行者とBot双方の権限を
   確認します。権限不足は日本語の案内・エラーを返します。
+- store の保存先ファイルは、可能な範囲で所有者だけが
+  読める権限にします。dry-run は既定でファイルへ書きません。
+- 定時実行は最短1分間隔で、止まっていた間の取りこぼしは
+  再実行しません。
 - エラーは行番号付き日本語で表示します。
 
 ## CLI
@@ -455,7 +555,10 @@ saba run --dry-run examples/panel.saba --command panel --modal feedback --field 
 saba run --dry-run examples/moderation.saba --event member_join
 saba run --dry-run examples/moderation.saba --event reaction_add --emoji 📌
 saba run --dry-run examples/moderation.saba --command timeout --option member=bad --option minutes=10
+saba run --dry-run examples/points.saba --message "おはよう" --command points --schedule morning
+saba run --dry-run examples/points.saba --store /tmp/points.db --command points
 saba run bot.saba
+saba run --store /var/lib/sabalang/bot.db bot.saba
 ```
 
 ## テスト用API（偽Discord環境）
@@ -483,8 +586,16 @@ assert result.replies
 管理操作は偽オブジェクトの状態（`member.kicked`、`member.roles`、
 `channel.name` など）へ反映され、`fake.bot_permissions` で
 Botの権限不足も再現できます。
+第4段階では、store は既定でメモリ内に保存されます。
+`FakeDiscord.from_file(path, store_path="...")` で SQLite への
+永続化も再現でき、`fake.close()` で閉じます。
+定時実行は `fake.dispatch_schedule(名前)` で手動実行でき、
+`fake.set_clock(日時)` と `fake.advance_time(秒数)` で
+時刻を進めて発火を確認できます。`advance_time` は
+定時実行の結果も返します。
 結果の `replies` / `sends` / `logs` / `updates` / `notices` /
-`embeds` / `components` / `modals` / `moderations` / `actions` で
+`embeds` / `components` / `modals` / `moderations` / `store_writes` /
+`actions` で
 内容を確認できます。
 
 テスト実行:
@@ -500,7 +611,6 @@ python -m unittest discover -s tests -v
 
 次は未実装です。
 
-- 保存（Store）、定期実行
 - 音声（VC）
 - `saba new` / `saba test` / `saba doctor` などの補助コマンド
 

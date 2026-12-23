@@ -3,6 +3,7 @@
 
 import asyncio
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +12,8 @@ from .checker import check_program
 from .errors import SabaError
 from .parser import parse_source
 from .runtime import Action, ExecutionResult, Runtime, sanitize_mentions
+from .scheduling import advance_due, next_run
+from .store import MemoryStore, SqliteStore
 
 
 # 📌 偽オブジェクト
@@ -316,7 +319,9 @@ class FakeDiscord:
     >>> result.replies
     """
 
-    def __init__(self, program: ast.Program) -> None:
+    def __init__(self, program: ast.Program, store: Any = None,
+                 store_path: str | Path | None = None,
+                 clock: datetime | None = None) -> None:
         self.warnings = check_program(program).warnings
         self.program = program
         self.adapter = _RecordingAdapter()
@@ -326,18 +331,42 @@ class FakeDiscord:
         self.now = 0.0
         # 💡 偽Botの権限。既定は全部あり、テストで絞れる
         self.bot_permissions: set[str] | None = None
+        # 💡 store は既定でメモリ内。store_path で永続化を再現できる
+        if store is not None:
+            self.store = store
+        elif store_path is not None:
+            self.store = SqliteStore(store_path)
+        else:
+            self.store = MemoryStore()
+        # 💡 定時実行用の偽の時計
+        self.clock = (clock or datetime.now(timezone.utc)).astimezone(
+            timezone.utc)
+        self.guilds: list[FakeGuild] = []
+        self._default_guild: FakeGuild | None = None
+        self._next_due: dict[str, datetime] = {
+            decl.name: next_run(self.clock, decl)
+            for decl in program.schedules}
+
+    def close(self) -> None:
+        self.store.close()
+
+    def _register_guild(self, guild: FakeGuild | None) -> None:
+        if guild is not None and guild.id and all(
+                known.id != guild.id for known in self.guilds):
+            self.guilds.append(guild)
 
     # 📌 読み込み
     @classmethod
     def from_source(
-        cls, source: str, filename: str | None = None
+        cls, source: str, filename: str | None = None, **kwargs: Any
     ) -> "FakeDiscord":
-        return cls(parse_source(source, filename))
+        return cls(parse_source(source, filename), **kwargs)
 
     @classmethod
-    def from_file(cls, path: str | Path) -> "FakeDiscord":
+    def from_file(cls, path: str | Path, **kwargs: Any) -> "FakeDiscord":
         path = Path(path)
-        return cls.from_source(path.read_text(encoding="utf-8"), str(path))
+        return cls.from_source(
+            path.read_text(encoding="utf-8"), str(path), **kwargs)
 
     # 📌 イベント投入
     def dispatch_ready(self) -> ExecutionResult:
@@ -349,8 +378,8 @@ class FakeDiscord:
             if handler.event != "ready":
                 continue
             runtime = Runtime(
-                self.program, self.adapter, {"bot": self.bot_info}, "ready"
-            )
+                self.program, self.adapter, {"bot": self.bot_info}, "ready",
+                store=self.store)
             result = await runtime.run_body(handler.body)
             merged.actions.extend(result.actions)
             merged.stopped = merged.stopped or result.stopped
@@ -389,6 +418,7 @@ class FakeDiscord:
                               guild: FakeGuild | None = None
                               ) -> ExecutionResult:
         guild = guild or context.get("guild") or FakeGuild()
+        self._register_guild(guild)
         member = member or context.get("member") or FakeMember()
         merged = ExecutionResult()
         for handler in self.program.handlers:
@@ -404,7 +434,8 @@ class FakeDiscord:
             }
             full.update(context)
             full.setdefault("guild", guild)
-            runtime = Runtime(self.program, self.adapter, full, event)
+            runtime = Runtime(self.program, self.adapter, full, event,
+                              store=self.store)
             result = await runtime.run_body(handler.body)
             merged.actions.extend(result.actions)
             merged.stopped = merged.stopped or result.stopped
@@ -470,6 +501,7 @@ class FakeDiscord:
         author = author or FakeMember()
         channel = channel or FakeChannel()
         guild = guild or FakeGuild()
+        self._register_guild(guild)
         message = FakeMessage(content=content, author=author,
                               channel=channel, guild=guild, deleted=True)
         return self.dispatch_event(
@@ -617,6 +649,7 @@ class FakeDiscord:
         author = author or FakeMember()
         channel = channel or FakeChannel()
         guild = guild or FakeGuild()
+        self._register_guild(guild)
         message = FakeMessage(
             content=content,
             author=author,
@@ -639,7 +672,8 @@ class FakeDiscord:
                 "guild": guild,
                 "bot": self.bot_info,
             }
-            runtime = Runtime(self.program, self.adapter, context, "message")
+            runtime = Runtime(self.program, self.adapter, context, "message",
+                              store=self.store)
             result = await runtime.run_body(handler.body)
             merged.actions.extend(result.actions)
             merged.stopped = merged.stopped or result.stopped
@@ -692,6 +726,12 @@ class FakeDiscord:
         member = member or FakeMember()
         channel = channel or FakeChannel()
         guild = guild or FakeGuild()
+        if dm:
+            # 💡 DMではサーバーが無い状態を再現する
+            guild = FakeGuild(id="", name="", channels=[], roles=[],
+                              members=[])
+        else:
+            self._register_guild(guild)
         if dm and command.guild_only:
             return ExecutionResult(actions=[Action(
                 kind="notice",
@@ -724,15 +764,110 @@ class FakeDiscord:
                 )
             else:
                 context[option.name] = None
-        runtime = Runtime(self.program, self.adapter, context, "command")
+        runtime = Runtime(self.program, self.adapter, context, "command",
+                          store=self.store)
         result = await runtime.run_body(command.body)
         self._register_sessions(result, member)
         return result
 
+    # 📌 定時実行
+    def set_clock(self, when: datetime) -> None:
+        """偽の時計を設定する。過ぎた定時実行は再実行しない。"""
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        self.clock = when.astimezone(timezone.utc)
+        self._next_due = {
+            decl.name: next_run(self.clock, decl)
+            for decl in self.program.schedules}
+
+    def next_schedule_time(self, name: str) -> datetime | None:
+        return self._next_due.get(name)
+
+    def dispatch_schedule(self, name: str,
+                          guild: FakeGuild | None = None
+                          ) -> ExecutionResult:
+        """定時実行を手動で1回流す（次回時刻は変えない）。"""
+        return asyncio.run(self._dispatch_schedule(name, guild=guild))
+
+    async def _dispatch_schedule(self, name: str,
+                                 guild: FakeGuild | None = None
+                                 ) -> ExecutionResult:
+        decl = next((d for d in self.program.schedules
+                     if d.name == name), None)
+        if decl is None:
+            raise SabaError(
+                f"schedule {name} がありません。", None,
+                self.program.filename)
+        merged = ExecutionResult()
+        if decl.per_guild:
+            targets = [guild] if guild is not None else (
+                list(self.guilds) or [self._schedule_default_guild()])
+            for target in targets:
+                self._register_guild(target)
+                result = await self._run_schedule(decl, target)
+                merged.actions.extend(result.actions)
+                merged.stopped = merged.stopped or result.stopped
+        else:
+            result = await self._run_schedule(decl, None)
+            merged.actions.extend(result.actions)
+            merged.stopped = merged.stopped or result.stopped
+        return merged
+
+    def _schedule_default_guild(self) -> FakeGuild:
+        if self._default_guild is None:
+            self._default_guild = FakeGuild()
+            self._register_guild(self._default_guild)
+        return self._default_guild
+
+    async def _run_schedule(self, decl: ast.ScheduleDecl,
+                            guild: FakeGuild | None) -> ExecutionResult:
+        notice = self._permission_notice(decl.permissions)
+        if notice is not None:
+            return notice
+        context: dict[str, Any] = {"bot": self.bot_info}
+        if decl.per_guild:
+            context["guild"] = guild
+        runtime = Runtime(
+            self.program, self.adapter, context,
+            "schedule" if decl.per_guild else "schedule_global",
+            store=self.store)
+        result = await runtime.run_body(decl.body)
+        self._register_sessions(result, None)
+        return result
+
     # 📌 部品操作
-    def advance_time(self, seconds: float) -> None:
-        """偽の時計を進める（期限切れ確認用）。"""
+    def advance_time(self, seconds: float) -> ExecutionResult:
+        """偽の時計を進める。期限切れと定時実行の両方に効く。"""
+        return asyncio.run(self._advance_time(seconds))
+
+    async def _advance_time(self, seconds: float) -> ExecutionResult:
         self.now += seconds
+        target = self.clock + timedelta(seconds=seconds)
+        merged = ExecutionResult()
+        executions = 0
+        while True:
+            due = [(when, name) for name, when in self._next_due.items()
+                   if when <= target]
+            if not due:
+                break
+            when, name = min(due)
+            decl = next(d for d in self.program.schedules
+                        if d.name == name)
+            self.clock = when
+            result = await self._dispatch_schedule(name)
+            merged.actions.extend(result.actions)
+            merged.stopped = merged.stopped or result.stopped
+            self._next_due[name] = advance_due(when, decl)
+            executions += 1
+            if executions >= 1000:
+                # 💡 進めすぎた分は取りこぼしとして飛ばす
+                for decl2 in self.program.schedules:
+                    while self._next_due[decl2.name] <= target:
+                        self._next_due[decl2.name] = advance_due(
+                            self._next_due[decl2.name], decl2)
+                break
+        self.clock = target
+        return merged
 
     def _register_sessions(self, result: ExecutionResult,
                            owner: FakeMember | None) -> None:
@@ -951,7 +1086,8 @@ class FakeDiscord:
             "message": message, "component": FakeComponent(id=target_id),
         }
         context.update(extra)
-        runtime = Runtime(self.program, self.adapter, context, event)
+        runtime = Runtime(self.program, self.adapter, context, event,
+                          store=self.store)
         result = await runtime.run_body(handler.body)
         self._register_sessions(result, member)
         return result

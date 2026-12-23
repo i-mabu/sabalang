@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 
 from . import ast_nodes as ast
 from .errors import SabaError
+from .scheduling import load_timezone, parse_daily_time
 
 # 📌 既知の intent
 KNOWN_INTENTS = {
@@ -253,6 +254,7 @@ EVENT_INTENTS = {
 }
 # 📌 サーバー内が保証される文脈
 GUILD_CONTEXTS = {
+    "schedule",
     "member_join", "member_leave", "member_update", "reaction_add",
     "reaction_remove", "voice_state", "channel_create", "channel_delete",
     "channel_update", "role_create", "role_delete", "role_update",
@@ -282,6 +284,9 @@ _TYPE_NAMES_JA = {
     "voice_state": "VC状態",
     "none": "値なし",
     "unknown": "不明",
+    "store_guild": "サーバーの保存領域",
+    "store_member": "メンバーの保存領域",
+    "store_global": "全体の保存領域",
 }
 
 
@@ -299,6 +304,7 @@ class Checker:
         self.component_ids: dict[str, list[tuple[str, int, bool]]] = {
             "button": [], "select": []}
         self.modal_ids: set[str] = set()
+        self.store_decls: dict[str, ast.StoreDecl] = {}
 
     def error(self, message: str, line: int) -> SabaError:
         return SabaError(message, line, self.program.filename)
@@ -319,11 +325,14 @@ class Checker:
             seen_intents.add(intent)
         self._warn_token_like(bot.name, bot.line)
 
-        if not program.handlers and not program.commands:
+        if (not program.handlers and not program.commands
+                and not program.schedules):
             raise self.error(
-                "on ハンドラか command が1つ以上必要です。", bot.line
+                "on ハンドラ、command、schedule のどれかが1つ以上"
+                "必要です。", bot.line
             )
 
+        self._check_stores()
         self._check_modals()
         seen_handlers: set[tuple[str, str | None]] = set()
         for handler in program.handlers:
@@ -358,6 +367,7 @@ class Checker:
                 raise self.error("同じハンドラが重なっています。", handler.line)
             seen_handlers.add(key)
             scope = dict(CONTEXTS[handler.event])
+            self._inject_store_scope(scope)
             if handler.event == "modal":
                 modal = next((m for m in program.modals
                               if m.id == handler.target_id), None)
@@ -375,8 +385,102 @@ class Checker:
         for command in program.commands:
             self._check_command(command, seen_commands)
 
+        self._check_schedules()
+
         self._check_component_handlers(seen_handlers)
         return CheckResult(warnings=self.warnings)
+
+    # 📌 store 検査
+    def _check_stores(self) -> None:
+        for decl in self.program.stores:
+            if decl.scope in self.store_decls:
+                raise self.error(
+                    f"store {decl.scope} が重なっています。", decl.line)
+            self.store_decls[decl.scope] = decl
+            if not decl.fields:
+                raise self.error(
+                    f"store {decl.scope} には項目が1つ以上必要です。",
+                    decl.line)
+            if len(decl.fields) > 100:
+                raise self.error(
+                    "store の項目は100件までです。", decl.line)
+            seen: set[str] = set()
+            for field_decl in decl.fields:
+                if field_decl.name in seen:
+                    raise self.error(
+                        f"store の項目 {field_decl.name} が重なっています。",
+                        field_decl.line)
+                seen.add(field_decl.name)
+                if field_decl.type_name not in {
+                        "string", "number", "boolean"}:
+                    raise self.error(
+                        "store の型は string、number、boolean のどれかです。",
+                        field_decl.line)
+                if not field_decl.has_default:
+                    raise self.error(
+                        f"store の項目 {field_decl.name} には default が"
+                        "必要です。", field_decl.line)
+                value = field_decl.default
+                ok = {
+                    "string": isinstance(value, str),
+                    "number": isinstance(value, (int, float))
+                    and not isinstance(value, bool),
+                    "boolean": isinstance(value, bool),
+                }[field_decl.type_name]
+                if not ok:
+                    raise self.error(
+                        f"store の項目 {field_decl.name} の default が"
+                        "型と合っていません。", field_decl.line)
+                if isinstance(value, str):
+                    if len(value) > 4000:
+                        raise self.error(
+                            "store の文字列は4000文字以内にしてください。",
+                            field_decl.line)
+                    self._warn_token_like(value, field_decl.line)
+
+    def _inject_store_scope(self, scope: dict[str, str]) -> None:
+        # 💡 文脈にある対象の保存領域だけを使えるようにする
+        if "global" in self.store_decls:
+            scope["global_store"] = "store_global"
+        if "guild" in self.store_decls and "guild" in scope:
+            scope["guild_store"] = "store_guild"
+        if "member" in self.store_decls and (
+                "member" in scope or "author" in scope):
+            scope["member_store"] = "store_member"
+
+    # 📌 schedule 検査
+    def _check_schedules(self) -> None:
+        seen: set[str] = set()
+        for decl in self.program.schedules:
+            if decl.name in seen:
+                raise self.error(
+                    f"schedule {decl.name} が重なっています。", decl.line)
+            seen.add(decl.name)
+            self._check_permissions(decl.permissions, decl.line)
+            if decl.kind == "daily":
+                if parse_daily_time(decl.time_text) is None:
+                    raise self.error(
+                        'daily at は "07:00" のような HH:MM 形式で'
+                        "書いてください。", decl.line)
+                if load_timezone(decl.timezone_name) is None:
+                    raise self.error(
+                        f"知らない timezone {decl.timezone_name} です。"
+                        '例: "Asia/Tokyo"', decl.line)
+            else:
+                if not 60 <= decl.interval_seconds <= 7 * 86400:
+                    raise self.error(
+                        "every の間隔は1分〜7日にしてください。",
+                        decl.line)
+            if decl.per_guild:
+                scope = {"guild": "guild", "bot": "bot"}
+                context = "schedule"
+            else:
+                scope = {"bot": "bot"}
+                context = "schedule_global"
+            self._inject_store_scope(scope)
+            self._check_body(
+                decl.body, scope, context,
+                frozenset(decl.permissions), decl.per_guild)
 
     # 📌 モーダル検査
     def _check_modals(self) -> None:
@@ -534,6 +638,7 @@ class Checker:
                 self._check_default(option)
             scope[option.name] = OPTION_TYPE_MAP[option.type_name]
 
+        self._inject_store_scope(scope)
         self._check_body(command.body, scope, "command",
                          frozenset(command.permissions), command.guild_only)
 
@@ -622,25 +727,17 @@ class Checker:
                 )
             scope[stmt.name] = self._check_expr(stmt.value, scope, context, permissions, guild_only)
         elif isinstance(stmt, ast.Assign):
-            if stmt.name not in scope:
+            self._check_assign(stmt, scope, context, permissions,
+                               guild_only)
+        elif isinstance(stmt, ast.Reset):
+            self._check_expr(
+                stmt.target, scope, context, permissions, guild_only)
+            base_type = self._check_expr(
+                stmt.target.target, scope, context, permissions,
+                guild_only)
+            if not base_type.startswith("store_"):
                 raise self.error(
-                    f"変数 {stmt.name} がありません。"
-                    "最初は let で宣言してください。",
-                    stmt.line,
-                )
-            value_type = self._check_expr(stmt.value, scope, context, permissions, guild_only)
-            expected = scope[stmt.name]
-            if (
-                expected != "unknown"
-                and value_type != "unknown"
-                and expected != value_type
-            ):
-                raise self.error(
-                    f"変数 {stmt.name} は{_TYPE_NAMES_JA.get(expected, expected)}"
-                    f"ですが、{_TYPE_NAMES_JA.get(value_type, value_type)}を"
-                    "入れようとしています。",
-                    stmt.line,
-                )
+                    "reset できるのは store の項目だけです。", stmt.line)
         elif isinstance(stmt, ast.If):
             cond_type = self._check_expr(stmt.condition, scope, context, permissions, guild_only)
             if cond_type not in {"boolean", "unknown"}:
@@ -651,8 +748,10 @@ class Checker:
             if context not in {
                     "message", "command", "button", "select", "modal",
                     "message_edit", "reaction_add", "reaction_remove"}:
+                where = ("schedule の中" if context.startswith("schedule")
+                         else f"on {context} の中")
                 raise self.error(
-                    f"on {context} の中では reply を使えません。"
+                    f"{where}では reply を使えません。"
                     "send でチャンネルへ送ってください。", stmt.line
                 )
             if stmt.ephemeral and context not in {
@@ -711,6 +810,63 @@ class Checker:
             pass
         else:  # pragma: no cover - 内部エラー
             raise self.error("知らない文です。", getattr(stmt, "line", 1))
+
+    # 📌 代入の検査
+    def _check_assign(self, stmt: ast.Assign, scope: dict[str, str],
+                      context: str, permissions: frozenset,
+                      guild_only: bool) -> None:
+        value_type = self._check_expr(
+            stmt.value, scope, context, permissions, guild_only)
+        if isinstance(stmt.target, ast.Var):
+            name = stmt.target.name
+            if name not in scope:
+                raise self.error(
+                    f"変数 {name} がありません。"
+                    "最初は let で宣言してください。", stmt.line)
+            expected = scope[name]
+            if expected.startswith("store_"):
+                raise self.error(
+                    f"{name} 自体には代入できません。"
+                    f"項目へ代入してください（例: {name}.points = 1）。",
+                    stmt.line)
+        elif isinstance(stmt.target, ast.Property):
+            base_type = self._check_expr(
+                stmt.target.target, scope, context, permissions,
+                guild_only)
+            if not base_type.startswith("store_"):
+                raise self.error(
+                    "代入できるのは変数と store の項目だけです。",
+                    stmt.line)
+            expected = self._check_expr(
+                stmt.target, scope, context, permissions, guild_only)
+        else:
+            raise self.error(
+                "代入できるのは変数と store の項目だけです。", stmt.line)
+        if stmt.op == "-=":
+            if expected not in {"number", "unknown"} or value_type not in {
+                    "number", "unknown"}:
+                raise self.error(
+                    "-= の両側は数値にしてください。", stmt.line)
+            return
+        if stmt.op == "+=":
+            if expected == "string":
+                if value_type not in {
+                        "string", "number", "boolean", "unknown"}:
+                    raise self.error(
+                        "+= で文字列へ足せるのは文字列・数値・真偽値です。",
+                        stmt.line)
+                return
+            if expected not in {"number", "unknown"} or value_type not in {
+                    "number", "unknown"}:
+                raise self.error(
+                    "+= の両側は数値か文字列にしてください。", stmt.line)
+            return
+        if (expected != "unknown" and value_type != "unknown"
+                and expected != value_type):
+            raise self.error(
+                f"代入先は{_TYPE_NAMES_JA.get(expected, expected)}ですが、"
+                f"{_TYPE_NAMES_JA.get(value_type, value_type)}を"
+                "入れようとしています。", stmt.line)
 
     # 📌 サーバー管理操作の検査
     def _check_action(self, stmt: ast.ActionStmt, scope: dict[str, str],
@@ -1018,6 +1174,18 @@ class Checker:
             return "string"
         if isinstance(expr, ast.Var):
             if expr.name not in scope:
+                store_scopes = {
+                    "guild_store": "guild", "member_store": "member",
+                    "global_store": "global"}
+                if expr.name in store_scopes:
+                    scope_name = store_scopes[expr.name]
+                    if scope_name not in self.store_decls:
+                        raise self.error(
+                            f"{expr.name} を使うには store {scope_name} の"
+                            "宣言が必要です。", expr.line)
+                    raise self.error(
+                        f"この場所では {expr.name} を使えません。",
+                        expr.line)
                 raise self.error(f"変数 {expr.name} がありません。", expr.line)
             return scope[expr.name]
         if isinstance(expr, ast.Property):
@@ -1034,6 +1202,18 @@ class Checker:
                     "message_content が必要です。",
                     expr.line,
                 )
+            if target_type.startswith("store_"):
+                decl = self.store_decls.get(target_type.removeprefix(
+                    "store_"))
+                if decl is not None:
+                    for field_decl in decl.fields:
+                        if field_decl.name == expr.name:
+                            return field_decl.type_name
+                    raise self.error(
+                        f"{target_type.removeprefix('store_')}_store に"
+                        f"項目 {expr.name} がありません。使えるのは "
+                        + "、".join(f.name for f in decl.fields)
+                        + " です。", expr.line)
             props = PROPERTIES.get(target_type)
             if props is None:
                 if target_type == "unknown":
@@ -1083,6 +1263,21 @@ class Checker:
 
         if isinstance(expr.func, ast.Var):
             name = expr.func.name
+            if name in {"member_store_for", "guild_store_for"}:
+                scope_name = "member" if name == "member_store_for" else "guild"
+                if scope_name not in self.store_decls:
+                    raise self.error(
+                        f"{name} を使うには store {scope_name} の宣言が"
+                        "必要です。", expr.line)
+                require({1}, name)
+                types = arg_types()
+                allowed = ({"member", "user", "unknown"}
+                           if scope_name == "member"
+                           else {"guild", "unknown"})
+                if types[0] not in allowed:
+                    raise self.error(
+                        f"{name} の引数が正しくありません。", expr.line)
+                return f"store_{scope_name}"
             if name in {"find_channel", "find_role"}:
                 require({2}, name)
                 types = arg_types()
@@ -1118,7 +1313,8 @@ class Checker:
                 return "role" if name == "create_role" else "channel"
             raise self.error(
                 f"呼び出せるのは find_channel、find_role、create_role、"
-                f"create_channel とメソッドだけです。{name} は"
+                f"create_channel、member_store_for、guild_store_for と"
+                f"メソッドだけです。{name} は"
                 "呼び出せません。", expr.line)
         if isinstance(expr.func, ast.Property):
             target_type = self._check_expr(

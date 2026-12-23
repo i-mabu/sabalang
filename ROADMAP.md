@@ -39,16 +39,24 @@
 - 権限宣言（permission）と guild_only の検査強化、
   実行者・Bot双方の権限ゲート
 
-## 📌 第4段階: 運用
+## ✅ 第4段階: 保存と定時実行（v0.4.0）
 
-- Store（SQLite）
-- 定期実行
-- 複数サーバー対応
+- store（サーバー・メンバー・全体の保存領域、型付き宣言、
+  default 必須、reset、member_store_for / guild_store_for）
+- SQLite への永続化（既定は .saba ファイルの隣、
+  `--store` / `SABA_STORE_PATH` で変更、dry-run はメモリ内）
+- 定時実行（daily at + timezone、every 間隔、
+  サーバーごと / global、取りこぼしは再実行しない）
+- 代入の拡張（store 項目への代入、`+=` / `-=`）
+
+## 📌 第5段階: 運用
+
+- 複数サーバー対応の拡充
 - Docker / systemd 例
 - エラー通知
 - `saba new` / `saba test` / `saba doctor`
 
-## 📌 第5段階: 音声
+## 📌 第6段階: 音声
 
 - VC参加・退出
 - 音声再生

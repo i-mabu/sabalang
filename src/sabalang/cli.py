@@ -46,7 +46,9 @@ def _cmd_check(args: argparse.Namespace) -> int:
         f"OK: {program.bot.name}"
         f"（コマンド {len(program.commands)} 件、"
         f"ハンドラ {len(program.handlers)} 件、"
-        f"モーダル {len(program.modals)} 件）"
+        f"モーダル {len(program.modals)} 件、"
+        f"store {len(program.stores)} 件、"
+        f"schedule {len(program.schedules)} 件）"
     )
     return 0
 
@@ -93,7 +95,19 @@ def _cmd_run(args: argparse.Namespace) -> int:
             print(f"on {handler.event}{suffix}")
         for modal in program.modals:
             print(f"modal {modal.id}: {modal.title}")
-        fake = FakeDiscord(program)
+        for decl in program.stores:
+            fields = ", ".join(
+                f"{f.name}: {f.type_name}" for f in decl.fields)
+            print(f"store {decl.scope}: {fields}")
+        for decl in program.schedules:
+            if decl.kind == "daily":
+                timing = f"daily at {decl.time_text} {decl.timezone_name}"
+            else:
+                timing = f"every {decl.interval_seconds} seconds"
+            scope = "per guild" if decl.per_guild else "global"
+            print(f"schedule {decl.name}: {timing} ({scope})")
+        # 💡 dry-run は既定でメモリ内。--store 指定時だけ永続化する
+        fake = FakeDiscord(program, store_path=args.store)
         result = fake.dispatch_ready()
         _print_actions("ready", result)
         if args.message is not None:
@@ -200,6 +214,15 @@ def _cmd_run(args: argparse.Namespace) -> int:
                     "--event は " + "、".join(dispatchers)
                     + " のどれかです。")
             _print_actions(args.event, dispatchers[args.event]())
+        if args.schedule is not None:
+            guild = FakeGuild(channels=[
+                FakeChannel(name="ようこそ"), FakeChannel(
+                    id="200000000000000002", name="general")],
+                roles=[FakeRole(name="member")])
+            _print_actions(
+                "schedule",
+                fake.dispatch_schedule(args.schedule, guild=guild))
+        fake.close()
         return 0
 
     token = os.environ.get("DISCORD_TOKEN", "")
@@ -210,7 +233,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
         )
     from .discord_adapter import run_bot
 
-    run_bot(program, token)
+    # 💡 保存先の既定は .saba ファイルの隣（例: bot.store.db）
+    store_path = args.store or str(
+        Path(args.file).with_suffix(".store.db"))
+    run_bot(program, token, store_path=store_path)
     return 0
 
 
@@ -262,6 +288,11 @@ def build_parser() -> argparse.ArgumentParser:
                      help="dry-runで流す追加イベント名")
     run.add_argument("--emoji", default="📌",
                      help="dry-runのリアクション絵文字")
+    run.add_argument("--schedule", default=None,
+                     help="dry-runで手動実行する schedule 名")
+    run.add_argument("--store", default=None,
+                     help="store の保存先ファイル（SQLite）。"
+                          "dry-runでは指定時だけ永続化する")
     return parser
 
 

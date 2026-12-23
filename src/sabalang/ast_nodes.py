@@ -57,9 +57,11 @@ class Let:
 
 @dataclass
 class Assign:
-    name: str
+    # 💡 target は Var（変数）か Property（storeの項目）
+    target: Any
     value: Any
     line: int
+    op: str = "="
 
 
 @dataclass
@@ -198,6 +200,13 @@ class Stop:
     line: int
 
 
+@dataclass
+class Reset:
+    # 💡 target は store の項目（Property）
+    target: Any
+    line: int
+
+
 # 📌 宣言
 @dataclass
 class BotDecl:
@@ -262,9 +271,42 @@ class Command:
 
 
 @dataclass
+class StoreField:
+    name: str
+    type_name: str
+    line: int
+    default: Any = None
+    has_default: bool = False
+
+
+@dataclass
+class StoreDecl:
+    # 💡 scope は guild / member / global
+    scope: str
+    line: int
+    fields: list[StoreField] = field(default_factory=list)
+
+
+@dataclass
+class ScheduleDecl:
+    name: str
+    line: int
+    # 💡 kind は daily / interval
+    kind: str = "interval"
+    time_text: str = ""
+    timezone_name: str = "Asia/Tokyo"
+    interval_seconds: int = 0
+    per_guild: bool = True
+    permissions: list[str] = field(default_factory=list)
+    body: list[Any] = field(default_factory=list)
+
+
+@dataclass
 class Program:
     bot: BotDecl | None
     handlers: list[Handler] = field(default_factory=list)
     commands: list[Command] = field(default_factory=list)
     modals: list[ModalDecl] = field(default_factory=list)
+    stores: list[StoreDecl] = field(default_factory=list)
+    schedules: list[ScheduleDecl] = field(default_factory=list)
     filename: str | None = None

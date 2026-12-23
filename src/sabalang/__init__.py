@@ -15,8 +15,9 @@ from .fake import (
     FakeVoiceState,
 )
 from .parser import parse_source
+from .store import MemoryStore, SqliteStore
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "CheckResult",
@@ -29,7 +30,9 @@ __all__ = [
     "FakeRole",
     "FakeUser",
     "FakeVoiceState",
+    "MemoryStore",
     "SabaError",
+    "SqliteStore",
     "__version__",
     "check_program",
     "parse_source",

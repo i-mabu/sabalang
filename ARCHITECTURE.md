@@ -10,6 +10,8 @@ src/sabalang/
   ast_nodes.py        構文木
   checker.py          型・権限・intent の検査
   runtime.py          式と文の評価、メンション無効化
+  store.py            保存領域（メモリ / SQLite、範囲ビュー）
+  scheduling.py       定時実行の時刻計算
   fake.py             偽Discord環境（テスト・dry-run）
   discord_adapter.py  discord.py による実接続（任意依存）
   cli.py              saba コマンド
@@ -37,12 +39,16 @@ src/sabalang/
    - 偽Discord: 記録だけする（テスト、dry-run）。
      部品のセッション（所有者、期限、ページ位置）も保持し、
      ボタン・選択・モーダル送信を再現する。管理操作は
-     偽メンバー・偽ロール・偽チャンネルの状態へ反映する
+     偽メンバー・偽ロール・偽チャンネルの状態へ反映する。
+     store はメモリ内（store_path 指定時は SQLite）、
+     定時実行は偽の時計で発火を再現する
    - 実Discord: discord.py で送信する。Embed は discord.Embed、
      ボタン・選択は discord.ui.View、モーダルは discord.ui.Modal
      へ変換する。永続部品は起動時に add_view で登録する。
      管理操作は discord.py のメンバー・ロール・チャンネル
-     操作へ変換し、権限不足は日本語エラーへそろえる
+     操作へ変換し、権限不足は日本語エラーへそろえる。
+     store は SQLite ファイルへ永続化し、定時実行は
+     asyncio タスクで次回時刻まで待って実行する
 
 ## 設計判断
 
@@ -72,3 +78,12 @@ src/sabalang/
 - **無い値**: 検索で見つからない対象は `none` になり、
   `exists` と `== none` で分岐できる。`none` のプロパティを
   読むと日本語エラーになる。
+- **保存領域の範囲**: store は guild / member / global の3範囲で、
+  項目は型と default を宣言する。member はサーバーとメンバーの
+  組で分け、サーバーをまたいで漏れない。未保存の項目は default を
+  返し、reset で default へ戻る。保存先は SQLite
+  （dry-run とテストはメモリ内）で、値は文字列・数値・真偽値だけ。
+- **定時実行**: daily はタイムゾーン付きの壁時計、every は間隔で
+  次回を計算する。既定はサーバーごとに実行し、global は全体で
+  1回だけ。止まっていた間の取りこぼしは再実行せず、再起動後の
+  次回から数える。間隔の下限は1分。

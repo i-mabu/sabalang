@@ -1,5 +1,25 @@
 # 📝 更新履歴
 
+## v0.4.0 - 2026-12-23
+
+第4段階（保存と定時実行）。
+
+- store 宣言（guild / member / global の3範囲、型付き項目、
+  default 必須）と `guild_store` / `member_store` / `global_store`
+- store 項目への代入（`=` / `+=` / `-=`）、`reset`、
+  `member_store_for(member)` / `guild_store_for(guild)`
+- SQLite への永続化。実接続の既定は `.saba` ファイルの隣
+  （例: `bot.store.db`）、`--store` と環境変数 `SABA_STORE_PATH`
+  で変更可能。dry-run は既定でメモリ内のみ
+- schedule 宣言（`daily at "HH:MM"` + `timezone`、
+  `every 数値 単位`）。既定はサーバーごとに実行、`global` で
+  全体1回。間隔は1分〜7日、取りこぼしは再実行しない
+- 偽Discordの定時実行API（`dispatch_schedule`、`set_clock`、
+  `advance_time` の定時発火、`next_schedule_time`）と
+  store の永続化再現（`store_path`）
+- CLI dry-run の `--schedule` / `--store`
+- サンプル `examples/points.saba`
+
 ## v0.3.0 - 2026-12-23
 
 第3段階（サーバー管理）。
