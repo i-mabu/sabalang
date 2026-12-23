@@ -928,7 +928,7 @@ def run_doctor(path_text: str = "bot.saba",
                     "外部コマンドなら SABA_STT_COMMAND を"
                     "設定してください"))
         if voice_kinds & {"process_image", "overlay_image",
-                          "make_image"}:
+                          "make_image", "frame_image"}:
             try:
                 import PIL  # noqa: F401
                 checks.append(DoctorCheck(

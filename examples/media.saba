@@ -29,8 +29,8 @@ command media_card {
   guild_only
   let card = make_image("generated/card.png", {width: 800, height: 450, color: "#5865F2", text: "SabaLang", overwrite: true})
   let small = process_image(card, "generated/card-small.png", {width: 400, overwrite: true})
-  let frame = local_file("assets/frame.png")
-  let framed = overlay_image(small, frame, "generated/card-framed.png", {width: 400, height: 225, overwrite: true})
+  # 💡 額縁は素材なしで生成できます（金・影付き・プレート付き）
+  let framed = frame_image(small, "generated/card-framed.png", {width: 400, style: "gold", shadow: true, title: "SabaLang", overwrite: true})
   let info = image_info(framed)
   reply {
     content "カードを作りました（{info.width}×{info.height}）"

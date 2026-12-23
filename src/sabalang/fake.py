@@ -38,6 +38,7 @@ from .media import (
     guess_content_type,
     image_info as media_image_info,
     make_image_bytes,
+    frame_image_bytes,
     overlay_image_bytes,
     process_image_bytes,
     validate_relative_path,
@@ -1781,6 +1782,23 @@ class _RecordingAdapter:
             dest.rsplit("/", 1)[-1], options)
         result = self._store_file(dest, output, options,
                                   "overlay_image")
+        result.width = width
+        result.height = height
+        return result
+
+    def frame_image(self, source: Any, dest: str,
+                    options: dict[str, Any]) -> LocalFile:
+        dest = validate_relative_path(dest, "frame_image",
+                                      IMAGE_EXTENSIONS)
+        data, filename = self._source_bytes(source, "frame_image")
+        max_size = options.get("max_size")
+        if max_size is not None and len(data) > int(max_size):
+            raise SabaError(
+                f"画像が大きすぎます（{int(max_size)}バイトまで）。")
+        output, width, height = frame_image_bytes(
+            data, filename, dest.rsplit("/", 1)[-1], options)
+        result = self._store_file(dest, output, options,
+                                  "frame_image")
         result.width = width
         result.height = height
         return result

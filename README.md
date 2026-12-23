@@ -4,7 +4,7 @@ Discordbot専用言語。拡張子は `.saba`、コマンドは `saba` です。
 
 | 項目 | 内容 |
 |---|---|
-| バージョン | v0.20.4 |
+| バージョン | v0.21.0 |
 | 状態 | 第20段階（状態・招待・連携） |
 | 実装 | Python 3.11+ |
 | ライセンス | MIT |
@@ -1988,6 +1988,13 @@ command card {
 - `overlay_image(file, "assets/frame.png",
   "generated/framed.png", {x, y, width, height, overwrite})`
   で額縁のような重ね合わせができます。
+- `frame_image(file, "generated/framed.png", {style, shadow,
+  title, author, width, frame_width, overwrite})` で、素材
+  ファイルなしに額縁そのものを生成して付けられます。`style` は
+  `gold`（金）/ `wood`（木）/ `black`（黒）/ `white`（白）/
+  `silver`（銀）、`shadow` は既定で有効（壁と影付き）、
+  `title` / `author` を書くと下辺のプレートへ刻みます
+  （文字入れには Pillow が必要です）。
 - `image_info(file)` は `filename` / `extension` /
   `format` / `size` / `width` / `height` / `content_type`
   のレコードを返します。

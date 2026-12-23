@@ -509,6 +509,370 @@ def overlay_image_bytes(base_data: bytes, base_name: str,
     return encode_png(width, height, result), width, height
 
 
+# 📌 額縁生成（素材ファイル不要）
+# 💡 スタイル名は英語・日本語のどちらでも書けます
+FRAME_STYLES = {
+    "gold": "gold", "金": "gold",
+    "wood": "wood", "木": "wood",
+    "black": "black", "黒": "black",
+    "white": "white", "白": "white",
+    "silver": "silver", "銀": "silver",
+}
+# 💡 (暗い色, 基本色, 明るい色, 内側の縁取り, プレート地, プレート文字)
+_FRAME_PALETTES = {
+    "gold": ((122, 82, 8), (184, 134, 30), (246, 211, 101),
+             (255, 242, 176), (146, 104, 24), (255, 246, 214)),
+    "wood": ((62, 36, 18), (107, 63, 34), (156, 102, 58),
+             (214, 176, 128), (84, 52, 28), (246, 230, 205)),
+    "black": ((8, 8, 10), (28, 28, 33), (74, 74, 84),
+              (150, 150, 160), (38, 38, 44), (235, 235, 240)),
+    "white": ((176, 168, 152), (232, 227, 216), (255, 253, 248),
+              (198, 188, 168), (240, 236, 226), (84, 76, 62)),
+    "silver": ((110, 118, 128), (176, 184, 194), (238, 242, 246),
+               (255, 255, 255), (150, 158, 168), (32, 38, 46)),
+}
+_FONT_CANDIDATES = (
+    "/usr/share/fonts/opentype/noto/NotoSerifCJK-Bold.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+)
+
+
+def _mix(color_a: tuple[int, int, int], color_b: tuple[int, int, int],
+         ratio: float) -> tuple[int, int, int]:
+    ratio = max(0.0, min(1.0, ratio))
+    return tuple(int(a + (b - a) * ratio)  # type: ignore[return-value]
+                 for a, b in zip(color_a, color_b))
+
+
+def _frame_text(value: Any, what: str) -> str:
+    if value is None:
+        return ""
+    text = " ".join(str(value).split())
+    if len(text) > 100:
+        raise SabaError(f"frame_image の {what} は100文字までに"
+                        "してください。")
+    return text
+
+
+def frame_image_bytes(data: bytes, source_name: str, output_name: str,
+                      options: dict[str, Any]) -> tuple[bytes, int, int]:
+    """素材なしで額縁を生成して画像へ付ける。
+
+    options: style（gold/wood/black/white/silver、金/木/黒/白/銀）、
+    shadow（既定 true、壁と影付き）、title / author（下辺の
+    プレートへ刻む、任意）、width（中身の幅、省略時は元の幅）、
+    frame_width（額縁の太さ、省略時は自動）。
+    """
+    import math
+
+    source_ext = extension_of(source_name)
+    output_ext = extension_of(output_name)
+    if source_ext not in IMAGE_EXTENSIONS:
+        raise SabaError("額縁を付けられるのは画像ファイルです。")
+    if output_ext not in IMAGE_EXTENSIONS:
+        raise SabaError("出力先は画像ファイルにしてください。")
+    style_key = str(options.get("style") or "gold").strip().lower()
+    style = FRAME_STYLES.get(style_key)
+    if style is None:
+        raise SabaError(
+            "frame_image の style は gold（金）、wood（木）、"
+            "black（黒）、white（白）、silver（銀）のどれかです。")
+    shadow = options.get("shadow", True)
+    if not isinstance(shadow, bool):
+        raise SabaError("frame_image の shadow は true か false です。")
+    title = _frame_text(options.get("title"), "title")
+    author = _frame_text(options.get("author"), "author")
+    try:
+        from PIL import Image, ImageDraw, ImageFilter, ImageFont
+    except ImportError:
+        Image = None  # type: ignore[assignment]
+    if (title or author) and Image is None:
+        raise SabaError(
+            "プレートの文字入れには Pillow が必要です。"
+            "pip install Pillow で入れてください。")
+    if output_ext != ".png" and Image is None:
+        raise SabaError(
+            "PNG以外の出力には Pillow が必要です。"
+            "pip install Pillow で入れてください。")
+
+    # 💡 中身を読み込み、指定幅へ滑らかに縮小する
+    target_w = int(options.get("width", 0) or 0)
+    if target_w and not 16 <= target_w <= 4000:
+        raise SabaError("frame_image の width は16〜4000に"
+                        "してください。")
+    if Image is not None:
+        import io
+        try:
+            with Image.open(io.BytesIO(data)) as opened:
+                # 💡 EXIFの向きを反映してから使う（スマホ写真対策）
+                from PIL import ImageOps
+                picture = ImageOps.exif_transpose(opened).convert("RGBA")
+        except Exception:
+            raise SabaError("画像ファイルが読めませんでした。") from None
+        if picture.width * picture.height > MAX_IMAGE_PIXELS:
+            raise SabaError("画像の大きさが上限を超えています。")
+        if target_w and target_w != picture.width:
+            target_h = max(1, round(picture.height * target_w
+                                    / picture.width))
+            picture = picture.resize((target_w, target_h),
+                                     Image.LANCZOS)
+        inner_w, inner_h = picture.size
+        inner = list(picture.getdata())
+        inner_has_alpha = picture.getchannel("A").getextrema()[0] < 255
+    else:
+        if source_ext != ".png":
+            raise SabaError(
+                "PNG以外の画像加工には Pillow が必要です。"
+                "pip install Pillow で入れてください。")
+        inner_w, inner_h, inner = decode_png(data)
+        inner_has_alpha = any(pixel[3] < 255 for pixel in inner)
+        if target_w and target_w != inner_w:
+            inner_w, inner_h, inner = _transform_pixels(
+                inner_w, inner_h, inner, {"width": target_w})
+
+    # 💡 寸法を決める（額縁・マット・プレート・影の余白）
+    frame_w = int(options.get("frame_width", 0) or 0)
+    if frame_w and not 8 <= frame_w <= 240:
+        raise SabaError("frame_image の frame_width は8〜240に"
+                        "してください。")
+    if not frame_w:
+        frame_w = max(20, min(76, round(inner_w * 0.062)))
+    mat = max(10, round(frame_w * 0.55))
+    scale = max(0.5, inner_w / 800)
+    plate_lines = [line for line in (title, author) if line]
+    bottom_w = frame_w
+    if plate_lines:
+        bottom_w = max(frame_w, round((64 if len(plate_lines) > 1
+                                       else 52) * scale))
+    pad = round(frame_w * 0.95) if shadow else 0
+    total_w = pad * 2 + frame_w * 2 + mat * 2 + inner_w
+    total_h = (pad * 2 + frame_w + bottom_w + mat * 2 + inner_h)
+    if total_w * total_h > MAX_IMAGE_PIXELS:
+        raise SabaError("画像の大きさが上限を超えています。")
+    dark, base, light, trim, plate_bg, plate_fg = _FRAME_PALETTES[style]
+    canvas: list[tuple[int, int, int, int]] = [
+        (0, 0, 0, 0)] * (total_w * total_h)
+
+    def fill_rect(x0: int, y0: int, x1: int, y1: int,
+                  color: tuple[int, int, int], alpha: int = 255) -> None:
+        # 💡 行スライスで一括塗りする（画素ごとのループを避ける）
+        x0, y0 = max(0, x0), max(0, y0)
+        x1, y1 = min(total_w - 1, x1), min(total_h - 1, y1)
+        if x1 < x0 or y1 < y0:
+            return
+        row = [(color[0], color[1], color[2], alpha)] * (x1 - x0 + 1)
+        for y in range(y0, y1 + 1):
+            canvas[y * total_w + x0:y * total_w + x1 + 1] = row
+
+    def blend_rect(x0: int, y0: int, x1: int, y1: int,
+                   color: tuple[int, int, int], ratio: float) -> None:
+        x0, y0 = max(0, x0), max(0, y0)
+        x1, y1 = min(total_w - 1, x1), min(total_h - 1, y1)
+        if x1 < x0 or y1 < y0 or ratio <= 0:
+            return
+        keep = 1 - ratio
+        cr, cg, cb = color[0] * ratio, color[1] * ratio, color[2] * ratio
+        for y in range(y0, y1 + 1):
+            base_i = y * total_w + x0
+            canvas[base_i:base_i + x1 - x0 + 1] = [
+                (int(r * keep + cr), int(g * keep + cg),
+                 int(b * keep + cb), a)
+                for r, g, b, a in canvas[base_i:base_i + x1 - x0 + 1]]
+
+    # 💡 壁（影のときだけ）と、ぼかした影
+    fx, fy = pad, pad
+    fw, fh = total_w - pad * 2, total_h - pad * 2
+    if shadow:
+        for y in range(total_h):
+            wall = _mix((238, 235, 229), (214, 210, 201),
+                        y / max(1, total_h - 1))
+            fill_rect(0, y, total_w - 1, y, wall)
+        blur = max(6, round(frame_w * 0.45))
+        off_x, off_y = round(pad * 0.32), round(pad * 0.42)
+        sx0, sy0 = fx + off_x, fy + off_y
+        sx1, sy1 = sx0 + fw - 1, sy0 + fh - 1
+        for y in range(max(0, sy0 - blur), min(total_h, sy1 + blur + 1)):
+            dy = max(sy0 - y, y - sy1, 0)
+            if dy >= blur:
+                continue
+            base_i = y * total_w
+            if fy <= y < fy + fh:
+                spans = ((max(0, sx0 - blur), fx - 1),
+                         (fx + fw, min(total_w - 1, sx1 + blur)))
+            else:
+                spans = ((max(0, sx0 - blur),
+                          min(total_w - 1, sx1 + blur)),)
+            for span_x0, span_x1 in spans:
+              for x in range(span_x0, span_x1 + 1):
+                dx = max(sx0 - x, x - sx1, 0)
+                dist = math.hypot(dx, dy)
+                if dist < blur:
+                    ratio = (1 - dist / blur) ** 2 * 0.42
+                    r, g, b, _a = canvas[base_i + x]
+                    canvas[base_i + x] = (int(r * (1 - ratio)),
+                                          int(g * (1 - ratio)),
+                                          int(b * (1 - ratio)), 255)
+
+    # 💡 額縁本体：同心の矩形で断面の盛り上がりを表す
+    fill_rect(fx, fy, fx + fw - 1, fy + fh - 1, base)
+    steps = max(frame_w, bottom_w)
+    for i in range(steps):
+        depth = min(i / frame_w, 1.0)
+        profile = math.sin(depth * math.pi * 0.82)
+        color = _mix(dark, base, 0.25 + profile * 0.75)
+        if style == "wood":
+            grain = math.sin(i * 0.9 + math.sin(i * 0.23) * 2.4)
+            color = _mix(color, dark if grain > 0 else light,
+                         abs(grain) * 0.18)
+        if i < max(2, round(frame_w * 0.05)):
+            color = _mix(color, dark, 0.55)
+        x0, y0 = fx + i, fy + i
+        x1, y1 = fx + fw - 1 - i, fy + fh - 1 - i
+        if i < frame_w:
+            fill_rect(x0, y0, x1, y0, color)          # 上辺
+            fill_rect(x0, y0, x0, y1, color)          # 左辺
+            fill_rect(x1, y0, x1, y1, color)          # 右辺
+        if i < bottom_w:
+            fill_rect(x0, y1, x1, y1, color)          # 下辺
+    # 💡 上辺・左辺に光、下辺・右辺に影を落とす
+    for i in range(frame_w):
+        fade = math.sin(min(1.0, i / frame_w) * math.pi)
+        blend_rect(fx + i, fy + i, fx + fw - 1 - i, fy + i,
+                   light, 0.16 * fade)
+        blend_rect(fx + i, fy + i, fx + i, fy + fh - 1 - i,
+                   light, 0.10 * fade)
+        blend_rect(fx + fw - 1 - i, fy + i, fx + fw - 1 - i,
+                   fy + fh - 1 - i, dark, 0.08 * fade)
+    for i in range(bottom_w):
+        fade = math.sin(min(1.0, i / bottom_w) * math.pi)
+        blend_rect(fx + i, fy + fh - 1 - i, fx + fw - 1 - i,
+                   fy + fh - 1 - i, dark, 0.14 * fade)
+    # 💡 内側の縁取り線
+    trim_w = max(2, round(frame_w * 0.07))
+    for i in range(trim_w):
+        x0 = fx + frame_w - trim_w + i
+        y0 = fy + frame_w - trim_w + i
+        x1 = fx + fw - frame_w + trim_w - 1 - i
+        y1 = fy + fh - bottom_w + trim_w - 1 - i
+        fill_rect(x0, y0, x1, y0, trim)
+        fill_rect(x0, y1, x1, y1, trim)
+        fill_rect(x0, y0, x0, y1, trim)
+        fill_rect(x1, y0, x1, y1, trim)
+    # 💡 四隅の飾り（ひし形）
+    corner = max(5, round(frame_w * 0.20))
+    corner_color = _mix(base, light, 0.65)
+    for cx, cy in ((fx + frame_w // 2, fy + frame_w // 2),
+                   (fx + fw - frame_w // 2 - 1, fy + frame_w // 2),
+                   (fx + frame_w // 2, fy + fh - bottom_w // 2 - 1),
+                   (fx + fw - frame_w // 2 - 1,
+                    fy + fh - bottom_w // 2 - 1)):
+        for dy in range(-corner, corner + 1):
+            span = corner - abs(dy)
+            fill_rect(cx - span, cy + dy, cx + span, cy + dy,
+                      corner_color)
+
+    # 💡 マット（台紙）と中身
+    mx, my = fx + frame_w, fy + frame_w
+    mw, mh = fw - frame_w * 2, fh - frame_w - bottom_w
+    for y in range(my, my + mh):
+        fill_rect(mx, y, mx + mw - 1, y,
+                  _mix((250, 248, 242), (238, 234, 224),
+                       (y - my) / max(1, mh - 1)))
+    ix, iy = mx + mat, my + mat
+    has_alpha = inner_has_alpha
+    for y in range(inner_h):
+        row = inner[y * inner_w:(y + 1) * inner_w]
+        if has_alpha:
+            row = [(
+                int(r * a / 255 + 246 * (1 - a / 255)),
+                int(g * a / 255 + 243 * (1 - a / 255)),
+                int(b * a / 255 + 235 * (1 - a / 255)), 255)
+                for r, g, b, a in row]
+        # 💡 不透明なら行をそのまま使う
+        canvas[(iy + y) * total_w + ix:
+               (iy + y) * total_w + ix + inner_w] = row
+    # 💡 中身の内影（上・左）
+    for i in range(6):
+        blend_rect(ix, iy + i, ix + inner_w - 1, iy + i,
+                   (0, 0, 0), (6 - i) * 0.045)
+        blend_rect(ix + i, iy, ix + i, iy + inner_h - 1,
+                   (0, 0, 0), (6 - i) * 0.035)
+
+    if Image is None:
+        return encode_png(total_w, total_h, canvas), total_w, total_h
+
+    import io
+    result = Image.new("RGBA", (total_w, total_h))
+    result.putdata(canvas)
+    # 💡 プレート（タイトル・作者）を下辺中央へ刻む
+    if plate_lines:
+        draw = ImageDraw.Draw(result)
+        font_path = next((path for path in _FONT_CANDIDATES
+                          if Path(path).exists()), "")
+        plate_h = min(bottom_w - round(10 * scale),
+                      round((58 if len(plate_lines) > 1 else 42)
+                            * scale))
+        plate_h = max(plate_h, 24)
+        sizes = [round(24 * scale), round(18 * scale)]
+
+        def load_font(size: int) -> Any:
+            if font_path:
+                return ImageFont.truetype(font_path, max(10, size))
+            return ImageFont.load_default()
+
+        def fit_text(text: str, size: int, max_w: int) -> Any:
+            while size > 10:
+                font = load_font(size)
+                if draw.textlength(text, font=font) <= max_w:
+                    return font, text
+                size -= 2
+            font = load_font(10)
+            while text and draw.textlength(text + "…",
+                                           font=font) > max_w:
+                text = text[:-1]
+            return font, text + "…" if text else ""
+
+        max_text_w = round(fw * 0.62)
+        fitted = [fit_text(line, sizes[min(i, 1)], max_text_w)
+                  for i, line in enumerate(plate_lines)]
+        text_w = max(draw.textlength(text, font=font)
+                     for font, text in fitted)
+        plate_w = int(min(fw - frame_w, text_w + 44 * scale))
+        plate_x = fx + (fw - plate_w) // 2
+        plate_y = fy + fh - bottom_w + (bottom_w - plate_h) // 2
+        radius = max(4, round(6 * scale))
+        draw.rounded_rectangle(
+            [plate_x, plate_y, plate_x + plate_w, plate_y + plate_h],
+            radius=radius, fill=plate_bg + (255,),
+            outline=_mix(plate_bg, (0, 0, 0), 0.35) + (255,),
+            width=max(1, round(2 * scale)))
+        draw.rounded_rectangle(
+            [plate_x + 3, plate_y + 3, plate_x + plate_w - 3,
+             plate_y + plate_h - 3],
+            radius=max(3, radius - 2),
+            outline=_mix(plate_bg, (255, 255, 255), 0.35) + (255,),
+            width=1)
+        heights = [round(font.size * 1.18) for font, _text in fitted]
+        cursor = plate_y + (plate_h - sum(heights)) / 2
+        for (font, text), line_h in zip(fitted, heights):
+            draw.text((plate_x + plate_w / 2, cursor + line_h / 2),
+                      text, font=font, fill=plate_fg + (255,),
+                      anchor="mm")
+            cursor += line_h
+    buffer = io.BytesIO()
+    format_name = {".jpg": "JPEG", ".jpeg": "JPEG", ".png": "PNG",
+                   ".gif": "GIF", ".webp": "WEBP",
+                   ".bmp": "BMP"}[output_ext]
+    save_image = (result.convert("RGB")
+                  if format_name in {"JPEG", "BMP"} else result)
+    save_image.save(buffer, format=format_name)
+    return buffer.getvalue(), total_w, total_h
+
+
 def image_info(data: bytes, filename: str) -> dict[str, Any]:
     width, height = png_size(data)
     if not width:

@@ -51,6 +51,7 @@ from .media import (
     guess_content_type,
     image_info as media_image_info,
     make_image_bytes,
+    frame_image_bytes,
     overlay_image_bytes,
     process_image_bytes,
     validate_relative_path,
@@ -3910,6 +3911,25 @@ def run_bot(program: ast.Program, token: str,
                 data, filename, over, over_name, path.name, options)
             result = self._write_bot_file(
                 relative, path, output, options, "overlay_image")
+            result.width = width
+            result.height = height
+            return result
+
+        async def frame_image(self, source: Any, dest: str,
+                              options: dict[str, Any]) -> LocalFile:
+            relative, path = self._resolve_bot_path(
+                dest, "frame_image", IMAGE_EXTENSIONS)
+            data, filename = await self._source_bytes(
+                source, "frame_image")
+            max_size = options.get("max_size")
+            if max_size is not None and len(data) > int(max_size):
+                raise SabaError(
+                    f"画像が大きすぎます（{int(max_size)}バイトまで）。")
+            # 💡 画像生成は重いので別スレッドで回す
+            output, width, height = await asyncio.to_thread(
+                frame_image_bytes, data, filename, path.name, options)
+            result = self._write_bot_file(
+                relative, path, output, options, "frame_image")
             result.width = width
             result.height = height
             return result

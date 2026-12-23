@@ -292,7 +292,8 @@ class ExecutionResult:
             "lock_channel", "unlock_channel", "send_sticker",
             "leave_guild",
             "download_attachment", "make_image", "process_image",
-            "overlay_image", "transcribe_file", "reaction_users",
+            "overlay_image", "frame_image", "transcribe_file",
+            "reaction_users",
         }
         return [a for a in self.actions if a.kind in kinds]
 
@@ -4356,7 +4357,8 @@ class Runtime:
         if name in {
                 "local_file", "spoiler_file", "download_attachment",
                 "make_image", "process_image", "overlay_image",
-                "image_info", "transcribe_file", "reaction_users",
+                "frame_image", "image_info", "transcribe_file",
+                "reaction_users",
                 "list_reaction_users", "guild_emoji", "emoji_mention",
                 "has_permission", "has_any_permission",
                 "has_all_permissions", "member_permissions",
@@ -4518,8 +4520,8 @@ class Runtime:
                 kind=name, text=to_text(result), target=result))
             return result
         if name in {"download_attachment", "make_image",
-                    "process_image", "overlay_image", "image_info",
-                    "transcribe_file"}:
+                    "process_image", "overlay_image", "frame_image",
+                    "image_info", "transcribe_file"}:
             allowed = {
                 "download_attachment": {"max_size", "extensions",
                                         "overwrite"},
@@ -4534,18 +4536,23 @@ class Runtime:
                 "overlay_image": {"x", "y", "width", "height",
                                   "description", "spoiler",
                                   "overwrite", "max_size"},
+                "frame_image": {"style", "shadow", "title", "author",
+                                "width", "frame_width", "description",
+                                "spoiler", "overwrite", "max_size"},
                 "image_info": set(),
                 "transcribe_file": {"language", "prompt"},
             }[name]
             counts = {
                 "download_attachment": {2, 3}, "make_image": {1, 2},
                 "process_image": {2, 3}, "overlay_image": {3, 4},
+                "frame_image": {2, 3},
                 "image_info": {1}, "transcribe_file": {1, 2},
             }[name]
             self._require_args(name, args, counts, line)
             option_index = {
                 "download_attachment": 2, "make_image": 1,
                 "process_image": 2, "overlay_image": 3,
+                "frame_image": 2,
                 "image_info": 1, "transcribe_file": 1,
             }[name]
             options = self._options_record(

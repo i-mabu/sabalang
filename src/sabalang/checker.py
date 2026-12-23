@@ -1254,6 +1254,7 @@ class Checker:
             "find_soundboard_sound",
             "local_file", "spoiler_file", "download_attachment",
             "make_image", "process_image", "overlay_image",
+            "frame_image",
             "image_info", "transcribe_file", "reaction_users",
             "list_reaction_users", "guild_emoji", "emoji_mention",
             "has_permission", "has_any_permission",
@@ -6385,6 +6386,7 @@ class Checker:
         if name in {
                 "local_file", "spoiler_file", "download_attachment",
                 "make_image", "process_image", "overlay_image",
+                "frame_image",
                 "image_info", "transcribe_file", "reaction_users",
                 "list_reaction_users", "guild_emoji", "emoji_mention",
                 "has_permission", "has_any_permission",
@@ -6594,6 +6596,40 @@ class Checker:
             check_record(3, {"x", "y", "width", "height",
                              "description", "spoiler", "overwrite",
                              "max_size"})
+            return "file"
+        if name == "frame_image":
+            require({2, 3},
+                    'frame_image(file, "generated/framed.png", '
+                    '{style: "gold", shadow: true, title: "題名", '
+                    'author: "作者"})')
+            found = types()
+            if found[0] not in {"attachment", "file", "string",
+                                "unknown"}:
+                raise self.error(
+                    "frame_image の1番目は画像にしてください。",
+                    expr.line)
+            if found[1] not in {"string", "unknown"}:
+                raise self.error(
+                    "frame_image の2番目は出力先のパスに"
+                    "してください。", expr.line)
+            check_path_literal(1, image_exts, name)
+            check_record(2, {"style", "shadow", "title", "author",
+                             "width", "frame_width", "description",
+                             "spoiler", "overwrite", "max_size"})
+            # 💡 固定値のstyleは検査時に弾く
+            if len(expr.args) > 2 and isinstance(
+                    expr.args[2], ast.RecordLiteral):
+                for key, value in expr.args[2].items:
+                    if key == "style" and isinstance(
+                            value, ast.Literal) and isinstance(
+                            value.value, str) and value.value.strip(
+                            ).lower() not in {
+                            "gold", "wood", "black", "white",
+                            "silver", "金", "木", "黒", "白", "銀"}:
+                        raise self.error(
+                            "frame_image の style は gold（金）、"
+                            "wood（木）、black（黒）、white（白）、"
+                            "silver（銀）のどれかです。", expr.line)
             return "file"
         if name == "image_info":
             require({1}, "image_info(file)")

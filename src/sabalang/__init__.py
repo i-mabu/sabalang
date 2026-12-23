@@ -49,7 +49,7 @@ from .stt import Recording, SpeechToText, Transcript
 from .store import MemoryStore, SqliteStore
 from .tts import TextToSpeech
 
-__version__ = "0.20.4"
+__version__ = "0.21.0"
 
 __all__ = [
     "CheckResult",
