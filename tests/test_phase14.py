@@ -174,12 +174,14 @@ command demo {
 
     def test_ci_media_permissions_passes_role_option(self) -> None:
         # 💡 v0.12/v0.13 の CI 失敗（必須 role 未指定）の再発防止
-        ci = (ROOT / ".github/workflows/ci.yml").read_text()
+        ci = (ROOT / ".github/workflows/ci.yml").read_text(
+            encoding="utf-8")
         self.assertIn(
             "--command media_permissions --option role=", ci)
 
     def test_voice_recv_extra_declared(self) -> None:
-        pyproject = (ROOT / "pyproject.toml").read_text()
+        pyproject = (ROOT / "pyproject.toml").read_text(
+            encoding="utf-8")
         self.assertIn("voice-recv", pyproject)
         self.assertIn("discord-ext-voice-recv", pyproject)
 

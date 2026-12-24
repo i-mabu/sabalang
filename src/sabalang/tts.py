@@ -12,7 +12,6 @@
 
 import json
 import os
-import shlex
 import subprocess
 import tempfile
 import urllib.error
@@ -22,6 +21,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from .errors import SabaError
+from .extras import split_command
 
 # 💡 合成結果の上限。暴走したエンジンから守る
 _MAX_AUDIO_BYTES = 20 * 1024 * 1024
@@ -186,7 +186,7 @@ class TextToSpeech:
     def _synthesize_command(self, text: str, speaker: int,
                             rate: float) -> Path:
         try:
-            argv = shlex.split(self.command)
+            argv = split_command(self.command)
         except ValueError as exc:
             raise SabaError(
                 "SABA_TTS_COMMAND の書き方が正しくありません。"

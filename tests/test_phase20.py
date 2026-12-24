@@ -1,6 +1,7 @@
 # 📌 第20段階のテスト
 import json
 import sqlite3
+import sys
 import tempfile
 import threading
 import unittest
@@ -394,9 +395,12 @@ command c {
 
     def test_run_external_command_real_echo(self):
         from sabalang.ast_nodes import ExternalCommandDecl
+        # 💡 /bin/echoはWindowsに無いためPython自身で代用する
         decl = ExternalCommandDecl(
-            name="echo", command="/bin/echo", line=1)
-        result = run_external_command(decl, ["hello"], "")
+            name="echo", command=sys.executable, line=1)
+        result = run_external_command(
+            decl, ["-c", "import sys; print(sys.argv[1])", "hello"],
+            "")
         self.assertEqual(result["exit_code"], 0)
         self.assertIn("hello", result["stdout"])
 

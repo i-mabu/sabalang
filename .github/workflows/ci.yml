@@ -59,7 +59,9 @@ jobs:
             grep -E "^(FAIL|ERROR):" test-output.txt | while IFS= read -r line; do
               echo "::error::$line"
             done
-            tail -n 60 test-output.txt
+            tail -n 40 test-output.txt | while IFS= read -r line; do
+              echo "::error::${line//%/%25}"
+            done
             exit 1
           fi
           if grep -Eq "skipped=[1-9]|\.\.\. skipped" test-output.txt; then

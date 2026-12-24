@@ -34,8 +34,9 @@ class NewProjectTest(unittest.TestCase):
             for template in TEMPLATE_NAMES:
                 created = create_project(
                     f"bot-{template}", template, parent=tmp)
-                names = {str(p.relative_to(Path(tmp) / f"bot-{template}"))
-                         for p in created}
+                names = {p.relative_to(
+                    Path(tmp) / f"bot-{template}").as_posix()
+                    for p in created}
                 self.assertIn("bot.saba", names)
                 self.assertIn("Dockerfile", names)
                 self.assertIn("docker-compose.yml", names)

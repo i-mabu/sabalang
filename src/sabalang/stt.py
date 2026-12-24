@@ -29,7 +29,6 @@ import ipaddress
 import json
 import os
 import re
-import shlex
 import socket
 import ssl
 import subprocess
@@ -41,6 +40,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from .errors import SabaError
+from .extras import split_command
 
 # 💡 応答と入力の上限。暴走したエンジンから守る
 _MAX_TEXT_BYTES = 1024 * 1024
@@ -189,7 +189,7 @@ class SpeechToText:
     # 📌 外部コマンド
     def _transcribe_command(self, path: Path, language: str) -> str:
         try:
-            argv = shlex.split(self.command)
+            argv = split_command(self.command)
         except ValueError as exc:
             raise SabaError(
                 "SABA_STT_COMMAND の書き方が正しくありません。"

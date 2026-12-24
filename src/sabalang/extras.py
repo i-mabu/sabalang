@@ -8,6 +8,7 @@
 
 import math
 import os
+import shlex
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,23 @@ from .errors import SabaError
 MAX_REPLACE_ENTRIES = 1000
 MAX_EXTERNAL_ARGS = 32
 MAX_EXTERNAL_ARG_LENGTH = 4000
+
+
+def split_command(command: str) -> list[str]:
+    """外部コマンド文字列を引数へ分ける。
+
+    WindowsではPOSIX形式の分割がパスの区切り（\）を消してしまう
+    ため、非POSIX形式で分けて前後の引用符だけ外す。
+    """
+    if os.name != "nt":
+        return shlex.split(command)
+    parts = shlex.split(command, posix=False)
+    cleaned = []
+    for part in parts:
+        if len(part) >= 2 and part[0] == part[-1] and part[0] in "\"'":
+            part = part[1:-1]
+        cleaned.append(part)
+    return cleaned
 
 
 # 📌 辞書置換（最長一致・二重置換防止）

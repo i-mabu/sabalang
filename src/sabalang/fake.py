@@ -3008,10 +3008,19 @@ class FakeDiscord:
         else:
             self.shared_store = None
         if self.shared_store is not None:
-            # 💡 型と default の食い違いは起動時に分かる形にする
-            self.shared_store.register_shared_schema(
-                program.stores, program.filename,
-                histories=program.histories)
+            try:
+                # 💡 型と default の食い違いは起動時に分かる形にする
+                self.shared_store.register_shared_schema(
+                    program.stores, program.filename,
+                    histories=program.histories)
+            except BaseException:
+                # 💡 初期化に失敗したら開いたDBを閉じる
+                # 💡 （Windowsでは開いたままのファイルが消せない）
+                if store_path is not None:
+                    self.store.close()
+                if self._owns_shared_store:
+                    self.shared_store.close()
+                raise
         # 💡 定時実行用の偽の時計
         self.clock = (clock or datetime.now(timezone.utc)).astimezone(
             timezone.utc)
