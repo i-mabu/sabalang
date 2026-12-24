@@ -1,0 +1,84 @@
+# 📌 タグpushでテスト→wheel/sdist→SHA256SUMS→GitHub Releaseを作成する
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # 💡 タグとpyproject.tomlの版が食い違ったら止める
+      - name: Check version matches tag
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python - <<'PY'
+          import os, tomllib
+          version = tomllib.load(open("pyproject.toml", "rb"))["project"]["version"]
+          tag = os.environ["TAG"]
+          assert tag == f"v{version}", f"tag {tag} != pyproject version {version}"
+          print(f"version ok: {tag}")
+          PY
+
+      - name: Install
+        run: python -m pip install -e . build
+
+      - name: Test
+        run: python -m unittest discover -s tests
+
+      # 📦 wheelとsdistを作り、チェックサムを添える
+      - name: Build wheel and sdist
+        run: |
+          python -m build --wheel --sdist --outdir dist
+          cd dist && sha256sum *.whl *.tar.gz > SHA256SUMS && cat SHA256SUMS
+
+      # 📝 本文は確認状況の明記＋CHANGELOG該当節の転記
+      - name: Generate release notes
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python - <<'PY'
+          import os, pathlib, re
+          tag = os.environ["TAG"]
+          version = tag.lstrip("v")
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          match = re.search(
+              rf"^## v?{re.escape(version)}\b.*?(?=^## |\Z)", text, re.M | re.S
+          )
+          section = match.group(0).strip() if match else ""
+          header = (
+              "> **本番反映／実機確認**: 言語本体のリリースです。"
+              "試作Bot（水無瀬組試作）は実Discordで主要コマンドの動作確認済みです。"
+              "nightcalm試作の実Discord接続と、ボイスチャンネル再生・録音の"
+              "実接続は未確認です。\n\n"
+              "添付物は wheel / sdist / SHA256SUMS です。"
+              "PyPIには公開していないため、wheelをダウンロードして"
+              "`pip install <wheelファイル>` で導入してください。"
+          )
+          pathlib.Path("release-notes.md").write_text(
+              header + "\n\n" + section + "\n", encoding="utf-8"
+          )
+          PY
+          cat release-notes.md
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: >-
+          gh release create "$TAG" dist/*.whl dist/*.tar.gz dist/SHA256SUMS
+          --title "SabaLang $TAG"
+          --notes-file release-notes.md
