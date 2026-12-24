@@ -8,6 +8,11 @@ on:
 permissions:
   contents: read
 
+# 💡 同じタグのリリースを同時に二重実行しない
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   release:
     runs-on: ubuntu-latest
@@ -19,6 +24,8 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
 
       # 💡 タグとpyproject.tomlの版が食い違ったら止める
       - name: Check version matches tag
@@ -35,10 +42,12 @@ jobs:
 
       - name: Install
         # 💡 テストはdiscord/image拡張に依存するためextras込みで入れる
-        run: python -m pip install -e ".[discord,image]" build
+        run: python -m pip install -e ".[discord,image]" "build>=1.2,<2"
 
       - name: Test
-        run: python -m unittest discover -s tests
+        run: |
+          python -m unittest discover -s tests
+          saba test examples
 
       # 📦 wheelとsdistを作り、チェックサムを添える
       # 💡 編集可能インストールが作るbuild/がモジュールを隠すため-Iで実行する
@@ -46,6 +55,26 @@ jobs:
         run: |
           python -I -m build --wheel --sdist --outdir dist .
           cd dist && sha256sum *.whl *.tar.gz > SHA256SUMS && cat SHA256SUMS
+
+      # 💡 成果物の中身が欠けていたら公開前に止める
+      - name: Verify artifacts
+        run: |
+          python - <<'PY'
+          import glob, tarfile, zipfile
+          wheels = glob.glob("dist/*.whl")
+          sdists = glob.glob("dist/*.tar.gz")
+          assert len(wheels) == 1 and len(sdists) == 1, (wheels, sdists)
+          wheel_names = zipfile.ZipFile(wheels[0]).namelist()
+          for needed in ("sabalang/__init__.py", "sabalang/cli.py"):
+              assert needed in wheel_names, needed
+          assert any(n.endswith("entry_points.txt")
+                     for n in wheel_names), wheel_names
+          sdist_names = tarfile.open(sdists[0]).getnames()
+          for suffix in ("/pyproject.toml", "/README.md", "/LICENSE",
+                         "/src/sabalang/cli.py", "/CHANGELOG.md"):
+              assert any(n.endswith(suffix) for n in sdist_names), suffix
+          print("artifacts ok:", wheels[0], sdists[0])
+          PY
 
       # 📝 本文は確認状況の明記＋CHANGELOG該当節の転記
       - name: Generate release notes
@@ -61,6 +90,7 @@ jobs:
               rf"^## v?{re.escape(version)}\b.*?(?=^## |\Z)", text, re.M | re.S
           )
           section = match.group(0).strip() if match else ""
+          assert section, f"CHANGELOG.md に {tag} の節がありません"
           header = (
               "> **本番反映／実機確認**: 言語本体のリリースです。"
               "試作Bot（水無瀬組試作）は実Discordで主要コマンドの動作確認済みです。"
@@ -80,7 +110,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-        run: >-
-          gh release create "$TAG" dist/*.whl dist/*.tar.gz dist/SHA256SUMS
-          --title "SabaLang $TAG"
-          --notes-file release-notes.md
+        # 💡 途中失敗後の再実行でも通るよう、既存リリースへは上書き添付する
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.whl dist/*.tar.gz \
+              dist/SHA256SUMS --clobber
+            gh release edit "$TAG" --title "SabaLang $TAG" \
+              --notes-file release-notes.md
+          else
+            gh release create "$TAG" dist/*.whl dist/*.tar.gz \
+              dist/SHA256SUMS --title "SabaLang $TAG" \
+              --notes-file release-notes.md
+          fi

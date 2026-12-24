@@ -9,6 +9,8 @@ description = "Discordbot専用言語 SabaLang"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
+# 💡 Windowsには標準のタイムゾーンデータベースが無いため補う
+dependencies = ["tzdata; sys_platform == 'win32'"]
 authors = [{ name = "i-mabu" }]
 keywords = ["discord", "bot", "language"]
 classifiers = [
@@ -17,9 +19,9 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
-discord = ["discord.py>=2.7", "PyNaCl>=1.5"]
-voice-recv = ["discord.py>=2.7", "PyNaCl>=1.5", "discord-ext-voice-recv"]
-image = ["Pillow>=10"]
+discord = ["discord.py>=2.7,<3", "PyNaCl>=1.5,<2"]
+voice-recv = ["discord.py>=2.7,<3", "PyNaCl>=1.5,<2", "discord-ext-voice-recv"]
+image = ["Pillow>=10,<14"]
 
 [project.scripts]
 saba = "sabalang.cli:main"

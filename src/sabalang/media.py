@@ -82,6 +82,14 @@ class LocalFile:
         return self.filename
 
 
+def _image_pixels(image: Any) -> list[Any]:
+    # 💡 Pillow 14でgetdataが消えるため新APIを優先し、旧版へ倒す
+    flattened = getattr(image, "get_flattened_data", None)
+    if flattened is not None:
+        return list(flattened())
+    return list(image.getdata())
+
+
 def extension_of(filename: str) -> str:
     name = str(filename or "").replace("\\", "/").rsplit("/", 1)[-1]
     if "." not in name:
@@ -427,7 +435,7 @@ def process_image_bytes(data: bytes, source_name: str,
         except Exception:
             raise SabaError("画像ファイルが読めませんでした。") from None
         width, height, pixels = _transform_pixels(
-            image.width, image.height, list(image.getdata()), options)
+            image.width, image.height, _image_pixels(image), options)
         result = Image.new("RGBA", (width, height))
         result.putdata(pixels)
         if options.get("grayscale"):
@@ -651,7 +659,7 @@ def frame_image_bytes(data: bytes, source_name: str, output_name: str,
             picture = picture.resize((target_w, target_h),
                                      Image.LANCZOS)
         inner_w, inner_h = picture.size
-        inner = list(picture.getdata())
+        inner = _image_pixels(picture)
         inner_has_alpha = picture.getchannel("A").getextrema()[0] < 255
     else:
         if source_ext != ".png":

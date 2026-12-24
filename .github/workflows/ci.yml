@@ -1,46 +1,72 @@
+# 📌 pushとPRでテストとexamples検査を回す
 name: CI
 
 on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
+# 💡 同じブランチの古い実行は止めて、待ち時間と課金を抑える
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
-    runs-on: ubuntu-latest
+    name: test (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
+      # 💡 1つの版が落ちても他の版の結果を最後まで出す
+      fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        os: [ubuntu-latest]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+        include:
+          # 💡 OS差（パス・改行・タイムゾーン）を見るためWindowsも1件回す
+          - os: windows-latest
+            python-version: "3.12"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
       # 💡 テストはdiscord/image拡張に依存するためextras込みで入れる
       - name: Install
         run: python -m pip install -e ".[discord,image]"
-      - name: Test
-        run: python -m unittest discover -s tests -v
-      - name: Check examples
+      # 💡 テストファイルの取りこぼしで件数が減ったら気づけるようにする
+      - name: Check test count
+        shell: bash
         run: |
-          saba check examples/ping.saba
-          saba check examples/greeting.saba
-          saba check examples/panel.saba
-          saba check examples/moderation.saba
-          saba check examples/points.saba
-          saba check examples/voice.saba
-          saba check examples/games.saba
-          saba check examples/commands.saba
-          saba check examples/messages.saba
-          saba check examples/community.saba
-          saba check examples/threads.saba
-          saba check examples/media.saba
-          saba check examples/operations.saba
-          saba check examples/settings.saba
-          saba check examples/shared-points.saba
-          saba check examples/local-ai.saba
-          saba check examples/guild-access.saba
-          saba check examples/command-options.saba
-          saba check examples/phase20.saba
+          python - <<'PY'
+          import unittest
+          suite = unittest.TestLoader().discover("tests")
+          count = suite.countTestCases()
+          print(f"discovered tests: {count}")
+          assert count >= 584, f"テスト件数が減っています: {count}"
+          PY
+      # 💡 黙ってskipされたテストがあれば失敗として出す
+      - name: Test
+        shell: bash
+        run: |
+          set -o pipefail
+          python -m unittest discover -s tests -v 2>&1 | tee test-output.txt
+          if grep -Eq "skipped=[1-9]|\.\.\. skipped" test-output.txt; then
+            echo "::error::skipされたテストがあります"
+            exit 1
+          fi
+      - name: Check examples
+        shell: bash
+        run: |
+          # 💡 examples追加時に検査漏れしないよう全件を回す
+          for f in examples/*.saba; do
+            echo "check $f"
+            saba check "$f"
+          done
           saba run --dry-run examples/ping.saba --command ping
           saba run --dry-run examples/greeting.saba --message "おはよう"
           saba run --dry-run examples/panel.saba --command panel --button yes
@@ -74,5 +100,5 @@ jobs:
           saba run --dry-run examples/command-options.saba --command ping
           saba run --dry-run examples/phase20.saba --command format
           saba run --dry-run examples/phase20.saba --command panel_state
-          saba test examples
           saba doctor examples/ping.saba
+          saba test examples

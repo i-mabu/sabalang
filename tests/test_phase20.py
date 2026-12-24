@@ -221,6 +221,8 @@ command c {
             speakers = engine.list_speakers()
         finally:
             server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
         self.assertEqual([s["id"] for s in speakers], [3, 4])
         self.assertEqual(speakers[1]["style"], "あまあま")
 

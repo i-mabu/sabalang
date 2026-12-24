@@ -71,7 +71,7 @@ def _convert_value(field_decl: ast.StoreField, value: Any) -> Any:
 
 def _rows_from_json(path: Path) -> list[tuple[str, str, str, Any]]:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise SabaError(
             f"移行元 {path} を JSON として読めませんでした。"

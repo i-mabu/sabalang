@@ -1,0 +1,6 @@
+# 📌 sdistへ同梱するファイル（wheelには入らない）
+include CHANGELOG.md
+graft examples
+graft tests
+global-exclude *.pyc
+global-exclude __pycache__

@@ -112,6 +112,12 @@ TEMPLATE_NAMES = tuple(_TEMPLATES)
 
 
 def _project_files(name: str, template: str) -> dict[str, str]:
+    # 💡 生成するDockerfileは実行中本体と同じ版へ固定する
+    try:
+        from importlib.metadata import version as _pkg_version
+        saba_version = _pkg_version("sabalang")
+    except Exception:
+        saba_version = "0.22.0"
     return {
         "bot.saba": _TEMPLATES[template].format(name=name),
         "bot.test.json": json.dumps(
@@ -177,11 +183,14 @@ docker compose up -d --build
             "# 💡 任意。ログファイル（大きさで回ります）\n"
             "SABA_LOG_FILE=\n"
         ),
-        ".gitignore": ".env\n*.store.db\n__pycache__/\n",
-        "Dockerfile": """FROM python:3.12-slim
+        ".gitignore": (
+            ".env\n.env.*\n!.env.example\n"
+            "*.store.db\n*.store.db-wal\n*.store.db-shm\n"
+            "recordings/\ndata/\n__pycache__/\n"),
+        "Dockerfile": f"""FROM python:3.12-slim
 WORKDIR /app
 RUN pip install --no-cache-dir \\
-    "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git"
+    "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v{saba_version}"
 COPY bot.saba ./bot.saba
 RUN mkdir -p /app/data
 VOLUME ["/app/data"]
@@ -280,7 +289,7 @@ def _discover_saba_files(path: Path) -> list[Path]:
         imported: set[Path] = set()
         for candidate in files:
             try:
-                source = candidate.read_text(encoding="utf-8")
+                source = candidate.read_text(encoding="utf-8-sig")
             except OSError:
                 continue
             for match in re.finditer(
@@ -298,19 +307,28 @@ def _load_expectations(saba_path: Path) -> dict[str, list[str]]:
     if not sidecar.is_file():
         return {}
     try:
-        data = json.loads(sidecar.read_text(encoding="utf-8"))
+        data = json.loads(sidecar.read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError) as exc:
         raise SabaError(
             f"{sidecar.name} を読めません: {exc}") from exc
-    expect = data.get("expect", {}) if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        raise SabaError(
+            f"{sidecar.name} はオブジェクトで書いてください。")
+    unknown = sorted(set(data) - {"expect"})
+    if unknown:
+        raise SabaError(
+            f"{sidecar.name} に知らない項目があります: "
+            + "、".join(unknown))
+    expect = data.get("expect", {})
     if not isinstance(expect, dict):
         raise SabaError(f"{sidecar.name} の expect はオブジェクトです。")
     result: dict[str, list[str]] = {}
     for key, value in expect.items():
         if isinstance(value, str):
             result[str(key)] = [value]
-        elif isinstance(value, list):
-            result[str(key)] = [str(item) for item in value]
+        elif isinstance(value, list) and all(
+                isinstance(item, str) for item in value):
+            result[str(key)] = list(value)
         else:
             raise SabaError(
                 f"{sidecar.name} の expect.{key} は文字列か配列です。")
@@ -601,6 +619,13 @@ def run_tests(path_text: str = ".") -> TestReport:
                     report.cases.append(TestCaseResult(name, True))
         finally:
             fake.close()
+        # 💡 対応するケースが無い期待値はタイプミスとして失敗にする
+        known = {case_name for case_name, _run in cases} | {"check"}
+        for key in sorted(set(expectations) - known):
+            report.cases.append(TestCaseResult(
+                f"{label}:expect:{key}", False,
+                "対応するテストケースがありません"
+                "（期待値のキー名を確認してください）"))
     return report
 
 

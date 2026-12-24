@@ -546,9 +546,6 @@ class SqliteStore:
             "member_id TEXT NOT NULL, data TEXT NOT NULL, "
             "created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)")
         conn.execute(
-            "CREATE INDEX IF NOT EXISTS sabalang_history_lookup "
-            "ON sabalang_history (name, guild_id, member_id, id)")
-        conn.execute(
             "CREATE TABLE IF NOT EXISTS sabalang_reminders ("
             "id INTEGER PRIMARY KEY AUTOINCREMENT, "
             "name TEXT NOT NULL, due_at REAL NOT NULL, "
@@ -561,15 +558,52 @@ class SqliteStore:
             "payload TEXT NOT NULL DEFAULT '{}', "
             "status TEXT NOT NULL DEFAULT 'pending', "
             "created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)")
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS sabalang_reminders_due "
-            "ON sabalang_reminders (status, due_at, id)")
         # 💡 共有storeの登録済み定義（型と default の食い違い検出用）
         conn.execute(
             "CREATE TABLE IF NOT EXISTS sabalang_shared_schema ("
             "scope TEXT NOT NULL, field TEXT NOT NULL, "
             "type_name TEXT NOT NULL, default_value TEXT NOT NULL, "
             "PRIMARY KEY (scope, field))")
+        SqliteStore._ensure_columns(conn)
+        # 💡 索引は列追加の後で作る（旧版DBの列不足で失敗させない）
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS sabalang_history_lookup "
+            "ON sabalang_history (name, guild_id, member_id, id)")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS sabalang_reminders_due "
+            "ON sabalang_reminders (status, due_at, id)")
+
+    # 📌 旧版DBへの列追加（後方互換）
+    @staticmethod
+    def _ensure_columns(conn: sqlite3.Connection) -> None:
+        # 💡 CREATE TABLE IF NOT EXISTSだけでは旧版DBに新しい列が
+        # 💡 増えず、読み書きが列不足で失敗するため不足分を足す
+        # 💡 ALTER TABLEではCURRENT_TIMESTAMPを既定値にできないため
+        # 💡 移行で足す時刻列は空文字既定にする（書き込み時は明示する）
+        wanted: dict[str, dict[str, str]] = {
+            "sabalang_store": {
+                "updated_at": "TEXT NOT NULL DEFAULT ''"},
+            "sabalang_history": {
+                "created_at": "TEXT NOT NULL DEFAULT ''"},
+            "sabalang_reminders": {
+                "guild_id": "TEXT NOT NULL DEFAULT ''",
+                "channel_id": "TEXT NOT NULL DEFAULT ''",
+                "member_id": "TEXT NOT NULL DEFAULT ''",
+                "guild_name": "TEXT NOT NULL DEFAULT ''",
+                "channel_name": "TEXT NOT NULL DEFAULT ''",
+                "member_name": "TEXT NOT NULL DEFAULT ''",
+                "payload": "TEXT NOT NULL DEFAULT '{}'",
+                "status": "TEXT NOT NULL DEFAULT 'pending'",
+                "created_at": "TEXT NOT NULL DEFAULT ''"},
+        }
+        for table, columns in wanted.items():
+            existing = {row[1] for row in conn.execute(
+                f"PRAGMA table_info({table})")}
+            for name, definition in columns.items():
+                if name not in existing:
+                    conn.execute(
+                        f"ALTER TABLE {table} "
+                        f"ADD COLUMN {name} {definition}")
 
     # 📌 競合対策（即時取引と再試行）
     @staticmethod

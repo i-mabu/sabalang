@@ -109,7 +109,7 @@ def load_program(path_text: str | Path) -> ast.Program:
                 f"（{MAX_SOURCE_BYTES}バイトまで）。",
                 line, str(importer) if importer else str(path))
         try:
-            source = raw.decode("utf-8")
+            source = raw.decode("utf-8-sig")
         except UnicodeDecodeError as exc:
             raise SabaError(
                 f"ファイル {path.name} はUTF-8で書いてください。",
