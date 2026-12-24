@@ -2,6 +2,9 @@
 """BOM、期待値の検証、旧版DB、生成テンプレートの抜け穴を検証する。"""
 
 import json
+import os
+import subprocess
+import sys
 import sqlite3
 import tempfile
 import unittest
@@ -121,6 +124,20 @@ class PillowCompatTest(unittest.TestCase):
                 source, "in.png", "out.png", {"width": 32})
         self.assertEqual((width, height), (32, 24))
         self.assertTrue(output.startswith(b"\x89PNG"))
+
+
+class CliEncodingTest(unittest.TestCase):
+    # 💡 Windowsコンソール相当の文字コードでも日本語出力で落ちないこと
+    def test_cli_check_with_cp1252_stdio(self) -> None:
+        root = Path(__file__).resolve().parent.parent
+        env = dict(os.environ, PYTHONIOENCODING="cp1252")
+        result = subprocess.run(
+            [sys.executable, "-m", "sabalang.cli", "check",
+             str(root / "examples" / "ping.saba")],
+            capture_output=True, env=env, timeout=60, check=False)
+        self.assertEqual(
+            result.returncode, 0,
+            result.stderr.decode("utf-8", errors="replace"))
 
 
 if __name__ == "__main__":
