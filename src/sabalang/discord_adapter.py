@@ -6316,6 +6316,12 @@ def run_bot(program: ast.Program, token: str,
             "使っているintentをポータル側でも有効化してください。"
             "saba doctor でも確認できます。"
         ) from exc
+    except (OSError, TimeoutError) as exc:
+        # 💡 DNS失敗など接続そのものの失敗も生の例外で落とさない
+        raise SabaError(
+            "Discordへ接続できませんでした。ネットワークやDNS、"
+            "プロキシの設定を確認してからもう一度試してください。"
+        ) from exc
     finally:
         store_backend.close()
         if shared_store_backend is not None:

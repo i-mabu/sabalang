@@ -388,12 +388,28 @@ class SharedStartupTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             env = {"SABA_SHARED_STORE_PATH": str(
                 Path(tmp) / "shared.db")}
-            with mock.patch.dict(os.environ, env, clear=True):
+            # 💡 実Discordへは接続しない。ログイン失敗を差し替えて、
+            # 💡 共有storeの指定が通った先で止まることだけを見る
+            try:
+                import discord
+            except ImportError:
+                discord = None
+            patches = [mock.patch.dict(os.environ, env, clear=True)]
+            if discord is not None:
+                patches.append(mock.patch.object(
+                    discord.Client, "run",
+                    side_effect=discord.LoginFailure("dummy")))
+            for patcher in patches:
+                patcher.start()
+            try:
                 with self.assertRaises(SabaError) as caught:
                     run_bot(program, "dummy-token",
                             store_path=str(Path(tmp) / "a.db"))
+            finally:
+                for patcher in reversed(patches):
+                    patcher.stop()
             # 💡 共有storeの指定は通り、次の段階（discord.py の
-            # 有無か接続）で止まる。実接続はしない
+            # 有無かログイン）で止まる
             self.assertNotIn("共有store（shared",
                              caught.exception.format())
 
