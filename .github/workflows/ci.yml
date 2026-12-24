@@ -60,15 +60,7 @@ jobs:
               echo "::error::$line"
             done
             # 💡 annotationは件数上限があるため末尾は1件にまとめる
-            python - <<'PYEOF'
-            import pathlib
-            text = pathlib.Path("test-output.txt").read_text(
-                encoding="utf-8", errors="replace")
-            tail = "\n".join(text.splitlines()[-40:])
-            escaped = (tail.replace("%", "%25").replace("\r", "%0D")
-                       .replace("\n", "%0A"))
-            print(f"::error::{escaped}")
-            PYEOF
+            python -c "import pathlib; t=pathlib.Path('test-output.txt').read_text(encoding='utf-8',errors='replace'); tail=chr(10).join(t.splitlines()[-40:]); print('::error::'+tail.replace('%','%25').replace(chr(13),'%0D').replace(chr(10),'%0A'))"
             exit 1
           fi
           if grep -Eq "skipped=[1-9]|\.\.\. skipped" test-output.txt; then
