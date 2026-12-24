@@ -15,8 +15,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
@@ -40,9 +40,10 @@ jobs:
         run: python -m unittest discover -s tests
 
       # 📦 wheelとsdistを作り、チェックサムを添える
+      # 💡 編集可能インストールが作るbuild/がモジュールを隠すため-Iで実行する
       - name: Build wheel and sdist
         run: |
-          python -m build --wheel --sdist --outdir dist
+          python -I -m build --wheel --sdist --outdir dist .
           cd dist && sha256sum *.whl *.tar.gz > SHA256SUMS && cat SHA256SUMS
 
       # 📝 本文は確認状況の明記＋CHANGELOG該当節の転記
