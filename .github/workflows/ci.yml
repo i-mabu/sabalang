@@ -59,9 +59,16 @@ jobs:
             grep -E "^(FAIL|ERROR):" test-output.txt | while IFS= read -r line; do
               echo "::error::$line"
             done
-            tail -n 40 test-output.txt | while IFS= read -r line; do
-              echo "::error::${line//%/%25}"
-            done
+            # 💡 annotationは件数上限があるため末尾は1件にまとめる
+            python - <<'PYEOF'
+            import pathlib
+            text = pathlib.Path("test-output.txt").read_text(
+                encoding="utf-8", errors="replace")
+            tail = "\n".join(text.splitlines()[-40:])
+            escaped = (tail.replace("%", "%25").replace("\r", "%0D")
+                       .replace("\n", "%0A"))
+            print(f"::error::{escaped}")
+            PYEOF
             exit 1
           fi
           if grep -Eq "skipped=[1-9]|\.\.\. skipped" test-output.txt; then
