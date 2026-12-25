@@ -75,10 +75,23 @@ class IrTest(unittest.TestCase):
             ir_path.write_text(
                 json.dumps(_ir("ping.saba"), ensure_ascii=False),
                 encoding="utf-8")
+            # 💡 空白を含むパスでも入口判定が働くことを確かめる
+            # （Windowsのドライブ文字・区切り文字でも同じ要因）
+            spaced = Path(tmp) / "node vm"
+            spaced.mkdir()
+            spaced_vm = spaced / "saba-vm.mjs"
+            spaced_vm.write_bytes(vm_path.read_bytes())
             out = subprocess.run(
-                ["node", str(vm_path), str(ir_path), "--dry-run"],
-                capture_output=True, text=True, check=True)
-            actions = json.loads(out.stdout)
+                ["node", str(spaced_vm), str(ir_path), "--dry-run"],
+                capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(
+                out.returncode, 0,
+                f"stdout={out.stdout!r} stderr={out.stderr!r}")
+            try:
+                actions = json.loads(out.stdout)
+            except json.JSONDecodeError:
+                self.fail(
+                    f"stdout={out.stdout!r} stderr={out.stderr!r}")
             self.assertEqual(actions[0]["text"], "ログインしました")
             self.assertIn("pong", actions[1]["text"])
 

@@ -5,6 +5,7 @@
 //   node saba-vm.mjs bot.ir.json --dry-run
 //   DISCORD_TOKEN=... node saba-vm.mjs bot.ir.json
 import { readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 
 const IR_FORMAT = "sabalang-ir";
 const IR_VERSION = 1;
@@ -293,7 +294,10 @@ async function runDiscord(ir) {
 }
 
 // 📌 入口
-if (import.meta.url === `file://${process.argv[1]}`) {
+// 💡 パス文字列の単純比較はWindowsのドライブ文字・区切り文字や
+// 空白のURL符号化で一致しないため、URLへ変換して比べる
+if (process.argv[1] &&
+    import.meta.url === pathToFileURL(process.argv[1]).href) {
   const ir = JSON.parse(readFileSync(process.argv[2], "utf-8"));
   if (process.argv.includes("--dry-run")) {
     const vm = new IrVm(ir);
@@ -309,7 +313,8 @@ if (import.meta.url === `file://${process.argv[1]}`) {
         author: { mention: "@テスト" },
       });
     }
-    console.log(JSON.stringify(vm.actions));
+    // 💡 標準出力はUTF-8のJSON1行に固定する
+    process.stdout.write(`${JSON.stringify(vm.actions)}\n`, "utf-8");
   } else {
     await runDiscord(ir);
   }
