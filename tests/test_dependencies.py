@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import pathlib
 import unittest
 
@@ -26,6 +27,25 @@ class DependencyLockTest(unittest.TestCase):
             if name == "setuptools":
                 continue
             self.assertEqual(lock.get(name), version, name)
+
+    # 💡 Python 3.13以降だけ入る推移的依存もロックで固定すること
+    def test_lock_pins_python313_audioop(self) -> None:
+        text = (ROOT / "requirements.lock.txt").read_text("utf-8")
+        lock = check_dependencies.parse_lock(text)
+        self.assertEqual(lock.get("audioop-lts"), "0.3.0")
+        self.assertIn(
+            "audioop-lts==0.3.0; python_version >= '3.13'", text)
+
+    # 💡 Windowsの文字コードでも日本語の案内が落ちないこと
+    def test_output_reconfigured_to_utf8(self) -> None:
+        buffer = io.BytesIO()
+        stream = io.TextIOWrapper(buffer, encoding="cp1252")
+        check_dependencies.configure_output([stream])
+        stream.write("依存関係は一致しています: 17件")
+        stream.flush()
+        self.assertEqual(
+            buffer.getvalue().decode("utf-8"),
+            "依存関係は一致しています: 17件")
 
     # 💡 固定でない行や件数不足は空回りとして弾くこと
     def test_lock_rejects_unpinned_and_short(self) -> None:

@@ -25,6 +25,14 @@ MIN_LOCK_ENTRIES = 10
 INSTALLED_IGNORED = {"pip", "setuptools", "wheel", "sabalang"}
 
 
+def configure_output(streams=None) -> None:
+    """Windowsコンソールでも日本語の案内を出せるようUTF-8へそろえる。"""
+    for stream in streams or (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(encoding="utf-8", errors="replace")
+
+
 def normalize(name: str) -> str:
     """パッケージ名を比較用にそろえる。"""
     return re.sub(r"[-_.]+", "-", name).lower()
@@ -98,6 +106,8 @@ def check_installed(lock: dict[str, str]) -> None:
 
 
 def main() -> int:
+    # 💡 成功・失敗どちらの日本語メッセージも落ちないよう先にそろえる
+    configure_output()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--installed", action="store_true",

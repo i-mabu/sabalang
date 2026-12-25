@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- 依存検査のCI失敗を直した（#21）。Python 3.13以降で
+  discord.py経由で入る `audioop-lts` をバージョン条件付きで
+  ロックへ固定し、Windowsコンソールでも日本語の案内が
+  文字コードで落ちないよう出力をUTF-8へそろえた
+
 - 依存関係の変更による不安定化を防ぐ機構を入れた（#19）。
   直接依存を `pyproject.toml` で固定し、推移的依存を
   `requirements.lock.txt` で固定、宣言・ロック・導入実体の
