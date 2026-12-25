@@ -2,6 +2,7 @@
 """saba コマンド。"""
 
 import argparse
+import json
 import os
 import sys
 from pathlib import Path
@@ -19,6 +20,7 @@ from .fake import (
     FakeMentionable,
     FakeRole,
 )
+from .ir import compile_program
 from .loader import load_program
 from .ops import TEMPLATE_NAMES, create_project, run_doctor, run_tests
 from .migrate import import_rows, load_import_rows
@@ -62,6 +64,20 @@ def _cmd_check(args: argparse.Namespace) -> int:
         f"extension {len(program.extensions)} 件、"
         f"ファイル {len(program.source_files)} 件）"
     )
+    return 0
+
+
+def _cmd_compile(args: argparse.Namespace) -> int:
+    # 💡 Java方式の中間表現をJSONで出す
+    program = _load(args.file)
+    text = json.dumps(compile_program(program),
+                      ensure_ascii=False, indent=2)
+    if args.out:
+        from pathlib import Path as _Path
+        _Path(args.out).write_text(text + "\n", encoding="utf-8")
+        print(f"中間表現を書き出しました: {args.out}")
+    else:
+        print(text)
     return 0
 
 
@@ -573,6 +589,13 @@ def build_parser() -> argparse.ArgumentParser:
     check = sub.add_parser("check", help="接続せずに構文と定義を検査する")
     check.add_argument("file", help=".saba ファイル")
 
+    compile_cmd = sub.add_parser(
+        "compile", help="中間表現（IR）へコンパイルする")
+    compile_cmd.add_argument("file", help=".saba ファイル")
+    compile_cmd.add_argument(
+        "--out", default=None,
+        help="出力先JSON（既定: 標準出力）")
+
     new = sub.add_parser("new", help="新しいBotプロジェクトを作る")
     new.add_argument("name", help="プロジェクト名（小文字・数字・-・_）")
     new.add_argument("--template", choices=TEMPLATE_NAMES,
@@ -731,6 +754,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.subcommand == "check":
             return _cmd_check(args)
+        if args.subcommand == "compile":
+            return _cmd_compile(args)
         if args.subcommand == "new":
             return _cmd_new(args)
         if args.subcommand == "test":

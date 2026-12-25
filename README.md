@@ -7,7 +7,7 @@ the `.saba` extension and the command is `saba`.
 
 | Item | Detail |
 |---|---|
-| Version | v0.23.0 |
+| Version | v0.24.0 |
 | Status | Phase 21 (real-connection hardening) |
 | Implementation | Python 3.11+ |
 | License | MIT |
@@ -155,3 +155,5 @@ saba test examples
 ## License
 
 MIT License ([LICENSE](LICENSE)).
+
+- Intermediate representation: `saba compile` emits IR JSON read by Python / Node.js / Go runtimes (see [IR.md](IR.md))

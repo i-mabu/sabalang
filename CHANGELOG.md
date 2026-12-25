@@ -1,5 +1,25 @@
 # 📝 更新履歴
 
+## v0.24.0 - 2026-12-25
+
+Javaのコンパイル方式を参考に、中間表現（IR）と各言語の
+実行系を用意した（#15、#16、#17、#18）。
+
+- `saba compile` で .saba を中間表現（JSON、形式
+  `sabalang-ir` 版1）へコンパイルできるようにした。
+  命令は文単位、式は木構造で、行番号を保持する。
+  未対応の構文は行番号付き日本語エラーで知らせる
+- Python実行系（参照実装）とNode.js実行系
+  （`runtimes/node/saba-vm.mjs`、dry-runとdiscord.js接続）を
+  追加し、代表サンプル ping / greeting が同じIRで動くことを
+  テストで固定した
+- Go実行系は同じIRを読む最小形（標準ライブラリのみ）を
+  `runtimes/go/main.go` に用意した。discordgo接続は後から足す
+- 設計と方式比較は `IR.md` にまとめた。既存のPython版の
+  挙動は変えていない
+- テスト7件を追加。バージョン表記を v0.24.0 へ追随した
+- 本番・テスト配置へは未反映
+
 ## v0.23.0 - 2026-12-25
 
 似たプロジェクト（aoi.js、Bot Designer for Discord、Sapphire）の

@@ -495,3 +495,7 @@ src/sabalang/
 - `delete_recording` は他のメディア組み込みと同じ経路
   （checker → runtime → fake / 実接続アダプタ）で、
   `recordings/` 配下の音声だけを消せる
+
+## 中間表現（IR）
+
+Java方式で、`.saba` を中間表現へコンパイルし各言語の実行系が読む。設計は [IR.md](IR.md) を参照。
