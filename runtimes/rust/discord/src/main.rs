@@ -12,6 +12,8 @@
 use std::time::{Duration, Instant};
 // 💡 HashMap等はincludeするVM側（../main.rs）のuseを共有する
 
+mod program;
+
 include!("../../main.rs");
 
 // 📌 JSON変換（VMのValueとserde_jsonの間）
@@ -2576,35 +2578,47 @@ fn gateway_once(
 fn main() {
     let mut args = env::args_os();
     let _program = args.next();
-    let ir_path = match args.next() {
-        Some(path) => PathBuf::from(path),
-        None => {
-            eprintln!(
-                "使い方: saba-vm-rust-discord bot.ir.json [--dry-run]"
-            );
-            process::exit(2);
-        }
-    };
+    let rest: Vec<_> = args.collect();
+    // 💡 再コンパイル生成物: 引数なし／--dry-runだけなら
+    // 💡 埋め込みプログラムを使う
+    let embedded = !program::PROGRAM_IR.is_empty()
+        && (rest.is_empty()
+            || (rest.len() == 1 && rest[0] == "--dry-run"));
     let mut dry_run = false;
-    for arg in args {
-        if arg == "--dry-run" {
-            dry_run = true;
-        } else {
-            eprintln!(
-                "知らないオプションです: {}",
-                arg.to_string_lossy()
-            );
-            process::exit(2);
+    let raw: Vec<u8>;
+    if embedded {
+        dry_run = rest.len() == 1;
+        raw = program::PROGRAM_IR.as_bytes().to_vec();
+    } else {
+        let ir_path = match rest.first() {
+            Some(path) => PathBuf::from(path),
+            None => {
+                eprintln!(
+                    "使い方: saba-vm-rust-discord bot.ir.json [--dry-run]"
+                );
+                process::exit(2);
+            }
+        };
+        for arg in &rest[1..] {
+            if arg == "--dry-run" {
+                dry_run = true;
+            } else {
+                eprintln!(
+                    "知らないオプションです: {}",
+                    arg.to_string_lossy()
+                );
+                process::exit(2);
+            }
         }
+        raw = match fs::read(&ir_path) {
+            Ok(raw) => raw,
+            Err(_) => exit_with_error(&format!(
+                "中間表現ファイルを読めません: {}。\
+                 saba compile で作ったファイルを指定してください。",
+                ir_path.display()
+            )),
+        };
     }
-    let raw = match fs::read(&ir_path) {
-        Ok(raw) => raw,
-        Err(_) => exit_with_error(&format!(
-            "中間表現ファイルを読めません: {}。\
-             saba compile で作ったファイルを指定してください。",
-            ir_path.display()
-        )),
-    };
     let ir_text = match String::from_utf8(raw) {
         Ok(text) => text,
         Err(_) => exit_with_error(

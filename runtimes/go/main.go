@@ -2198,14 +2198,23 @@ func runDryRun(vm *VM) error {
 
 // 📌 入口（--dry-runが無ければDiscordへ実接続する）
 func main() {
-	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr,
-			"使い方: saba-vm bot.ir.json [--dry-run]")
-		fmt.Fprintln(os.Stderr,
-			"実接続では環境変数DISCORD_TOKENにBotトークンを設定してください。")
-		os.Exit(2)
+	args := os.Args[1:]
+	var ir *IR
+	var err error
+	if embeddedIR != "" && (len(args) == 0 || args[0] == "--dry-run") {
+		// 💡 再コンパイル生成物: 埋め込みプログラムを使う
+		ir, err = parseIR([]byte(embeddedIR))
+	} else {
+		if len(args) < 1 {
+			fmt.Fprintln(os.Stderr,
+				"使い方: saba-vm bot.ir.json [--dry-run]")
+			fmt.Fprintln(os.Stderr,
+				"実接続では環境変数DISCORD_TOKENにBotトークンを設定してください。")
+			os.Exit(2)
+		}
+		ir, err = loadIR(args[0])
+		args = args[1:]
 	}
-	ir, err := loadIR(os.Args[1])
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "エラー:", err)
 		os.Exit(1)
@@ -2216,7 +2225,7 @@ func main() {
 		os.Exit(1)
 	}
 	dryRun := false
-	for _, arg := range os.Args[2:] {
+	for _, arg := range args {
 		if arg == "--dry-run" {
 			dryRun = true
 		} else {

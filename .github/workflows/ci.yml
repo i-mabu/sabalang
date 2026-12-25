@@ -132,6 +132,14 @@ jobs:
           saba test examples
           saba compile examples/ir-bot.saba --out /tmp/ir-bot.ir.json
           node runtimes/node/saba-vm.mjs /tmp/ir-bot.ir.json --dry-run
+          # 💡 再コンパイル生成物（Python・Node.js）のdry-runが一致すること
+          saba recompile examples/ir-bot.saba --to python --out /tmp/recomp-python
+          saba recompile examples/ir-bot.saba --to node --out /tmp/recomp-node
+          node runtimes/node/saba-vm.mjs /tmp/ir-bot.ir.json --dry-run > /tmp/recomp-base.json
+          "$VENV_PYTHON" /tmp/recomp-python/bot.py --dry-run > /tmp/recomp-python.json
+          node /tmp/recomp-node/bot.mjs --dry-run > /tmp/recomp-node.json
+          diff /tmp/recomp-base.json /tmp/recomp-python.json
+          diff /tmp/recomp-base.json /tmp/recomp-node.json
 
   # 📌 既知の脆弱性がある依存で失敗させる
   audit:
@@ -186,6 +194,12 @@ jobs:
           (cd runtimes/go && go run . /tmp/ping.ir.json --dry-run) > /dev/null
           node runtimes/node/saba-vm.mjs /tmp/ir-bot.ir.json --dry-run > /tmp/node.json
           diff /tmp/node.json /tmp/go.json
+      # 💡 再コンパイル生成物のdry-runが一致すること
+      - name: Run recompiled Go project
+        run: |
+          PYTHONPATH=src python -m sabalang.cli recompile examples/ir-bot.saba --to go --out /tmp/recomp-go
+          (cd /tmp/recomp-go && go run . --dry-run) > /tmp/recomp-go.json
+          diff /tmp/node.json /tmp/recomp-go.json
       # 💡 トークンなしの実接続は日本語エラーで止まること
       - name: Check missing token error
         run: |
@@ -220,6 +234,16 @@ jobs:
           npm ci
           npm test
           node dist/cli.js /tmp/ir-bot.ir.json --dry-run
+      # 💡 再コンパイル生成物のdry-runが一致すること
+      - name: Run recompiled TypeScript project
+        run: |
+          PYTHONPATH=src python -m sabalang.cli recompile examples/ir-bot.saba --to typescript --out /tmp/recomp-ts
+          cd /tmp/recomp-ts
+          npm ci
+          npm run build
+          node dist/bot.js --dry-run > /tmp/recomp-ts.json
+          node "$GITHUB_WORKSPACE/runtimes/node/saba-vm.mjs" /tmp/ir-bot.ir.json --dry-run > /tmp/node.json
+          diff /tmp/node.json /tmp/recomp-ts.json
 
   # 📌 C#実行系を実実行してIRの意味論がそろうことを確かめる
   csharp-runtime:
@@ -248,6 +272,13 @@ jobs:
           dotnet run --project runtimes/csharp -c Release --no-build -- /tmp/ir-bot.ir.json --dry-run > /tmp/csharp.json
           node runtimes/node/saba-vm.mjs /tmp/ir-bot.ir.json --dry-run > /tmp/node.json
           diff /tmp/node.json /tmp/csharp.json
+      # 💡 再コンパイル生成物のdry-runが一致すること
+      - name: Run recompiled C# project
+        run: |
+          PYTHONPATH=src python -m sabalang.cli recompile examples/ir-bot.saba --to csharp --out /tmp/recomp-csharp
+          dotnet build /tmp/recomp-csharp -c Release --nologo -v q
+          dotnet /tmp/recomp-csharp/bin/Release/net8.0/saba-vm.dll --dry-run > /tmp/recomp-csharp.json
+          diff /tmp/node.json /tmp/recomp-csharp.json
       # 💡 トークンなしの実接続は日本語エラーで止まること
       - name: Check missing token error
         run: |
@@ -287,6 +318,13 @@ jobs:
           java -cp /tmp/saba-java SabaVm /tmp/ir-bot.ir.json --dry-run > /tmp/java.json
           node runtimes/node/saba-vm.mjs /tmp/ir-bot.ir.json --dry-run > /tmp/node.json
           diff /tmp/node.json /tmp/java.json
+      # 💡 再コンパイル生成物のdry-runが一致すること
+      - name: Run recompiled Java project
+        run: |
+          PYTHONPATH=src python -m sabalang.cli recompile examples/ir-bot.saba --to java --out /tmp/recomp-java
+          javac -encoding UTF-8 -d /tmp/recomp-java-classes /tmp/recomp-java/Bot.java /tmp/recomp-java/SabaVm.java
+          java -cp /tmp/recomp-java-classes Bot --dry-run > /tmp/recomp-java.json
+          diff /tmp/node.json /tmp/recomp-java.json
       # 💡 トークンなしの実接続は日本語エラーで止まること
       - name: Check missing token error
         run: |
@@ -327,6 +365,12 @@ jobs:
       - name: Build Rust Discord runtime
         working-directory: runtimes/rust/discord
         run: cargo build --locked
+      # 💡 再コンパイル生成物のdry-runが一致すること
+      - name: Run recompiled Rust project
+        run: |
+          PYTHONPATH=src python -m sabalang.cli recompile examples/ir-bot.saba --to rust --out /tmp/recomp-rust
+          cargo run --locked --manifest-path /tmp/recomp-rust/Cargo.toml -- --dry-run > /tmp/recomp-rust.json
+          diff /tmp/node.json /tmp/recomp-rust.json
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit
