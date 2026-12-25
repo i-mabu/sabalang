@@ -1,0 +1,560 @@
+// 📌 discord.js接続（実接続）
+// 💡 トークンはランタイムだけが環境変数DISCORD_TOKENから読み、
+// プログラムからは見えない。依存はpackage.jsonで固定する。
+// 実Discordでの接続確認は未実施のため、dry-runと型検査で
+// 確かめた範囲をREADMEに明記する。
+import {
+  ActionRowBuilder,
+  ApplicationCommandOptionType,
+  ApplicationCommandType,
+  ButtonBuilder,
+  ButtonStyle,
+  Client,
+  EmbedBuilder,
+  Events,
+  GatewayIntentBits,
+  MessageFlags,
+  ModalBuilder,
+  TextInputBuilder,
+  TextInputStyle,
+} from 'discord.js';
+import type {
+  ApplicationCommandDataResolvable,
+  ApplicationCommandOptionData,
+  BaseMessageOptions,
+  ChatInputApplicationCommandData,
+  ColorResolvable,
+  CommandInteractionOption,
+  Interaction,
+  InteractionReplyOptions,
+  Message,
+  MessageMentionTypes,
+  ModalSubmitInteraction,
+  RepliableInteraction,
+} from 'discord.js';
+import {IrVm} from './vm.js';
+import type {IrVmOptions} from './vm.js';
+import type {
+  Action,
+  IrContext,
+  IrOption,
+  IrProgram,
+  MessageAction,
+  ShowModalAction,
+  Value,
+} from './types.js';
+
+/** runDiscordのホスト向け設定。トークンは環境変数からのみ読む。 */
+export interface RunDiscordOptions extends IrVmOptions {}
+
+/**
+ * IRをdiscord.jsで実接続する。
+ * トークンは環境変数DISCORD_TOKENからランタイムだけが読む。
+ */
+export async function runDiscord(
+  ir: IrProgram,
+  options: RunDiscordOptions = {},
+): Promise<Client> {
+  const intentMap: Record<string, GatewayIntentBits> = {
+    guilds: GatewayIntentBits.Guilds,
+    guild_messages: GatewayIntentBits.GuildMessages,
+    direct_messages: GatewayIntentBits.DirectMessages,
+    message_content: GatewayIntentBits.MessageContent,
+    guild_members: GatewayIntentBits.GuildMembers,
+    guild_presences: GatewayIntentBits.GuildPresences,
+    guild_reactions: GatewayIntentBits.GuildMessageReactions,
+    guild_voice_states: GatewayIntentBits.GuildVoiceStates,
+    guild_invites: GatewayIntentBits.GuildInvites,
+    guild_emojis_and_stickers: GatewayIntentBits.GuildEmojisAndStickers,
+    guild_typing: GatewayIntentBits.GuildMessageTyping,
+    guild_webhooks: GatewayIntentBits.GuildWebhooks,
+    guild_scheduled_events: GatewayIntentBits.GuildScheduledEvents,
+    auto_moderation_configuration:
+      GatewayIntentBits.AutoModerationConfiguration,
+    auto_moderation_execution: GatewayIntentBits.AutoModerationExecution,
+    guild_moderation: GatewayIntentBits.GuildModeration,
+  };
+  const intents = (ir.bot.intents ?? [])
+    .map((name) => intentMap[name])
+    .filter((intent): intent is GatewayIntentBits => intent !== undefined);
+  const client = new Client({intents});
+  // 💡 storeを保持するため実行系は1つを使い回す
+  const vm = new IrVm(ir, options);
+  const context = (extra: IrContext): IrContext => ({
+    bot: {ping: Math.round(client.ws.ping), uptime: 0},
+    ...extra,
+  });
+  const optionTypes: Record<string, ApplicationCommandOptionType> = {
+    string: ApplicationCommandOptionType.String,
+    integer: ApplicationCommandOptionType.Integer,
+    boolean: ApplicationCommandOptionType.Boolean,
+    number: ApplicationCommandOptionType.Number,
+    user: ApplicationCommandOptionType.User,
+    channel: ApplicationCommandOptionType.Channel,
+    role: ApplicationCommandOptionType.Role,
+    mentionable: ApplicationCommandOptionType.Mentionable,
+    attachment: ApplicationCommandOptionType.Attachment,
+  };
+  const optionJson = (o: IrOption): ApplicationCommandOptionData =>
+    ({
+      name: o.name,
+      description: o.description || o.name,
+      type:
+        optionTypes[o.type ?? 'string'] ?? ApplicationCommandOptionType.String,
+      required: Boolean(o.required),
+      choices: (o.choices ?? []).map((c) => ({
+        name: c.name,
+        value: c.value,
+      })),
+    }) as ApplicationCommandOptionData;
+  // 💡 command_groupは入れ子のオプションとして登録する
+  const commandJson = (): ApplicationCommandDataResolvable[] => {
+    const top: ApplicationCommandDataResolvable[] = [];
+    const byPath = new Map<
+      string,
+      ChatInputApplicationCommandData & {
+        options: ApplicationCommandOptionData[];
+      }
+    >();
+    for (const cmd of ir.commands ?? []) {
+      const path = cmd.path ?? [cmd.name];
+      if (path.length === 1) {
+        top.push({
+          name: cmd.name,
+          description: cmd.description || cmd.name,
+          options: (cmd.options ?? []).map(optionJson),
+        });
+        continue;
+      }
+      let parent = byPath.get(path[0]!);
+      if (!parent) {
+        const group = (ir.command_groups ?? []).find((g) => g.name === path[0]);
+        parent = {
+          name: path[0]!,
+          description: group?.description || path[0]!,
+          options: [],
+        };
+        byPath.set(path[0]!, parent);
+        top.push(parent);
+      }
+      const leaf = {
+        name: path[path.length - 1]!,
+        type: ApplicationCommandOptionType.Subcommand,
+        description: cmd.description || cmd.name,
+        options: (cmd.options ?? []).map(optionJson),
+      } as ApplicationCommandOptionData;
+      if (path.length === 2) {
+        parent.options.push(leaf);
+      } else {
+        let sub = parent.options.find(
+          (o) =>
+            o.type === ApplicationCommandOptionType.SubcommandGroup &&
+            o.name === path[1],
+        ) as
+          | (ApplicationCommandOptionData & {
+              options: ApplicationCommandOptionData[];
+            })
+          | undefined;
+        if (!sub) {
+          sub = {
+            name: path[1]!,
+            type: ApplicationCommandOptionType.SubcommandGroup,
+            description: path[1]!,
+            options: [],
+          } as ApplicationCommandOptionData & {
+            options: ApplicationCommandOptionData[];
+          };
+          parent.options.push(sub);
+        }
+        sub.options.push(leaf);
+      }
+    }
+    for (const cmd of ir.context_menus ?? []) {
+      top.push({
+        name: cmd.name,
+        type:
+          cmd.kind === 'context_message'
+            ? ApplicationCommandType.Message
+            : ApplicationCommandType.User,
+      });
+    }
+    return top;
+  };
+  const showModal = async (
+    interaction: Exclude<RepliableInteraction, ModalSubmitInteraction>,
+    action: ShowModalAction,
+  ): Promise<void> => {
+    const modal = new ModalBuilder()
+      .setCustomId(action.modal)
+      .setTitle(action.title || action.modal);
+    const defaults =
+      typeof action.defaults === 'object' && action.defaults !== null
+        ? (action.defaults as Record<string, Value>)
+        : {};
+    for (const f of action.fields ?? []) {
+      const input = new TextInputBuilder()
+        .setCustomId(f.name)
+        .setLabel(f.label || f.name)
+        .setStyle(
+          f.style === 'paragraph'
+            ? TextInputStyle.Paragraph
+            : TextInputStyle.Short,
+        )
+        .setRequired(Boolean(f.required));
+      if (f.placeholder) input.setPlaceholder(f.placeholder);
+      const preset = defaults[f.name] ?? f.default;
+      if (preset) input.setValue(String(preset));
+      if (f.min_length) input.setMinLength(f.min_length);
+      if (f.max_length) input.setMaxLength(f.max_length);
+      modal.addComponents(
+        new ActionRowBuilder<TextInputBuilder>().addComponents(input),
+      );
+    }
+    await interaction.showModal(modal);
+  };
+  const discordPayload = (action: MessageAction): BaseMessageOptions => {
+    const parse: MessageMentionTypes[] = [];
+    const allow = action.payload?.allow_mentions ?? [];
+    if (allow.includes('everyone')) parse.push('everyone');
+    if (allow.includes('users')) parse.push('users');
+    if (allow.includes('roles')) parse.push('roles');
+    const payload: BaseMessageOptions = {
+      content: action.text || undefined,
+      allowedMentions: {
+        parse,
+        repliedUser: allow.includes('replied_user'),
+      },
+    };
+    if (action.embeds?.length) {
+      payload.embeds = action.embeds.map((embed) => {
+        const builder = new EmbedBuilder();
+        const text = (key: string): string =>
+          typeof embed[key] === 'string' ? embed[key] : '';
+        if (text('title')) builder.setTitle(text('title'));
+        if (text('description')) {
+          builder.setDescription(text('description'));
+        }
+        if (text('url')) builder.setURL(text('url'));
+        if (text('color')) {
+          builder.setColor(text('color') as ColorResolvable);
+        }
+        if (text('author')) {
+          builder.setAuthor({
+            name: text('author'),
+            url: text('author_url') || undefined,
+            iconURL: text('author_icon') || undefined,
+          });
+        }
+        if (text('thumbnail')) builder.setThumbnail(text('thumbnail'));
+        if (text('image')) builder.setImage(text('image'));
+        if (text('footer')) {
+          builder.setFooter({
+            text: text('footer'),
+            iconURL: text('footer_icon') || undefined,
+          });
+        }
+        if (embed['timestamp']) builder.setTimestamp(new Date());
+        for (const f of embed.fields ?? []) {
+          builder.addFields({
+            name: f.name,
+            value: f.value,
+            inline: Boolean(f.inline),
+          });
+        }
+        return builder;
+      });
+    }
+    if (action.buttons?.length) {
+      const styles: Record<string, ButtonStyle> = {
+        primary: ButtonStyle.Primary,
+        secondary: ButtonStyle.Secondary,
+        success: ButtonStyle.Success,
+        danger: ButtonStyle.Danger,
+        link: ButtonStyle.Link,
+      };
+      const components: Array<ActionRowBuilder<ButtonBuilder>> = [];
+      for (let i = 0; i < action.buttons.length; i += 5) {
+        const row = new ActionRowBuilder<ButtonBuilder>();
+        for (const button of action.buttons.slice(i, i + 5)) {
+          const builder = new ButtonBuilder()
+            .setLabel(button.label)
+            .setStyle(styles[button.style] ?? ButtonStyle.Primary)
+            .setDisabled(Boolean(button.disabled));
+          if (button.style === 'link' && button.url) {
+            builder.setURL(String(button.url));
+          } else {
+            builder.setCustomId(button.id);
+          }
+          if (button.emoji) builder.setEmoji(String(button.emoji));
+          row.addComponents(builder);
+        }
+        components.push(row);
+      }
+      payload.components = components;
+    }
+    return payload;
+  };
+  const replyPayload = (action: MessageAction): InteractionReplyOptions => ({
+    ...discordPayload(action),
+    flags: action.ephemeral ? MessageFlags.Ephemeral : undefined,
+  });
+  const scheduledReminders = new Set<string>();
+  const armReminders = (base: IrContext): void => {
+    for (const record of vm.pendingReminders) {
+      if (scheduledReminders.has(record.id)) continue;
+      scheduledReminders.add(record.id);
+      let delay = Number(record.delay_seconds ?? 0) * 1000;
+      if (record.at_text) {
+        delay = Math.max(
+          0,
+          new Date(String(record.at_text)).getTime() - Date.now(),
+        );
+      }
+      setTimeout(
+        () => {
+          void (async () => {
+            vm.pendingReminders = vm.pendingReminders.filter(
+              (r) => r.id !== record.id,
+            );
+            vm.storeData['__reminders__'] = vm.pendingReminders;
+            vm.actions = [];
+            try {
+              vm.runReminder(record.name, record.args ?? [], base);
+              for (const a of vm.actions) {
+                const channelObject = base['channelObject'] as
+                  | {send: (payload: BaseMessageOptions) => Promise<unknown>}
+                  | undefined;
+                if (a.kind === 'send' && channelObject) {
+                  await channelObject.send(discordPayload(a));
+                } else if ('text' in a && a.text) {
+                  console.log(a.text);
+                }
+              }
+            } catch (e) {
+              console.error(e instanceof Error ? e.message : String(e));
+            }
+          })();
+        },
+        Math.min(delay, 2147483647),
+      );
+    }
+  };
+  const runActions = async (
+    interaction: RepliableInteraction,
+    actions: Action[],
+    base: IrContext,
+  ): Promise<void> => {
+    for (const a of actions) {
+      if (a.kind === 'show_modal') {
+        if (!interaction.isModalSubmit()) {
+          await showModal(interaction, a);
+        }
+      } else if (a.kind === 'reply' || a.kind === 'followup') {
+        if (interaction.replied || interaction.deferred) {
+          await interaction.followUp(replyPayload(a));
+        } else {
+          await interaction.reply(replyPayload(a));
+        }
+      } else if (a.kind === 'update') {
+        if (interaction.isMessageComponent()) {
+          await interaction.update(discordPayload(a));
+        }
+      } else if (
+        a.kind === 'send' &&
+        interaction.channel &&
+        'send' in interaction.channel
+      ) {
+        await interaction.channel.send(discordPayload(a));
+      } else if (a.kind === 'defer') {
+        await interaction.deferReply({
+          flags: a.ephemeral ? MessageFlags.Ephemeral : undefined,
+        });
+      } else if ('text' in a && a.text) {
+        console.log(a.text);
+      }
+    }
+    armReminders(base);
+  };
+  client.once(Events.ClientReady, () => {
+    void (async () => {
+      vm.actions = [];
+      vm.runHandler('ready', context({}));
+      for (const a of vm.actions) {
+        if ('text' in a && a.text) console.log(a.text);
+      }
+      await client.application?.commands.set(commandJson());
+      // 💡 定時実行: intervalは周期、dailyは次の時刻まで待って周期化
+      for (const sc of ir.schedules ?? []) {
+        const fire = (): void => {
+          vm.actions = [];
+          try {
+            vm.runSchedule(sc.name, context({}));
+            for (const a of vm.actions) {
+              if ('text' in a && a.text) console.log(a.text);
+            }
+          } catch (e) {
+            console.error(e instanceof Error ? e.message : String(e));
+          }
+        };
+        if (sc.kind === 'interval' && (sc.interval_seconds ?? 0) > 0) {
+          setInterval(fire, (sc.interval_seconds ?? 0) * 1000);
+        } else if (sc.kind === 'daily' && sc.time) {
+          const [hh, mm] = sc.time.split(':').map(Number);
+          const arm = (): void => {
+            const now = new Date();
+            const next = new Date(now);
+            next.setHours(hh ?? 0, mm || 0, 0, 0);
+            if (next <= now) next.setDate(next.getDate() + 1);
+            setTimeout(() => {
+              fire();
+              arm();
+            }, next.getTime() - now.getTime());
+          };
+          arm();
+        }
+      }
+    })();
+  });
+  client.on(Events.MessageCreate, (message: Message) => {
+    void (async () => {
+      if (message.author.bot) return;
+      const base = context({
+        message: {
+          content: message.content,
+          author: {bot: message.author.bot},
+        },
+        channel: {id: message.channelId},
+        channelObject: message.channel,
+        guild: {id: message.guildId ?? 'dm'},
+        member: {
+          id: message.author.id,
+          mention: `<@${message.author.id}>`,
+        },
+        author: {
+          id: message.author.id,
+          mention: `<@${message.author.id}>`,
+        },
+      });
+      vm.actions = [];
+      vm.runHandler('message', base);
+      // 💡 プレフィックスコマンドは宣言した接頭辞と名前・別名だけ受ける
+      for (const cmd of ir.prefix_commands ?? []) {
+        const prefix = cmd.prefix ?? ir.bot.prefix ?? '';
+        if (!prefix || !message.content.startsWith(prefix)) continue;
+        const rest = message.content.slice(prefix.length).trim();
+        const [name, ...parts] = rest.split(/\s+/);
+        if (name !== cmd.name && !(cmd.aliases ?? []).includes(name ?? '')) {
+          continue;
+        }
+        const optionsForCommand: Record<string, Value> = {};
+        (cmd.options ?? []).forEach((opt, i) => {
+          optionsForCommand[opt.name] =
+            i === (cmd.options ?? []).length - 1
+              ? parts.slice(i).join(' ')
+              : parts[i];
+        });
+        vm.runPrefixCommand(name ?? '', optionsForCommand, base);
+        break;
+      }
+      for (const a of vm.actions) {
+        if (a.kind === 'reply') {
+          await message.reply(discordPayload(a));
+        } else if (a.kind === 'send' && 'send' in message.channel) {
+          await message.channel.send(discordPayload(a));
+        } else if ('text' in a && a.text) {
+          console.log(a.text);
+        }
+      }
+      armReminders(base);
+    })();
+  });
+  client.on(Events.InteractionCreate, (interaction: Interaction) => {
+    void (async () => {
+      if (!interaction.isRepliable()) return;
+      const base = context({
+        channel: {id: interaction.channelId},
+        channelObject: interaction.channel,
+        guild: {id: interaction.guildId ?? 'dm'},
+        member: {
+          id: interaction.user.id,
+          mention: `<@${interaction.user.id}>`,
+        },
+        author: {
+          id: interaction.user.id,
+          mention: `<@${interaction.user.id}>`,
+        },
+      });
+      vm.actions = [];
+      if (interaction.isModalSubmit()) {
+        const modal = (ir.modals ?? []).find(
+          (m) => m.id === interaction.customId,
+        );
+        const values: Record<string, Value> = {};
+        for (const field of modal?.fields ?? []) {
+          values[field.name] = interaction.fields.getTextInputValue(field.name);
+        }
+        vm.runModal(interaction.customId, values, base);
+        await runActions(interaction, vm.actions, base);
+        return;
+      }
+      if (interaction.isButton()) {
+        vm.runHandler('button', base, interaction.customId);
+        await runActions(interaction, vm.actions, base);
+        return;
+      }
+      if (interaction.isContextMenuCommand()) {
+        const target = interaction.isUserContextMenuCommand()
+          ? {
+              id: interaction.targetUser.id,
+              name: interaction.targetUser.username,
+              display_name:
+                interaction.targetMember &&
+                'displayName' in interaction.targetMember
+                  ? interaction.targetMember.displayName
+                  : interaction.targetUser.username,
+            }
+          : {
+              id: interaction.targetMessage.id,
+              content: interaction.targetMessage.content,
+            };
+        vm.runContextMenu(
+          interaction.commandName,
+          {...base, target},
+          interaction.isUserContextMenuCommand()
+            ? 'context_user'
+            : 'context_message',
+        );
+        await runActions(interaction, vm.actions, base);
+        return;
+      }
+      if (!interaction.isChatInputCommand()) return;
+      const optionsForCommand: Record<string, Value> = {};
+      const collect = (data: readonly CommandInteractionOption[]): void => {
+        for (const o of data) {
+          if (o.options) collect(o.options);
+          else optionsForCommand[o.name] = o.value;
+        }
+      };
+      collect(interaction.options.data);
+      const path = [
+        interaction.commandName,
+        interaction.options.getSubcommandGroup(false),
+        interaction.options.getSubcommand(false),
+      ]
+        .filter(Boolean)
+        .join(' ');
+      vm.runCommand(path, optionsForCommand, base);
+      await runActions(interaction, vm.actions, base);
+    })();
+  });
+  // 💡 トークンはここでだけ環境から読む
+  const token = process.env['DISCORD_TOKEN'];
+  if (!token) {
+    throw new Error(
+      'DISCORD_TOKENが設定されていません。' +
+        '実接続する場合は環境変数で渡してください。',
+    );
+  }
+  await client.login(token);
+  return client;
+}

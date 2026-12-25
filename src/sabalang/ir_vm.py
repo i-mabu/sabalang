@@ -53,9 +53,14 @@ MAX_STEPS = 10000
 
 
 # 💡 メンション無効化（許可宣言がない限り全実行系で既定）
-def neutralize_mentions(text: str) -> str:
-    return (text.replace("@everyone", "@ everyone")
-            .replace("@here", "@ here"))
+def neutralize_mentions(text: str,
+                        allow: list[str] | None = None) -> str:
+    allow = allow or []
+    if "everyone" not in allow:
+        text = text.replace("@everyone", "@ everyone")
+    if "here" not in allow and "everyone" not in allow:
+        text = text.replace("@here", "@ here")
+    return text
 
 
 class IrVm:
@@ -97,6 +102,11 @@ class IrVm:
                     "再実行してください。", 1) from exc
             if isinstance(loaded, dict):
                 self.store_data = loaded
+        # 💡 履歴と未実行リマインダーもホスト指定ファイルへ残す
+        self.histories = self.store_data.setdefault(
+            "__histories__", {})
+        self.pending_reminders = self.store_data.setdefault(
+            "__reminders__", [])
 
     # 💡 storeの実体を文脈（サーバー・メンバー）ごとに用意する
     def _store_for(self, scope_name: str,
@@ -208,6 +218,133 @@ class IrVm:
             f"コマンドがありません: {name}。"
             + suggestion_suffix(name, names), 1)
 
+
+    # 💡 コンテキストメニューを1件実行する
+    def run_context_menu(self, name: str,
+                         context: dict[str, Any],
+                         kind: str | None = None) -> list[dict]:
+        for cmd in self.ir.get("context_menus", []):
+            if cmd["name"] == name and (
+                    kind is None or cmd.get("kind") == kind):
+                self._run_body(cmd["body"], self._scope(context))
+                self._save_store()
+                return self.actions
+        names = [c["name"]
+                 for c in self.ir.get("context_menus", [])]
+        raise SabaError(
+            f"コンテキストメニューがありません: {name}。"
+            + suggestion_suffix(name, names), 1)
+
+    # 💡 プレフィックスコマンドを名前か別名で1件実行する
+    def run_prefix_command(self, name: str,
+                           options: dict[str, Any],
+                           context: dict[str, Any]) -> list[dict]:
+        for cmd in self.ir.get("prefix_commands", []):
+            if name != cmd["name"] and name not in cmd.get(
+                    "aliases", []):
+                continue
+            scope = self._scope(context)
+            for opt in cmd["options"]:
+                if opt["name"] in options:
+                    scope[opt["name"]] = options[opt["name"]]
+                elif opt.get("has_default"):
+                    scope[opt["name"]] = opt.get("default")
+            self._run_body(cmd["body"], scope)
+            self._save_store()
+            return self.actions
+        names = []
+        for cmd in self.ir.get("prefix_commands", []):
+            names.append(cmd["name"])
+            names.extend(cmd.get("aliases", []))
+        raise SabaError(
+            f"プレフィックスコマンドがありません: {name}。"
+            + suggestion_suffix(name, names), 1)
+
+    # 💡 リマインダー本体を1件実行する
+    def run_reminder(self, name: str, args: list[Any],
+                     context: dict[str, Any]) -> list[dict]:
+        for decl in self.ir.get("reminders", []):
+            if decl["name"] != name:
+                continue
+            scope = self._scope(context)
+            scope.update(zip(decl.get("params", []), args))
+            self._run_body(decl["body"], scope)
+            self._save_store()
+            return self.actions
+        names = [r["name"] for r in self.ir.get("reminders", [])]
+        raise SabaError(
+            f"reminderがありません: {name}。"
+            + suggestion_suffix(name, names), 1)
+
+    # 💡 payloadを評価してアクションへ載せる形にする
+    def _payload(self, payload: dict | None,
+                 scope: dict[str, Any]) -> dict | None:
+        if not payload:
+            return None
+        allow = list(payload.get("allow_mentions", []))
+        embeds = []
+        for embed in payload.get("embeds", []):
+            item = {}
+            for key, value, _line in embed.get("items", []):
+                evaluated = self._expr(value, scope)
+                item[key] = (neutralize_mentions(
+                    to_text(evaluated), allow)
+                    if isinstance(evaluated, str) else evaluated)
+            item["fields"] = [{
+                "name": neutralize_mentions(to_text(
+                    self._expr(f["name"], scope)), allow),
+                "value": neutralize_mentions(to_text(
+                    self._expr(f["value"], scope)), allow),
+                "inline": bool(f.get("inline")),
+            } for f in embed.get("fields", [])]
+            embeds.append(item)
+        buttons = []
+        for button in payload.get("buttons", []):
+            buttons.append({
+                "id": button["id"],
+                "label": neutralize_mentions(to_text(
+                    self._expr(button["label"], scope)), allow),
+                "style": button.get("style", "primary"),
+                "url": self._expr(button["url"], scope)
+                if button.get("url") is not None else None,
+                "emoji": self._expr(button["emoji"], scope)
+                if button.get("emoji") is not None else None,
+                "disabled": bool(button.get("disabled")),
+                "persistent": bool(button.get("persistent")),
+            })
+        return {
+            "content": neutralize_mentions(to_text(
+                self._expr(payload["content"], scope)), allow)
+            if payload.get("content") is not None else None,
+            "embeds": embeds,
+            "buttons": buttons,
+            "timeout": payload.get("timeout"),
+            "owner_only": bool(payload.get("owner_only")),
+            "allow_mentions": allow,
+            "allow_targets": [
+                self._expr(t, scope)
+                for t in payload.get("allow_targets", [])],
+        }
+
+    # 💡 アクション本文とpayloadをそろえる
+    def _message_action(self, kind: str, stmt: dict,
+                        scope: dict[str, Any]) -> dict:
+        payload = self._payload(stmt.get("payload"), scope)
+        if payload and payload.get("content") is not None:
+            text = payload["content"]
+        elif stmt.get("value") is not None:
+            text = neutralize_mentions(
+                to_text(self._expr(stmt["value"], scope)),
+                payload.get("allow_mentions") if payload else None)
+        else:
+            text = ""
+        action = {"kind": kind, "text": text}
+        if payload is not None:
+            action["payload"] = payload
+            action["embeds"] = payload["embeds"]
+            action["buttons"] = payload["buttons"]
+        return action
+
     def _run_body(self, body: list[dict],
                   scope: dict[str, Any]) -> None:
         try:
@@ -226,11 +363,9 @@ class IrVm:
                 stmt.get("line", 1))
         op = stmt["op"]
         if op == "reply":
-            self.actions.append({
-                "kind": "reply",
-                "text": neutralize_mentions(
-                    to_text(self._expr(stmt["value"], scope))),
-                "ephemeral": bool(stmt.get("ephemeral"))})
+            action = self._message_action("reply", stmt, scope)
+            action["ephemeral"] = bool(stmt.get("ephemeral"))
+            self.actions.append(action)
         elif op == "log":
             self.actions.append({
                 "kind": "log",
@@ -289,18 +424,29 @@ class IrVm:
                 if stmt.get("defaults") is not None else None})
         elif op == "send":
             channel = self._expr(stmt["channel"], scope)
-            self.actions.append({
-                "kind": "send",
-                "channel": channel.get("id", channel.get("name"))
-                if isinstance(channel, dict) else to_text(channel),
-                "text": neutralize_mentions(
-                    to_text(self._expr(stmt["value"], scope)))})
+            action = self._message_action("send", stmt, scope)
+            action["channel"] = (
+                channel.get("id", channel.get("name"))
+                if isinstance(channel, dict) else to_text(channel))
+            self.actions.append(action)
         elif op in ("update", "followup"):
-            self.actions.append({
-                "kind": op,
-                "text": neutralize_mentions(
-                    to_text(self._expr(stmt["value"], scope))),
-                "ephemeral": bool(stmt.get("ephemeral"))})
+            action = self._message_action(op, stmt, scope)
+            action["ephemeral"] = bool(stmt.get("ephemeral"))
+            self.actions.append(action)
+        elif op == "remind":
+            record = {
+                "id": str(len(self.pending_reminders) + 1),
+                "name": stmt["name"],
+                "args": [self._expr(a, scope)
+                         for a in stmt.get("args", [])],
+                "delay_seconds": self._expr(
+                    stmt["delay_seconds"], scope)
+                if stmt.get("delay_seconds") is not None else None,
+                "at_text": self._expr(stmt["at_text"], scope)
+                if stmt.get("at_text") is not None else None,
+            }
+            self.pending_reminders.append(record)
+            self.actions.append({"kind": "remind", **record})
         elif op == "defer":
             self.actions.append({
                 "kind": "defer",
@@ -502,6 +648,67 @@ class IrVm:
             return float(args[0])
         if name == "integer" and len(args) == 1:
             return int(float(args[0]))
+
+        if name == "append_record" and len(args) == 3:
+            history_name, member, record = args
+            decl = next((h for h in self.ir.get("histories", [])
+                         if h["name"] == history_name), None)
+            if decl is None:
+                raise SabaError(
+                    f"履歴 {history_name} が宣言されていません。",
+                    expr.get("line", 1))
+            entries = self.histories.setdefault(history_name, [])
+            member_id = (member.get("id")
+                         if isinstance(member, dict) else member)
+            entries.append({
+                "member_id": member_id,
+                "record": copy.deepcopy(record)})
+            limit = int(decl.get("limit") or 10000)
+            del entries[:-limit]
+            return None
+        if name in ("recent_records", "count_records") and args:
+            history_name = args[0]
+            member = args[2] if len(args) > 2 else None
+            if name == "count_records" and len(args) == 2:
+                member = args[1]
+            member_id = (member.get("id")
+                         if isinstance(member, dict) else member)
+            entries = [
+                e for e in self.histories.get(history_name, [])
+                if member is None
+                or e.get("member_id") == member_id]
+            if name == "count_records":
+                return len(entries)
+            limit = int(args[1]) if len(args) > 1 else 20
+            return [copy.deepcopy(e["record"])
+                    for e in reversed(entries[-limit:])]
+        if name == "reminder_count" and not args:
+            return len(self.pending_reminders)
+        if name == "schedule_reminder" and len(args) >= 2:
+            values = args[2] if len(args) > 2 else {}
+            decl = next((r for r in self.ir.get("reminders", [])
+                         if r["name"] == args[0]), None)
+            if decl is None:
+                raise SabaError(
+                    f"reminder {args[0]} が宣言されていません。",
+                    expr.get("line", 1))
+            record = {
+                "id": str(len(self.pending_reminders) + 1),
+                "name": args[0],
+                "args": [values.get(p) if isinstance(
+                    values, dict) else None
+                    for p in decl.get("params", [])],
+                "delay_seconds": args[1], "at_text": None}
+            self.pending_reminders.append(record)
+            return record["id"]
+        if name == "cancel_reminder" and len(args) == 1:
+            before = len(self.pending_reminders)
+            self.pending_reminders[:] = [
+                r for r in self.pending_reminders
+                if str(r.get("id")) != str(args[0])]
+            return len(self.pending_reminders) != before
+        if name == "list_reminders" and not args:
+            return copy.deepcopy(self.pending_reminders)
         if name in self.functions:
             fn = self.functions[name]
             inner = dict(scope)
@@ -514,6 +721,9 @@ class IrVm:
             return None
         known = ["append", "len", "count", "text", "number",
                  "integer", "member_store_for", "guild_store_for",
+                 "append_record", "recent_records", "count_records",
+                 "reminder_count", "schedule_reminder",
+                 "cancel_reminder", "list_reminders",
                  *self.functions]
         raise SabaError(
             f"中間表現の組み込みに対応していません: {name}。"

@@ -1,0 +1,33 @@
+{
+  "bin": {
+    "saba-vm-ts": "dist/cli.js"
+  },
+  "dependencies": {
+    "discord.js": "14.29.0"
+  },
+  "description": "SabaLangの中間表現（IR）を実行するTypeScript実行系",
+  "devDependencies": {
+    "@types/node": "24.19.5",
+    "typescript": "5.9.3"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "exports": {
+    ".": {
+      "import": "./dist/index.js",
+      "types": "./dist/index.d.ts"
+    }
+  },
+  "main": "dist/index.js",
+  "name": "sabalang-runtime-typescript",
+  "private": true,
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test test/vm.test.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "type": "module",
+  "types": "dist/index.d.ts",
+  "version": "0.1.0"
+}

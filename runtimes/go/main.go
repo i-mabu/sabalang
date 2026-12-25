@@ -1,9 +1,11 @@
 // 📌 中間表現のGo実行系
 // Java方式: .sabaを一度IR（JSON）へコンパイルし、
 // この実行系が同じIRを読む。標準ライブラリのみで
-// dry-run実行（ハンドラ・コマンド・store・schedule・modal）
-// までを通し、discordgoへの接続は同じ命令表へ足す形で
-// 後から追加する。安全機構（命令数上限・メンション無効化・
+// dry-run実行（ハンドラ・コマンド・context_menu・
+// prefix_command・store・schedule・modal・reminder・history・
+// Embed／ボタンpayload）までを通す。discordgoへの接続は
+// 依存の固定と監査を整えたうえで同じ命令表へ足す。
+// 安全機構（命令数上限・メンション無効化・
 // 未知版拒否）は他実行系と共通。
 package main
 
@@ -27,6 +29,10 @@ type IR struct {
 	Stores    []map[string]interface{} `json:"stores"`
 	Schedules []map[string]interface{} `json:"schedules"`
 	Modals    []map[string]interface{} `json:"modals"`
+	ContextMenus []map[string]interface{} `json:"context_menus"`
+	PrefixCommands []map[string]interface{} `json:"prefix_commands"`
+	Reminders []map[string]interface{} `json:"reminders"`
+	Histories []map[string]interface{} `json:"histories"`
 	Functions []map[string]interface{} `json:"functions"`
 }
 
@@ -45,7 +51,7 @@ type VM struct {
 	actions   []map[string]interface{}
 	steps     int
 	functions map[string]map[string]interface{}
-	storeData map[string]map[string]interface{}
+	storeData map[string]interface{}
 	storePath string
 }
 
@@ -70,9 +76,20 @@ func toText(v interface{}) string {
 	}
 }
 
-func neutralize(text string) string {
-	text = strings.ReplaceAll(text, "@everyone", "@ everyone")
-	return strings.ReplaceAll(text, "@here", "@ here")
+func neutralize(text string, allow ...[]interface{}) string {
+	allowed := map[string]bool{}
+	if len(allow) > 0 {
+		for _, v := range allow[0] {
+			allowed[toText(v)] = true
+		}
+	}
+	if !allowed["everyone"] {
+		text = strings.ReplaceAll(text, "@everyone", "@ everyone")
+	}
+	if !allowed["here"] && !allowed["everyone"] {
+		text = strings.ReplaceAll(text, "@here", "@ here")
+	}
+	return text
 }
 
 func truthy(v interface{}) bool {
@@ -206,8 +223,8 @@ func (vm *VM) storeFor(scopeName string,
 	} else if scopeName != "global" {
 		key = "member:" + gid + ":" + mid
 	}
-	bucket, ok := vm.storeData[key]
-	if !ok {
+	bucket := obj(vm.storeData[key])
+	if bucket == nil {
 		bucket = map[string]interface{}{}
 		vm.storeData[key] = bucket
 	}
@@ -290,6 +307,172 @@ func (vm *VM) applyAssign(current, value interface{},
 	return nil, fmt.Errorf("代入演算子に対応していません: %s", op)
 }
 
+
+func (vm *VM) histories() map[string]interface{} {
+	h := obj(vm.storeData["__histories__"])
+	if h == nil {
+		h = map[string]interface{}{}
+		vm.storeData["__histories__"] = h
+	}
+	return h
+}
+
+func (vm *VM) pendingReminders() []interface{} {
+	if v, ok := vm.storeData["__reminders__"].([]interface{}); ok {
+		return v
+	}
+	v := []interface{}{}
+	vm.storeData["__reminders__"] = v
+	return v
+}
+
+func (vm *VM) setPendingReminders(v []interface{}) {
+	vm.storeData["__reminders__"] = v
+}
+
+func (vm *VM) payload(raw interface{},
+	scope map[string]interface{}) (map[string]interface{}, error) {
+	payload := obj(raw)
+	if payload == nil {
+		return nil, nil
+	}
+	allow := list(payload, "allow_mentions")
+	var embeds []interface{}
+	for _, ev := range list(payload, "embeds") {
+		embed := obj(ev)
+		item := map[string]interface{}{}
+		for _, iv := range list(embed, "items") {
+			parts, _ := iv.([]interface{})
+			if len(parts) < 2 {
+				continue
+			}
+			v, err := vm.expr(obj(parts[1]), scope)
+			if err != nil {
+				return nil, err
+			}
+			if text, ok := v.(string); ok {
+				v = neutralize(text, allow)
+			}
+			item[toText(parts[0])] = v
+		}
+		var fields []interface{}
+		for _, fv := range list(embed, "fields") {
+			f := obj(fv)
+			name, err := vm.expr(obj(f["name"]), scope)
+			if err != nil {
+				return nil, err
+			}
+			value, err := vm.expr(obj(f["value"]), scope)
+			if err != nil {
+				return nil, err
+			}
+			fields = append(fields, map[string]interface{}{
+				"name": neutralize(toText(name), allow),
+				"value": neutralize(toText(value), allow),
+				"inline": f["inline"] == true})
+		}
+		if fields == nil {
+			fields = []interface{}{}
+		}
+		item["fields"] = fields
+		embeds = append(embeds, item)
+	}
+	if embeds == nil {
+		embeds = []interface{}{}
+	}
+	var buttons []interface{}
+	for _, bv := range list(payload, "buttons") {
+		b := obj(bv)
+		label, err := vm.expr(obj(b["label"]), scope)
+		if err != nil {
+			return nil, err
+		}
+		var url, emoji interface{}
+		if b["url"] != nil {
+			url, err = vm.expr(obj(b["url"]), scope)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if b["emoji"] != nil {
+			emoji, err = vm.expr(obj(b["emoji"]), scope)
+			if err != nil {
+				return nil, err
+			}
+		}
+		style := str(b, "style")
+		if style == "" {
+			style = "primary"
+		}
+		buttons = append(buttons, map[string]interface{}{
+			"id": str(b, "id"),
+			"label": neutralize(toText(label), allow),
+			"style": style, "url": url, "emoji": emoji,
+			"disabled": b["disabled"] == true,
+			"persistent": b["persistent"] == true})
+	}
+	if buttons == nil {
+		buttons = []interface{}{}
+	}
+	var content interface{}
+	if payload["content"] != nil {
+		v, err := vm.expr(obj(payload["content"]), scope)
+		if err != nil {
+			return nil, err
+		}
+		content = neutralize(toText(v), allow)
+	}
+	var targets []interface{}
+	for _, tv := range list(payload, "allow_targets") {
+		v, err := vm.expr(obj(tv), scope)
+		if err != nil {
+			return nil, err
+		}
+		targets = append(targets, v)
+	}
+	if targets == nil {
+		targets = []interface{}{}
+	}
+	if allow == nil {
+		allow = []interface{}{}
+	}
+	return map[string]interface{}{
+		"content": content, "embeds": embeds, "buttons": buttons,
+		"timeout": payload["timeout"],
+		"owner_only": payload["owner_only"] == true,
+		"allow_mentions": allow, "allow_targets": targets}, nil
+}
+
+func (vm *VM) messageAction(kind string,
+	stmt map[string]interface{},
+	scope map[string]interface{}) (map[string]interface{}, error) {
+	payload, err := vm.payload(stmt["payload"], scope)
+	if err != nil {
+		return nil, err
+	}
+	text := ""
+	if payload != nil && payload["content"] != nil {
+		text = toText(payload["content"])
+	} else if stmt["value"] != nil {
+		v, err := vm.expr(obj(stmt["value"]), scope)
+		if err != nil {
+			return nil, err
+		}
+		var allow []interface{}
+		if payload != nil {
+			allow, _ = payload["allow_mentions"].([]interface{})
+		}
+		text = neutralize(toText(v), allow)
+	}
+	action := map[string]interface{}{"kind": kind, "text": text}
+	if payload != nil {
+		action["payload"] = payload
+		action["embeds"] = payload["embeds"]
+		action["buttons"] = payload["buttons"]
+	}
+	return action, nil
+}
+
 func (vm *VM) stmt(stmt map[string]interface{},
 	scope map[string]interface{}) error {
 	vm.steps++
@@ -301,13 +484,50 @@ func (vm *VM) stmt(stmt map[string]interface{},
 	op := str(stmt, "op")
 	switch op {
 	case "reply", "update", "followup":
-		v, err := vm.expr(obj(stmt["value"]), scope)
+		action, err := vm.messageAction(op, stmt, scope)
 		if err != nil {
 			return err
 		}
-		vm.actions = append(vm.actions, map[string]interface{}{
-			"kind": op, "text": neutralize(toText(v)),
-			"ephemeral": stmt["ephemeral"] == true})
+		action["ephemeral"] = stmt["ephemeral"] == true
+		vm.actions = append(vm.actions, action)
+	case "remind":
+		var args []interface{}
+		for _, av := range list(stmt, "args") {
+			v, err := vm.expr(obj(av), scope)
+			if err != nil {
+				return err
+			}
+			args = append(args, v)
+		}
+		if args == nil {
+			args = []interface{}{}
+		}
+		var delay, atText interface{}
+		if stmt["delay_seconds"] != nil {
+			v, err := vm.expr(obj(stmt["delay_seconds"]), scope)
+			if err != nil {
+				return err
+			}
+			delay = v
+		}
+		if stmt["at_text"] != nil {
+			v, err := vm.expr(obj(stmt["at_text"]), scope)
+			if err != nil {
+				return err
+			}
+			atText = v
+		}
+		pending := vm.pendingReminders()
+		record := map[string]interface{}{
+			"id": fmt.Sprintf("%d", len(pending)+1),
+			"name": str(stmt, "name"), "args": args,
+			"delay_seconds": delay, "at_text": atText}
+		vm.setPendingReminders(append(pending, record))
+		action := map[string]interface{}{"kind": "remind"}
+		for k, v := range record {
+			action[k] = v
+		}
+		vm.actions = append(vm.actions, action)
 	case "log":
 		v, err := vm.expr(obj(stmt["value"]), scope)
 		if err != nil {
@@ -324,7 +544,7 @@ func (vm *VM) stmt(stmt map[string]interface{},
 		if err != nil {
 			return err
 		}
-		v, err := vm.expr(obj(stmt["value"]), scope)
+		action, err := vm.messageAction("send", stmt, scope)
 		if err != nil {
 			return err
 		}
@@ -336,9 +556,8 @@ func (vm *VM) stmt(stmt map[string]interface{},
 				label = toText(cm["name"])
 			}
 		}
-		vm.actions = append(vm.actions, map[string]interface{}{
-			"kind": "send", "channel": label,
-			"text": neutralize(toText(v))})
+		action["channel"] = label
+		vm.actions = append(vm.actions, action)
 	case "show_modal":
 		var modal map[string]interface{}
 		var ids []string
@@ -818,6 +1037,130 @@ func (vm *VM) call(expr map[string]interface{},
 	case name == "integer" && len(args) == 1:
 		return math.Trunc(asFloat(args[0])), nil
 	}
+
+	case name == "append_record" && len(args) == 3:
+		historyName := toText(args[0])
+		var decl map[string]interface{}
+		for _, h := range vm.ir.Histories {
+			if str(h, "name") == historyName {
+				decl = h
+			}
+		}
+		if decl == nil {
+			return nil, fmt.Errorf(
+				"履歴 %s が宣言されていません。", historyName)
+		}
+		histories := vm.histories()
+		entries, _ := histories[historyName].([]interface{})
+		var memberID interface{}
+		if m := obj(args[1]); m != nil {
+			memberID = m["id"]
+		} else {
+			memberID = args[1]
+		}
+		entries = append(entries, map[string]interface{}{
+			"member_id": memberID, "record": args[2]})
+		limit := int(asFloat(decl["limit"]))
+		if limit <= 0 {
+			limit = 10000
+		}
+		if len(entries) > limit {
+			entries = entries[len(entries)-limit:]
+		}
+		histories[historyName] = entries
+		return nil, nil
+	case (name == "recent_records" || name == "count_records") &&
+		len(args) >= 1:
+		historyName := toText(args[0])
+		var member interface{}
+		if len(args) > 2 {
+			member = args[2]
+		}
+		if name == "count_records" && len(args) == 2 {
+			member = args[1]
+		}
+		var memberID interface{}
+		if m := obj(member); m != nil {
+			memberID = m["id"]
+		} else {
+			memberID = member
+		}
+		var entries []interface{}
+		all, _ := vm.histories()[historyName].([]interface{})
+		for _, ev := range all {
+			e := obj(ev)
+			if member == nil || e["member_id"] == memberID {
+				entries = append(entries, e)
+			}
+		}
+		if name == "count_records" {
+			return float64(len(entries)), nil
+		}
+		limit := 20
+		if len(args) > 1 {
+			limit = int(asFloat(args[1]))
+		}
+		if len(entries) > limit {
+			entries = entries[len(entries)-limit:]
+		}
+		var records []interface{}
+		for i := len(entries) - 1; i >= 0; i-- {
+			records = append(records, obj(entries[i])["record"])
+		}
+		if records == nil {
+			records = []interface{}{}
+		}
+		return records, nil
+	case name == "reminder_count" && len(args) == 0:
+		return float64(len(vm.pendingReminders())), nil
+	case name == "schedule_reminder" && len(args) >= 2:
+		var decl map[string]interface{}
+		for _, r := range vm.ir.Reminders {
+			if str(r, "name") == toText(args[0]) {
+				decl = r
+			}
+		}
+		if decl == nil {
+			return nil, fmt.Errorf(
+				"reminder %s が宣言されていません。", toText(args[0]))
+		}
+		values := obj(nil)
+		if len(args) > 2 {
+			values = obj(args[2])
+		}
+		var params []interface{}
+		for _, pv := range list(decl, "params") {
+			if values != nil {
+				params = append(params, values[toText(pv)])
+			} else {
+				params = append(params, nil)
+			}
+		}
+		if params == nil {
+			params = []interface{}{}
+		}
+		pending := vm.pendingReminders()
+		record := map[string]interface{}{
+			"id": fmt.Sprintf("%d", len(pending)+1),
+			"name": toText(args[0]), "args": params,
+			"delay_seconds": args[1], "at_text": nil}
+		vm.setPendingReminders(append(pending, record))
+		return record["id"], nil
+	case name == "cancel_reminder" && len(args) == 1:
+		pending := vm.pendingReminders()
+		var kept []interface{}
+		for _, rv := range pending {
+			if str(obj(rv), "id") != toText(args[0]) {
+				kept = append(kept, rv)
+			}
+		}
+		if kept == nil {
+			kept = []interface{}{}
+		}
+		vm.setPendingReminders(kept)
+		return len(kept) != len(pending), nil
+	case name == "list_reminders" && len(args) == 0:
+		return vm.pendingReminders(), nil
 	if fn, ok := vm.functions[name]; ok {
 		inner := map[string]interface{}{}
 		for k, v := range scope {
@@ -846,7 +1189,9 @@ func (vm *VM) call(expr map[string]interface{},
 	}
 	known := []string{"append", "len", "count", "text",
 		"number", "integer", "member_store_for",
-		"guild_store_for"}
+		"guild_store_for", "append_record", "recent_records",
+		"count_records", "reminder_count", "schedule_reminder",
+		"cancel_reminder", "list_reminders"}
 	for fnName := range vm.functions {
 		known = append(known, fnName)
 	}
@@ -937,6 +1282,95 @@ func (vm *VM) runSchedule(name string,
 		name, suggestion(name, names))
 }
 
+
+func (vm *VM) runContextMenu(name, kind string,
+	context map[string]interface{}) error {
+	var names []string
+	for _, cmd := range vm.ir.ContextMenus {
+		names = append(names, str(cmd, "name"))
+		if str(cmd, "name") != name ||
+			(kind != "" && str(cmd, "kind") != kind) {
+			continue
+		}
+		scope, err := vm.scope(context)
+		if err != nil {
+			return err
+		}
+		if err := vm.runBody(list(cmd, "body"), scope); err != nil {
+			return err
+		}
+		vm.saveStore()
+		return nil
+	}
+	return fmt.Errorf("コンテキストメニューがありません: %s。%s",
+		name, suggestion(name, names))
+}
+
+func (vm *VM) runPrefixCommand(name string,
+	options, context map[string]interface{}) error {
+	var names []string
+	for _, cmd := range vm.ir.PrefixCommands {
+		names = append(names, str(cmd, "name"))
+		matched := str(cmd, "name") == name
+		for _, av := range list(cmd, "aliases") {
+			names = append(names, toText(av))
+			if toText(av) == name {
+				matched = true
+			}
+		}
+		if !matched {
+			continue
+		}
+		scope, err := vm.scope(context)
+		if err != nil {
+			return err
+		}
+		for _, ov := range list(cmd, "options") {
+			o := obj(ov)
+			if v, ok := options[str(o, "name")]; ok {
+				scope[str(o, "name")] = v
+			} else if o["has_default"] == true {
+				scope[str(o, "name")] = o["default"]
+			}
+		}
+		if err := vm.runBody(list(cmd, "body"), scope); err != nil {
+			return err
+		}
+		vm.saveStore()
+		return nil
+	}
+	return fmt.Errorf(
+		"プレフィックスコマンドがありません: %s。%s",
+		name, suggestion(name, names))
+}
+
+func (vm *VM) runReminder(name string, args []interface{},
+	context map[string]interface{}) error {
+	var names []string
+	for _, decl := range vm.ir.Reminders {
+		names = append(names, str(decl, "name"))
+		if str(decl, "name") != name {
+			continue
+		}
+		scope, err := vm.scope(context)
+		if err != nil {
+			return err
+		}
+		for i, pv := range list(decl, "params") {
+			if i < len(args) {
+				scope[toText(pv)] = args[i]
+			}
+		}
+		if err := vm.runBody(list(decl, "body"), scope); err != nil {
+			return err
+		}
+		vm.saveStore()
+		return nil
+	}
+	return fmt.Errorf("reminderがありません: %s。%s",
+		name, suggestion(name, names))
+}
+
 func main() {
 	if len(os.Args) < 2 {
 		fmt.Fprintln(os.Stderr, "使い方: saba-vm bot.ir.json --dry-run")
@@ -957,15 +1391,15 @@ func main() {
 			"エラー: 中間表現の形式が違います:", ir.Format)
 		os.Exit(1)
 	}
-	if ir.Version != 1 && ir.Version != 2 {
+	if ir.Version != 1 && ir.Version != 2 && ir.Version != 3 {
 		fmt.Fprintln(os.Stderr,
 			"エラー: 中間表現の版に対応していません:", ir.Version,
-			"（対応: 1, 2）。saba compile で作り直してください。")
+			"（対応: 1, 2, 3）。saba compile で作り直してください。")
 		os.Exit(1)
 	}
 	vm := &VM{ir: &ir,
 		functions: map[string]map[string]interface{}{},
-		storeData: map[string]map[string]interface{}{},
+		storeData: map[string]interface{}{},
 		storePath: os.Getenv("SABA_IR_STORE_PATH")}
 	for _, fn := range ir.Functions {
 		vm.functions[str(fn, "name")] = fn
@@ -989,7 +1423,7 @@ func main() {
 	if !dryRun {
 		fmt.Fprintf(os.Stderr,
 			"bot: %s（ハンドラ %d 件、コマンド %d 件）\n"+
-				"discordgo接続は未実装です。"+
+				"discordgo接続は未実装です。Node.js実行系かPython版で実接続してください。"+
 				"--dry-run で動作確認してください。\n",
 			str(ir.Bot, "name"), len(ir.Handlers), len(ir.Commands))
 		return
@@ -1002,6 +1436,10 @@ func main() {
 		"message": map[string]interface{}{
 			"content": "おはよう",
 			"author":  map[string]interface{}{"bot": false}},
+		"channel": map[string]interface{}{"id": "dry-run-channel"},
+		"target": map[string]interface{}{
+			"id": "dry-run-target", "name": "テスト",
+			"display_name": "テスト", "content": "引用元"},
 	}
 	fail := func(err error) {
 		if err != nil {
@@ -1028,6 +1466,19 @@ func main() {
 		}
 		fail(vm.runCommand(strings.Join(path, " "), options, ctx))
 	}
+	for _, cmd := range ir.ContextMenus {
+		fail(vm.runContextMenu(str(cmd, "name"), str(cmd, "kind"), ctx))
+	}
+	for _, cmd := range ir.PrefixCommands {
+		options := map[string]interface{}{}
+		for _, ov := range list(cmd, "options") {
+			o := obj(ov)
+			if o["required"] == true {
+				options[str(o, "name")] = "テスト"
+			}
+		}
+		fail(vm.runPrefixCommand(str(cmd, "name"), options, ctx))
+	}
 	for _, modal := range ir.Modals {
 		values := map[string]interface{}{}
 		for k, v := range ctx {
@@ -1040,6 +1491,13 @@ func main() {
 	}
 	for _, sc := range ir.Schedules {
 		fail(vm.runSchedule(str(sc, "name"), ctx))
+	}
+	for _, decl := range ir.Reminders {
+		var args []interface{}
+		for range list(decl, "params") {
+			args = append(args, "テスト")
+		}
+		fail(vm.runReminder(str(decl, "name"), args, ctx))
 	}
 	if vm.actions == nil {
 		vm.actions = []map[string]interface{}{}

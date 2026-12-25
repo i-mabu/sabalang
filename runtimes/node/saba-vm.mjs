@@ -8,12 +8,17 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 const IR_FORMAT = "sabalang-ir";
-const SUPPORTED_IR_VERSIONS = [1, 2];
+const SUPPORTED_IR_VERSIONS = [1, 2, 3];
 // 💡 安全機構: 命令数上限とメンション無効化は全実行系で共通
 const MAX_STEPS = 10000;
-function neutralizeMentions(text) {
-  return text.replaceAll("@everyone", "@ everyone")
-    .replaceAll("@here", "@ here");
+function neutralizeMentions(text, allow = []) {
+  if (!allow.includes("everyone")) {
+    text = text.replaceAll("@everyone", "@ everyone");
+  }
+  if (!allow.includes("here") && !allow.includes("everyone")) {
+    text = text.replaceAll("@here", "@ here");
+  }
+  return text;
 }
 
 class Stop extends Error {}
@@ -78,6 +83,9 @@ export class IrVm {
           "壊れている場合は退避してから再実行してください。");
       }
     }
+    // 💡 履歴と未実行リマインダーもホスト指定ファイルへ残す
+    this.histories = this.storeData.__histories__ ??= {};
+    this.pendingReminders = this.storeData.__reminders__ ??= [];
   }
 
   storeFor(scopeName, context, memberId = null, guildId = null) {
@@ -166,6 +174,116 @@ export class IrVm {
     return this.actions;
   }
 
+
+  runContextMenu(name, context, kind = null) {
+    const cmd = (this.ir.context_menus ?? []).find((c) =>
+      c.name === name && (kind === null || c.kind === kind));
+    if (!cmd) {
+      throw new Error(`コンテキストメニューがありません: ${name}。` +
+        suggestion(name,
+          (this.ir.context_menus ?? []).map((c) => c.name)));
+    }
+    this.runBody(cmd.body, this.scope(context));
+    this.saveStore();
+    return this.actions;
+  }
+
+  runPrefixCommand(name, options, context) {
+    const cmd = (this.ir.prefix_commands ?? []).find((c) =>
+      c.name === name || (c.aliases ?? []).includes(name));
+    if (!cmd) {
+      const names = [];
+      for (const c of this.ir.prefix_commands ?? []) {
+        names.push(c.name, ...(c.aliases ?? []));
+      }
+      throw new Error(
+        `プレフィックスコマンドがありません: ${name}。` +
+        suggestion(name, names));
+    }
+    const scope = this.scope(context);
+    for (const opt of cmd.options) {
+      if (opt.name in options) scope[opt.name] = options[opt.name];
+      else if (opt.has_default) scope[opt.name] = opt.default;
+    }
+    this.runBody(cmd.body, scope);
+    this.saveStore();
+    return this.actions;
+  }
+
+  runReminder(name, args, context) {
+    const decl = (this.ir.reminders ?? [])
+      .find((r) => r.name === name);
+    if (!decl) {
+      throw new Error(`reminderがありません: ${name}。` +
+        suggestion(name,
+          (this.ir.reminders ?? []).map((r) => r.name)));
+    }
+    const scope = this.scope(context);
+    (decl.params ?? []).forEach((param, i) => {
+      scope[param] = args[i];
+    });
+    this.runBody(decl.body, scope);
+    this.saveStore();
+    return this.actions;
+  }
+
+  payload(payload, scope) {
+    if (!payload) return null;
+    const allow = payload.allow_mentions ?? [];
+    const embeds = (payload.embeds ?? []).map((embed) => {
+      const item = {};
+      for (const [key, value] of embed.items ?? []) {
+        const evaluated = this.expr(value, scope);
+        item[key] = typeof evaluated === "string"
+          ? neutralizeMentions(evaluated, allow) : evaluated;
+      }
+      item.fields = (embed.fields ?? []).map((f) => ({
+        name: neutralizeMentions(
+          toText(this.expr(f.name, scope)), allow),
+        value: neutralizeMentions(
+          toText(this.expr(f.value, scope)), allow),
+        inline: Boolean(f.inline),
+      }));
+      return item;
+    });
+    const buttons = (payload.buttons ?? []).map((button) => ({
+      id: button.id,
+      label: neutralizeMentions(
+        toText(this.expr(button.label, scope)), allow),
+      style: button.style ?? "primary",
+      url: button.url ? this.expr(button.url, scope) : null,
+      emoji: button.emoji ? this.expr(button.emoji, scope) : null,
+      disabled: Boolean(button.disabled),
+      persistent: Boolean(button.persistent),
+    }));
+    return {
+      content: payload.content
+        ? neutralizeMentions(
+          toText(this.expr(payload.content, scope)), allow) : null,
+      embeds, buttons,
+      timeout: payload.timeout ?? null,
+      owner_only: Boolean(payload.owner_only),
+      allow_mentions: allow,
+      allow_targets: (payload.allow_targets ?? [])
+        .map((t) => this.expr(t, scope)),
+    };
+  }
+
+  messageAction(kind, stmt, scope) {
+    const payload = this.payload(stmt.payload, scope);
+    const text = payload?.content ??
+      (stmt.value
+        ? neutralizeMentions(toText(this.expr(stmt.value, scope)),
+          payload?.allow_mentions ?? []) : "");
+    const action = { kind, text };
+    if (payload) {
+      action.payload = payload;
+      action.embeds = payload.embeds;
+      action.buttons = payload.buttons;
+    }
+    return action;
+  }
+
   runBody(body, scope) {
     try {
       for (const stmt of body) this.stmt(stmt, scope);
@@ -182,13 +300,12 @@ export class IrVm {
         `ループの条件を確認してください。（${stmt.line ?? 1}行目）`);
     }
     switch (stmt.op) {
-      case "reply":
-        this.actions.push({
-          kind: "reply",
-          text: neutralizeMentions(toText(this.expr(stmt.value, scope))),
-          ephemeral: Boolean(stmt.ephemeral),
-        });
+      case "reply": {
+        const action = this.messageAction("reply", stmt, scope);
+        action.ephemeral = Boolean(stmt.ephemeral);
+        this.actions.push(action);
         break;
+      }
       case "log":
         this.actions.push({
           kind: "log",
@@ -252,24 +369,33 @@ export class IrVm {
       }
       case "send": {
         const channel = this.expr(stmt.channel, scope);
-        this.actions.push({
-          kind: "send",
-          channel: channel && typeof channel === "object"
-            ? (channel.id ?? channel.name) : toText(channel),
-          text: neutralizeMentions(
-            toText(this.expr(stmt.value, scope))),
-        });
+        const action = this.messageAction("send", stmt, scope);
+        action.channel = channel && typeof channel === "object"
+          ? (channel.id ?? channel.name) : toText(channel);
+        this.actions.push(action);
         break;
       }
       case "update":
-      case "followup":
-        this.actions.push({
-          kind: stmt.op,
-          text: neutralizeMentions(
-            toText(this.expr(stmt.value, scope))),
-          ephemeral: Boolean(stmt.ephemeral),
-        });
+      case "followup": {
+        const action = this.messageAction(stmt.op, stmt, scope);
+        action.ephemeral = Boolean(stmt.ephemeral);
+        this.actions.push(action);
         break;
+      }
+      case "remind": {
+        const record = {
+          id: String(this.pendingReminders.length + 1),
+          name: stmt.name,
+          args: (stmt.args ?? []).map((a) => this.expr(a, scope)),
+          delay_seconds: stmt.delay_seconds
+            ? this.expr(stmt.delay_seconds, scope) : null,
+          at_text: stmt.at_text
+            ? this.expr(stmt.at_text, scope) : null,
+        };
+        this.pendingReminders.push(record);
+        this.actions.push({ kind: "remind", ...record });
+        break;
+      }
       case "defer":
         this.actions.push({
           kind: "defer", ephemeral: Boolean(stmt.ephemeral),
@@ -468,6 +594,70 @@ export class IrVm {
     if (expr.name === "integer" && args.length === 1) {
       return Math.trunc(Number(args[0]));
     }
+
+    if (expr.name === "append_record" && args.length === 3) {
+      const [historyName, member, record] = args;
+      const decl = (this.ir.histories ?? [])
+        .find((h) => h.name === historyName);
+      if (!decl) {
+        throw new Error(`履歴 ${historyName} が宣言されていません。`);
+      }
+      const entries = this.histories[historyName] ??= [];
+      entries.push({
+        member_id: member && typeof member === "object"
+          ? member.id : member,
+        record: structuredClone(record),
+      });
+      const limit = decl.limit || 10000;
+      entries.splice(0, Math.max(0, entries.length - limit));
+      return null;
+    }
+    if ((expr.name === "recent_records" ||
+         expr.name === "count_records") && args.length >= 1) {
+      const historyName = args[0];
+      let member = args[2] ?? null;
+      if (expr.name === "count_records" && args.length === 2) {
+        member = args[1];
+      }
+      const memberId = member && typeof member === "object"
+        ? member.id : member;
+      const entries = (this.histories[historyName] ?? [])
+        .filter((e) => member === null ||
+          e.member_id === memberId);
+      if (expr.name === "count_records") return entries.length;
+      const limit = args[1] ?? 20;
+      return entries.slice(-limit).reverse()
+        .map((e) => structuredClone(e.record));
+    }
+    if (expr.name === "reminder_count" && args.length === 0) {
+      return this.pendingReminders.length;
+    }
+    if (expr.name === "schedule_reminder" && args.length >= 2) {
+      const decl = (this.ir.reminders ?? [])
+        .find((r) => r.name === args[0]);
+      if (!decl) {
+        throw new Error(`reminder ${args[0]} が宣言されていません。`);
+      }
+      const values = args[2] ?? {};
+      const record = {
+        id: String(this.pendingReminders.length + 1),
+        name: args[0],
+        args: (decl.params ?? []).map((p) => values[p] ?? null),
+        delay_seconds: args[1], at_text: null,
+      };
+      this.pendingReminders.push(record);
+      return record.id;
+    }
+    if (expr.name === "cancel_reminder" && args.length === 1) {
+      const before = this.pendingReminders.length;
+      this.pendingReminders = this.pendingReminders
+        .filter((r) => String(r.id) !== String(args[0]));
+      this.storeData.__reminders__ = this.pendingReminders;
+      return this.pendingReminders.length !== before;
+    }
+    if (expr.name === "list_reminders" && args.length === 0) {
+      return structuredClone(this.pendingReminders);
+    }
     const fn = this.functions.get(expr.name);
     if (fn) {
       const inner = { ...scope };
@@ -484,7 +674,10 @@ export class IrVm {
       `中間表現の組み込みに対応していません: ${expr.name}。` +
       suggestion(expr.name, ["append", "len", "count", "text",
         "number", "integer", "member_store_for",
-        "guild_store_for", ...this.functions.keys()]) +
+        "guild_store_for", "append_record", "recent_records",
+        "count_records", "reminder_count", "schedule_reminder",
+        "cancel_reminder", "list_reminders",
+        ...this.functions.keys()]) +
       "Python版ではそのまま実行できます。");
   }
 }
@@ -492,7 +685,8 @@ export class IrVm {
 // 📌 discord.js接続（実接続時のみ読み込む）
 async function runDiscord(ir) {
   const { Client, GatewayIntentBits, ModalBuilder,
-    TextInputBuilder, TextInputStyle, ActionRowBuilder } =
+    TextInputBuilder, TextInputStyle, ActionRowBuilder,
+    EmbedBuilder, ButtonBuilder, ButtonStyle } =
     await import("discord.js");
   const intentMap = {
     guilds: GatewayIntentBits.Guilds,
@@ -500,6 +694,20 @@ async function runDiscord(ir) {
     direct_messages: GatewayIntentBits.DirectMessages,
     message_content: GatewayIntentBits.MessageContent,
     guild_members: GatewayIntentBits.GuildMembers,
+    guild_presences: GatewayIntentBits.GuildPresences,
+    guild_reactions: GatewayIntentBits.GuildMessageReactions,
+    guild_voice_states: GatewayIntentBits.GuildVoiceStates,
+    guild_invites: GatewayIntentBits.GuildInvites,
+    guild_emojis_and_stickers:
+      GatewayIntentBits.GuildEmojisAndStickers,
+    guild_typing: GatewayIntentBits.GuildMessageTyping,
+    guild_webhooks: GatewayIntentBits.GuildWebhooks,
+    guild_scheduled_events: GatewayIntentBits.GuildScheduledEvents,
+    auto_moderation_configuration:
+      GatewayIntentBits.AutoModerationConfiguration,
+    auto_moderation_execution:
+      GatewayIntentBits.AutoModerationExecution,
+    guild_moderation: GatewayIntentBits.GuildModeration,
   };
   const intents = (ir.bot.intents ?? [])
     .map((name) => intentMap[name]).filter(Boolean);
@@ -556,6 +764,12 @@ async function runDiscord(ir) {
         sub.options.push(leaf);
       }
     }
+    for (const cmd of ir.context_menus ?? []) {
+      top.push({
+        name: cmd.name,
+        type: cmd.kind === "context_message" ? 3 : 2,
+      });
+    }
     return top;
   };
   const showModal = async (interaction, action) => {
@@ -579,20 +793,119 @@ async function runDiscord(ir) {
     }
     await interaction.showModal(modal);
   };
-  const runActions = async (interaction, actions) => {
+  const discordPayload = (action) => {
+    const payload = { content: action.text || undefined,
+      allowedMentions: { parse: [] } };
+    const allow = action.payload?.allow_mentions ?? [];
+    if (allow.includes("everyone")) {
+      payload.allowedMentions.parse.push("everyone");
+    }
+    if (allow.includes("users")) {
+      payload.allowedMentions.parse.push("users");
+    }
+    if (allow.includes("roles")) {
+      payload.allowedMentions.parse.push("roles");
+    }
+    if (allow.includes("replied_user")) {
+      payload.allowedMentions.repliedUser = true;
+    }
+    if (action.embeds?.length) {
+      payload.embeds = action.embeds.map((embed) => {
+        const builder = new EmbedBuilder();
+        if (embed.title) builder.setTitle(embed.title);
+        if (embed.description) {
+          builder.setDescription(embed.description);
+        }
+        if (embed.url) builder.setURL(embed.url);
+        if (embed.color) builder.setColor(embed.color);
+        if (embed.author) {
+          builder.setAuthor({ name: embed.author,
+            url: embed.author_url || undefined,
+            iconURL: embed.author_icon || undefined });
+        }
+        if (embed.thumbnail) builder.setThumbnail(embed.thumbnail);
+        if (embed.image) builder.setImage(embed.image);
+        if (embed.footer) {
+          builder.setFooter({ text: embed.footer,
+            iconURL: embed.footer_icon || undefined });
+        }
+        if (embed.timestamp) builder.setTimestamp(new Date());
+        for (const f of embed.fields ?? []) {
+          builder.addFields({ name: f.name, value: f.value,
+            inline: Boolean(f.inline) });
+        }
+        return builder;
+      });
+    }
+    if (action.buttons?.length) {
+      const styles = { primary: ButtonStyle.Primary,
+        secondary: ButtonStyle.Secondary,
+        success: ButtonStyle.Success,
+        danger: ButtonStyle.Danger, link: ButtonStyle.Link };
+      payload.components = [];
+      for (let i = 0; i < action.buttons.length; i += 5) {
+        const row = new ActionRowBuilder();
+        for (const button of action.buttons.slice(i, i + 5)) {
+          const builder = new ButtonBuilder()
+            .setLabel(button.label)
+            .setStyle(styles[button.style] ?? ButtonStyle.Primary)
+            .setDisabled(Boolean(button.disabled));
+          if (button.style === "link" && button.url) {
+            builder.setURL(button.url);
+          } else builder.setCustomId(button.id);
+          if (button.emoji) builder.setEmoji(button.emoji);
+          row.addComponents(builder);
+        }
+        payload.components.push(row);
+      }
+    }
+    return payload;
+  };
+  const scheduledReminders = new Set();
+  const armReminders = (base) => {
+    for (const record of vm.pendingReminders) {
+      if (scheduledReminders.has(record.id)) continue;
+      scheduledReminders.add(record.id);
+      let delay = Number(record.delay_seconds ?? 0) * 1000;
+      if (record.at_text) {
+        delay = Math.max(0,
+          new Date(record.at_text).getTime() - Date.now());
+      }
+      setTimeout(async () => {
+        vm.pendingReminders = vm.pendingReminders
+          .filter((r) => r.id !== record.id);
+        vm.storeData.__reminders__ = vm.pendingReminders;
+        vm.actions = [];
+        try {
+          vm.runReminder(record.name, record.args ?? [], base);
+          for (const a of vm.actions) {
+            if (a.kind === "send" && base.channelObject) {
+              await base.channelObject.send(discordPayload(a));
+            } else if (a.text) console.log(a.text);
+          }
+        } catch (e) { console.error(e.message); }
+      }, Math.min(delay, 2147483647));
+    }
+  };
+  const runActions = async (interaction, actions, base) => {
     for (const a of actions) {
       if (a.kind === "show_modal") await showModal(interaction, a);
       else if (a.kind === "reply" || a.kind === "followup") {
-        const payload = { content: a.text,
+        const payload = { ...discordPayload(a),
           ephemeral: a.ephemeral };
         if (interaction.replied || interaction.deferred) {
           await interaction.followUp(payload);
         } else await interaction.reply(payload);
+      } else if (a.kind === "update") {
+        await interaction.update(discordPayload(a));
+      } else if (a.kind === "send" && interaction.channel) {
+        await interaction.channel.send(discordPayload(a));
       } else if (a.kind === "defer") {
         await interaction.deferReply(
           { ephemeral: a.ephemeral });
       } else if (a.text) console.log(a.text);
     }
+    armReminders(base);
   };
   client.once("ready", async () => {
     vm.actions = [];
@@ -626,25 +939,51 @@ async function runDiscord(ir) {
     }
   });
   client.on("messageCreate", async (message) => {
-    vm.actions = [];
-    vm.runHandler("message", context({
+    if (message.author.bot) return;
+    const base = context({
       message: {
         content: message.content,
         author: { bot: message.author.bot },
       },
+      channel: { id: message.channelId },
+      channelObject: message.channel,
       guild: { id: message.guildId ?? "dm" },
       member: { id: message.author.id,
         mention: `<@${message.author.id}>` },
       author: { id: message.author.id,
         mention: `<@${message.author.id}>` },
-    }));
-    for (const a of vm.actions) {
-      if (a.kind === "reply") await message.reply(a.text);
-      else if (a.text) console.log(a.text);
+    });
+    vm.actions = [];
+    vm.runHandler("message", base);
+    // 💡 プレフィックスコマンドは宣言した接頭辞と名前・別名だけ受ける
+    for (const cmd of ir.prefix_commands ?? []) {
+      const prefix = cmd.prefix ?? ir.bot.prefix ?? "";
+      if (!prefix || !message.content.startsWith(prefix)) continue;
+      const rest = message.content.slice(prefix.length).trim();
+      const [name, ...parts] = rest.split(/\s+/);
+      if (name !== cmd.name &&
+          !(cmd.aliases ?? []).includes(name)) continue;
+      const options = {};
+      (cmd.options ?? []).forEach((opt, i) => {
+        options[opt.name] = i === cmd.options.length - 1
+          ? parts.slice(i).join(" ") : parts[i];
+      });
+      vm.runPrefixCommand(name, options, base);
+      break;
     }
+    for (const a of vm.actions) {
+      if (a.kind === "reply") {
+        await message.reply(discordPayload(a));
+      } else if (a.kind === "send") {
+        await message.channel.send(discordPayload(a));
+      } else if (a.text) console.log(a.text);
+    }
+    armReminders(base);
   });
   client.on("interactionCreate", async (interaction) => {
     const base = context({
+      channel: { id: interaction.channelId },
+      channelObject: interaction.channel,
       guild: { id: interaction.guildId ?? "dm" },
       member: { id: interaction.user.id,
         mention: `<@${interaction.user.id}>` },
@@ -659,7 +998,27 @@ async function runDiscord(ir) {
         values[name] = field.value;
       }
       vm.runModal(interaction.customId, values, base);
-      await runActions(interaction, vm.actions);
+      await runActions(interaction, vm.actions, base);
+      return;
+    }
+    if (interaction.isButton()) {
+      vm.runHandler("button", base, interaction.customId);
+      await runActions(interaction, vm.actions, base);
+      return;
+    }
+    if (interaction.isContextMenuCommand()) {
+      const target = interaction.isUserContextMenuCommand()
+        ? { id: interaction.targetUser.id,
+            name: interaction.targetUser.username,
+            display_name: interaction.targetMember?.displayName ??
+              interaction.targetUser.username }
+        : { id: interaction.targetMessage.id,
+            content: interaction.targetMessage.content };
+      vm.runContextMenu(interaction.commandName,
+        { ...base, target },
+        interaction.isUserContextMenuCommand()
+          ? "context_user" : "context_message");
+      await runActions(interaction, vm.actions, base);
       return;
     }
     if (!interaction.isChatInputCommand()) return;
@@ -676,7 +1035,7 @@ async function runDiscord(ir) {
       interaction.options.getSubcommand(false)]
       .filter(Boolean).join(" ");
     vm.runCommand(path, options, base);
-    await runActions(interaction, vm.actions);
+    await runActions(interaction, vm.actions, base);
   });
   await client.login(process.env.DISCORD_TOKEN);
 }
@@ -697,6 +1056,9 @@ if (process.argv[1] &&
       author: { id: "dry-run-member", mention: "@テスト" },
       message: { content: "おはよう",
         author: { bot: false } },
+      channel: { id: "dry-run-channel" },
+      target: { id: "dry-run-target", name: "テスト",
+        display_name: "テスト", content: "引用元" },
     };
     vm.runHandler("ready", ctx);
     vm.runHandler("message", ctx);
@@ -708,6 +1070,16 @@ if (process.argv[1] &&
       vm.runCommand((cmd.path ?? [cmd.name]).join(" "),
         options, ctx);
     }
+    for (const cmd of ir.context_menus ?? []) {
+      vm.runContextMenu(cmd.name, ctx, cmd.kind);
+    }
+    for (const cmd of ir.prefix_commands ?? []) {
+      const options = {};
+      for (const o of cmd.options) {
+        if (o.required) options[o.name] = "テスト";
+      }
+      vm.runPrefixCommand(cmd.name, options, ctx);
+    }
     for (const modal of ir.modals ?? []) {
       const values = {};
       for (const f of modal.fields ?? []) values[f.name] = "テスト";
@@ -715,6 +1087,10 @@ if (process.argv[1] &&
     }
     for (const sc of ir.schedules ?? []) {
       vm.runSchedule(sc.name, ctx);
+    }
+    for (const decl of ir.reminders ?? []) {
+      vm.runReminder(decl.name,
+        (decl.params ?? []).map(() => "テスト"), ctx);
     }
     // 💡 標準出力はUTF-8のJSON1行に固定する
     process.stdout.write(`${JSON.stringify(vm.actions)}\n`, "utf-8");

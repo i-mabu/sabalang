@@ -27,6 +27,17 @@
   Pythonが見つからない、discord.py未導入などの対処をまとめた
 - README EN/JAを初めての人が読む順に整えた。日本語マニュアルが
   正本である形は保ち、英語版にも導入から実接続までの手順を入れた
+- 他言語対応としてIRを版3へ上げ、context_menu・
+  prefix_command・reminder・history・Embed／ボタンpayloadを
+  IRへ足した（#32、#33）。Python・Node.js・Goで同じ意味で
+  実行でき、Node.js実接続ではcontext menu・prefix・button・
+  Embed／ボタン・reminder遅延実行に対応した
+- TypeScript・C#・Java・Rustのdry-run実行系を追加した
+  （#36、#37、#38、#39）。実接続はPython本体とNode.js実行系が
+  担い、Go／C#／Java／RustはDiscordライブラリ依存の固定・
+  監査・実接続検証を整えてから追加する形にした（#34）
+- IR仕様と各言語の対応範囲を `IR.md` へ文書化し、第三者が
+  ランタイムを書ける粒度で命令・式・dry-run順序を示した（#35）
 - バージョン表記を v0.26.0 へ追随した
 - 本番・テスト配置へは未反映
 

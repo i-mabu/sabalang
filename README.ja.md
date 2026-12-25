@@ -3198,7 +3198,7 @@ saba doctor bot.saba
 
 ## 中間表現（IR）と各言語の実行系
 
-`saba compile` で `.saba` を中間表現（IR版2、JSON）へ
+`saba compile` で `.saba` を中間表現（IR版3、JSON）へ
 コンパイルし、Python・Node.js・Go の各実行系が同じIRを
 読みます。store・schedule・modal・command_group
 （サブコマンド）まで対応しています。対応範囲と安全機構は

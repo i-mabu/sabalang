@@ -4,6 +4,7 @@
 # Python・Node.js・Go の各実行系へ渡せます。
 bot "irbot" {
   intents guilds, guild_messages, message_content
+  prefix "!"
 }
 
 # 💡 メンバーごとの保存領域
@@ -76,4 +77,69 @@ schedule heartbeat {
   every 30 minutes
   global
   log "稼働確認です"
+}
+
+# 💡 履歴（最新100件まで保持）
+history ir_logs {
+  limit 100
+}
+
+# 💡 Embedとボタン付きの返信
+command panel {
+  description "Embedとボタンのパネルを表示します"
+  append_record("ir_logs", member, {event: "panel"})
+  reply {
+    content "選んでください、{member.mention} さん"
+    embed {
+      title "操作パネル"
+      description "履歴は {count_records(\"ir_logs\", member)} 件です"
+      color "#5865F2"
+      field "状態" "稼働中" inline
+      footer "SabaLang"
+    }
+    buttons {
+      button ir_yes "はい" style success
+      button ir_docs "ドキュメント" style link url "https://example.com"
+    }
+  }
+}
+
+on button ir_yes {
+  reply ephemeral "はいが選ばれました"
+}
+
+# 💡 コンテキストメニュー（右クリック → アプリ）
+context_menu user "プロフィール" {
+  reply ephemeral "{target.display_name}（{target.name}）さんです"
+}
+
+context_menu message "引用する" {
+  guild_only
+  reply ephemeral "引用: {target.content}"
+}
+
+# 💡 プレフィックスコマンド（!echo 文章、別名 !e）
+prefix_command echo {
+  guild_only
+  description "入力をそのまま返します"
+  aliases e
+
+  option text: string {
+    description "返す文章"
+    required
+  }
+
+  reply "echo: {text}"
+}
+
+# 💡 リマインダー（遅延実行）
+reminder water(text: string) {
+  send channel "{member.mention} {text}"
+}
+
+command remind_demo {
+  description "リマインダーを予約します"
+  remind water("水分補給の時間です") in 10 minutes
+  let pending = reminder_count()
+  reply "予約しました。未実行は {pending} 件です"
 }

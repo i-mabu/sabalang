@@ -177,3 +177,84 @@ jobs:
           go vet runtimes/go/main.go
           go run runtimes/go/main.go /tmp/ir-bot.ir.json --dry-run
           go run runtimes/go/main.go /tmp/ping.ir.json --dry-run
+
+  # 📌 TypeScript実行系を実実行してIRの意味論がそろうことを確かめる
+  typescript-runtime:
+    name: typescript runtime dry-run
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: runtimes/typescript/package-lock.json
+      - name: Compile IR sample
+        run: PYTHONPATH=src python -m sabalang.cli compile examples/ir-bot.saba --out /tmp/ir-bot.ir.json
+      - name: Run TypeScript runtime
+        working-directory: runtimes/typescript
+        run: |
+          npm ci
+          npm test
+          node dist/cli.js /tmp/ir-bot.ir.json --dry-run
+
+  # 📌 C#実行系を実実行してIRの意味論がそろうことを確かめる
+  csharp-runtime:
+    name: csharp runtime dry-run
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - name: Compile IR sample
+        run: PYTHONPATH=src python -m sabalang.cli compile examples/ir-bot.saba --out /tmp/ir-bot.ir.json
+      - name: Run C# runtime
+        run: dotnet run --project runtimes/csharp -- /tmp/ir-bot.ir.json --dry-run
+
+  # 📌 Java実行系を実実行してIRの意味論がそろうことを確かめる
+  java-runtime:
+    name: java runtime dry-run
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Compile IR sample
+        run: PYTHONPATH=src python -m sabalang.cli compile examples/ir-bot.saba --out /tmp/ir-bot.ir.json
+      - name: Run Java runtime
+        run: |
+          javac -encoding UTF-8 -d /tmp/saba-java runtimes/java/SabaVm.java
+          java -cp /tmp/saba-java SabaVm /tmp/ir-bot.ir.json --dry-run
+
+  # 📌 Rust実行系を実実行してIRの意味論がそろうことを確かめる
+  rust-runtime:
+    name: rust runtime dry-run
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Compile IR sample
+        run: PYTHONPATH=src python -m sabalang.cli compile examples/ir-bot.saba --out /tmp/ir-bot.ir.json
+      - name: Run Rust runtime
+        run: |
+          rustc --edition=2021 -D warnings -O -o /tmp/saba-vm-rust runtimes/rust/main.rs
+          /tmp/saba-vm-rust /tmp/ir-bot.ir.json --dry-run

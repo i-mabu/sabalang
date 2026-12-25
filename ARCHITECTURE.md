@@ -498,4 +498,4 @@ src/sabalang/
 
 ## 中間表現（IR）
 
-Java方式で、`.saba` を中間表現（IR版2）へコンパイルし各言語の実行系が読む。store・schedule・modal・command_groupまで対応し、Go実行系もdry-run実行できる。設計は [IR.md](IR.md) を参照。
+Java方式で、`.saba` を中間表現（IR版3）へコンパイルし各言語の実行系が読む。store・schedule・modal・command_group・context_menu・prefix_command・reminder・history・Embed／ボタンpayloadまで対応し、Python・Node.js・TypeScript・Go・C#・Java・Rustの各実行系でdry-run実行できる。実接続はPython本体とNode.js実行系が担う。設計は [IR.md](IR.md) を参照。

@@ -55,7 +55,7 @@ saba test examples
 | 17 | `guild-access.saba` | 発展 | 許可サーバー管理（退出・共有履歴・環境変数上書き） | `guilds` | View Channel、Send Messages。退出は `guild_leave enabled` の明示opt-in |
 | 18 | `local-ai.saba` | 発展 | 同一マシンのAI・文字起こし連携 | `guilds`、`guild_voice_states` | Connect。ローカルHTTPは許可先明示制 |
 | 19 | `phase20.saba` | 発展 | storeの辞書型、セッション状態、招待追跡、数値整形など | `guilds`、`guild_messages`、`message_content`（特権）、`guild_members`（特権） | Manage Guild（対象操作のみ） |
-| 20 | `ir-bot.saba` | 発展 | 中間表現（IR）対応。store・schedule・modal・command_groupをPython／Node.js／Go実行系で共有 | `guilds`、`guild_messages`、`message_content`（特権） | View Channel、Send Messages |
+| 20 | `ir-bot.saba` | 発展 | 中間表現（IR）対応。store・schedule・modal・command_group・context_menu・prefix_command・reminder・history・Embed／ボタンを各言語実行系で共有 | `guilds`、`guild_messages`、`message_content`（特権） | View Channel、Send Messages |
 
 ## 参考にした考え方
 

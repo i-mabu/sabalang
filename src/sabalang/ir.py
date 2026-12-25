@@ -16,19 +16,19 @@ from . import ast_nodes as ast
 from .errors import SabaError
 
 IR_FORMAT = "sabalang-ir"
-IR_VERSION = 2
+IR_VERSION = 3
 # 💡 実行系が読める版（古いIRもそのまま実行できる）
-SUPPORTED_IR_VERSIONS = (1, 2)
+SUPPORTED_IR_VERSIONS = (1, 2, 3)
 
 
 # 💡 未対応の構文は黙って落とさず、行番号付きで知らせる
 def _unsupported(node: Any) -> SabaError:
     line = getattr(node, "line", 1)
     names = {
-        "Reply": "Embedやボタン付きのreply",
-        "Send": "Embedやボタン付きのsend",
-        "Update": "Embedやボタン付きのupdate",
-        "Followup": "Embedやボタン付きのfollowup",
+        "Reply": "未対応のpayload付きreply",
+        "Send": "未対応のpayload付きsend",
+        "Update": "未対応のpayload付きupdate",
+        "Followup": "未対応のpayload付きfollowup",
         "ActionStmt": "Discord操作の文",
         "Call": "メソッド呼び出し",
     }
@@ -85,11 +85,62 @@ def _expr(expr: Any) -> dict[str, Any]:
     raise _unsupported(expr)
 
 
+
+# 💡 Embed 1件をIRへ（項目は式のまま保持する）
+def _embed(embed: Any) -> dict[str, Any]:
+    return {
+        "line": embed.line,
+        "items": [[key, _expr(value), line]
+                  for key, value, line in embed.items],
+        "fields": [{
+            "name": _expr(f.name), "value": _expr(f.value),
+            "inline": f.inline, "line": f.line,
+        } for f in embed.fields],
+    }
+
+
+# 💡 ボタン1件をIRへ
+def _button(button: Any) -> dict[str, Any]:
+    return {
+        "id": button.id, "label": _expr(button.label),
+        "style": button.style,
+        "url": _expr(button.url) if button.url is not None else None,
+        "emoji": _expr(button.emoji)
+        if button.emoji is not None else None,
+        "disabled": button.disabled,
+        "persistent": button.persistent,
+        "line": button.line,
+    }
+
+
+# 💡 reply等のpayloadをIRへ。Embedとボタン以外は黙って落とさない
+def _payload(stmt: Any) -> dict[str, Any] | None:
+    payload = getattr(stmt, "payload", None)
+    if payload is None:
+        return None
+    if (payload.selects or payload.pages or payload.layout is not None
+            or payload.poll is not None or payload.attachments
+            or payload.stickers or payload.media_urls
+            or payload.reference is not None
+            or payload.clear_attachments):
+        raise _unsupported(stmt)
+    return {
+        "line": payload.line,
+        "content": _expr(payload.content)
+        if payload.content is not None else None,
+        "embeds": [_embed(e) for e in payload.embeds],
+        "buttons": [_button(b) for b in payload.buttons],
+        "timeout": payload.timeout,
+        "owner_only": payload.owner_only,
+        "allow_mentions": list(payload.allow_mentions),
+        "allow_targets": [_expr(t) for t in payload.allow_targets],
+    }
+
 def _stmt(stmt: Any) -> dict[str, Any]:
     if isinstance(stmt, ast.Reply):
-        if stmt.payload is not None:
-            raise _unsupported(stmt)
-        return {"op": "reply", "value": _expr(stmt.value),
+        return {"op": "reply", "value": _expr(stmt.value)
+                if stmt.value is not None else None,
+                "payload": _payload(stmt),
                 "ephemeral": stmt.ephemeral, "line": stmt.line}
     if isinstance(stmt, ast.Log):
         return {"op": "log", "value": _expr(stmt.value),
@@ -140,19 +191,18 @@ def _stmt(stmt: Any) -> dict[str, Any]:
                 if stmt.defaults is not None else None,
                 "line": stmt.line}
     if isinstance(stmt, ast.Send):
-        if stmt.payload is not None:
-            raise _unsupported(stmt)
         return {"op": "send", "channel": _expr(stmt.channel),
-                "value": _expr(stmt.value), "line": stmt.line}
+                "value": _expr(stmt.value)
+                if stmt.value is not None else None,
+                "payload": _payload(stmt), "line": stmt.line}
     if isinstance(stmt, ast.Update):
-        if stmt.payload is not None:
-            raise _unsupported(stmt)
-        return {"op": "update", "value": _expr(stmt.value),
-                "line": stmt.line}
+        return {"op": "update", "value": _expr(stmt.value)
+                if stmt.value is not None else None,
+                "payload": _payload(stmt), "line": stmt.line}
     if isinstance(stmt, ast.Followup):
-        if stmt.payload is not None:
-            raise _unsupported(stmt)
-        return {"op": "followup", "value": _expr(stmt.value),
+        return {"op": "followup", "value": _expr(stmt.value)
+                if stmt.value is not None else None,
+                "payload": _payload(stmt),
                 "ephemeral": stmt.ephemeral, "line": stmt.line}
     if isinstance(stmt, ast.Defer):
         return {"op": "defer", "ephemeral": stmt.ephemeral,
@@ -173,6 +223,14 @@ def _stmt(stmt: Any) -> dict[str, Any]:
                 "has_catch": stmt.has_catch, "line": stmt.line}
     if isinstance(stmt, ast.Throw):
         return {"op": "throw", "value": _expr(stmt.value),
+                "line": stmt.line}
+    if isinstance(stmt, ast.Remind):
+        return {"op": "remind", "name": stmt.name,
+                "args": [_expr(a) for a in stmt.args],
+                "delay_seconds": _expr(stmt.delay_seconds)
+                if stmt.delay_seconds is not None else None,
+                "at_text": _expr(stmt.at_text)
+                if stmt.at_text is not None else None,
                 "line": stmt.line}
     if isinstance(stmt, ast.ExprStmt):
         return {"op": "expr", "value": _expr(stmt.value),
@@ -207,6 +265,22 @@ def _command(cmd: Any) -> dict[str, Any]:
         "bot_permissions": list(cmd.bot_permissions),
         "bot_owner_only": cmd.bot_owner_only,
         "guild_only": cmd.guild_only,
+        "kind": cmd.kind,
+        "aliases": list(cmd.aliases),
+        "prefix": cmd.prefix,
+        "contexts": list(cmd.contexts)
+        if cmd.contexts is not None else None,
+        "installs": list(cmd.installs)
+        if cmd.installs is not None else None,
+        "guild_ids": list(cmd.guild_ids),
+        "cooldown_seconds": cmd.cooldown_seconds,
+        "cooldown_scope": cmd.cooldown_scope,
+        "cooldown_rate": cmd.cooldown_rate,
+        "name_localizations": dict(cmd.name_localizations),
+        "description_localizations":
+            dict(cmd.description_localizations),
+        "channel_ids": list(cmd.channel_ids),
+        "channel_env": cmd.channel_env,
         "options": [_option(o) for o in cmd.options],
         "body": [_stmt(s) for s in cmd.body],
     }
@@ -231,22 +305,6 @@ def compile_program(program: ast.Program) -> dict[str, Any]:
     """検査済みプログラムを中間表現（dict）へ変換する。"""
     if program.bot is None:
         raise SabaError("bot宣言がありません。", 1)
-    # 💡 未対応の宣言は、どれが原因か分かる形で知らせる
-    unsupported = [
-        name for name, decls in (
-            ("context_menu", program.context_menus),
-            ("prefix_command", program.prefix_commands),
-            ("reminder", program.reminders),
-            ("history", program.histories),
-        ) if decls]
-    if unsupported:
-        raise SabaError(
-            "中間表現への変換はまだ対応していません: "
-            + " / ".join(unsupported)
-            + " を含むプログラム（1行目）。"
-            "Python版ではそのまま実行できます。"
-            "IRで使える範囲はIR.mdの「現在の対応範囲」を"
-            "確認してください。", 1)
     commands = []
     for cmd in program.slash_commands():
         if cmd.kind != "slash":
@@ -259,7 +317,10 @@ def compile_program(program: ast.Program) -> dict[str, Any]:
                 "intents": list(program.bot.intents),
                 "presence_status": program.bot.presence_status,
                 "presence_activity": program.bot.presence_activity,
-                "presence_text": program.bot.presence_text},
+                "presence_text": program.bot.presence_text,
+                "prefix": program.bot.prefix,
+                "timezone": program.bot.timezone_name,
+                "reminder_restart": program.bot.reminder_restart},
         "handlers": [{
             "event": h.event, "target_id": h.target_id,
             "line": h.line,
@@ -301,6 +362,24 @@ def compile_program(program: ast.Program) -> dict[str, Any]:
                 "description": f.description,
             } for f in m.fields],
         } for m in program.modals],
+        "context_menus": [_command(c)
+                          for c in program.context_menus],
+        "prefix_commands": [_command(c)
+                            for c in program.prefix_commands],
+        "reminders": [{
+            "name": r.name,
+            "params": [p[0] for p in r.params],
+            "param_types": [p[1] for p in r.params],
+            "line": r.line,
+            "permissions": list(r.permissions),
+            "bot_permissions": list(r.bot_permissions),
+            "guild_only": r.guild_only,
+            "body": [_stmt(s) for s in r.body],
+        } for r in program.reminders],
+        "histories": [{
+            "name": h.name, "limit": h.limit,
+            "shared": h.shared, "line": h.line,
+        } for h in program.histories],
         "functions": [{
             "name": f.name,
             "params": [p[0] for p in f.params],

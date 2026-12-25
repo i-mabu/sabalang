@@ -1,0 +1,11 @@
+<!-- 📌 中間表現のC#実行系（外部依存なし、標準ライブラリのみ） -->
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>saba-vm</AssemblyName>
+    <RootNamespace>SabaLang.CSharpRuntime</RootNamespace>
+  </PropertyGroup>
+</Project>

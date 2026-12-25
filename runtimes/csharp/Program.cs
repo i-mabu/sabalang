@@ -1,0 +1,2742 @@
+// 📌 中間表現のC#実行系
+// 💡 Java方式: .sabaを一度IR（JSON）へコンパイルし、
+// この実行系が同じIRを読む。外部依存はなく、
+// System.Text.Json（標準ライブラリ）だけでdry-run実行
+// （ハンドラ・コマンド・context_menu・prefix_command・
+// store・schedule・modal・reminder・history・
+// Embed／ボタンpayload）までを通す。
+// 💡 Discord.Netへの実接続は、依存の固定と監査、
+// 実Discordでの検証を整えるまで入れない（dry-runのみ）。
+// 実接続はNode.js実行系かPython版を使う。
+// 💡 安全機構（命令数上限・メンション無効化・未知版拒否）は
+// 他実行系と共通。任意コード実行、無制限のファイル／
+// ネットワーク、プロセス起動、環境変数やトークンの
+// 読み取りへの逃げ道は作らない。トークンは読まない。
+// 使い方:
+//   dotnet run --project runtimes/csharp -- bot.ir.json --dry-run
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Runtime.ExceptionServices;
+using System.Text;
+using System.Text.Encodings.Web;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
+namespace SabaLang.CSharpRuntime;
+
+// 📌 実行時の値の種類
+internal enum ValueKind
+{
+    Null,
+    Bool,
+    Number,
+    Text,
+    List,
+    Record,
+}
+
+// 📌 実行時の値（JSONの値そのまま。リストとレコードは参照共有）
+internal sealed class Value
+{
+    public ValueKind Kind { get; }
+    public bool Bool { get; }
+    public double Number { get; }
+    public string Text { get; }
+    public List<Value> Items { get; }
+    public List<KeyValuePair<string, Value>> Fields { get; }
+
+    private Value(ValueKind kind, bool boolValue, double number,
+        string text, List<Value>? items,
+        List<KeyValuePair<string, Value>>? fields)
+    {
+        Kind = kind;
+        Bool = boolValue;
+        Number = number;
+        Text = text;
+        Items = items ?? new List<Value>();
+        Fields = fields ?? new List<KeyValuePair<string, Value>>();
+    }
+
+    public static readonly Value Null = new Value(
+        ValueKind.Null, false, 0, "", null, null);
+
+    // 💡 真偽値を作る
+    public static Value FromBool(bool value)
+    {
+        return new Value(ValueKind.Bool, value, 0, "", null, null);
+    }
+
+    // 💡 数値を作る
+    public static Value FromNumber(double value)
+    {
+        return new Value(
+            ValueKind.Number, false, value, "", null, null);
+    }
+
+    // 💡 文字列を作る
+    public static Value FromText(string value)
+    {
+        return new Value(
+            ValueKind.Text, false, 0, value, null, null);
+    }
+
+    // 💡 空のリストを作る
+    public static Value NewList()
+    {
+        return new Value(ValueKind.List, false, 0, "",
+            new List<Value>(), null);
+    }
+
+    // 💡 空のレコードを作る
+    public static Value NewRecord()
+    {
+        return new Value(ValueKind.Record, false, 0, "", null,
+            new List<KeyValuePair<string, Value>>());
+    }
+
+    // 💡 レコードの項目を読む（なければnull）
+    public Value? Get(string name)
+    {
+        if (Kind != ValueKind.Record)
+        {
+            return null;
+        }
+        foreach (KeyValuePair<string, Value> field in Fields)
+        {
+            if (field.Key == name)
+            {
+                return field.Value;
+            }
+        }
+        return null;
+    }
+
+    // 💡 レコードに項目があるか
+    public bool Has(string name)
+    {
+        return Get(name) != null;
+    }
+
+    // 💡 レコードの項目を書く（既存の項目は位置を保つ）
+    public void Set(string name, Value value)
+    {
+        if (Kind != ValueKind.Record)
+        {
+            throw new SabaException(
+                "保存先が見つかりません。" +
+                "storeの項目へ代入してください。");
+        }
+        for (int i = 0; i < Fields.Count; i++)
+        {
+            if (Fields[i].Key == name)
+            {
+                Fields[i] =
+                    new KeyValuePair<string, Value>(name, value);
+                return;
+            }
+        }
+        Fields.Add(new KeyValuePair<string, Value>(name, value));
+    }
+
+    // 💡 深い複製（自己参照などの深すぎる値はエラーにする）
+    public Value DeepClone(int depth = 0)
+    {
+        if (depth > 100)
+        {
+            throw new SabaException(
+                "値が深すぎるため処理できません。" +
+                "リストやレコードの入れ子を確認してください。");
+        }
+        if (Kind == ValueKind.List)
+        {
+            Value copy = NewList();
+            foreach (Value item in Items)
+            {
+                copy.Items.Add(item.DeepClone(depth + 1));
+            }
+            return copy;
+        }
+        if (Kind == ValueKind.Record)
+        {
+            Value copy = NewRecord();
+            foreach (KeyValuePair<string, Value> field in Fields)
+            {
+                copy.Fields.Add(new KeyValuePair<string, Value>(
+                    field.Key, field.Value.DeepClone(depth + 1)));
+            }
+            return copy;
+        }
+        return this;
+    }
+}
+
+// 📌 利用者へそのまま見せられる日本語エラー
+internal sealed class SabaException : Exception
+{
+    public SabaException(string message) : base(message)
+    {
+    }
+}
+
+// 📌 制御の流れの種類
+internal enum FlowKind
+{
+    Stop,
+    Break,
+    Continue,
+    Return,
+    Throw,
+}
+
+// 📌 制御の流れを例外として運ぶ
+internal sealed class FlowException : Exception
+{
+    public FlowKind Kind { get; }
+    public Value FlowValue { get; }
+
+    public FlowException(FlowKind kind, Value? value = null)
+        : base("flow: " + kind)
+    {
+        Kind = kind;
+        FlowValue = value ?? Value.Null;
+    }
+}
+
+// 📌 値とIRの読み取りを助ける共通処理
+internal static class Util
+{
+    // 💡 JSONの値を実行時の値へ変える
+    public static Value FromJson(JsonElement element)
+    {
+        switch (element.ValueKind)
+        {
+            case JsonValueKind.True:
+                return Value.FromBool(true);
+            case JsonValueKind.False:
+                return Value.FromBool(false);
+            case JsonValueKind.Number:
+                return Value.FromNumber(element.GetDouble());
+            case JsonValueKind.String:
+                return Value.FromText(element.GetString() ?? "");
+            case JsonValueKind.Array:
+                Value list = Value.NewList();
+                foreach (JsonElement item in element.EnumerateArray())
+                {
+                    list.Items.Add(FromJson(item));
+                }
+                return list;
+            case JsonValueKind.Object:
+                Value record = Value.NewRecord();
+                foreach (JsonProperty property in
+                    element.EnumerateObject())
+                {
+                    record.Set(property.Name, FromJson(property.Value));
+                }
+                return record;
+            default:
+                return Value.Null;
+        }
+    }
+
+    // 💡 実行時の値をJSONへ変える（深すぎる値はエラーにする）
+    public static JsonNode? ToJson(Value value, int depth = 0)
+    {
+        if (depth > 100)
+        {
+            throw new SabaException(
+                "値が深すぎるため書き出せません。" +
+                "リストやレコードの入れ子を確認してください。");
+        }
+        switch (value.Kind)
+        {
+            case ValueKind.Bool:
+                return JsonValue.Create(value.Bool);
+            case ValueKind.Number:
+                if (!double.IsFinite(value.Number))
+                {
+                    throw new SabaException(
+                        "計算結果が大きすぎるため書き出せません。");
+                }
+                if (value.Number == Math.Truncate(value.Number) &&
+                    Math.Abs(value.Number) <= 9007199254740991.0)
+                {
+                    return JsonValue.Create((long)value.Number);
+                }
+                return JsonValue.Create(value.Number);
+            case ValueKind.Text:
+                return JsonValue.Create(value.Text);
+            case ValueKind.List:
+                JsonArray array = new JsonArray();
+                foreach (Value item in value.Items)
+                {
+                    array.Add(ToJson(item, depth + 1));
+                }
+                return array;
+            case ValueKind.Record:
+                JsonObject obj = new JsonObject();
+                foreach (KeyValuePair<string, Value> field in
+                    value.Fields)
+                {
+                    obj[field.Key] = ToJson(field.Value, depth + 1);
+                }
+                return obj;
+            default:
+                return null;
+        }
+    }
+
+    // 💡 値の文字列化（各実行系でそろえる）
+    public static string ToText(Value? value, int depth = 0)
+    {
+        if (value == null || value.Kind == ValueKind.Null)
+        {
+            return "";
+        }
+        if (depth > 100)
+        {
+            throw new SabaException(
+                "値が深すぎるため文字列にできません。" +
+                "リストやレコードの入れ子を確認してください。");
+        }
+        switch (value.Kind)
+        {
+            case ValueKind.Bool:
+                return value.Bool ? "true" : "false";
+            case ValueKind.Number:
+                return NumberToText(value.Number);
+            case ValueKind.Text:
+                return value.Text;
+            case ValueKind.List:
+                List<string> parts = new List<string>();
+                foreach (Value item in value.Items)
+                {
+                    parts.Add(QuoteForText(item, depth + 1));
+                }
+                return "[" + string.Join(", ", parts) + "]";
+            case ValueKind.Record:
+                List<string> pairs = new List<string>();
+                foreach (KeyValuePair<string, Value> field in
+                    value.Fields)
+                {
+                    pairs.Add("'" + field.Key + "': " +
+                        QuoteForText(field.Value, depth + 1));
+                }
+                return "{" + string.Join(", ", pairs) + "}";
+            default:
+                return "";
+        }
+    }
+
+    // 💡 リストやレコードの中の文字列は引用符付きで出す
+    private static string QuoteForText(Value value, int depth)
+    {
+        if (value.Kind == ValueKind.Text)
+        {
+            return "'" + value.Text + "'";
+        }
+        return ToText(value, depth);
+    }
+
+    // 💡 数値の文字列化（整数は小数点を付けない）
+    public static string NumberToText(double number)
+    {
+        if (!double.IsFinite(number))
+        {
+            throw new SabaException(
+                "計算結果が大きすぎるため文字列にできません。");
+        }
+        if (number == Math.Truncate(number) &&
+            Math.Abs(number) < 1e21)
+        {
+            return number.ToString("F0", CultureInfo.InvariantCulture);
+        }
+        string text = number.ToString(CultureInfo.InvariantCulture);
+        int eIndex = text.IndexOf('E');
+        if (eIndex >= 0)
+        {
+            string mantissa = text.Substring(0, eIndex);
+            string rawExponent = text.Substring(eIndex + 1);
+            bool negative = rawExponent.StartsWith(
+                "-", StringComparison.Ordinal);
+            string exponent = rawExponent
+                .TrimStart('+', '-').TrimStart('0');
+            if (exponent.Length == 0)
+            {
+                exponent = "0";
+            }
+            text = mantissa + "e" + (negative ? "-" : "") +
+                exponent;
+        }
+        return text;
+    }
+
+    // 💡 条件として真かどうか
+    public static bool Truthy(Value? value)
+    {
+        if (value == null)
+        {
+            return false;
+        }
+        switch (value.Kind)
+        {
+            case ValueKind.Null:
+                return false;
+            case ValueKind.Bool:
+                return value.Bool;
+            case ValueKind.Number:
+                return value.Number != 0;
+            case ValueKind.Text:
+                return value.Text.Length > 0;
+            case ValueKind.List:
+                return value.Items.Count > 0;
+            case ValueKind.Record:
+                return value.Fields.Count > 0;
+            default:
+                return false;
+        }
+    }
+
+    // 💡 値の深い等しさ
+    public static bool DeepEquals(Value? left, Value? right,
+        int depth = 0)
+    {
+        Value a = left ?? Value.Null;
+        Value b = right ?? Value.Null;
+        if (a.Kind != b.Kind)
+        {
+            return false;
+        }
+        if (depth > 100)
+        {
+            throw new SabaException(
+                "値が深すぎるため比べられません。" +
+                "リストやレコードの入れ子を確認してください。");
+        }
+        switch (a.Kind)
+        {
+            case ValueKind.Null:
+                return true;
+            case ValueKind.Bool:
+                return a.Bool == b.Bool;
+            case ValueKind.Number:
+                return a.Number == b.Number;
+            case ValueKind.Text:
+                return a.Text == b.Text;
+            case ValueKind.List:
+                if (a.Items.Count != b.Items.Count)
+                {
+                    return false;
+                }
+                for (int i = 0; i < a.Items.Count; i++)
+                {
+                    if (!DeepEquals(a.Items[i], b.Items[i],
+                        depth + 1))
+                    {
+                        return false;
+                    }
+                }
+                return true;
+            case ValueKind.Record:
+                if (a.Fields.Count != b.Fields.Count)
+                {
+                    return false;
+                }
+                foreach (KeyValuePair<string, Value> field in
+                    a.Fields)
+                {
+                    Value? other = b.Get(field.Key);
+                    if (other == null ||
+                        !DeepEquals(field.Value, other, depth + 1))
+                    {
+                        return false;
+                    }
+                }
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    // 💡 文字列を文字（コードポイント）単位で比べる
+    public static int CompareText(string left, string right)
+    {
+        using IEnumerator<Rune> a = left.EnumerateRunes()
+            .GetEnumerator();
+        using IEnumerator<Rune> b = right.EnumerateRunes()
+            .GetEnumerator();
+        while (true)
+        {
+            bool hasA = a.MoveNext();
+            bool hasB = b.MoveNext();
+            if (!hasA && !hasB)
+            {
+                return 0;
+            }
+            if (!hasA)
+            {
+                return -1;
+            }
+            if (!hasB)
+            {
+                return 1;
+            }
+            if (a.Current.Value != b.Current.Value)
+            {
+                return a.Current.Value < b.Current.Value ? -1 : 1;
+            }
+        }
+    }
+
+    // 💡 文字列の長さ（文字単位）
+    public static int RuneCount(string text)
+    {
+        int count = 0;
+        foreach (Rune rune in text.EnumerateRunes())
+        {
+            count++;
+        }
+        return count;
+    }
+
+    // 💡 メンション無効化（許可宣言がない限り既定で無効）
+    public static string NeutralizeMentions(string text,
+        List<string>? allow = null)
+    {
+        List<string> allowed = allow ?? new List<string>();
+        if (!allowed.Contains("everyone"))
+        {
+            text = text.Replace("@everyone", "@ everyone");
+        }
+        if (!allowed.Contains("here") &&
+            !allowed.Contains("everyone"))
+        {
+            text = text.Replace("@here", "@ here");
+        }
+        return text;
+    }
+
+    // 💡 打ち間違いの候補（近い名前が1件だけある場合）
+    public static string Suggestion(string name,
+        IEnumerable<string> candidates)
+    {
+        HashSet<string> seen = new HashSet<string>();
+        List<string> close = new List<string>();
+        int limit = Math.Max(1, RuneCount(name) / 3);
+        foreach (string candidate in candidates)
+        {
+            if (!seen.Add(candidate))
+            {
+                continue;
+            }
+            if (Distance(name, candidate) <= limit)
+            {
+                close.Add(candidate);
+            }
+        }
+        return close.Count == 1
+            ? "もしかして " + close[0] + " ですか。"
+            : "";
+    }
+
+    // 💡 編集距離（文字単位）
+    private static int Distance(string a, string b)
+    {
+        List<int> ra = RuneValues(a);
+        List<int> rb = RuneValues(b);
+        int[,] dp = new int[ra.Count + 1, rb.Count + 1];
+        for (int i = 0; i <= ra.Count; i++)
+        {
+            dp[i, 0] = i;
+        }
+        for (int j = 0; j <= rb.Count; j++)
+        {
+            dp[0, j] = j;
+        }
+        for (int i = 1; i <= ra.Count; i++)
+        {
+            for (int j = 1; j <= rb.Count; j++)
+            {
+                int cost = ra[i - 1] == rb[j - 1] ? 0 : 1;
+                dp[i, j] = Math.Min(
+                    Math.Min(dp[i - 1, j] + 1, dp[i, j - 1] + 1),
+                    dp[i - 1, j - 1] + cost);
+            }
+        }
+        return dp[ra.Count, rb.Count];
+    }
+
+    // 💡 文字列をコードポイントの列にする
+    private static List<int> RuneValues(string text)
+    {
+        List<int> values = new List<int>();
+        foreach (Rune rune in text.EnumerateRunes())
+        {
+            values.Add(rune.Value);
+        }
+        return values;
+    }
+
+    // 💡 IRの項目を読む（なければnull）
+    public static Value? Field(Value? obj, string name)
+    {
+        return obj?.Get(name);
+    }
+
+    // 💡 IRの文字列項目を読む
+    public static string StrField(Value? obj, string name,
+        string fallback = "")
+    {
+        Value? value = Field(obj, name);
+        return value != null && value.Kind == ValueKind.Text
+            ? value.Text
+            : fallback;
+    }
+
+    // 💡 IRのリスト項目を読む
+    public static List<Value> ArrField(Value? obj, string name)
+    {
+        Value? value = Field(obj, name);
+        return value != null && value.Kind == ValueKind.List
+            ? value.Items
+            : new List<Value>();
+    }
+
+    // 💡 IRの真偽値項目を読む
+    public static bool BoolField(Value? obj, string name)
+    {
+        Value? value = Field(obj, name);
+        return value != null && value.Kind == ValueKind.Bool &&
+            value.Bool;
+    }
+
+    // 💡 IRの行番号を読む
+    public static int LineOf(Value? obj)
+    {
+        Value? value = Field(obj, "line");
+        if (value != null && value.Kind == ValueKind.Number)
+        {
+            int line = (int)Math.Truncate(value.Number);
+            return line >= 1 ? line : 1;
+        }
+        return 1;
+    }
+
+    // 💡 行番号付きの日本語エラーを作る
+    public static SabaException ErrorAt(string message, Value? node)
+    {
+        return new SabaException(
+            message + "（" + LineOf(node) + "行目）");
+    }
+}
+
+// 📌 実行範囲（変数と文脈）
+internal sealed class Scope
+{
+    public Dictionary<string, Value> Vars { get; }
+    public Dictionary<string, Value> Context { get; }
+
+    public Scope(Dictionary<string, Value> vars,
+        Dictionary<string, Value> context)
+    {
+        Vars = vars;
+        Context = context;
+    }
+}
+
+// 📌 中間表現の実行系本体
+internal sealed class Vm
+{
+    // 💡 安全機構: 命令数上限は全実行系で共通
+    private const int MaxSteps = 10000;
+    // 💡 安全機構: ユーザー関数の再帰の深さ上限
+    private const int MaxCallDepth = 256;
+    private static readonly int[] SupportedVersions =
+        new int[] { 1, 2, 3 };
+
+    private readonly Value _ir;
+    private readonly Dictionary<string, Value> _functions;
+    private readonly Value _storeData;
+    private readonly string? _storePath;
+    private readonly Value _histories;
+    private readonly Value _pendingReminders;
+    private int _steps;
+    private int _callDepth;
+
+    public List<Value> Actions { get; } = new List<Value>();
+    public Value Ir
+    {
+        get { return _ir; }
+    }
+
+    public Vm(Value ir, string? storePath = null)
+    {
+        Value? format = Util.Field(ir, "format");
+        if (format == null || format.Kind != ValueKind.Text ||
+            format.Text != "sabalang-ir")
+        {
+            throw new SabaException(
+                "中間表現の形式が違います: " +
+                Display(format) + "（期待: sabalang-ir）");
+        }
+        Value? version = Util.Field(ir, "version");
+        bool supported = false;
+        if (version != null && version.Kind == ValueKind.Number &&
+            version.Number == Math.Truncate(version.Number))
+        {
+            foreach (int candidate in SupportedVersions)
+            {
+                if ((int)version.Number == candidate)
+                {
+                    supported = true;
+                }
+            }
+        }
+        if (!supported)
+        {
+            throw new SabaException(
+                "中間表現の版に対応していません: " +
+                Display(version) + "（対応: 1, 2, 3）。" +
+                "saba compile で作り直してください。");
+        }
+        _ir = ir;
+        _functions = new Dictionary<string, Value>();
+        foreach (Value fn in Util.ArrField(ir, "functions"))
+        {
+            string name = Util.StrField(fn, "name");
+            if (name.Length > 0)
+            {
+                _functions[name] = fn;
+            }
+        }
+        // 💡 storeは実行系が保持する。保存先はホストが
+        // 環境変数で指定した場合だけで、プログラムからは
+        // 場所が見えない
+        _storePath = string.IsNullOrEmpty(storePath)
+            ? null
+            : storePath;
+        _storeData = LoadStore();
+        _histories = EnsureBucket("__histories__", ValueKind.Record);
+        _pendingReminders =
+            EnsureBucket("__reminders__", ValueKind.List);
+    }
+
+    // 💡 エラー表示用の値
+    private static string Display(Value? value)
+    {
+        return value == null ? "（なし）" : Util.ToText(value);
+    }
+
+    // 💡 storeの保存ファイルを読む（壊れていたら止める）
+    private Value LoadStore()
+    {
+        if (_storePath == null || !File.Exists(_storePath))
+        {
+            return Value.NewRecord();
+        }
+        try
+        {
+            string text = File.ReadAllText(_storePath, Encoding.UTF8);
+            using JsonDocument document = JsonDocument.Parse(text);
+            Value loaded = Util.FromJson(document.RootElement);
+            if (loaded.Kind != ValueKind.Record)
+            {
+                throw new SabaException(StoreReadError());
+            }
+            return loaded;
+        }
+        catch (SabaException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (
+            ex is IOException || ex is UnauthorizedAccessException ||
+            ex is JsonException || ex is FormatException)
+        {
+            throw new SabaException(StoreReadError());
+        }
+    }
+
+    // 💡 storeが読めないときの案内
+    private static string StoreReadError()
+    {
+        return "storeの保存ファイルを読めません。" +
+            "壊れている場合は退避してから再実行してください。";
+    }
+
+    // 💡 store内の履歴・リマインダーの入れ物を用意する
+    private Value EnsureBucket(string name, ValueKind kind)
+    {
+        Value? existing = _storeData.Get(name);
+        if (existing == null)
+        {
+            Value created = kind == ValueKind.List
+                ? Value.NewList()
+                : Value.NewRecord();
+            _storeData.Set(name, created);
+            return created;
+        }
+        if (existing.Kind != kind)
+        {
+            throw new SabaException(StoreReadError());
+        }
+        return existing;
+    }
+
+    // 💡 storeの実体を文脈（サーバー・メンバー）ごとに用意する
+    private Value StoreFor(string scopeName,
+        Dictionary<string, Value> context,
+        Value? memberId = null, Value? guildId = null)
+    {
+        Value? decl = null;
+        foreach (Value store in Util.ArrField(_ir, "stores"))
+        {
+            if (Util.StrField(store, "scope") == scopeName)
+            {
+                decl = store;
+                break;
+            }
+        }
+        if (decl == null)
+        {
+            throw new SabaException(
+                scopeName + " のstoreが宣言されていません。" +
+                "store " + scopeName +
+                " { ... } を追加してください。");
+        }
+        string gid = guildId != null
+            ? Util.ToText(guildId)
+            : ContextId(context, "guild", "dry-run-guild");
+        string mid = memberId != null
+            ? Util.ToText(memberId)
+            : ContextId(context, "member", "dry-run-member",
+                "author");
+        string key = scopeName == "global"
+            ? "global"
+            : scopeName == "guild"
+                ? "guild:" + gid
+                : "member:" + gid + ":" + mid;
+        Value? bucket = _storeData.Get(key);
+        if (bucket == null)
+        {
+            bucket = Value.NewRecord();
+            _storeData.Set(key, bucket);
+        }
+        else if (bucket.Kind != ValueKind.Record)
+        {
+            throw new SabaException(StoreReadError());
+        }
+        foreach (Value field in Util.ArrField(decl, "fields"))
+        {
+            string name = Util.StrField(field, "name");
+            if (name.Length == 0 || bucket.Has(name))
+            {
+                continue;
+            }
+            Value? fallback = Util.BoolField(field, "has_default")
+                ? Util.Field(field, "default")
+                : null;
+            bucket.Set(name, fallback == null
+                ? Value.Null
+                : fallback.DeepClone());
+        }
+        return bucket;
+    }
+
+    // 💡 文脈からサーバー・メンバーのIDを読む
+    private static string ContextId(
+        Dictionary<string, Value> context, string name,
+        string fallback, string? alternate = null)
+    {
+        string[] names = alternate == null
+            ? new string[] { name }
+            : new string[] { name, alternate };
+        foreach (string candidate in names)
+        {
+            Value target;
+            if (!context.TryGetValue(candidate, out target))
+            {
+                continue;
+            }
+            Value? id = Util.Field(target, "id");
+            if (id != null && id.Kind != ValueKind.Null)
+            {
+                return Util.ToText(id);
+            }
+        }
+        return fallback;
+    }
+
+    // 💡 文脈へstoreを差し込んだ実行範囲を作る
+    private Scope MakeScope(Dictionary<string, Value> context)
+    {
+        Dictionary<string, Value> vars =
+            new Dictionary<string, Value>(context);
+        foreach (Value store in Util.ArrField(_ir, "stores"))
+        {
+            string scopeName = Util.StrField(store, "scope");
+            if (scopeName.Length > 0)
+            {
+                vars[scopeName + "_store"] =
+                    StoreFor(scopeName, context);
+            }
+        }
+        return new Scope(vars, context);
+    }
+
+    // 💡 保存先が指定されている場合だけstoreを書き戻す
+    private void SaveStore()
+    {
+        if (_storePath == null)
+        {
+            return;
+        }
+        string tmpPath = _storePath + ".tmp";
+        try
+        {
+            string? directory = Path.GetDirectoryName(
+                Path.GetFullPath(_storePath));
+            if (!string.IsNullOrEmpty(directory))
+            {
+                Directory.CreateDirectory(directory);
+            }
+            JsonNode? json = Util.ToJson(_storeData);
+            string text = json == null
+                ? "{}"
+                : json.ToJsonString(JsonOptions());
+            File.WriteAllText(tmpPath, text, new UTF8Encoding(false));
+            if (!OperatingSystem.IsWindows())
+            {
+                File.SetUnixFileMode(tmpPath,
+                    UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            }
+            File.Move(tmpPath, _storePath, true);
+        }
+        catch (Exception ex) when (
+            ex is IOException || ex is UnauthorizedAccessException)
+        {
+            try
+            {
+                if (File.Exists(tmpPath))
+                {
+                    File.Delete(tmpPath);
+                }
+            }
+            catch (Exception cleanupEx) when (
+                cleanupEx is IOException ||
+                cleanupEx is UnauthorizedAccessException)
+            {
+                // 💡 後片付けの失敗は元のエラーを優先する
+            }
+            throw new SabaException(
+                "storeの保存ファイルへ書けません。" +
+                "保存先を確認してください。");
+        }
+    }
+
+    // 💡 JSON出力の形式（日本語をそのまま出す）
+    public static JsonSerializerOptions JsonOptions()
+    {
+        return new JsonSerializerOptions
+        {
+            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+        };
+    }
+
+    // 💡 イベントハンドラを実行する
+    public List<Value> RunHandler(string eventName,
+        Dictionary<string, Value> context, string? targetId = null)
+    {
+        foreach (Value handler in Util.ArrField(_ir, "handlers"))
+        {
+            if (Util.StrField(handler, "event") != eventName)
+            {
+                continue;
+            }
+            if (targetId != null)
+            {
+                Value? target = Util.Field(handler, "target_id");
+                if (target == null ||
+                    target.Kind != ValueKind.Text ||
+                    target.Text != targetId)
+                {
+                    continue;
+                }
+            }
+            RunBody(Util.ArrField(handler, "body"),
+                MakeScope(context));
+        }
+        SaveStore();
+        return Actions;
+    }
+
+    // 💡 モーダル送信を実行する（入力値は名前で参照できる）
+    public List<Value> RunModal(string modalId,
+        Dictionary<string, Value> values,
+        Dictionary<string, Value> context)
+    {
+        Dictionary<string, Value> merged =
+            new Dictionary<string, Value>(context);
+        foreach (KeyValuePair<string, Value> pair in values)
+        {
+            merged[pair.Key] = pair.Value;
+        }
+        return RunHandler("modal", merged, modalId);
+    }
+
+    // 💡 定時実行を1件実行する
+    public List<Value> RunSchedule(string name,
+        Dictionary<string, Value> context)
+    {
+        List<string> names = new List<string>();
+        foreach (Value schedule in Util.ArrField(_ir, "schedules"))
+        {
+            names.Add(Util.StrField(schedule, "name"));
+            if (Util.StrField(schedule, "name") == name)
+            {
+                RunBody(Util.ArrField(schedule, "body"),
+                    MakeScope(context));
+                SaveStore();
+                return Actions;
+            }
+        }
+        throw new SabaException(
+            "scheduleがありません: " + name + "。" +
+            Util.Suggestion(name, names));
+    }
+
+    // 💡 スラッシュコマンドを1件実行する（サブコマンドは空白区切り）
+    public List<Value> RunCommand(string name,
+        Dictionary<string, Value> options,
+        Dictionary<string, Value> context)
+    {
+        List<string> names = new List<string>();
+        foreach (Value command in Util.ArrField(_ir, "commands"))
+        {
+            string qualified = QualifiedName(command);
+            names.Add(qualified);
+            if (qualified != name &&
+                Util.StrField(command, "name") != name)
+            {
+                continue;
+            }
+            Scope scope = MakeScope(context);
+            ApplyOptions(command, options, scope);
+            RunBody(Util.ArrField(command, "body"), scope);
+            SaveStore();
+            return Actions;
+        }
+        throw new SabaException(
+            "コマンドがありません: " + name + "。" +
+            Util.Suggestion(name, names));
+    }
+
+    // 💡 コマンドの修飾名（pathを空白でつないだ形）
+    private static string QualifiedName(Value command)
+    {
+        List<string> path = new List<string>();
+        foreach (Value part in Util.ArrField(command, "path"))
+        {
+            path.Add(Util.ToText(part));
+        }
+        return path.Count > 0
+            ? string.Join(" ", path)
+            : Util.StrField(command, "name");
+    }
+
+    // 💡 オプション値を実行範囲へ入れる
+    private static void ApplyOptions(Value command,
+        Dictionary<string, Value> options, Scope scope)
+    {
+        foreach (Value option in Util.ArrField(command, "options"))
+        {
+            string name = Util.StrField(option, "name");
+            if (name.Length == 0)
+            {
+                continue;
+            }
+            Value given;
+            if (options.TryGetValue(name, out given))
+            {
+                scope.Vars[name] = given;
+            }
+            else if (Util.BoolField(option, "has_default"))
+            {
+                Value? fallback = Util.Field(option, "default");
+                scope.Vars[name] = fallback == null
+                    ? Value.Null
+                    : fallback.DeepClone();
+            }
+        }
+    }
+
+    // 💡 コンテキストメニューを1件実行する
+    public List<Value> RunContextMenu(string name,
+        Dictionary<string, Value> context, string? kind = null)
+    {
+        List<string> names = new List<string>();
+        foreach (Value command in
+            Util.ArrField(_ir, "context_menus"))
+        {
+            names.Add(Util.StrField(command, "name"));
+            if (Util.StrField(command, "name") != name ||
+                (kind != null &&
+                    Util.StrField(command, "kind") != kind))
+            {
+                continue;
+            }
+            RunBody(Util.ArrField(command, "body"),
+                MakeScope(context));
+            SaveStore();
+            return Actions;
+        }
+        throw new SabaException(
+            "コンテキストメニューがありません: " + name + "。" +
+            Util.Suggestion(name, names));
+    }
+
+    // 💡 プレフィックスコマンドを名前か別名で1件実行する
+    public List<Value> RunPrefixCommand(string name,
+        Dictionary<string, Value> options,
+        Dictionary<string, Value> context)
+    {
+        List<string> names = new List<string>();
+        foreach (Value command in
+            Util.ArrField(_ir, "prefix_commands"))
+        {
+            names.Add(Util.StrField(command, "name"));
+            bool matched = Util.StrField(command, "name") == name;
+            foreach (Value alias in Util.ArrField(command, "aliases"))
+            {
+                names.Add(Util.ToText(alias));
+                if (Util.ToText(alias) == name)
+                {
+                    matched = true;
+                }
+            }
+            if (!matched)
+            {
+                continue;
+            }
+            Scope scope = MakeScope(context);
+            ApplyOptions(command, options, scope);
+            RunBody(Util.ArrField(command, "body"), scope);
+            SaveStore();
+            return Actions;
+        }
+        throw new SabaException(
+            "プレフィックスコマンドがありません: " + name + "。" +
+            Util.Suggestion(name, names));
+    }
+
+    // 💡 リマインダー本体を1件実行する
+    public List<Value> RunReminder(string name, List<Value> args,
+        Dictionary<string, Value> context)
+    {
+        List<string> names = new List<string>();
+        foreach (Value decl in Util.ArrField(_ir, "reminders"))
+        {
+            names.Add(Util.StrField(decl, "name"));
+            if (Util.StrField(decl, "name") != name)
+            {
+                continue;
+            }
+            Scope scope = MakeScope(context);
+            List<Value> parameters = Util.ArrField(decl, "params");
+            for (int i = 0; i < parameters.Count; i++)
+            {
+                scope.Vars[Util.ToText(parameters[i])] =
+                    i < args.Count ? args[i] : Value.Null;
+            }
+            RunBody(Util.ArrField(decl, "body"), scope);
+            SaveStore();
+            return Actions;
+        }
+        throw new SabaException(
+            "reminderがありません: " + name + "。" +
+            Util.Suggestion(name, names));
+    }
+
+    // 💡 payloadを評価してアクションへ載せる形にする
+    private Value? Payload(Value? raw, Scope scope)
+    {
+        if (raw == null || raw.Kind != ValueKind.Record)
+        {
+            return null;
+        }
+        List<string> allow = new List<string>();
+        Value allowValues = Value.NewList();
+        foreach (Value item in Util.ArrField(raw, "allow_mentions"))
+        {
+            allow.Add(Util.ToText(item));
+            allowValues.Items.Add(Value.FromText(Util.ToText(item)));
+        }
+        Value embeds = Value.NewList();
+        foreach (Value embed in Util.ArrField(raw, "embeds"))
+        {
+            Value item = Value.NewRecord();
+            foreach (Value pair in Util.ArrField(embed, "items"))
+            {
+                if (pair.Kind != ValueKind.List ||
+                    pair.Items.Count < 2)
+                {
+                    continue;
+                }
+                Value evaluated = Expr(pair.Items[1], scope);
+                if (evaluated.Kind == ValueKind.Text)
+                {
+                    evaluated = Value.FromText(
+                        Util.NeutralizeMentions(
+                            evaluated.Text, allow));
+                }
+                item.Set(Util.ToText(pair.Items[0]), evaluated);
+            }
+            Value fields = Value.NewList();
+            foreach (Value field in Util.ArrField(embed, "fields"))
+            {
+                Value nameExpr = Util.Field(field, "name")
+                    ?? Value.Null;
+                Value valueExpr = Util.Field(field, "value")
+                    ?? Value.Null;
+                Value entry = Value.NewRecord();
+                entry.Set("name", Value.FromText(
+                    Util.NeutralizeMentions(
+                        Util.ToText(Expr(nameExpr, scope)), allow)));
+                entry.Set("value", Value.FromText(
+                    Util.NeutralizeMentions(
+                        Util.ToText(Expr(valueExpr, scope)), allow)));
+                entry.Set("inline", Value.FromBool(
+                    Util.BoolField(field, "inline")));
+                fields.Items.Add(entry);
+            }
+            item.Set("fields", fields);
+            embeds.Items.Add(item);
+        }
+        Value buttons = Value.NewList();
+        foreach (Value button in Util.ArrField(raw, "buttons"))
+        {
+            Value labelExpr = Util.Field(button, "label")
+                ?? Value.Null;
+            Value? urlExpr = Util.Field(button, "url");
+            Value? emojiExpr = Util.Field(button, "emoji");
+            string style = Util.StrField(button, "style", "primary");
+            Value entry = Value.NewRecord();
+            entry.Set("id",
+                Value.FromText(Util.StrField(button, "id")));
+            entry.Set("label", Value.FromText(
+                Util.NeutralizeMentions(
+                    Util.ToText(Expr(labelExpr, scope)), allow)));
+            entry.Set("style", Value.FromText(
+                style.Length > 0 ? style : "primary"));
+            entry.Set("url", urlExpr == null ||
+                urlExpr.Kind == ValueKind.Null
+                ? Value.Null
+                : Expr(urlExpr, scope));
+            entry.Set("emoji", emojiExpr == null ||
+                emojiExpr.Kind == ValueKind.Null
+                ? Value.Null
+                : Expr(emojiExpr, scope));
+            entry.Set("disabled", Value.FromBool(
+                Util.BoolField(button, "disabled")));
+            entry.Set("persistent", Value.FromBool(
+                Util.BoolField(button, "persistent")));
+            buttons.Items.Add(entry);
+        }
+        Value? contentExpr = Util.Field(raw, "content");
+        Value content = contentExpr == null ||
+            contentExpr.Kind == ValueKind.Null
+            ? Value.Null
+            : Value.FromText(Util.NeutralizeMentions(
+                Util.ToText(Expr(contentExpr, scope)), allow));
+        Value targets = Value.NewList();
+        foreach (Value target in Util.ArrField(raw, "allow_targets"))
+        {
+            targets.Items.Add(Expr(target, scope));
+        }
+        Value? timeout = Util.Field(raw, "timeout");
+        Value payload = Value.NewRecord();
+        payload.Set("content", content);
+        payload.Set("embeds", embeds);
+        payload.Set("buttons", buttons);
+        payload.Set("timeout", timeout == null
+            ? Value.Null
+            : timeout.DeepClone());
+        payload.Set("owner_only", Value.FromBool(
+            Util.BoolField(raw, "owner_only")));
+        payload.Set("allow_mentions", allowValues);
+        payload.Set("allow_targets", targets);
+        return payload;
+    }
+
+    // 💡 アクション本文とpayloadをそろえる
+    private Value MessageAction(string kind, Value stmt, Scope scope)
+    {
+        Value? payload = Payload(Util.Field(stmt, "payload"), scope);
+        string text = "";
+        Value? payloadContent = Util.Field(payload, "content");
+        Value? valueExpr = Util.Field(stmt, "value");
+        if (payloadContent != null &&
+            payloadContent.Kind == ValueKind.Text)
+        {
+            text = payloadContent.Text;
+        }
+        else if (valueExpr != null &&
+            valueExpr.Kind != ValueKind.Null)
+        {
+            List<string> allow = new List<string>();
+            foreach (Value item in
+                Util.ArrField(payload, "allow_mentions"))
+            {
+                allow.Add(Util.ToText(item));
+            }
+            text = Util.NeutralizeMentions(
+                Util.ToText(Expr(valueExpr, scope)), allow);
+        }
+        Value action = Value.NewRecord();
+        action.Set("kind", Value.FromText(kind));
+        action.Set("text", Value.FromText(text));
+        if (payload != null)
+        {
+            action.Set("payload", payload);
+            Value? embeds = Util.Field(payload, "embeds");
+            Value? buttons = Util.Field(payload, "buttons");
+            action.Set("embeds", embeds == null
+                ? Value.NewList()
+                : embeds.DeepClone());
+            action.Set("buttons", buttons == null
+                ? Value.NewList()
+                : buttons.DeepClone());
+        }
+        return action;
+    }
+
+    // 💡 本体を実行する（stopで終わる）
+    private void RunBody(List<Value> body, Scope scope)
+    {
+        try
+        {
+            foreach (Value stmt in body)
+            {
+                Stmt(stmt, scope);
+            }
+        }
+        catch (FlowException flow) when (flow.Kind == FlowKind.Stop)
+        {
+            // 💡 stopは正常な終了
+        }
+    }
+
+    // 💡 命令数上限を数える
+    private void CountStep(Value stmt)
+    {
+        _steps++;
+        if (_steps > MaxSteps)
+        {
+            throw Util.ErrorAt(
+                "実行が長すぎるため止めました" +
+                "（命令数上限 " + MaxSteps + "）。" +
+                "ループの条件を確認してください。", stmt);
+        }
+    }
+
+    // 💡 文を1件実行する
+    private void Stmt(Value stmt, Scope scope)
+    {
+        CountStep(stmt);
+        string op = Util.StrField(stmt, "op");
+        switch (op)
+        {
+            case "reply":
+            case "update":
+            case "followup":
+            {
+                Value action = MessageAction(op, stmt, scope);
+                action.Set("ephemeral", Value.FromBool(
+                    Util.BoolField(stmt, "ephemeral")));
+                Actions.Add(action);
+                break;
+            }
+            case "log":
+            {
+                Value valueExpr = Util.Field(stmt, "value")
+                    ?? Value.Null;
+                string level = Util.StrField(stmt, "level", "info");
+                Value action = Value.NewRecord();
+                action.Set("kind", Value.FromText("log"));
+                action.Set("text", Value.FromText(
+                    Util.ToText(Expr(valueExpr, scope))));
+                action.Set("level", Value.FromText(
+                    level.Length > 0 ? level : "info"));
+                Actions.Add(action);
+                break;
+            }
+            case "send":
+            {
+                Value channelExpr = Util.Field(stmt, "channel")
+                    ?? Value.Null;
+                Value channel = Expr(channelExpr, scope);
+                Value action = MessageAction("send", stmt, scope);
+                string label;
+                if (channel.Kind == ValueKind.Record)
+                {
+                    Value? id = channel.Get("id");
+                    Value? name = channel.Get("name");
+                    label = id != null &&
+                        id.Kind != ValueKind.Null
+                        ? Util.ToText(id)
+                        : Util.ToText(name);
+                }
+                else
+                {
+                    label = Util.ToText(channel);
+                }
+                action.Set("channel", Value.FromText(label));
+                Actions.Add(action);
+                break;
+            }
+            case "show_modal":
+            {
+                string modalId = Util.StrField(stmt, "modal");
+                Value? modal = null;
+                List<string> ids = new List<string>();
+                foreach (Value candidate in
+                    Util.ArrField(_ir, "modals"))
+                {
+                    ids.Add(Util.StrField(candidate, "id"));
+                    if (Util.StrField(candidate, "id") == modalId)
+                    {
+                        modal = candidate;
+                    }
+                }
+                if (modal == null)
+                {
+                    throw new SabaException(
+                        "モーダルがありません: " + modalId + "。" +
+                        Util.Suggestion(modalId, ids));
+                }
+                Value? defaultsExpr = Util.Field(stmt, "defaults");
+                Value? fields = Util.Field(modal, "fields");
+                Value action = Value.NewRecord();
+                action.Set("kind", Value.FromText("show_modal"));
+                action.Set("modal", Value.FromText(modalId));
+                action.Set("title", Value.FromText(
+                    Util.StrField(modal, "title")));
+                action.Set("fields", fields == null
+                    ? Value.NewList()
+                    : fields.DeepClone());
+                action.Set("defaults", defaultsExpr == null ||
+                    defaultsExpr.Kind == ValueKind.Null
+                    ? Value.Null
+                    : Expr(defaultsExpr, scope));
+                Actions.Add(action);
+                break;
+            }
+            case "remind":
+            {
+                Value args = Value.NewList();
+                foreach (Value argExpr in Util.ArrField(stmt, "args"))
+                {
+                    args.Items.Add(Expr(argExpr, scope));
+                }
+                Value? delayExpr = Util.Field(stmt, "delay_seconds");
+                Value? atExpr = Util.Field(stmt, "at_text");
+                Value record = Value.NewRecord();
+                record.Set("id", Value.FromText(
+                    (_pendingReminders.Items.Count + 1).ToString(
+                        CultureInfo.InvariantCulture)));
+                record.Set("name", Value.FromText(
+                    Util.StrField(stmt, "name")));
+                record.Set("args", args);
+                record.Set("delay_seconds", delayExpr == null ||
+                    delayExpr.Kind == ValueKind.Null
+                    ? Value.Null
+                    : Expr(delayExpr, scope));
+                record.Set("at_text", atExpr == null ||
+                    atExpr.Kind == ValueKind.Null
+                    ? Value.Null
+                    : Expr(atExpr, scope));
+                _pendingReminders.Items.Add(record);
+                Value action = Value.NewRecord();
+                action.Set("kind", Value.FromText("remind"));
+                foreach (KeyValuePair<string, Value> field in
+                    record.Fields)
+                {
+                    action.Set(field.Key, field.Value);
+                }
+                Actions.Add(action);
+                break;
+            }
+            case "defer":
+            {
+                Value action = Value.NewRecord();
+                action.Set("kind", Value.FromText("defer"));
+                action.Set("ephemeral", Value.FromBool(
+                    Util.BoolField(stmt, "ephemeral")));
+                action.Set("thinking", Value.FromBool(
+                    Util.BoolField(stmt, "thinking")));
+                Actions.Add(action);
+                break;
+            }
+            case "disable_components":
+            {
+                Value action = Value.NewRecord();
+                action.Set("kind",
+                    Value.FromText("disable_components"));
+                Actions.Add(action);
+                break;
+            }
+            case "if":
+            {
+                Value conditionExpr = Util.Field(stmt, "condition")
+                    ?? Value.Null;
+                List<Value> branch = Util.Truthy(
+                    Expr(conditionExpr, scope))
+                    ? Util.ArrField(stmt, "then")
+                    : Util.ArrField(stmt, "else");
+                foreach (Value inner in branch)
+                {
+                    Stmt(inner, scope);
+                }
+                break;
+            }
+            case "let":
+            case "assign":
+            {
+                Value valueExpr = Util.Field(stmt, "value")
+                    ?? Value.Null;
+                Value value = Expr(valueExpr, scope);
+                string name = Util.StrField(stmt, "name");
+                if (op == "assign")
+                {
+                    Value? current = null;
+                    Value found;
+                    if (scope.Vars.TryGetValue(name, out found))
+                    {
+                        current = found;
+                    }
+                    value = ApplyAssign(current, value,
+                        Util.StrField(stmt, "assign_op", "="), stmt);
+                }
+                scope.Vars[name] = value;
+                break;
+            }
+            case "assign_property":
+            {
+                Value targetExpr = Util.Field(stmt, "target")
+                    ?? Value.Null;
+                Value target = Expr(targetExpr, scope);
+                if (target.Kind != ValueKind.Record)
+                {
+                    throw Util.ErrorAt(
+                        "保存先が見つかりません。" +
+                        "storeの項目へ代入してください。", stmt);
+                }
+                Value valueExpr = Util.Field(stmt, "value")
+                    ?? Value.Null;
+                string name = Util.StrField(stmt, "name");
+                target.Set(name, ApplyAssign(target.Get(name),
+                    Expr(valueExpr, scope),
+                    Util.StrField(stmt, "assign_op", "="), stmt));
+                break;
+            }
+            case "reset":
+            {
+                Value? targetExpr = Util.Field(stmt, "target");
+                Value innerExpr = Util.Field(targetExpr, "target")
+                    ?? Value.Null;
+                string fieldName =
+                    Util.StrField(targetExpr, "name");
+                Value target = Expr(innerExpr, scope);
+                Value fallback = Value.Null;
+                foreach (Value store in Util.ArrField(_ir, "stores"))
+                {
+                    foreach (Value field in
+                        Util.ArrField(store, "fields"))
+                    {
+                        if (Util.StrField(field, "name") ==
+                                fieldName &&
+                            Util.BoolField(field, "has_default"))
+                        {
+                            Value? declared =
+                                Util.Field(field, "default");
+                            fallback = declared == null
+                                ? Value.Null
+                                : declared.DeepClone();
+                        }
+                    }
+                }
+                if (target.Kind == ValueKind.Record)
+                {
+                    target.Set(fieldName, fallback);
+                }
+                break;
+            }
+            case "stop":
+                throw new FlowException(FlowKind.Stop);
+            case "break":
+                throw new FlowException(FlowKind.Break);
+            case "continue":
+                throw new FlowException(FlowKind.Continue);
+            case "return":
+            {
+                Value? valueExpr = Util.Field(stmt, "value");
+                throw new FlowException(FlowKind.Return,
+                    valueExpr == null ||
+                    valueExpr.Kind == ValueKind.Null
+                    ? Value.Null
+                    : Expr(valueExpr, scope));
+            }
+            case "throw":
+            {
+                Value valueExpr = Util.Field(stmt, "value")
+                    ?? Value.Null;
+                throw new FlowException(
+                    FlowKind.Throw, Expr(valueExpr, scope));
+            }
+            case "try":
+                StmtTry(stmt, scope);
+                break;
+            case "for":
+                StmtFor(stmt, scope);
+                break;
+            case "while":
+            {
+                Value conditionExpr = Util.Field(stmt, "condition")
+                    ?? Value.Null;
+                List<Value> body = Util.ArrField(stmt, "body");
+                while (Util.Truthy(Expr(conditionExpr, scope)))
+                {
+                    if (body.Count == 0)
+                    {
+                        // 💡 空のループも命令数上限で止める
+                        CountStep(stmt);
+                        continue;
+                    }
+                    try
+                    {
+                        foreach (Value inner in body)
+                        {
+                            Stmt(inner, scope);
+                        }
+                    }
+                    catch (FlowException flow) when (
+                        flow.Kind == FlowKind.Break)
+                    {
+                        break;
+                    }
+                    catch (FlowException flow) when (
+                        flow.Kind == FlowKind.Continue)
+                    {
+                        // 💡 次の反復へ進む
+                    }
+                }
+                break;
+            }
+            case "expr":
+            {
+                Value valueExpr = Util.Field(stmt, "value")
+                    ?? Value.Null;
+                Expr(valueExpr, scope);
+                break;
+            }
+            default:
+                throw Util.ErrorAt(
+                    "中間表現の命令に対応していません: " + op, stmt);
+        }
+    }
+
+    // 💡 try文（catchとfinallyを含む）
+    private void StmtTry(Value stmt, Scope scope)
+    {
+        Exception? pending = null;
+        try
+        {
+            foreach (Value inner in Util.ArrField(stmt, "body"))
+            {
+                Stmt(inner, scope);
+            }
+        }
+        catch (Exception ex)
+        {
+            bool isFlow = ex is FlowException flow &&
+                flow.Kind != FlowKind.Throw;
+            if (isFlow || !Util.BoolField(stmt, "has_catch"))
+            {
+                pending = ex;
+            }
+            else
+            {
+                string catchName = Util.StrField(stmt, "catch_name");
+                if (catchName.Length > 0)
+                {
+                    scope.Vars[catchName] = ex is FlowException thrown
+                        ? thrown.FlowValue
+                        : Value.FromText(ex.Message);
+                }
+                try
+                {
+                    foreach (Value inner in
+                        Util.ArrField(stmt, "catch_body"))
+                    {
+                        Stmt(inner, scope);
+                    }
+                }
+                catch (Exception catchEx)
+                {
+                    pending = catchEx;
+                }
+            }
+        }
+        foreach (Value inner in Util.ArrField(stmt, "finally_body"))
+        {
+            Stmt(inner, scope);
+        }
+        if (pending != null)
+        {
+            ExceptionDispatchInfo.Capture(pending).Throw();
+        }
+    }
+
+    // 💡 for文（リスト・レコード・文字列）
+    private void StmtFor(Value stmt, Scope scope)
+    {
+        Value iterableExpr = Util.Field(stmt, "iterable")
+            ?? Value.Null;
+        Value iterable = Expr(iterableExpr, scope);
+        List<KeyValuePair<Value, Value?>> entries =
+            new List<KeyValuePair<Value, Value?>>();
+        bool isRecord = iterable.Kind == ValueKind.Record;
+        if (iterable.Kind == ValueKind.List)
+        {
+            foreach (Value item in
+                new List<Value>(iterable.Items))
+            {
+                entries.Add(
+                    new KeyValuePair<Value, Value?>(item, null));
+            }
+        }
+        else if (isRecord)
+        {
+            foreach (KeyValuePair<string, Value> field in
+                new List<KeyValuePair<string, Value>>(
+                    iterable.Fields))
+            {
+                entries.Add(new KeyValuePair<Value, Value?>(
+                    Value.FromText(field.Key), field.Value));
+            }
+        }
+        else if (iterable.Kind == ValueKind.Text)
+        {
+            foreach (Rune rune in iterable.Text.EnumerateRunes())
+            {
+                entries.Add(new KeyValuePair<Value, Value?>(
+                    Value.FromText(rune.ToString()), null));
+            }
+        }
+        else
+        {
+            throw Util.ErrorAt(
+                "繰り返せない値です。リストやレコードを" +
+                "指定してください。", stmt);
+        }
+        string name = Util.StrField(stmt, "name");
+        string valueName = Util.StrField(stmt, "value_name");
+        List<Value> body = Util.ArrField(stmt, "body");
+        foreach (KeyValuePair<Value, Value?> entry in entries)
+        {
+            scope.Vars[name] = entry.Key;
+            if (isRecord && valueName.Length > 0)
+            {
+                scope.Vars[valueName] = entry.Value ?? Value.Null;
+            }
+            try
+            {
+                foreach (Value inner in body)
+                {
+                    Stmt(inner, scope);
+                }
+            }
+            catch (FlowException flow) when (
+                flow.Kind == FlowKind.Break)
+            {
+                break;
+            }
+            catch (FlowException flow) when (
+                flow.Kind == FlowKind.Continue)
+            {
+                // 💡 次の反復へ進む
+            }
+        }
+    }
+
+    // 💡 代入演算子（= / += / -= / *= / /=）を共通で処理する
+    private Value ApplyAssign(Value? current, Value value, string op,
+        Value stmt)
+    {
+        if (op == "=" || op.Length == 0)
+        {
+            return value;
+        }
+        Value baseValue = current ?? Value.Null;
+        if (op == "+=")
+        {
+            if (baseValue.Kind == ValueKind.List &&
+                value.Kind == ValueKind.List)
+            {
+                baseValue.Items.AddRange(value.Items);
+                return baseValue;
+            }
+            if (baseValue.Kind == ValueKind.Text ||
+                value.Kind == ValueKind.Text)
+            {
+                return Value.FromText(
+                    Util.ToText(baseValue) + Util.ToText(value));
+            }
+            return Value.FromNumber(CheckedNumber(
+                ToNumber(baseValue, stmt) + ToNumber(value, stmt),
+                stmt));
+        }
+        if (op == "-=" || op == "*=" || op == "/=")
+        {
+            double left = ToNumber(baseValue, stmt);
+            double right = ToNumber(value, stmt);
+            if (op == "/=" && right == 0)
+            {
+                throw Util.ErrorAt("0では割れません。", stmt);
+            }
+            double result = op == "-="
+                ? left - right
+                : op == "*="
+                    ? left * right
+                    : left / right;
+            return Value.FromNumber(CheckedNumber(result, stmt));
+        }
+        throw Util.ErrorAt(
+            "代入演算子に対応していません: " + op, stmt);
+    }
+
+    // 💡 数値として読む（数値文字列と真偽値も受ける）
+    private double ToNumber(Value value, Value node)
+    {
+        switch (value.Kind)
+        {
+            case ValueKind.Number:
+                return CheckedNumber(value.Number, node);
+            case ValueKind.Bool:
+                return value.Bool ? 1 : 0;
+            case ValueKind.Null:
+                return 0;
+            case ValueKind.Text:
+                double parsed;
+                if (double.TryParse(value.Text.Trim(),
+                    NumberStyles.Float, CultureInfo.InvariantCulture,
+                    out parsed))
+                {
+                    return CheckedNumber(parsed, node);
+                }
+                throw Util.ErrorAt(
+                    "数値にできません: " + value.Text, node);
+            default:
+                throw Util.ErrorAt(
+                    "数値にできません: " + Util.ToText(value), node);
+        }
+    }
+
+    // 💡 有限でない計算結果はエラーにする
+    private double CheckedNumber(double number, Value node)
+    {
+        if (!double.IsFinite(number))
+        {
+            throw Util.ErrorAt(
+                "計算結果が大きすぎます。数値を確認してください。",
+                node);
+        }
+        return number;
+    }
+
+    // 💡 式を評価する
+    private Value Expr(Value expr, Scope scope)
+    {
+        string kind = Util.StrField(expr, "kind");
+        switch (kind)
+        {
+            case "literal":
+            {
+                Value? literal = Util.Field(expr, "value");
+                return literal == null
+                    ? Value.Null
+                    : literal.DeepClone();
+            }
+            case "template":
+            {
+                StringBuilder builder = new StringBuilder();
+                foreach (Value part in Util.ArrField(expr, "parts"))
+                {
+                    if (part.Kind == ValueKind.Text)
+                    {
+                        builder.Append(part.Text);
+                    }
+                    else
+                    {
+                        builder.Append(
+                            Util.ToText(Expr(part, scope)));
+                    }
+                }
+                return Value.FromText(builder.ToString());
+            }
+            case "var":
+            {
+                string name = Util.StrField(expr, "name");
+                Value value;
+                if (!scope.Vars.TryGetValue(name, out value))
+                {
+                    List<string> names = new List<string>();
+                    foreach (string candidate in scope.Vars.Keys)
+                    {
+                        if (!candidate.StartsWith("__",
+                            StringComparison.Ordinal))
+                        {
+                            names.Add(candidate);
+                        }
+                    }
+                    throw Util.ErrorAt(
+                        "知らない名前です: " + name + "。" +
+                        Util.Suggestion(name, names), expr);
+                }
+                return value;
+            }
+            case "record":
+            {
+                Value record = Value.NewRecord();
+                foreach (Value pair in Util.ArrField(expr, "items"))
+                {
+                    if (pair.Kind == ValueKind.List &&
+                        pair.Items.Count >= 2)
+                    {
+                        record.Set(Util.ToText(pair.Items[0]),
+                            Expr(pair.Items[1], scope));
+                    }
+                }
+                return record;
+            }
+            case "method":
+            {
+                Value targetExpr = Util.Field(expr, "target")
+                    ?? Value.Null;
+                Expr(targetExpr, scope);
+                List<Value> args = EvalArgs(expr, scope);
+                string label = args.Count > 0
+                    ? Util.ToText(args[0])
+                    : Util.StrField(expr, "name");
+                Value result = Value.NewRecord();
+                result.Set("id", Value.FromText(label));
+                result.Set("name", Value.FromText(label));
+                result.Set("kind", Value.FromText(
+                    Util.StrField(expr, "name")));
+                return result;
+            }
+            case "property":
+            {
+                Value targetExpr = Util.Field(expr, "target")
+                    ?? Value.Null;
+                Value target = Expr(targetExpr, scope);
+                string name = Util.StrField(expr, "name");
+                if (target.Kind == ValueKind.Record)
+                {
+                    return target.Get(name) ?? Value.Null;
+                }
+                if (name == "length" || name == "count")
+                {
+                    if (target.Kind == ValueKind.List)
+                    {
+                        return Value.FromNumber(target.Items.Count);
+                    }
+                    if (target.Kind == ValueKind.Text)
+                    {
+                        return Value.FromNumber(
+                            Util.RuneCount(target.Text));
+                    }
+                }
+                return Value.Null;
+            }
+            case "unary":
+            {
+                Value operandExpr = Util.Field(expr, "operand")
+                    ?? Value.Null;
+                Value operand = Expr(operandExpr, scope);
+                string op = Util.StrField(expr, "op");
+                if (op == "not")
+                {
+                    return Value.FromBool(!Util.Truthy(operand));
+                }
+                if (op == "exists")
+                {
+                    return Value.FromBool(
+                        operand.Kind != ValueKind.Null);
+                }
+                if (op == "-" || op == "negate")
+                {
+                    return Value.FromNumber(
+                        -ToNumber(operand, expr));
+                }
+                throw Util.ErrorAt(
+                    "中間表現の演算子に対応していません: " + op,
+                    expr);
+            }
+            case "binary":
+                return Binary(expr, scope);
+            case "list":
+            {
+                Value list = Value.NewList();
+                foreach (Value item in Util.ArrField(expr, "items"))
+                {
+                    list.Items.Add(Expr(item, scope));
+                }
+                return list;
+            }
+            case "index":
+            {
+                Value targetExpr = Util.Field(expr, "target")
+                    ?? Value.Null;
+                Value indexExpr = Util.Field(expr, "index")
+                    ?? Value.Null;
+                Value target = Expr(targetExpr, scope);
+                Value index = Expr(indexExpr, scope);
+                if (target.Kind == ValueKind.List)
+                {
+                    int position = IndexPosition(
+                        ToNumber(index, expr), target.Items.Count,
+                        expr);
+                    return target.Items[position];
+                }
+                if (target.Kind == ValueKind.Text)
+                {
+                    List<string> chars = new List<string>();
+                    foreach (Rune rune in
+                        target.Text.EnumerateRunes())
+                    {
+                        chars.Add(rune.ToString());
+                    }
+                    int position = IndexPosition(
+                        ToNumber(index, expr), chars.Count, expr);
+                    return Value.FromText(chars[position]);
+                }
+                if (target.Kind == ValueKind.Record)
+                {
+                    return target.Get(Util.ToText(index))
+                        ?? Value.Null;
+                }
+                throw Util.ErrorAt(
+                    "取り出せない値です。リストやレコードを" +
+                    "指定してください。", expr);
+            }
+            case "call":
+                return Call(expr, scope);
+            default:
+                throw Util.ErrorAt(
+                    "中間表現の式に対応していません: " + kind, expr);
+        }
+    }
+
+    // 💡 添字の位置（負の値は末尾から数える）
+    private int IndexPosition(double index, int count, Value expr)
+    {
+        int position = (int)Math.Truncate(index);
+        if (position < 0)
+        {
+            position += count;
+        }
+        if (position < 0 || position >= count)
+        {
+            throw Util.ErrorAt(
+                "範囲外です: " +
+                Util.NumberToText(Math.Truncate(index)), expr);
+        }
+        return position;
+    }
+
+    // 💡 引数を評価する
+    private List<Value> EvalArgs(Value expr, Scope scope)
+    {
+        List<Value> args = new List<Value>();
+        foreach (Value argExpr in Util.ArrField(expr, "args"))
+        {
+            args.Add(Expr(argExpr, scope));
+        }
+        return args;
+    }
+
+    // 💡 二項演算を評価する
+    private Value Binary(Value expr, Scope scope)
+    {
+        string op = Util.StrField(expr, "op");
+        Value leftExpr = Util.Field(expr, "left") ?? Value.Null;
+        Value rightExpr = Util.Field(expr, "right") ?? Value.Null;
+        if (op == "and")
+        {
+            return Value.FromBool(
+                Util.Truthy(Expr(leftExpr, scope)) &&
+                Util.Truthy(Expr(rightExpr, scope)));
+        }
+        if (op == "or")
+        {
+            return Value.FromBool(
+                Util.Truthy(Expr(leftExpr, scope)) ||
+                Util.Truthy(Expr(rightExpr, scope)));
+        }
+        Value left = Expr(leftExpr, scope);
+        Value right = Expr(rightExpr, scope);
+        switch (op)
+        {
+            case "==":
+                return Value.FromBool(Util.DeepEquals(left, right));
+            case "!=":
+                return Value.FromBool(!Util.DeepEquals(left, right));
+            case "<":
+            case "<=":
+            case ">":
+            case ">=":
+            {
+                int compared = CompareValues(left, right, expr);
+                bool result = op == "<"
+                    ? compared < 0
+                    : op == "<="
+                        ? compared <= 0
+                        : op == ">"
+                            ? compared > 0
+                            : compared >= 0;
+                return Value.FromBool(result);
+            }
+            case "+":
+            {
+                if (left.Kind == ValueKind.Text ||
+                    right.Kind == ValueKind.Text)
+                {
+                    return Value.FromText(
+                        Util.ToText(left) + Util.ToText(right));
+                }
+                if (left.Kind == ValueKind.List &&
+                    right.Kind == ValueKind.List)
+                {
+                    Value joined = Value.NewList();
+                    joined.Items.AddRange(left.Items);
+                    joined.Items.AddRange(right.Items);
+                    return joined;
+                }
+                return Value.FromNumber(CheckedNumber(
+                    ToNumber(left, expr) + ToNumber(right, expr),
+                    expr));
+            }
+            case "-":
+            case "*":
+            case "/":
+            case "%":
+            {
+                double a = ToNumber(left, expr);
+                double b = ToNumber(right, expr);
+                if ((op == "/" || op == "%") && b == 0)
+                {
+                    throw Util.ErrorAt("0では割れません。", expr);
+                }
+                double result = op == "-"
+                    ? a - b
+                    : op == "*"
+                        ? a * b
+                        : op == "/"
+                            ? a / b
+                            : a % b;
+                return Value.FromNumber(
+                    CheckedNumber(result, expr));
+            }
+            case "contains":
+                return Value.FromBool(Contains(left, right, expr));
+            case "in":
+                return Value.FromBool(Contains(right, left, expr));
+            default:
+                throw Util.ErrorAt(
+                    "中間表現の演算子に対応していません: " + op,
+                    expr);
+        }
+    }
+
+    // 💡 大小比較（数値・文字列・真偽値）
+    private int CompareValues(Value left, Value right, Value expr)
+    {
+        if (left.Kind == ValueKind.Number &&
+            right.Kind == ValueKind.Number)
+        {
+            return left.Number.CompareTo(right.Number);
+        }
+        if (left.Kind == ValueKind.Text &&
+            right.Kind == ValueKind.Text)
+        {
+            return Util.CompareText(left.Text, right.Text);
+        }
+        if (left.Kind == ValueKind.Bool &&
+            right.Kind == ValueKind.Bool)
+        {
+            return left.Bool.CompareTo(right.Bool);
+        }
+        throw Util.ErrorAt(
+            "比べられません: " + Util.ToText(left) + " と " +
+            Util.ToText(right), expr);
+    }
+
+    // 💡 contains / in の判定
+    private bool Contains(Value container, Value item, Value expr)
+    {
+        if (container.Kind == ValueKind.Text)
+        {
+            return container.Text.Contains(
+                Util.ToText(item), StringComparison.Ordinal);
+        }
+        if (container.Kind == ValueKind.List)
+        {
+            foreach (Value candidate in container.Items)
+            {
+                if (Util.DeepEquals(candidate, item))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (container.Kind == ValueKind.Record)
+        {
+            return container.Has(Util.ToText(item));
+        }
+        throw Util.ErrorAt(
+            "含むかどうかを調べられない値です。" +
+            "文字列やリストを指定してください。", expr);
+    }
+
+    // 💡 組み込みとユーザー関数の呼び出し
+    private Value Call(Value expr, Scope scope)
+    {
+        string name = Util.StrField(expr, "name");
+        List<Value> args = EvalArgs(expr, scope);
+        if (name == "append" && args.Count == 2)
+        {
+            if (args[0].Kind != ValueKind.List)
+            {
+                throw Util.ErrorAt(
+                    "appendの対象はリストにしてください。", expr);
+            }
+            args[0].Items.Add(args[1]);
+            return Value.Null;
+        }
+        if ((name == "len" || name == "count") && args.Count == 1)
+        {
+            switch (args[0].Kind)
+            {
+                case ValueKind.Text:
+                    return Value.FromNumber(
+                        Util.RuneCount(args[0].Text));
+                case ValueKind.List:
+                    return Value.FromNumber(args[0].Items.Count);
+                case ValueKind.Record:
+                    return Value.FromNumber(args[0].Fields.Count);
+                default:
+                    throw Util.ErrorAt(
+                        "長さを数えられない値です。" +
+                        "文字列やリストを指定してください。", expr);
+            }
+        }
+        if ((name == "member_store_for" ||
+            name == "guild_store_for") && args.Count == 1)
+        {
+            Value target = args[0];
+            Value tid = target.Kind == ValueKind.Record
+                ? target.Get("id") ?? Value.Null
+                : target;
+            return name == "member_store_for"
+                ? StoreFor("member", scope.Context, tid)
+                : StoreFor("guild", scope.Context, null, tid);
+        }
+        if (name == "text" && args.Count == 1)
+        {
+            return Value.FromText(Util.ToText(args[0]));
+        }
+        if (name == "number" && args.Count == 1)
+        {
+            return Value.FromNumber(ToNumber(args[0], expr));
+        }
+        if (name == "integer" && args.Count == 1)
+        {
+            return Value.FromNumber(
+                Math.Truncate(ToNumber(args[0], expr)));
+        }
+        if (name == "append_record" && args.Count == 3)
+        {
+            return AppendRecord(args, expr);
+        }
+        if ((name == "recent_records" ||
+            name == "count_records") && args.Count >= 1)
+        {
+            return RecentRecords(name, args);
+        }
+        if (name == "reminder_count" && args.Count == 0)
+        {
+            return Value.FromNumber(
+                _pendingReminders.Items.Count);
+        }
+        if (name == "schedule_reminder" && args.Count >= 2)
+        {
+            return ScheduleReminder(args, expr);
+        }
+        if (name == "cancel_reminder" && args.Count == 1)
+        {
+            string id = Util.ToText(args[0]);
+            int before = _pendingReminders.Items.Count;
+            _pendingReminders.Items.RemoveAll(record =>
+                Util.ToText(Util.Field(record, "id")) == id);
+            return Value.FromBool(
+                _pendingReminders.Items.Count != before);
+        }
+        if (name == "list_reminders" && args.Count == 0)
+        {
+            return _pendingReminders.DeepClone();
+        }
+        Value function;
+        if (_functions.TryGetValue(name, out function))
+        {
+            return CallFunction(name, function, args, scope, expr);
+        }
+        List<string> known = new List<string>
+        {
+            "append", "len", "count", "text", "number", "integer",
+            "member_store_for", "guild_store_for", "append_record",
+            "recent_records", "count_records", "reminder_count",
+            "schedule_reminder", "cancel_reminder",
+            "list_reminders",
+        };
+        known.AddRange(_functions.Keys);
+        throw new SabaException(
+            "中間表現の組み込みに対応していません: " + name + "。" +
+            Util.Suggestion(name, known) +
+            "Python版ではそのまま実行できます。");
+    }
+
+    // 💡 履歴へ1件追加する（上限を超えた分は古い順に落とす）
+    private Value AppendRecord(List<Value> args, Value expr)
+    {
+        string historyName = Util.ToText(args[0]);
+        Value? decl = null;
+        foreach (Value history in Util.ArrField(_ir, "histories"))
+        {
+            if (Util.StrField(history, "name") == historyName)
+            {
+                decl = history;
+                break;
+            }
+        }
+        if (decl == null)
+        {
+            throw Util.ErrorAt(
+                "履歴 " + historyName +
+                " が宣言されていません。", expr);
+        }
+        Value? entries = _histories.Get(historyName);
+        if (entries == null)
+        {
+            entries = Value.NewList();
+            _histories.Set(historyName, entries);
+        }
+        else if (entries.Kind != ValueKind.List)
+        {
+            throw new SabaException(StoreReadError());
+        }
+        Value member = args[1];
+        Value memberId = member.Kind == ValueKind.Record
+            ? (member.Get("id") ?? Value.Null).DeepClone()
+            : member.DeepClone();
+        Value entry = Value.NewRecord();
+        entry.Set("member_id", memberId);
+        entry.Set("record", args[2].DeepClone());
+        entries.Items.Add(entry);
+        Value? limitValue = Util.Field(decl, "limit");
+        int limit = limitValue != null &&
+            limitValue.Kind == ValueKind.Number
+            ? (int)Math.Truncate(limitValue.Number)
+            : 10000;
+        if (limit <= 0)
+        {
+            limit = 10000;
+        }
+        while (entries.Items.Count > limit)
+        {
+            entries.Items.RemoveAt(0);
+        }
+        return Value.Null;
+    }
+
+    // 💡 履歴の取得と件数
+    private Value RecentRecords(string name, List<Value> args)
+    {
+        string historyName = Util.ToText(args[0]);
+        Value? member = args.Count > 2 ? args[2] : null;
+        if (name == "count_records" && args.Count == 2)
+        {
+            member = args[1];
+        }
+        Value? memberId = member == null
+            ? null
+            : member.Kind == ValueKind.Record
+                ? member.Get("id") ?? Value.Null
+                : member;
+        List<Value> entries = new List<Value>();
+        Value? all = _histories.Get(historyName);
+        if (all != null && all.Kind == ValueKind.List)
+        {
+            foreach (Value entry in all.Items)
+            {
+                if (member == null || Util.DeepEquals(
+                    Util.Field(entry, "member_id"), memberId))
+                {
+                    entries.Add(entry);
+                }
+            }
+        }
+        if (name == "count_records")
+        {
+            return Value.FromNumber(entries.Count);
+        }
+        int limit = 20;
+        if (args.Count > 1 &&
+            args[1].Kind == ValueKind.Number)
+        {
+            limit = (int)Math.Truncate(args[1].Number);
+        }
+        Value records = Value.NewList();
+        if (limit <= 0)
+        {
+            return records;
+        }
+        int start = Math.Max(0, entries.Count - limit);
+        for (int i = entries.Count - 1; i >= start; i--)
+        {
+            Value? record = Util.Field(entries[i], "record");
+            records.Items.Add(record == null
+                ? Value.Null
+                : record.DeepClone());
+        }
+        return records;
+    }
+
+    // 💡 リマインダーを予約する（dry-runでは記録だけ）
+    private Value ScheduleReminder(List<Value> args, Value expr)
+    {
+        string reminderName = Util.ToText(args[0]);
+        Value? decl = null;
+        foreach (Value reminder in Util.ArrField(_ir, "reminders"))
+        {
+            if (Util.StrField(reminder, "name") == reminderName)
+            {
+                decl = reminder;
+                break;
+            }
+        }
+        if (decl == null)
+        {
+            throw Util.ErrorAt(
+                "reminder " + reminderName +
+                " が宣言されていません。", expr);
+        }
+        Value? values = args.Count > 2 ? args[2] : null;
+        Value parameters = Value.NewList();
+        foreach (Value parameter in Util.ArrField(decl, "params"))
+        {
+            Value? given = Util.Field(values, Util.ToText(parameter));
+            parameters.Items.Add(given ?? Value.Null);
+        }
+        Value record = Value.NewRecord();
+        string id = (_pendingReminders.Items.Count + 1).ToString(
+            CultureInfo.InvariantCulture);
+        record.Set("id", Value.FromText(id));
+        record.Set("name", Value.FromText(reminderName));
+        record.Set("args", parameters);
+        record.Set("delay_seconds", args[1]);
+        record.Set("at_text", Value.Null);
+        _pendingReminders.Items.Add(record);
+        return Value.FromText(id);
+    }
+
+    // 💡 ユーザー関数を呼ぶ
+    private Value CallFunction(string name, Value function,
+        List<Value> args, Scope scope, Value expr)
+    {
+        if (_callDepth >= MaxCallDepth)
+        {
+            throw Util.ErrorAt(
+                "関数の呼び出しが深すぎるため止めました" +
+                "（深さ上限 " + MaxCallDepth + "）: " + name +
+                "。再帰の終わる条件を確認してください。", expr);
+        }
+        Dictionary<string, Value> vars =
+            new Dictionary<string, Value>(scope.Vars);
+        List<Value> parameters = Util.ArrField(function, "params");
+        for (int i = 0; i < parameters.Count; i++)
+        {
+            vars[Util.ToText(parameters[i])] =
+                i < args.Count ? args[i] : Value.Null;
+        }
+        Scope inner = new Scope(vars, scope.Context);
+        _callDepth++;
+        try
+        {
+            foreach (Value stmt in Util.ArrField(function, "body"))
+            {
+                Stmt(stmt, inner);
+            }
+            return Value.Null;
+        }
+        catch (FlowException flow) when (
+            flow.Kind == FlowKind.Return)
+        {
+            return flow.FlowValue;
+        }
+        finally
+        {
+            _callDepth--;
+        }
+    }
+}
+
+// 📌 入口
+internal static class Program
+{
+    private static int Main(string[] args)
+    {
+        Console.OutputEncoding = new UTF8Encoding(false);
+        bool dryRun = args.Length == 2 && args[1] == "--dry-run";
+        if (args.Length < 1 || args.Length > 2 ||
+            (args.Length == 2 && !dryRun) ||
+            args[0] == "--dry-run")
+        {
+            Console.Error.WriteLine(
+                "使い方: saba-vm bot.ir.json --dry-run");
+            return 2;
+        }
+        string irPath = args[0];
+        string text;
+        try
+        {
+            text = File.ReadAllText(irPath, Encoding.UTF8);
+        }
+        catch (Exception ex) when (
+            ex is IOException || ex is UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine(
+                "エラー: 中間表現ファイルを読めません: " + irPath +
+                "。パスと読み取り権限を確認してください。");
+            return 1;
+        }
+        Value ir;
+        try
+        {
+            using JsonDocument document = JsonDocument.Parse(text);
+            ir = Util.FromJson(document.RootElement);
+        }
+        catch (Exception ex) when (
+            ex is JsonException || ex is FormatException)
+        {
+            Console.Error.WriteLine(
+                "エラー: 中間表現を読めません。" +
+                "saba compile で作り直してください。");
+            return 1;
+        }
+        Vm vm;
+        try
+        {
+            // 💡 保存先はホスト指定のみ。トークンは読まない
+            string? storePath = Environment.GetEnvironmentVariable(
+                "SABA_IR_STORE_PATH");
+            vm = new Vm(ir, storePath);
+        }
+        catch (SabaException ex)
+        {
+            Console.Error.WriteLine("エラー: " + ex.Message);
+            return 1;
+        }
+        if (!dryRun)
+        {
+            Value? bot = Util.Field(vm.Ir, "bot");
+            Console.Error.WriteLine(
+                "bot: " + Util.StrField(bot, "name") +
+                "（ハンドラ " +
+                Util.ArrField(vm.Ir, "handlers").Count + " 件、" +
+                "コマンド " +
+                Util.ArrField(vm.Ir, "commands").Count + " 件）");
+            Console.Error.WriteLine(
+                "Discord.Net接続は未実装です。" +
+                "依存の固定と監査、実Discordでの検証を" +
+                "整えるまでdry-runのみにしています。" +
+                "実接続はNode.js実行系かPython版で" +
+                "行ってください。--dry-run で動作確認" +
+                "してください。");
+            return 0;
+        }
+        try
+        {
+            RunDryRun(vm);
+            JsonArray output = new JsonArray();
+            foreach (Value action in vm.Actions)
+            {
+                output.Add(Util.ToJson(action));
+            }
+            // 💡 標準出力はUTF-8のJSON1行に固定する
+            Console.Out.Write(
+                output.ToJsonString(Vm.JsonOptions()) + "\n");
+            return 0;
+        }
+        catch (SabaException ex)
+        {
+            Console.Error.WriteLine("エラー: " + ex.Message);
+            return 1;
+        }
+        catch (FlowException flow)
+        {
+            Console.Error.WriteLine(
+                "エラー: " + FlowMessage(flow.Kind));
+            return 1;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine(
+                "エラー: 実行中に問題が起きました: " + ex.Message);
+            return 1;
+        }
+    }
+
+    // 💡 ループや関数の外へ出た制御の案内
+    private static string FlowMessage(FlowKind kind)
+    {
+        switch (kind)
+        {
+            case FlowKind.Break:
+                return "breakはループの中で使ってください。";
+            case FlowKind.Continue:
+                return "continueはループの中で使ってください。";
+            case FlowKind.Return:
+                return "returnは関数の中で使ってください。";
+            case FlowKind.Throw:
+                return "throwされた値を受け取るtryがありません。";
+            default:
+                return "実行を止めました。";
+        }
+    }
+
+    // 💡 dry-run: 他実行系と同じ順序で1件ずつ実行する
+    private static void RunDryRun(Vm vm)
+    {
+        Dictionary<string, Value> context = DryRunContext();
+        vm.RunHandler("ready", context);
+        vm.RunHandler("message", context);
+        foreach (Value command in Util.ArrField(vm.Ir, "commands"))
+        {
+            List<string> path = new List<string>();
+            foreach (Value part in Util.ArrField(command, "path"))
+            {
+                path.Add(Util.ToText(part));
+            }
+            string name = path.Count > 0
+                ? string.Join(" ", path)
+                : Util.StrField(command, "name");
+            vm.RunCommand(name, RequiredOptions(command), context);
+        }
+        foreach (Value command in
+            Util.ArrField(vm.Ir, "context_menus"))
+        {
+            vm.RunContextMenu(Util.StrField(command, "name"),
+                context, Util.StrField(command, "kind"));
+        }
+        foreach (Value command in
+            Util.ArrField(vm.Ir, "prefix_commands"))
+        {
+            vm.RunPrefixCommand(Util.StrField(command, "name"),
+                RequiredOptions(command), context);
+        }
+        foreach (Value modal in Util.ArrField(vm.Ir, "modals"))
+        {
+            Dictionary<string, Value> values =
+                new Dictionary<string, Value>();
+            foreach (Value field in Util.ArrField(modal, "fields"))
+            {
+                values[Util.StrField(field, "name")] =
+                    Value.FromText("テスト");
+            }
+            vm.RunModal(Util.StrField(modal, "id"), values, context);
+        }
+        foreach (Value schedule in Util.ArrField(vm.Ir, "schedules"))
+        {
+            vm.RunSchedule(Util.StrField(schedule, "name"), context);
+        }
+        foreach (Value reminder in Util.ArrField(vm.Ir, "reminders"))
+        {
+            List<Value> args = new List<Value>();
+            foreach (Value parameter in
+                Util.ArrField(reminder, "params"))
+            {
+                args.Add(Value.FromText("テスト"));
+            }
+            vm.RunReminder(Util.StrField(reminder, "name"),
+                args, context);
+        }
+    }
+
+    // 💡 dry-runで必須オプションへ渡す値
+    private static Dictionary<string, Value> RequiredOptions(
+        Value command)
+    {
+        Dictionary<string, Value> options =
+            new Dictionary<string, Value>();
+        foreach (Value option in Util.ArrField(command, "options"))
+        {
+            if (Util.BoolField(option, "required"))
+            {
+                options[Util.StrField(option, "name")] =
+                    Value.FromText("テスト");
+            }
+        }
+        return options;
+    }
+
+    // 💡 dry-runの文脈（他実行系とそろえる）
+    private static Dictionary<string, Value> DryRunContext()
+    {
+        Value bot = Value.NewRecord();
+        bot.Set("ping", Value.FromNumber(0));
+        bot.Set("uptime", Value.FromNumber(0));
+        Value guild = Value.NewRecord();
+        guild.Set("id", Value.FromText("dry-run-guild"));
+        Value member = Value.NewRecord();
+        member.Set("id", Value.FromText("dry-run-member"));
+        member.Set("mention", Value.FromText("@テスト"));
+        Value author = Value.NewRecord();
+        author.Set("id", Value.FromText("dry-run-member"));
+        author.Set("mention", Value.FromText("@テスト"));
+        Value messageAuthor = Value.NewRecord();
+        messageAuthor.Set("bot", Value.FromBool(false));
+        Value message = Value.NewRecord();
+        message.Set("content", Value.FromText("おはよう"));
+        message.Set("author", messageAuthor);
+        Value channel = Value.NewRecord();
+        channel.Set("id", Value.FromText("dry-run-channel"));
+        Value target = Value.NewRecord();
+        target.Set("id", Value.FromText("dry-run-target"));
+        target.Set("name", Value.FromText("テスト"));
+        target.Set("display_name", Value.FromText("テスト"));
+        target.Set("content", Value.FromText("引用元"));
+        return new Dictionary<string, Value>
+        {
+            { "bot", bot },
+            { "guild", guild },
+            { "member", member },
+            { "author", author },
+            { "message", message },
+            { "channel", channel },
+            { "target", target },
+        };
+    }
+}

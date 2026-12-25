@@ -1,0 +1,280 @@
+// 📌 TypeScript実行系のテスト
+// 💡 ビルド済みdistを読み、意味論と安全機構を確かめる。
+import assert from 'node:assert/strict';
+import {mkdtempSync, readFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {test} from 'node:test';
+import {IrVm, parseIr, runDryRun} from '../dist/index.js';
+
+const literal = (value) => ({kind: 'literal', value, line: 1});
+const reply = (text) => ({
+  op: 'reply',
+  value: literal(text),
+  payload: null,
+  ephemeral: false,
+  line: 1,
+});
+const baseIr = (extra = {}) => ({
+  format: 'sabalang-ir',
+  version: 3,
+  bot: {name: 'test', intents: [], prefix: '!'},
+  handlers: [],
+  commands: [],
+  command_groups: [],
+  stores: [],
+  schedules: [],
+  modals: [],
+  context_menus: [],
+  prefix_commands: [],
+  reminders: [],
+  histories: [],
+  functions: [],
+  ...extra,
+});
+
+test('未知の版と違う形式は日本語エラーで拒否する', () => {
+  assert.throws(
+    () => parseIr(baseIr({version: 99})),
+    /中間表現の版に対応していません: 99（対応: 1, 2, 3）/,
+  );
+  assert.throws(
+    () => parseIr(baseIr({format: 'other'})),
+    /中間表現の形式が違います: other/,
+  );
+  for (const version of [1, 2, 3]) {
+    assert.equal(parseIr(baseIr({version})).version, version);
+  }
+});
+
+test('dry-runは決まった順で実行する', () => {
+  const ir = baseIr({
+    handlers: [
+      {event: 'message', target_id: null, body: [reply('message')]},
+      {event: 'ready', target_id: null, body: [reply('ready')]},
+      {
+        event: 'modal',
+        target_id: 'm',
+        body: [reply('modal')],
+      },
+    ],
+    commands: [
+      {name: 'cmd', path: ['cmd'], options: [], body: [reply('command')]},
+    ],
+    context_menus: [
+      {
+        name: 'menu',
+        kind: 'context_user',
+        options: [],
+        body: [reply('context')],
+      },
+    ],
+    prefix_commands: [
+      {name: 'pre', aliases: [], options: [], body: [reply('prefix')]},
+    ],
+    modals: [{id: 'm', title: '題', fields: []}],
+    schedules: [{name: 's', kind: 'interval', body: [reply('schedule')]}],
+    reminders: [{name: 'r', params: [], body: [reply('reminder')]}],
+  });
+  const texts = runDryRun(ir).map((a) => a.text);
+  assert.deepEqual(texts, [
+    'ready',
+    'message',
+    'command',
+    'context',
+    'prefix',
+    'modal',
+    'schedule',
+    'reminder',
+  ]);
+});
+
+test('メンションは許可宣言がない限り無効化する', () => {
+  const ir = baseIr({
+    commands: [
+      {
+        name: 'cmd',
+        path: ['cmd'],
+        options: [],
+        body: [reply('@everyone @here')],
+      },
+    ],
+  });
+  assert.equal(runDryRun(ir)[0].text, '@ everyone @ here');
+});
+
+test('命令数上限は空のwhileでも止める', () => {
+  const ir = baseIr({
+    commands: [
+      {
+        name: 'cmd',
+        path: ['cmd'],
+        options: [],
+        body: [
+          {
+            op: 'while',
+            condition: literal(true),
+            body: [],
+            line: 1,
+          },
+        ],
+      },
+    ],
+  });
+  assert.throws(() => runDryRun(ir), /命令数上限 10000/);
+});
+
+test('store・history・reminderを保存先へ残す', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'saba-ts-'));
+  const storePath = join(dir, 'store.json');
+  const ir = baseIr({
+    stores: [
+      {
+        scope: 'member',
+        fields: [{name: 'points', has_default: true, default: 0}],
+      },
+    ],
+    histories: [{name: 'logs', limit: 10}],
+    reminders: [{name: 'water', params: ['text'], body: []}],
+    commands: [
+      {
+        name: 'cmd',
+        path: ['cmd'],
+        options: [],
+        body: [
+          {
+            op: 'assign_property',
+            target: {kind: 'var', name: 'member_store', line: 1},
+            name: 'points',
+            assign_op: '+=',
+            value: literal(3),
+            line: 1,
+          },
+          {
+            op: 'expr',
+            value: {
+              kind: 'call',
+              name: 'append_record',
+              args: [
+                literal('logs'),
+                {kind: 'var', name: 'member', line: 1},
+                {kind: 'record', items: [['event', literal('x')]], line: 1},
+              ],
+              line: 1,
+            },
+            line: 1,
+          },
+          {
+            op: 'remind',
+            name: 'water',
+            args: [literal('飲んで')],
+            delay_seconds: literal(60),
+            at_text: null,
+            line: 1,
+          },
+        ],
+      },
+    ],
+  });
+  const vm = new IrVm(ir, {storePath});
+  vm.runCommand('cmd', {}, {member: {id: 'm1'}, guild: {id: 'g1'}});
+  const saved = JSON.parse(readFileSync(storePath, 'utf-8'));
+  assert.equal(saved['member:g1:m1'].points, 3);
+  assert.equal(saved['__histories__'].logs[0].record.event, 'x');
+  assert.equal(saved['__reminders__'][0].name, 'water');
+  // 💡 次の実行系でも読み戻せる
+  const vm2 = new IrVm(ir, {storePath});
+  assert.equal(vm2.pendingReminders.length, 1);
+});
+
+test('Embedとボタンのpayloadを評価する', () => {
+  const ir = baseIr({
+    commands: [
+      {
+        name: 'panel',
+        path: ['panel'],
+        options: [],
+        body: [
+          {
+            op: 'reply',
+            value: null,
+            ephemeral: false,
+            line: 1,
+            payload: {
+              content: literal('選んで'),
+              embeds: [
+                {
+                  items: [['title', literal('題 @everyone'), 1]],
+                  fields: [
+                    {
+                      name: literal('状態'),
+                      value: literal('稼働中'),
+                      inline: true,
+                    },
+                  ],
+                },
+              ],
+              buttons: [
+                {
+                  id: 'yes',
+                  label: literal('はい'),
+                  style: 'success',
+                  url: null,
+                  emoji: null,
+                  disabled: false,
+                  persistent: false,
+                },
+              ],
+              timeout: null,
+              owner_only: false,
+              allow_mentions: [],
+              allow_targets: [],
+            },
+          },
+        ],
+      },
+    ],
+  });
+  const [action] = runDryRun(ir);
+  assert.equal(action.text, '選んで');
+  assert.equal(action.embeds[0].title, '題 @ everyone');
+  assert.deepEqual(action.embeds[0].fields, [
+    {name: '状態', value: '稼働中', inline: true},
+  ]);
+  assert.equal(action.buttons[0].id, 'yes');
+  assert.equal(action.payload.allow_mentions.length, 0);
+});
+
+test('プロトタイプ経由の逃げ道を塞ぐ', () => {
+  const ir = baseIr({
+    stores: [
+      {
+        scope: 'member',
+        fields: [{name: 'points', has_default: true, default: 0}],
+      },
+    ],
+    commands: [
+      {
+        name: 'cmd',
+        path: ['cmd'],
+        options: [],
+        body: [
+          {
+            op: 'assign_property',
+            target: {kind: 'var', name: 'member_store', line: 1},
+            name: '__proto__',
+            assign_op: '=',
+            value: {
+              kind: 'record',
+              items: [['polluted', literal(true)]],
+              line: 1,
+            },
+            line: 1,
+          },
+        ],
+      },
+    ],
+  });
+  assert.throws(() => runDryRun(ir), /保存先が見つかりません/);
+  assert.equal({}.polluted, undefined);
+});

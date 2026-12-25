@@ -25,7 +25,7 @@ class IrTest(unittest.TestCase):
     def test_ir_format_and_version(self):
         ir = _ir("ping.saba")
         self.assertEqual(ir["format"], "sabalang-ir")
-        self.assertEqual(ir["version"], 2)
+        self.assertEqual(ir["version"], 3)
         self.assertEqual([c["name"] for c in ir["commands"]],
                          ["ping", "echo"])
 
@@ -58,8 +58,15 @@ class IrTest(unittest.TestCase):
             src = Path(tmp) / "x.saba"
             src.write_text(
                 'bot "x" {\n  intents guilds\n}\n'
-                'context_menu user "プロフィール" {\n'
-                '  reply ephemeral "x"\n}\n',
+                'command pick {\n'
+                '  description "選ぶ"\n'
+                '  reply {\n'
+                '    content "選んでください"\n'
+                '    select fruit "果物" {\n'
+                '      option "apple" "りんご"\n'
+                '    }\n'
+                '  }\n'
+                '}\n',
                 encoding="utf-8")
             with self.assertRaises(SabaError) as exc:
                 compile_program(load_program(str(src)))
@@ -101,7 +108,7 @@ class IrTest(unittest.TestCase):
         vm = IrVm(ir)
         vm.run_command("echo", {"text": "@everyone やあ"}, CTX)
         self.assertNotIn("@everyone", vm.actions[0]["text"])
-        loop = {"format": "sabalang-ir", "version": 2,
+        loop = {"format": "sabalang-ir", "version": 3,
                 "bot": {"name": "x", "intents": []},
                 "handlers": [{"event": "ready", "line": 1, "body": [
                     {"op": "while", "line": 2,
@@ -167,6 +174,38 @@ class IrTest(unittest.TestCase):
         self.assertIn("もしかして morning ですか",
                       str(exc.exception))
 
+
+    def test_ir_context_prefix_reminder_history_payload(self):
+        ir = _ir("ir-bot.saba")
+        self.assertEqual(len(ir["context_menus"]), 2)
+        self.assertEqual(len(ir["prefix_commands"]), 1)
+        self.assertEqual(len(ir["reminders"]), 1)
+        self.assertEqual(len(ir["histories"]), 1)
+        ctx = dict(CTX)
+        ctx["guild"] = {"id": "g1"}
+        ctx["member"] = {"id": "m1", "mention": "@テスト"}
+        ctx["author"] = {"id": "m1", "mention": "@テスト"}
+        ctx["channel"] = {"id": "c1"}
+        ctx["target"] = {
+            "id": "t1", "name": "テスト",
+            "display_name": "テスト", "content": "引用元"}
+        vm = IrVm(ir)
+        vm.run_command("panel", {}, ctx)
+        panel = vm.actions[-1]
+        self.assertEqual(panel["embeds"][0]["title"], "操作パネル")
+        self.assertEqual(panel["buttons"][0]["id"], "ir_yes")
+        vm.run_context_menu("プロフィール", ctx, "context_user")
+        vm.run_context_menu("引用する", ctx, "context_message")
+        vm.run_prefix_command("e", {"text": "やあ"}, ctx)
+        vm.run_command("remind_demo", {}, ctx)
+        vm.run_reminder("water", ["水分補給の時間です"], ctx)
+        texts = [a.get("text", "") for a in vm.actions]
+        self.assertIn("テスト（テスト）さんです", texts)
+        self.assertIn("引用: 引用元", texts)
+        self.assertIn("echo: やあ", texts)
+        self.assertIn("予約しました。未実行は 1 件です", texts)
+        self.assertIn("@テスト 水分補給の時間です", texts)
+
     def test_node_vm_ir_bot_matches_python(self):
         vm_path = ROOT / "runtimes/node/saba-vm.mjs"
         if shutil.which("node") is None:
@@ -188,6 +227,11 @@ class IrTest(unittest.TestCase):
             self.assertIn("ポイント: 1", texts)
             self.assertTrue(any(
                 a["kind"] == "show_modal" for a in actions))
+            self.assertIn("echo: テスト", texts)
+            self.assertTrue(any(
+                a.get("embeds") for a in actions))
+            self.assertTrue(any(
+                a.get("buttons") for a in actions))
 
     def test_go_runtime_reads_same_ir(self):
         main_go = (ROOT / "runtimes/go/main.go").read_text(
@@ -215,6 +259,29 @@ class IrTest(unittest.TestCase):
             actions = json.loads(out.stdout)
             texts = [a.get("text", "") for a in actions]
             self.assertIn("ポイント: 1", texts)
+            self.assertIn("echo: テスト", texts)
+
+
+    def test_other_language_runtimes_are_present(self):
+        # 💡 他言語ランタイムと対応範囲表がそろっていること
+        expected = [
+            "runtimes/typescript/src/vm.ts",
+            "runtimes/typescript/package-lock.json",
+            "runtimes/csharp/Program.cs",
+            "runtimes/java/SabaVm.java",
+            "runtimes/rust/main.rs",
+        ]
+        for name in expected:
+            self.assertTrue((ROOT / name).exists(), name)
+        ir_doc = (ROOT / "IR.md").read_text(encoding="utf-8")
+        for language in ("Python", "Node.js", "TypeScript", "Go",
+                         "C#", "Java", "Rust"):
+            self.assertIn(language, ir_doc)
+        ci = (ROOT / ".github/workflows/ci.yml").read_text(
+            encoding="utf-8")
+        for job in ("typescript-runtime", "csharp-runtime",
+                    "java-runtime", "rust-runtime", "go-runtime"):
+            self.assertIn(job, ci)
 
 
 if __name__ == "__main__":

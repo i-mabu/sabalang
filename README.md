@@ -247,4 +247,4 @@ saba test examples
 
 MIT License ([LICENSE](LICENSE)).
 
-- Intermediate representation: `saba compile` emits IR JSON (version 2, including store / schedule / modal / command_group) read by Python / Node.js / Go runtimes (see [IR.md](IR.md))
+- Intermediate representation: `saba compile` emits IR JSON (version 3, including store / schedule / modal / command_group / context_menu / prefix_command / reminder / history and Embed/button payloads) read by Python / Node.js / TypeScript / Go / C# / Java / Rust runtimes (see [IR.md](IR.md))
