@@ -1,5 +1,5 @@
 # 📌 sdistへ同梱するファイル（wheelには入らない）
-include CHANGELOG.md
+include CHANGELOG.md README.ja.md CONTRIBUTING.md CONTRIBUTING.ja.md
 graft examples
 graft tests
 global-exclude *.pyc
