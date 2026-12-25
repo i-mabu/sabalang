@@ -80,7 +80,12 @@ pre{background:var(--code-bg);color:var(--code-text);border-radius:12px;padding:
   border-radius:16px;padding:16px 18px}
 .feature-list strong{display:block;color:var(--accent);margin-bottom:2px}
 .feature-list span{color:var(--muted);font-size:.95rem}
-.section{padding:44px 0 8px}
+.section{padding:44px 0 8px;scroll-margin-top:84px}
+/* 📱 長い英単語やコードで横へはみ出さないようにする */
+p,li,td,th{overflow-wrap:break-word}
+code{overflow-wrap:anywhere}
+.steps>li,.cards>*,.feature-list li{min-width:0}
+.code-block,.table-wrap,pre{max-width:100%}
 .section h2{font-size:1.7rem;padding-bottom:8px;display:inline-block;
   border-bottom:6px solid transparent;
   border-image:repeating-linear-gradient(100deg,var(--accent) 0 14px,transparent 14px 24px) 1}
@@ -100,13 +105,71 @@ html[data-theme="light"] th{background:linear-gradient(180deg,#1b8b9b,#0e7c8c)}
 .link-list{columns:2;max-width:720px}
 footer{position:relative;z-index:1;text-align:center;color:var(--muted);padding:36px 5vw 48px;border-top:2px solid var(--accent)}
 .foot-fish{width:56px;height:23px;vertical-align:middle}
+/* 📱 スマートフォン: 固定ヘッダーを2段に収め、表とコードを画面幅へ収める */
 @media (max-width:760px){
-  .fact-list{list-style:none;display:flex;flex-wrap:wrap;gap:8px;margin:0 0 26px;padding:0}
-.fact-list li{border:1px solid var(--border);border-radius:999px;padding:4px 14px;color:var(--muted);font-size:.9rem;background:var(--surface)}
-.hero-grid{grid-template-columns:1fr}
+  body{line-height:1.7}
+  .site-header{gap:8px 12px;padding:8px 16px}
+  .brand{font-size:1.05rem;gap:8px}
+  .brand-fish{width:48px;height:20px}
+  .header-actions{margin-left:auto;gap:8px}
+  #theme-toggle{padding:8px 12px;min-height:40px}
+  .button.small{padding:8px 14px}
+  .site-header nav{order:3;width:100%;flex-wrap:nowrap;overflow-x:auto;gap:6px;
+    padding-bottom:2px;scrollbar-width:none;-webkit-overflow-scrolling:touch}
+  .site-header nav::-webkit-scrollbar{display:none}
+  .site-header nav a{white-space:nowrap;padding:7px 12px;border:1px solid var(--border);
+    border-radius:999px;background:var(--surface)}
+  main{padding:0 16px 32px}
+  .hero{padding:28px 0 20px}
+  .hero-saba{width:min(320px,82vw)}
+  .eyebrow{font-size:.85rem}
+  h1{font-size:2rem}
+  .lead{font-size:1rem}
+  .hero-actions{margin:22px 0 26px;gap:10px}
+  .hero-actions .button{flex:1 1 42%;text-align:center;padding:12px 10px}
+  .fact-list{gap:6px;margin-bottom:22px}
+  .fact-list li{padding:3px 11px;font-size:.85rem}
+  .hero-grid{grid-template-columns:1fr;gap:16px}
+  .card{padding:16px}
+  .feature-list{gap:10px}
+  .feature-list li{padding:14px 16px}
+  .section{padding:32px 0 4px;scroll-margin-top:118px}
+  .section h2{font-size:1.45rem}
+  .cards{grid-template-columns:1fr;gap:12px;margin:16px 0}
+  .steps{gap:16px}
+  .steps>li{padding:16px}
+  .inner{padding-left:1.25em}
+  .inner li{margin-bottom:8px}
+  pre{padding:14px;font-size:.84rem;line-height:1.55;
+    white-space:pre-wrap;overflow-wrap:anywhere}
+  .code-block pre{padding-right:78px}
+  .copy{padding:7px 12px;min-height:36px}
+  .table-wrap{overflow-x:visible}
+  table{min-width:0;font-size:.88rem}
+  th,td{padding:8px;overflow-wrap:anywhere}
+  /* 📱 表ごとに列幅を配分し、見出しと名前が1文字ずつ折れないようにする */
+  .table-syntax th:nth-child(1){width:23%}
+  .table-syntax th:nth-child(2){width:35%}
+  .table-cli th:nth-child(1){width:36%}
+  .table-cli th:nth-child(3){width:18%}
+  .table-samples th:nth-child(1){width:13%}
+  .table-samples th:nth-child(2){width:34%}
+  .table-samples th:nth-child(3){width:17%}
+  .table-languages th:nth-child(1){width:26%}
+  .table-languages th:nth-child(2){width:15%}
+  .table-languages th:nth-child(3){width:22%}
+  .link-list{columns:1;padding-left:1.2em}
+  .link-list li{margin:10px 0}
+  footer{padding:28px 16px 40px;overflow-wrap:anywhere}
   .swim.s1{width:220px;top:150px}
-  .site-header nav{order:3;width:100%}
-  .link-list{columns:1}
-  .hero{padding-top:36px}
+  .swim.s2{width:150px}
 }
 pre.wrap{white-space:pre-wrap;word-break:break-word}
+/* 📱 小さいスマートフォン: ヘッダーを2段のまま収める */
+@media (max-width:380px){
+  .brand-fish{display:none}
+  .brand{font-size:1rem}
+  #theme-toggle{padding:8px 10px}
+  .button.small{padding:8px 12px}
+  h1{font-size:1.75rem}
+}
