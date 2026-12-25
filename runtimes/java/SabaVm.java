@@ -5510,9 +5510,31 @@ public class SabaVm {
                 dryRun = true;
             }
         }
+        String raw;
         try {
-            String raw = new String(Files.readAllBytes(Paths.get(args[0])),
+            raw = new String(Files.readAllBytes(Paths.get(args[0])),
                 StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            writeLine(true, "エラー: " + e.getMessage());
+            System.exit(1);
+            return;
+        }
+        runProgram(raw, dryRun);
+    }
+
+    // 💡 再コンパイル生成物用: 埋め込みプログラムを実行する
+    public static void runEmbedded(String raw, String[] args) {
+        boolean dryRun = false;
+        for (String arg : args) {
+            if ("--dry-run".equals(arg)) {
+                dryRun = true;
+            }
+        }
+        runProgram(raw, dryRun);
+    }
+
+    private static void runProgram(String raw, boolean dryRun) {
+        try {
             Map<String, Object> ir = obj(Json.parse(raw));
             if (ir == null) {
                 throw new SabaError("中間表現を読めません。");
@@ -5629,9 +5651,6 @@ public class SabaVm {
             // 💡 標準出力はUTF-8のJSON1行に固定する
             writeLine(false, Json.write(vm.actions));
         } catch (SabaError e) {
-            writeLine(true, "エラー: " + e.getMessage());
-            System.exit(1);
-        } catch (IOException e) {
             writeLine(true, "エラー: " + e.getMessage());
             System.exit(1);
         } catch (StackOverflowError e) {

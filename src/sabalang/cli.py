@@ -23,6 +23,7 @@ from .fake import (
 from .ir import compile_program
 from .loader import load_program
 from .ops import TEMPLATE_NAMES, create_project, run_doctor, run_tests
+from .recompile import TARGETS, recompile
 from .migrate import import_rows, load_import_rows
 from .store import MemoryStore, SqliteStore, has_shared_store
 
@@ -78,6 +79,18 @@ def _cmd_compile(args: argparse.Namespace) -> int:
         print(f"中間表現を書き出しました: {args.out}")
     else:
         print(text)
+    return 0
+
+
+def _cmd_recompile(args: argparse.Namespace) -> int:
+    # 💡 主要言語のプロジェクトへ再コンパイルする
+    program = _load(args.file)
+    written = recompile(program, Path(args.file).name, args.to,
+                        args.out, force=args.force)
+    print(f"再コンパイルしました: {args.out}（{args.to}）")
+    for path in written:
+        print(f"  {path}")
+    print("実行手順は生成先の README.md を見てください。")
     return 0
 
 
@@ -597,6 +610,20 @@ def build_parser() -> argparse.ArgumentParser:
         "--out", default=None,
         help="出力先JSON（既定: 標準出力）")
 
+    recompile_cmd = sub.add_parser(
+        "recompile",
+        help="主要言語（Python・Node.js・TypeScript・Go・C#・"
+             "Java・Rust）のプロジェクトへ再コンパイルする")
+    recompile_cmd.add_argument("file", help=".saba ファイル")
+    recompile_cmd.add_argument(
+        "--to", required=True,
+        help="再コンパイル先（" + "、".join(TARGETS) + "）")
+    recompile_cmd.add_argument(
+        "--out", required=True, help="出力先フォルダ")
+    recompile_cmd.add_argument(
+        "--force", action="store_true",
+        help="空でない出力先へも上書きする")
+
     new = sub.add_parser("new", help="新しいBotプロジェクトを作る")
     new.add_argument("name", help="プロジェクト名（小文字・数字・-・_）")
     new.add_argument("--template", choices=TEMPLATE_NAMES,
@@ -757,6 +784,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_check(args)
         if args.subcommand == "compile":
             return _cmd_compile(args)
+        if args.subcommand == "recompile":
+            return _cmd_recompile(args)
         if args.subcommand == "new":
             return _cmd_new(args)
         if args.subcommand == "test":

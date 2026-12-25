@@ -45,7 +45,7 @@ Windows:
 ```powershell
 py -m pip install --user pipx
 py -m pipx ensurepath
-pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.27.0"
+pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.28.0"
 ```
 
 macOS／Linux:
@@ -53,13 +53,13 @@ macOS／Linux:
 ```bash
 python3 -m pip install --user pipx
 python3 -m pipx ensurepath
-pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.27.0"
+pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.28.0"
 ```
 
 `uv` を使っている場合は次でも同じです。
 
 ```bash
-uv tool install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.27.0"
+uv tool install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.28.0"
 ```
 
 `pipx` や `uv` を使わない場合は、仮想環境へ入れる形が安全です。
@@ -69,7 +69,7 @@ Windows:
 ```powershell
 py -m venv .venv
 .venv\Scripts\Activate.ps1
-python -m pip install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.27.0"
+python -m pip install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.28.0"
 ```
 
 macOS／Linux:
@@ -77,14 +77,14 @@ macOS／Linux:
 ```bash
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.27.0"
+python -m pip install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.28.0"
 ```
 
 GitHub Releaseからwheel（`.whl`）をダウンロードした場合は、
 ダウンロードしたフォルダで次を実行しても導入できます。
 
 ```bash
-python -m pip install "./sabalang-0.27.0-py3-none-any.whl[discord]"
+python -m pip install "./sabalang-0.28.0-py3-none-any.whl[discord]"
 ```
 
 導入できたか確認します。
@@ -124,6 +124,7 @@ saba run --dry-run bot.saba --command ping
 - `saba new` は `bot.saba` と動作確認用の期待値などを作ります
 - `saba check` はDiscordへ接続せず、構文と定義を検査します
 - `saba test .` は偽Discordで動作確認します
+- `saba recompile bot.saba --to go --out mybot-go` は、主要言語（Python・Node.js・TypeScript・Go・C#・Java・Rust）のプロジェクトへ再コンパイルします。生成物の実行手順は生成先の `README.md` を見てください
 - `saba doctor bot.saba` は環境と設定を診断します。トークンの
   値は表示しません
 - `saba run --dry-run ...` は接続せずにコマンドの返信を確認します

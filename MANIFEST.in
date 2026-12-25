@@ -4,3 +4,5 @@ graft examples
 graft tests
 global-exclude *.pyc
 global-exclude __pycache__
+# 💡 再コンパイル生成に使う実行系テンプレート
+graft runtimes
