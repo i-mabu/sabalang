@@ -1147,7 +1147,7 @@ export class IrVm {
 }
 
 // 📌 discord.js接続（実接続時のみ読み込む）
-async function runDiscord(ir) {
+export async function runDiscord(ir) {
   const { Client, GatewayIntentBits, ModalBuilder,
     TextInputBuilder, TextInputStyle, ActionRowBuilder,
     EmbedBuilder, ButtonBuilder, ButtonStyle,
@@ -1592,15 +1592,9 @@ async function runDiscord(ir) {
   await client.login(process.env.DISCORD_TOKEN);
 }
 
-// 📌 入口
-// 💡 パス文字列の単純比較はWindowsのドライブ文字・区切り文字や
-// 空白のURL符号化で一致しないため、URLへ変換して比べる
-if (process.argv[1] &&
-    import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const ir = JSON.parse(readFileSync(process.argv[2], "utf-8"));
-  if (process.argv.includes("--dry-run")) {
-    const vm = new IrVm(ir,
-      process.env.SABA_IR_STORE_PATH || null);
+// 📌 dry-run入口（再コンパイル生成物からも使う）
+export function runDryRun(ir, storePath = null) {
+    const vm = new IrVm(ir, storePath);
     const ctx = {
       bot: { ping: 0, uptime: 0 },
       guild: { id: "dry-run-guild" },
@@ -1644,8 +1638,20 @@ if (process.argv[1] &&
       vm.runReminder(decl.name,
         (decl.params ?? []).map(() => "テスト"), ctx);
     }
+    return vm.actions;
+}
+
+// 📌 入口
+// 💡 パス文字列の単純比較はWindowsのドライブ文字・区切り文字や
+// 空白のURL符号化で一致しないため、URLへ変換して比べる
+if (process.argv[1] &&
+    import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const ir = JSON.parse(readFileSync(process.argv[2], "utf-8"));
+  if (process.argv.includes("--dry-run")) {
+    const actions = runDryRun(ir,
+      process.env.SABA_IR_STORE_PATH || null);
     // 💡 標準出力はUTF-8のJSON1行に固定する
-    process.stdout.write(`${JSON.stringify(vm.actions)}\n`, "utf-8");
+    process.stdout.write(`${JSON.stringify(actions)}\n`, "utf-8");
   } else {
     await runDiscord(ir);
   }

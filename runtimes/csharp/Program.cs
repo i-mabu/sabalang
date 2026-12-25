@@ -2801,33 +2801,49 @@ internal sealed class Vm
 }
 
 // 📌 入口
-internal static class Program
+internal static partial class Program
 {
     private static async Task<int> Main(string[] args)
     {
         Console.OutputEncoding = new UTF8Encoding(false);
-        bool dryRun = args.Length == 2 && args[1] == "--dry-run";
-        if (args.Length < 1 || args.Length > 2 ||
+        // 💡 再コンパイル生成物: 引数なし／--dry-runだけなら
+        // 💡 埋め込みプログラムを使う
+        bool embedded = EmbeddedIr.Length > 0 &&
+            (args.Length == 0 ||
+             (args.Length == 1 && args[0] == "--dry-run"));
+        bool dryRun = embedded
+            ? args.Length == 1
+            : args.Length == 2 && args[1] == "--dry-run";
+        if (!embedded && (args.Length < 1 || args.Length > 2 ||
             (args.Length == 2 && !dryRun) ||
-            args[0] == "--dry-run")
+            args[0] == "--dry-run"))
         {
             Console.Error.WriteLine(
                 "使い方: saba-vm bot.ir.json [--dry-run]");
             return 2;
         }
-        string irPath = args[0];
         string text;
-        try
+        if (embedded)
         {
-            text = File.ReadAllText(irPath, Encoding.UTF8);
+            text = EmbeddedIr;
         }
-        catch (Exception ex) when (
-            ex is IOException || ex is UnauthorizedAccessException)
+        else
         {
-            Console.Error.WriteLine(
-                "エラー: 中間表現ファイルを読めません: " + irPath +
-                "。パスと読み取り権限を確認してください。");
-            return 1;
+            string irPath = args[0];
+            try
+            {
+                text = File.ReadAllText(irPath, Encoding.UTF8);
+            }
+            catch (Exception ex) when (
+                ex is IOException ||
+                ex is UnauthorizedAccessException)
+            {
+                Console.Error.WriteLine(
+                    "エラー: 中間表現ファイルを読めません: " +
+                    irPath +
+                    "。パスと読み取り権限を確認してください。");
+                return 1;
+            }
         }
         Value ir;
         try

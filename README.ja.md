@@ -11,7 +11,7 @@ Discordbot専用言語。拡張子は `.saba`、コマンドは `saba` です。
 
 | 項目 | 内容 |
 |---|---|
-| バージョン | v0.27.0 |
+| バージョン | v0.28.0 |
 | 状態 | 第21段階（実接続の堅牢化） |
 | 実装 | Python 3.11+ |
 | ライセンス | MIT |
@@ -82,14 +82,14 @@ python3 -m pip --version
 実Discordへ接続できる形で入れるおすすめは `pipx` です。
 
 ```bash
-pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.27.0"
+pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.28.0"
 saba --version
 ```
 
 `uv` を使っている場合は次でも同じです。
 
 ```bash
-uv tool install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.27.0"
+uv tool install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.28.0"
 ```
 
 リポジトリを手元に置いて開発する場合は、仮想環境の中で次を使います。
@@ -3216,6 +3216,32 @@ saba compile examples/ir-bot.saba --out ir-bot.ir.json
 node runtimes/node/saba-vm.mjs ir-bot.ir.json --dry-run
 go run runtimes/go/main.go ir-bot.ir.json --dry-run
 ```
+
+## 主要言語への再コンパイル
+
+`saba recompile` で、`.saba` から主要言語のプロジェクトを
+生成できます。対象は Python・Node.js・TypeScript・Go・C#・
+Java・Rust です。生成物の入口ソースには、元の `.saba` の
+宣言（コマンド・ハンドラ・store 等）の見出しと、コンパイル
+した中間表現（IR）が埋め込まれ、実行系（ランタイム）が
+同梱されます。意味論と安全機構（トークンは環境変数だけ、
+メンション既定無効、命令数上限10000、任意コード実行・
+無制限ファイル／ネットワーク／プロセス起動の禁止）は
+生成物でも維持されます。
+
+```bash
+saba recompile bot.saba --to go --out mybot-go
+cd mybot-go
+go run . --dry-run
+DISCORD_TOKEN=<トークン> go run .
+```
+
+変換できない構文（添付ファイル、Components V2レイアウト、
+モデレーション・スレッド・ボイス等のDiscord操作文など
+IR未対応の範囲）は、原因と次の手順を含む日本語エラーで
+止まります。黙って落とすことはありません。その範囲は
+Python版ではそのまま実行できます。生成物の実行手順は
+生成先の `README.md` にも書かれます。
 
 ## テスト用API（偽Discord環境）
 

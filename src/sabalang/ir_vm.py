@@ -282,6 +282,48 @@ class IrVm:
             f"reminderがありません: {name}。"
             + suggestion_suffix(name, names), 1)
 
+    # 💡 dry-run: 他実行系と同じ順序・文脈で一通り実行する
+    def run_dry_run(self) -> list[dict]:
+        ctx: dict[str, Any] = {
+            "bot": {"ping": 0, "uptime": 0},
+            "guild": {"id": "dry-run-guild"},
+            "member": {"id": "dry-run-member", "mention": "@テスト"},
+            "author": {"id": "dry-run-member", "mention": "@テスト"},
+            "message": {"content": "おはよう",
+                        "author": {"bot": False}},
+            "channel": {"id": "dry-run-channel"},
+            "target": {"id": "dry-run-target", "name": "テスト",
+                       "display_name": "テスト",
+                       "content": "引用元"},
+        }
+        self.run_handler("ready", ctx)
+        self.run_handler("message", ctx)
+        for cmd in self.ir.get("commands", []):
+            options = {o["name"]: "テスト"
+                       for o in cmd.get("options", [])
+                       if o.get("required")}
+            self.run_command(
+                " ".join(cmd.get("path") or [cmd["name"]]),
+                options, ctx)
+        for cmd in self.ir.get("context_menus", []):
+            self.run_context_menu(cmd["name"], ctx, cmd.get("kind"))
+        for cmd in self.ir.get("prefix_commands", []):
+            options = {o["name"]: "テスト"
+                       for o in cmd.get("options", [])
+                       if o.get("required")}
+            self.run_prefix_command(cmd["name"], options, ctx)
+        for modal in self.ir.get("modals", []):
+            values = {f["name"]: "テスト"
+                      for f in modal.get("fields", [])}
+            self.run_modal(modal["id"], values, ctx)
+        for sc in self.ir.get("schedules", []):
+            self.run_schedule(sc["name"], ctx)
+        for decl in self.ir.get("reminders", []):
+            self.run_reminder(
+                decl["name"],
+                ["テスト"] * len(decl.get("params", [])), ctx)
+        return self.actions
+
     # 💡 payloadを評価してアクションへ載せる形にする
     def _payload(self, payload: dict | None,
                  scope: dict[str, Any]) -> dict | None:

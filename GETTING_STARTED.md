@@ -45,7 +45,7 @@ Windows:
 ```powershell
 py -m pip install --user pipx
 py -m pipx ensurepath
-pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.27.0"
+pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.28.0"
 ```
 
 macOS / Linux:
@@ -53,13 +53,13 @@ macOS / Linux:
 ```bash
 python3 -m pip install --user pipx
 python3 -m pipx ensurepath
-pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.27.0"
+pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.28.0"
 ```
 
 With `uv`, the equivalent is:
 
 ```bash
-uv tool install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.27.0"
+uv tool install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.28.0"
 ```
 
 Without `pipx` or `uv`, use a virtual environment.
@@ -69,7 +69,7 @@ Windows:
 ```powershell
 py -m venv .venv
 .venv\Scripts\Activate.ps1
-python -m pip install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.27.0"
+python -m pip install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.28.0"
 ```
 
 macOS / Linux:
@@ -77,14 +77,14 @@ macOS / Linux:
 ```bash
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.27.0"
+python -m pip install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.28.0"
 ```
 
 If you downloaded the wheel (`.whl`) from a GitHub Release, you can
 also install it from the download folder:
 
 ```bash
-python -m pip install "./sabalang-0.27.0-py3-none-any.whl[discord]"
+python -m pip install "./sabalang-0.28.0-py3-none-any.whl[discord]"
 ```
 
 Check the installation:
@@ -120,6 +120,7 @@ saba run --dry-run bot.saba --command ping
 - `saba new` creates `bot.saba` and test expectations
 - `saba check` checks syntax and definitions without connecting
 - `saba test .` runs against a fake Discord environment
+- `saba recompile bot.saba --to go --out mybot-go` recompiles to a project in a major language (Python / Node.js / TypeScript / Go / C# / Java / Rust); see the generated `README.md` for how to run it
 - `saba doctor bot.saba` diagnoses the environment and settings
   without printing the token value
 - `saba run --dry-run ...` shows the command reply offline
