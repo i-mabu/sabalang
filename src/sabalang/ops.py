@@ -117,7 +117,7 @@ def _project_files(name: str, template: str) -> dict[str, str]:
         from importlib.metadata import version as _pkg_version
         saba_version = _pkg_version("sabalang")
     except Exception:
-        saba_version = "0.25.0"
+        saba_version = "0.26.0"
     return {
         "bot.saba": _TEMPLATES[template].format(name=name),
         "bot.test.json": json.dumps(
@@ -136,13 +136,41 @@ saba doctor bot.saba
 saba run --dry-run bot.saba --command ping
 ```
 
+テンプレートによっては、dry-runで指定するコマンド名が
+`hello` や `points` の場合があります。その場合は
+`bot.saba` の `command` 名に合わせてください。
+
+
 ## 実接続
 
 トークンは環境変数 `DISCORD_TOKEN` で渡します。コードや
-Gitへ書かないでください。
+Gitへ書かないでください。Discord側の準備（アプリ作成、Bot追加、
+特権intent、招待）は、SabaLangの「はじめに」を参照してください。
+
+Windows（PowerShell）:
+
+```powershell
+$env:DISCORD_TOKEN = Read-Host "Discord Bot Token" -MaskInput
+saba doctor bot.saba
+saba run bot.saba
+```
+
+Windows（コマンドプロンプト）:
+
+```bat
+set /p DISCORD_TOKEN=Discord Bot Token:
+saba doctor bot.saba
+saba run bot.saba
+```
+
+macOS／Linux:
 
 ```bash
-DISCORD_TOKEN="..." saba run bot.saba
+read -rsp "Discord Bot Token: " DISCORD_TOKEN
+echo
+export DISCORD_TOKEN
+saba doctor bot.saba
+saba run bot.saba
 ```
 
 任意で、エラー通知先チャンネルのIDを

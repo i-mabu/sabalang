@@ -1,10 +1,38 @@
 # 📝 更新履歴
 
-## Unreleased
+## v0.26.0 - 2026-12-25
 
-- Go実行系のコンパイルエラーを直した（#26）。制御の流れを
-  運ぶ `*flow` 型に `Error` メソッドが無く、CIのGoジョブと
-  Pythonテストが落ちていた。意味論は変えていない
+いろんな人が使用できる形として、導入から最初の1体を動かす
+までの案内を整えた（#27、#28、#29、#30、#31）。
+安全機構上で動作する初心者向けという前提は崩しておらず、
+任意コード実行などの逃げ道は足していない。
+
+- `GETTING_STARTED.ja.md` / `GETTING_STARTED.md` を追加し、
+  Pythonの確認、`pipx` / `uv tool` / 仮想環境 / wheelによる
+  1コマンド導入、Windows／macOS／Linuxの違い、`pip` が
+  使えない環境への案内をまとめた
+- Discord Developer Portalでのアプリ作成、Bot追加、トークンの
+  取得と再発行、特権intentの有効化、OAuth2 URL Generatorでの
+  scopeと権限、テスト用サーバーへの招待、コマンド同期の
+  待ち時間を含む最短手順を用意した。`saba new`、
+  `saba check`、`saba test`、`saba doctor`、dry-runを
+  手順へ組み込んだ
+- トークンは環境変数 `DISCORD_TOKEN` のみで案内し、
+  Windows（PowerShell／コマンドプロンプト）とmacOS／Linuxの
+  書き方を入れた。`saba new` の生成READMEにも同じ案内を入れた
+- サンプル索引へ読む順番、難易度、必要なintent、主な権限、
+  トークンの要否を足した
+- `TROUBLESHOOTING.ja.md` を追加し、intent未有効化、
+  トークン不正、コマンドが表示されない、権限不足、
+  Pythonが見つからない、discord.py未導入などの対処をまとめた
+- README EN/JAを初めての人が読む順に整えた。日本語マニュアルが
+  正本である形は保ち、英語版にも導入から実接続までの手順を入れた
+- バージョン表記を v0.26.0 へ追随した
+- 本番・テスト配置へは未反映
+
+あわせて、Go実行系のコンパイルエラーを直した（#26）。
+制御の流れを運ぶ `*flow` 型に `Error` メソッドが無く、
+CIのGoジョブとPythonテストが落ちていた。意味論は変えていない。
 
 ## v0.25.0 - 2026-12-25
 

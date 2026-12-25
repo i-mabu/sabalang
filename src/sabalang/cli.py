@@ -548,6 +548,7 @@ def _cmd_new(args: argparse.Namespace) -> int:
         print(f"  {path}")
     print("次に:")
     print(f"  cd {args.name}")
+    print("  saba check bot.saba")
     print("  saba test .")
     print("  saba doctor bot.saba")
     return 0

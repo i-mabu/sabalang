@@ -1,0 +1,76 @@
+# 📌 導入案内の回帰テスト
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+class GettingStartedTest(unittest.TestCase):
+    # 💡 初めての人が読む順番と最短手順がREADMEから辿れること
+    def test_readmes_link_getting_started(self) -> None:
+        readme_ja = (ROOT / "README.ja.md").read_text(encoding="utf-8")
+        readme_en = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("GETTING_STARTED.ja.md", readme_ja)
+        self.assertIn("TROUBLESHOOTING.ja.md", readme_ja)
+        self.assertIn("GETTING_STARTED.md", readme_en)
+        self.assertIn("v0.26.0", readme_ja)
+        self.assertIn("v0.26.0", readme_en)
+
+    # 💡 導入・Discord準備・Windowsのトークン渡しが欠けないこと
+    def test_getting_started_covers_first_bot(self) -> None:
+        for name in ("GETTING_STARTED.ja.md", "GETTING_STARTED.md"):
+            text = (ROOT / name).read_text(encoding="utf-8")
+            for needle in (
+                "Python 3.11",
+                "pipx install",
+                "uv tool install",
+                "externally-managed-environment",
+                "saba new mybot",
+                "saba check bot.saba",
+                "saba test .",
+                "saba doctor bot.saba",
+                "applications.commands",
+                "Privileged Gateway Intents",
+                "Reset Token",
+                "Read-Host",
+                "set /p DISCORD_TOKEN",
+                "DISCORD_TOKEN",
+                "saba sync bot.saba",
+            ):
+                self.assertIn(needle, text, f"{name}: {needle}")
+
+    # 💡 よくあるつまずきの対処がそろっていること
+    def test_troubleshooting_covers_common_failures(self) -> None:
+        text = (ROOT / "TROUBLESHOOTING.ja.md").read_text(
+            encoding="utf-8")
+        for needle in (
+            "特権intent",
+            "トークン不正",
+            "スラッシュコマンドが表示されない",
+            "権限不足",
+            "見つからない",
+            "discord.py未導入",
+            "saba doctor bot.saba",
+        ):
+            self.assertIn(needle, text)
+
+    # 💡 サンプル索引に難易度・intent・権限・読む順番があること
+    def test_examples_index_has_guidance(self) -> None:
+        text = (ROOT / "examples" / "README.md").read_text(
+            encoding="utf-8")
+        for needle in (
+            "読む順番",
+            "難易度",
+            "必要なintent",
+            "主な権限",
+            "トークン",
+            "入門",
+            "発展",
+        ):
+            self.assertIn(needle, text)
+        for sample in sorted((ROOT / "examples").glob("*.saba")):
+            self.assertIn(sample.name, text)
+
+
+if __name__ == "__main__":
+    unittest.main()

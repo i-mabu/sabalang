@@ -9,7 +9,7 @@ Discordbot専用言語。拡張子は `.saba`、コマンドは `saba` です。
 
 | 項目 | 内容 |
 |---|---|
-| バージョン | v0.25.0 |
+| バージョン | v0.26.0 |
 | 状態 | 第21段階（実接続の堅牢化） |
 | 実装 | Python 3.11+ |
 | ライセンス | MIT |
@@ -48,7 +48,49 @@ intent・権限・オプション型などの打ち間違いでは、近い名�
 対応範囲表140件のうち、意図的に対応しない7件を除く133件が
 対応済みです（詳細は「未実装範囲」節）。
 
+## まずここから
+
+初めての人は、この順番で読むと迷いにくくなります。
+
+1. [はじめに（最短手順）](GETTING_STARTED.ja.md) で導入し、
+   `saba new`、`saba check`、`saba test`、`saba doctor` を通す
+2. Discord側の準備をして、テスト用サーバーで `/ping` を確認する
+3. [サンプル索引](examples/README.md) の読む順番でサンプルを読む
+4. このマニュアルの「構文」から、使いたい機能だけ読む
+5. 動かないときは [つまずき対処](TROUBLESHOOTING.ja.md) を見る
+
 ## インストール
+
+Python 3.11以上が必要です。まず版を確認します。
+
+Windows（PowerShell／コマンドプロンプト）:
+
+```powershell
+py --version
+py -m pip --version
+```
+
+macOS／Linux:
+
+```bash
+python3 --version
+python3 -m pip --version
+```
+
+実Discordへ接続できる形で入れるおすすめは `pipx` です。
+
+```bash
+pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.26.0"
+saba --version
+```
+
+`uv` を使っている場合は次でも同じです。
+
+```bash
+uv tool install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.26.0"
+```
+
+リポジトリを手元に置いて開発する場合は、仮想環境の中で次を使います。
 
 ```bash
 pip install .
@@ -59,6 +101,13 @@ pip install ".[voice-recv]"
 # PNG以外の画像加工も使う場合
 pip install ".[image]"
 ```
+
+`pip` が見つからない場合は `python -m pip`（Windowsでは
+`py -m pip`）を使ってください。`externally-managed-environment`
+と出る場合は、OS全体へ無理に入れず、`pipx`、`uv tool`、仮想環境の
+どれかを使ってください。詳しくは
+[はじめに（最短手順）](GETTING_STARTED.ja.md) と
+[つまずき対処](TROUBLESHOOTING.ja.md) を参照してください。
 
 実接続の任意依存は discord.py 2.7 以上です。Components V2
 （`layout`）は 2.6、モーダル内のファイルアップロードは 2.7 で
@@ -88,7 +137,18 @@ command ping {
 }
 ```
 
-検査と dry-run（Discordへ接続しません）:
+新しいBotは `saba new` で作れます。
+
+```bash
+saba new mybot
+cd mybot
+saba check bot.saba
+saba test .
+saba doctor bot.saba
+saba run --dry-run bot.saba --command ping
+```
+
+サンプルで検査と dry-run を試す場合（Discordへ接続しません）:
 
 ```bash
 saba check examples/ping.saba
@@ -96,11 +156,42 @@ saba run --dry-run examples/ping.saba --command ping
 saba run --dry-run examples/greeting.saba --message "おはよう"
 ```
 
-実接続:
+実接続の前に、Discord Developer PortalでアプリとBotを作り、
+必要な特権intentだけを有効にし、OAuth2 URL Generatorで
+`bot` と `applications.commands` の両方を選んで、テスト用
+サーバーへ招待してください。手順の全体は
+[はじめに（最短手順）](GETTING_STARTED.ja.md) にまとめています。
+
+トークンは環境変数で渡します。Windows（PowerShell）:
+
+```powershell
+$env:DISCORD_TOKEN = Read-Host "Discord Bot Token" -MaskInput
+saba doctor bot.saba
+saba run bot.saba
+```
+
+Windows（コマンドプロンプト）:
+
+```bat
+set /p DISCORD_TOKEN=Discord Bot Token:
+saba doctor bot.saba
+saba run bot.saba
+```
+
+macOS／Linux:
 
 ```bash
-DISCORD_TOKEN="..." saba run examples/ping.saba
+read -rsp "Discord Bot Token: " DISCORD_TOKEN
+echo
+export DISCORD_TOKEN
+saba doctor bot.saba
+saba run bot.saba
 ```
+
+スラッシュコマンドは登録直後に反映まで少し時間がかかる場合が
+あります。表示されないときは数分待ち、Discordクライアントを
+再起動し、招待URLのScopeを確認してください。コマンド登録だけを
+やり直す場合は `saba sync bot.saba` を使います。
 
 トークンは環境変数 `DISCORD_TOKEN` だけで受け取ります。
 コードへ書かないでください。トークンらしき文字列がコードにあると、

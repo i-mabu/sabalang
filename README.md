@@ -7,7 +7,7 @@ the `.saba` extension and the command is `saba`.
 
 | Item | Detail |
 |---|---|
-| Version | v0.25.0 |
+| Version | v0.26.0 |
 | Status | Phase 21 (real-connection hardening) |
 | Implementation | Python 3.11+ |
 | License | MIT |
@@ -58,9 +58,52 @@ remaining 7 are intentionally out of scope (for example arbitrary
 file read/write, direct async syntax, classes, URL playback, and
 Go Live screen sharing).
 
+## Start here
+
+New users should read in this order:
+
+1. [Getting started](GETTING_STARTED.md) to install SabaLang and
+   run `saba new`, `saba check`, `saba test`, and `saba doctor`
+2. Prepare Discord and confirm `/ping` in a test server
+3. Read samples in the order shown in the
+   [sample index](examples/README.md)
+4. Read only the feature sections you need in the Japanese manual
+5. Check [Troubleshooting](TROUBLESHOOTING.ja.md) (Japanese) when
+   something does not work
+
 ## Usage
 
-Install:
+SabaLang requires Python 3.11 or later. Check it first:
+
+Windows (PowerShell or Command Prompt):
+
+```powershell
+py --version
+py -m pip --version
+```
+
+macOS / Linux:
+
+```bash
+python3 --version
+python3 -m pip --version
+```
+
+For a real Discord connection, `pipx` is recommended:
+
+```bash
+pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.26.0"
+saba --version
+```
+
+With `uv`, the equivalent is:
+
+```bash
+uv tool install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.26.0"
+```
+
+When developing from a local checkout, install inside a virtual
+environment:
 
 ```bash
 pip install .
@@ -71,6 +114,12 @@ pip install ".[voice-recv]"
 # For image processing beyond PNG
 pip install ".[image]"
 ```
+
+If `pip` is missing, use `python -m pip` (`py -m pip` on Windows).
+If installation is refused with `externally-managed-environment`,
+use `pipx`, `uv tool`, or a virtual environment instead of forcing
+an OS-wide install. See [Getting started](GETTING_STARTED.md) for
+details.
 
 Checking, dry-run, and tests do not need discord.py. During
 development you can also run from the repository root:
@@ -96,7 +145,18 @@ command ping {
 }
 ```
 
-Check and dry-run it (no Discord connection):
+Create a new bot with `saba new`, then check it offline:
+
+```bash
+saba new mybot
+cd mybot
+saba check bot.saba
+saba test .
+saba doctor bot.saba
+saba run --dry-run bot.saba --command ping
+```
+
+Or check and dry-run the samples (no Discord connection):
 
 ```bash
 saba check examples/ping.saba
@@ -105,11 +165,42 @@ saba run --dry-run examples/greeting.saba --message "おはよう"
 saba test examples
 ```
 
-Connect for real:
+Before connecting for real, create the application and bot in the
+Discord Developer Portal, enable only the privileged intents you
+use, select both `bot` and `applications.commands` in the OAuth2
+URL Generator, and invite the bot to a test server. The full
+procedure is in [Getting started](GETTING_STARTED.md).
+
+Pass the token only through the environment. Windows (PowerShell):
+
+```powershell
+$env:DISCORD_TOKEN = Read-Host "Discord Bot Token" -MaskInput
+saba doctor bot.saba
+saba run bot.saba
+```
+
+Windows (Command Prompt):
+
+```bat
+set /p DISCORD_TOKEN=Discord Bot Token:
+saba doctor bot.saba
+saba run bot.saba
+```
+
+macOS / Linux:
 
 ```bash
-DISCORD_TOKEN=... saba run bot.saba
+read -rsp "Discord Bot Token: " DISCORD_TOKEN
+echo
+export DISCORD_TOKEN
+saba doctor bot.saba
+saba run bot.saba
 ```
+
+Slash commands can take a little while to appear after
+registration. If a command is missing, wait a few minutes, restart
+the Discord client, and check the invite scopes. Use
+`saba sync bot.saba` to sync command registration only.
 
 Main CLI commands: `check` (static checks), `new` (scaffold a bot
 project), `test` (fake-Discord tests), `doctor` (environment and
