@@ -1,9 +1,9 @@
-// 🌸 テーマ切替とコピー
+// 🐟 テーマ切替とコピー
 (function () {
   var root = document.documentElement;
   var toggle = document.getElementById('theme-toggle');
   function label() {
-    toggle.textContent = root.dataset.theme === 'light' ? '🌙 月夜' : '🌸 明け方';
+    toggle.textContent = root.dataset.theme === 'light' ? '🐟 深海' : '🌊 浅瀬';
   }
   label();
   toggle.addEventListener('click', function () {

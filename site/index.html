@@ -10,22 +10,41 @@
 <script>try{var t=localStorage.getItem('sabalang-theme');if(t)document.documentElement.dataset.theme=t;}catch(e){}</script>
 </head>
 <body>
-<div class="sky" aria-hidden="true"><div class="moon"></div><div class="petals"></div></div>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+<symbol id="saba" viewBox="0 0 330 130">
+  <!-- 🐟 自作の鯖: 青緑の背・縞模様・銀の腹・二又の尾 -->
+  <path d="M286 65 L322 28 L312 65 L322 102 Z" fill="#2e7f8f"/>
+  <path d="M150 22 Q190 2 228 18 Q192 26 168 34 Z" fill="#1f6f7a"/>
+  <path d="M18 65 Q70 18 170 16 Q252 18 292 65 Q252 112 170 114 Q70 112 18 65 Z" fill="#dfe9ec"/>
+  <path d="M18 65 Q70 18 170 16 Q252 18 292 65 Q220 82 150 80 Q70 78 18 65 Z" fill="#1b7f8c"/>
+  <path d="M18 65 Q70 18 170 16 Q252 18 292 65 Q240 76 190 79 Q110 80 18 65 Z" fill="#27a3a5" opacity=".55"/>
+  <g fill="none" stroke="#0d3f57" stroke-width="7" stroke-linecap="round" opacity=".8">
+    <path d="M105 24 q10 18 2 38"/><path d="M140 20 q10 20 2 42"/><path d="M175 19 q10 20 2 43"/>
+    <path d="M210 22 q10 18 2 40"/><path d="M243 32 q8 14 2 30"/>
+  </g>
+  <path d="M84 34 Q66 65 84 96" fill="none" stroke="#7fa8b3" stroke-width="5" stroke-linecap="round"/>
+  <path d="M120 88 Q140 112 168 108 Q146 92 132 82 Z" fill="#8fc3c9"/>
+  <circle cx="52" cy="56" r="8" fill="#fff"/><circle cx="54" cy="56" r="4.5" fill="#10222b"/>
+  <path d="M20 70 Q34 76 46 72" fill="none" stroke="#5d8894" stroke-width="4" stroke-linecap="round"/>
+  <g fill="#bff3e2"><circle cx="128" cy="52" r="3"/><circle cx="164" cy="50" r="3"/><circle cx="200" cy="52" r="3"/></g>
+</symbol></defs></svg>
+<div class="sea" aria-hidden="true"><div class="bubbles"></div><svg class="swim s1"><use href="#saba"/></svg><svg class="swim s2"><use href="#saba"/></svg><svg class="swim s3"><use href="#saba"/></svg><div class="waves"></div></div>
 <header class="site-header">
-  <a class="brand" href="#top">🐟 SabaLang</a>
+  <a class="brand" href="#top"><svg class="brand-fish"><use href="#saba"/></svg>SabaLang</a>
   <nav aria-label="ページ内">
     <a href="#about">概要</a><a href="#start">はじめ方</a><a href="#samples">サンプル</a>
     <a href="#languages">対応言語</a><a href="#trouble">つまずき</a>
   </nav>
   <div class="header-actions">
-    <button id="theme-toggle" type="button" aria-label="テーマを切り替える">🌸 明け方</button>
+    <button id="theme-toggle" type="button" aria-label="テーマを切り替える">🌊 浅瀬</button>
     <a class="button small" href="https://github.com/i-mabu/sabalang">GitHub</a>
   </div>
 </header>
 
 <main id="top">
   <section class="hero">
-    <p class="eyebrow">Discordbot専用言語 ・ v0.26.0 ・ MIT License</p>
+    <svg class="hero-saba" aria-hidden="true"><use href="#saba"/></svg>
+    <p class="eyebrow">鯖（サーバー）で泳ぐDiscordbot専用言語 ・ v0.26.0 ・ MIT License</p>
     <h1>安全機構の上で、<br>Discordbotを書く。</h1>
     <p class="lead">SabaLangは初心者向けのDiscordbot専用言語です。構文は英語、エラーは行番号付きの日本語。トークンは環境変数だけ、メンションは既定で無効、危険な操作は明示宣言が必要です。任意のコード実行や無制限のファイル・ネットワーク操作はできません。</p>
     <div class="hero-actions">
@@ -185,7 +204,7 @@ saba test examples</code></pre></div>
 </main>
 
 <footer>
-  <p>🐟 SabaLang v0.26.0 — 安全機構の上で動く初心者向けDiscordbot専用言語</p>
+  <p><svg class="foot-fish"><use href="#saba"/></svg> SabaLang v0.26.0 — 安全機構の上で動く初心者向けDiscordbot専用言語</p>
   <p><a href="https://github.com/i-mabu/sabalang">github.com/i-mabu/sabalang</a></p>
 </footer>
 <script src="main.js"></script>
