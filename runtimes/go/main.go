@@ -35,6 +35,11 @@ type flow struct {
 	value interface{}
 }
 
+// 💡 制御の流れをerrorとして運ぶための表示
+func (f *flow) Error() string {
+	return "flow: " + f.kind
+}
+
 type VM struct {
 	ir        *IR
 	actions   []map[string]interface{}
