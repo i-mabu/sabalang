@@ -310,8 +310,8 @@ class IrTest(unittest.TestCase):
                            ensure_ascii=False),
                 encoding="utf-8")
             out = subprocess.run(
-                ["go", "run", str(ROOT / "runtimes/go/main.go"),
-                 str(ir_path), "--dry-run"],
+                ["go", "run", ".", str(ir_path), "--dry-run"],
+                cwd=ROOT / "runtimes/go",
                 capture_output=True, text=True, encoding="utf-8")
             self.assertEqual(
                 out.returncode, 0,
