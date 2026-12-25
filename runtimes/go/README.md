@@ -1,0 +1,153 @@
+# 📌 SabaLang Go実行系
+
+`.saba` をコンパイルした中間表現（IR、形式 `sabalang-ir`、対応版
+1・2・3・4）を読み、dry-run実行とDiscordへの実接続を行う
+Go実行系です。未知の版・形式は日本語エラーで拒否します。
+
+外部依存は使いません。Discord Gateway（WebSocket over TLS、
+RFC6455クライアントを自前実装）とREST APIへの接続も含めて
+標準ライブラリだけで完結し、`go.mod` に依存はありません。
+
+## 💡 使い方
+
+```bash
+# IRへコンパイルする
+PYTHONPATH=src python3 -m sabalang.cli compile examples/ir-bot.saba \
+  --out /tmp/ir-bot.ir.json
+
+# dry-run実行（標準出力はUTF-8のJSON1行、Node.js実行系と一致）
+cd runtimes/go
+go run . /tmp/ir-bot.ir.json --dry-run
+
+# 実接続（トークンは環境変数で渡す。終了はCtrl+C）
+DISCORD_TOKEN=... go run . /tmp/ir-bot.ir.json
+
+# 単体バイナリにする場合
+go build -o saba-vm-go .
+DISCORD_TOKEN=... ./saba-vm-go /tmp/ir-bot.ir.json
+```
+
+dry-runは ready / message ハンドラ、commands、context_menus、
+prefix_commands、modals、schedules、reminders の順に実行し、
+アクション（reply / log / send / show_modal / remind /
+edit_message / typing 等）のJSON配列を1行で出します。
+キー順も含めてNode.js実行系（`runtimes/node/saba-vm.mjs`）と
+そろえています。
+
+storeの保存先ファイルは、ホストが環境変数
+`SABA_IR_STORE_PATH` で指定した場合だけ読み書きします。
+プログラムからは場所が見えません。未実行reminderと履歴も
+同じファイルへ残り、再起動後に続きを実行します
+（`reminder_restart skip` の場合は期限切れ分を実行しません）。
+
+## 💡 実接続の対応範囲
+
+- Gateway接続: Identify / Resume、heartbeat、再接続
+  （指数バックオフ）、プレゼンス宣言、intents宣言。
+  認証失敗・特権intents不足など再接続しても直らない切断は
+  日本語エラーで止まります。
+- イベント: ready、messageCreate（prefixコマンド含む）、
+  interactionCreate（スラッシュコマンド、command_groupの
+  サブコマンド、context menu、ボタン、選択メニュー、
+  モーダル送信、オートコンプリート）、member_join等の
+  その他ハンドラ（同名ハンドラがある場合）。
+- コマンド登録: 起動時に `PUT applications/{id}/commands` で
+  スラッシュ・context menuを一括登録します。オプションの
+  選択肢・最小最大・文字数制限・オートコンプリート・
+  guild_only（contexts）を含みます。
+- アクション: reply / followup / update / send /
+  edit_message / typing / defer / show_modal / log /
+  disable_components / remind。ephemeral、Embed、ボタン、
+  選択メニュー（string・user・role・channel・mentionable、
+  channel_types・初期値含む）、投票、返信参照、メディアURL
+  （本文へURLを添付）、ステッカー、ページ送り
+  （page_prev / page_next ボタンで更新）、owner_only、
+  timeout（時間経過で部品を無効化）に対応します。
+- schedule: intervalの周期実行とdaily（タイムゾーン指定、
+  per_guildはギルドごと）。reminder: 遅延実行と再起動後の
+  継続（送信先と期限をstore保存先へ記録）。
+
+## 💡 IRの対応範囲
+
+- IR版1・2・3・4。payloadの selects / poll / reference /
+  stickers / media_urls / pages、文の edit_message /
+  typing / assign_index を含みます。
+- ハンドラ、スラッシュコマンド、context_menu、
+  prefix_command（別名を含む）、modal、schedule、reminder、
+  store（guild / member / global）、history、ユーザー関数。
+- 純粋な組み込み（文字列・数値・レコード・リスト）と
+  日時組み込み（now / date_parts / format_datetime /
+  add_days / weekday / duration_text 等）。append / push は
+  リスト自体を返し、元のリストも更新されます。
+- IRへ変換できない構文（Components V2レイアウト、添付
+  ファイル、Discord操作の文など）はコンパイル時に
+  日本語エラーになります。Python版ではそのまま実行できます。
+
+## 🔐 安全機構
+
+sabalangは安全機構の上で動作する初心者向け言語であり、
+Go実行系でもこの前提は変わりません。
+
+- 逃げ道なし: 任意コード実行、ファイルやネットワークへの
+  無制限アクセス、プロセス起動、環境変数やトークンの
+  読み取りは、IRの命令にも実行系の機能にも入れていません。
+  読み書きするのは、引数で渡されたIRファイルと、ホストが
+  `SABA_IR_STORE_PATH` で指定した保存先ファイルだけです。
+- 接続先固定: RESTは `discord.com`、Gatewayは
+  `discord.gg` / `discord.com` 系ホストだけに固定し、
+  IRやプログラムから接続先を変えられません。TLS証明書の
+  検証も無効化しません。
+- トークンはランタイムだけが環境変数 `DISCORD_TOKEN` から
+  読み、プログラムからは見えません。エラー文にも
+  トークンを出しません。トークンが無い・不正な場合は
+  日本語エラーで止まります。
+- メンションは許可宣言（allow_mentions / allow_targets）が
+  ない限り、本文の無効化に加えて `allowed_mentions` の
+  `parse: []` でDiscord側でも無効化します。
+- 命令数上限は10000です。dry-runでは全体、実接続では
+  イベント1件ごとに数え、無限ループは日本語エラーで
+  止めます。Gatewayの受信メッセージにも大きさの上限が
+  あります。
+- エラー文は日本語で、近い名前が1件だけある場合は
+  「もしかして」候補を出します。
+
+## 💡 残件
+
+- 実Discordでの目視確認（実Botトークンでの接続、コマンド
+  登録、ページ送り、投票・ステッカー送信）は未実施です。
+  接続・応答の組み立ては単体テスト（記録用RESTサーバーと
+  WebSocketサーバー）で確認しています。
+- シャーディングは未対応です。大規模Botでは
+  Python版かNode.js実行系を使ってください。
+- モーダルの選択肢（select型項目のoptions）はIRに
+  含まれないため、その項目はテキスト入力で受けます。
+  user / role / channel選択とファイルアップロードは
+  そのまま表示します。
+- 添付ファイルのアップロード、Components V2レイアウト、
+  ボイス接続はIR未対応です。
+- コマンドのdefault_member_permissions（権限宣言からの
+  登録時制限）は未対応で、実行時の権限判定も行いません。
+- owner_onlyとページ状態はメモリ保持のため、再起動を
+  またいだ部品操作では効きません（ボタン・選択メニュー
+  自体のハンドラは再起動後も動きます）。
+
+## 🧪 テストとCIコマンド
+
+```bash
+cd runtimes/go
+go vet ./...
+go test ./...
+go run . /tmp/ir-bot.ir.json --dry-run > /tmp/go.json
+cd ../..
+node runtimes/node/saba-vm.mjs /tmp/ir-bot.ir.json --dry-run \
+  > /tmp/node.json
+diff /tmp/node.json /tmp/go.json
+```
+
+単体テストは、IR v4 payloadとキー順、純粋な組み込みと
+日時、命令数上限、store保存、Discord向けpayload
+（allowed_mentions・部品・投票・ページ）、コマンド登録JSON、
+モーダルJSON、トークンなし・不正トークンの日本語エラー、
+スラッシュ・ボタン・選択・モーダル・context menu・
+prefixコマンド・ページ送りの応答、WebSocketの握手と
+分割フレームを確認します。

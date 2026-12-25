@@ -8,6 +8,10 @@ reply / log をアクションとして記録する。
 
 import copy
 import json
+import math
+import re
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +54,8 @@ def to_text(value: Any) -> str:
 
 
 MAX_STEPS = 10000
+_PURE_MISSING = object()
+LIST_LIMIT = 10000
 
 
 # 💡 メンション無効化（許可宣言がない限り全実行系で既定）
@@ -312,12 +318,74 @@ class IrVm:
                 "disabled": bool(button.get("disabled")),
                 "persistent": bool(button.get("persistent")),
             })
+        selects = []
+        for sel in payload.get("selects", []):
+            selects.append({
+                "id": sel["id"], "kind": sel.get("kind", "string"),
+                "placeholder": neutralize_mentions(to_text(
+                    self._expr(sel["placeholder"], scope)), allow)
+                if sel.get("placeholder") is not None else None,
+                "options": [{
+                    "value": self._expr(o["value"], scope),
+                    "label": neutralize_mentions(to_text(
+                        self._expr(o["label"], scope)), allow),
+                    "description": neutralize_mentions(to_text(
+                        self._expr(o["description"], scope)), allow)
+                    if o.get("description") is not None else None,
+                    "emoji": self._expr(o["emoji"], scope)
+                    if o.get("emoji") is not None else None,
+                    "default": bool(o.get("default")),
+                } for o in sel.get("options", [])],
+                "min_values": sel.get("min_values", 1),
+                "max_values": sel.get("max_values", 1),
+                "disabled": bool(sel.get("disabled")),
+                "persistent": bool(sel.get("persistent")),
+                "channel_types": list(sel.get("channel_types", [])),
+                "default": self._expr(sel["default"], scope)
+                if sel.get("default") is not None else None,
+            })
+        poll_decl = payload.get("poll")
+        poll = None
+        if poll_decl:
+            poll = {
+                "question": neutralize_mentions(to_text(
+                    self._expr(poll_decl["question"], scope)), allow)
+                if poll_decl.get("question") is not None else None,
+                "answers": [{
+                    "text": neutralize_mentions(to_text(
+                        self._expr(a["text"], scope)), allow),
+                    "emoji": self._expr(a["emoji"], scope)
+                    if a.get("emoji") is not None else None,
+                } for a in poll_decl.get("answers", [])],
+                "duration_hours": self._expr(
+                    poll_decl["duration_hours"], scope)
+                if poll_decl.get("duration_hours") is not None
+                else None,
+                "multiple": bool(poll_decl.get("multiple")),
+            }
         return {
             "content": neutralize_mentions(to_text(
                 self._expr(payload["content"], scope)), allow)
             if payload.get("content") is not None else None,
             "embeds": embeds,
             "buttons": buttons,
+            "selects": selects,
+            "poll": poll,
+            "reference": self._expr(payload["reference"], scope)
+            if payload.get("reference") is not None else None,
+            "stickers": [self._expr(st, scope)
+                         for st in payload.get("stickers", [])],
+            "media_urls": [[kind, to_text(self._expr(url, scope))]
+                           for kind, url in
+                           payload.get("media_urls", [])],
+            "pages": [{
+                "content": neutralize_mentions(to_text(
+                    self._expr(page["content"], scope)), allow)
+                if page.get("content") is not None else None,
+                "embeds": self._payload(
+                    {"embeds": page.get("embeds", []),
+                     "allow_mentions": allow}, scope)["embeds"],
+            } for page in payload.get("pages", [])],
             "timeout": payload.get("timeout"),
             "owner_only": bool(payload.get("owner_only")),
             "allow_mentions": allow,
@@ -343,6 +411,9 @@ class IrVm:
             action["payload"] = payload
             action["embeds"] = payload["embeds"]
             action["buttons"] = payload["buttons"]
+            action["selects"] = payload["selects"]
+            action["poll"] = payload["poll"]
+            action["pages"] = payload["pages"]
         return action
 
     def _run_body(self, body: list[dict],
@@ -511,6 +582,42 @@ class IrVm:
                     break
                 except _Continue:
                     continue
+        elif op == "assign_index":
+            target = self._expr(stmt["target"], scope)
+            index = self._expr(stmt["index"], scope)
+            if not isinstance(target, (dict, list)):
+                raise SabaError(
+                    "代入先が見つかりません。"
+                    "レコードかリストへ代入してください。",
+                    stmt.get("line", 1))
+            current = (target.get(index) if isinstance(target, dict)
+                       else target[index]
+                       if isinstance(index, int)
+                       and -len(target) <= index < len(target)
+                       else None)
+            value = self._apply_assign(
+                current, self._expr(stmt["value"], scope),
+                stmt.get("assign_op", "="))
+            if isinstance(target, dict):
+                target[index] = value
+            else:
+                target[index] = value
+        elif op == "edit_message":
+            target = self._expr(stmt["target"], scope)
+            action = self._message_action("edit_message", stmt, scope)
+            action["target"] = (
+                target.get("id", target.get("name"))
+                if isinstance(target, dict) else to_text(target))
+            self.actions.append(action)
+        elif op == "typing":
+            channel = (self._expr(stmt["channel"], scope)
+                       if stmt.get("channel") is not None else None)
+            self.actions.append({
+                "kind": "typing",
+                "channel": channel.get("id", channel.get("name"))
+                if isinstance(channel, dict)
+                else to_text(channel) if channel is not None
+                else None})
         elif op == "expr":
             self._expr(stmt["value"], scope)
         else:
@@ -624,9 +731,9 @@ class IrVm:
     def _call(self, expr: dict, scope: dict[str, Any]) -> Any:
         name = expr["name"]
         args = [self._expr(a, scope) for a in expr["args"]]
-        if name == "append" and len(args) == 2:
+        if name in ("append", "push") and len(args) == 2:
             args[0].append(args[1])
-            return None
+            return args[0]
         if name in ("len", "count") and len(args) == 1:
             return len(args[0])
         if name in ("member_store_for", "guild_store_for") \
@@ -709,6 +816,11 @@ class IrVm:
             return len(self.pending_reminders) != before
         if name == "list_reminders" and not args:
             return copy.deepcopy(self.pending_reminders)
+
+        # 💡 純粋な組み込み（文字列・数値・レコード・リスト）
+        pure = self._pure_builtin(name, args, expr.get("line", 1))
+        if pure is not _PURE_MISSING:
+            return pure
         if name in self.functions:
             fn = self.functions[name]
             inner = dict(scope)
@@ -724,9 +836,386 @@ class IrVm:
                  "append_record", "recent_records", "count_records",
                  "reminder_count", "schedule_reminder",
                  "cancel_reminder", "list_reminders",
+                 "trim", "strip", "lower", "upper", "title_case", "capitalize", "reverse_text", "lines", "words", "is_blank", "starts_with", "ends_with", "index_of", "find_text", "last_index_of", "remove_prefix", "remove_suffix", "count_text", "replace", "split", "substring", "slice_text", "repeat_text", "pad_left", "pad_right", "truncate_text", "parse_number", "to_number", "to_text", "to_string", "format_number", "round_number", "floor_number", "ceil_number", "abs_number", "percent", "format_percent", "clamp_number", "min_number", "max_number", "keys", "values", "dict_values", "entries", "dict_entries", "dict_get", "get_value", "dict_set", "set_value", "dict_remove", "remove_key", "delete_key", "dict_has", "has_key", "dict_merge", "merge_records", "merge", "dict_from_entries", "range", "enumerate", "sort_list", "sorted_list", "reverse_list", "reversed_list", "unique_list", "unique", "join", "first", "last", "sum",
                  *self.functions]
         raise SabaError(
             f"中間表現の組み込みに対応していません: {name}。"
             + suggestion_suffix(name, known)
             + "Python版ではそのまま実行できます。",
             expr.get("line", 1))
+
+    # 💡 純粋な組み込み。対応しない名前は _PURE_MISSING を返す
+    def _pure_builtin(self, name: str, args: list[Any],
+                      line: int) -> Any:
+        def text(v: Any) -> str:
+            return to_text(v)
+        def num(v: Any) -> float:
+            return float(v)
+        try:
+            if name in ("trim", "strip") and len(args) == 1:
+                return text(args[0]).strip()
+            if name == "lower" and len(args) == 1:
+                return text(args[0]).lower()
+            if name == "upper" and len(args) == 1:
+                return text(args[0]).upper()
+            if name == "title_case" and len(args) == 1:
+                return text(args[0]).title()
+            if name == "capitalize" and len(args) == 1:
+                return text(args[0]).capitalize()
+            if name == "reverse_text" and len(args) == 1:
+                return text(args[0])[::-1]
+            if name == "lines" and len(args) == 1:
+                return text(args[0]).splitlines()[:LIST_LIMIT]
+            if name == "words" and len(args) == 1:
+                return text(args[0]).split()[:LIST_LIMIT]
+            if name == "is_blank" and len(args) == 1:
+                return not text(args[0]).strip()
+            if name == "starts_with" and len(args) == 2:
+                return text(args[0]).startswith(text(args[1]))
+            if name == "ends_with" and len(args) == 2:
+                return text(args[0]).endswith(text(args[1]))
+            if name in ("index_of", "find_text") and len(args) == 2:
+                return text(args[0]).find(text(args[1]))
+            if name == "last_index_of" and len(args) == 2:
+                return text(args[0]).rfind(text(args[1]))
+            if name == "remove_prefix" and len(args) == 2:
+                t, o = text(args[0]), text(args[1])
+                return t[len(o):] if o and t.startswith(o) else t
+            if name == "remove_suffix" and len(args) == 2:
+                t, o = text(args[0]), text(args[1])
+                return t[:-len(o)] if o and t.endswith(o) else t
+            if name == "count_text" and len(args) == 2:
+                if not text(args[1]):
+                    raise SabaError("count_text の2番目が空です。", line)
+                return text(args[0]).count(text(args[1]))
+            if name == "replace" and len(args) == 3:
+                if not text(args[1]):
+                    raise SabaError("replace の2番目が空です。", line)
+                result = text(args[0]).replace(
+                    text(args[1]), text(args[2]))
+                if len(result) > 100000:
+                    raise SabaError("replace の結果が長すぎます。", line)
+                return result
+            if name == "split" and len(args) in (1, 2):
+                if len(args) == 1:
+                    return text(args[0]).split()[:LIST_LIMIT]
+                if not text(args[1]):
+                    raise SabaError("split の区切りが空です。", line)
+                parts = text(args[0]).split(text(args[1]))
+                if len(parts) > LIST_LIMIT:
+                    raise SabaError(
+                        f"split の結果は{LIST_LIMIT}件までです。", line)
+                return parts
+            if name in ("substring", "slice_text") \
+                    and len(args) in (2, 3):
+                t = text(args[0])
+                start = int(num(args[1]))
+                end = int(num(args[2])) if len(args) > 2 else len(t)
+                if start < 0:
+                    start += len(t)
+                if end < 0:
+                    end += len(t)
+                start = min(max(start, 0), len(t))
+                end = min(max(end, 0), len(t))
+                return t[start:end] if end >= start else ""
+            if name == "repeat_text" and len(args) == 2:
+                count = int(num(args[1]))
+                if not 0 <= count <= 10000 \
+                        or len(text(args[0])) * count > 100000:
+                    raise SabaError(
+                        "repeat_text の結果は100000文字までです。", line)
+                return text(args[0]) * count
+            if name in ("pad_left", "pad_right") \
+                    and len(args) in (2, 3):
+                width = int(num(args[1]))
+                fill = text(args[2]) if len(args) > 2 else " "
+                if not 0 <= width <= 10000 or len(fill) != 1:
+                    raise SabaError(
+                        f"{name} の幅は0〜10000、埋める文字は1文字に"
+                        "してください。", line)
+                return (text(args[0]).rjust(width, fill)
+                        if name == "pad_left"
+                        else text(args[0]).ljust(width, fill))
+            if name == "truncate_text" and len(args) in (2, 3):
+                t, limit = text(args[0]), int(num(args[1]))
+                suffix = text(args[2]) if len(args) > 2 else "…"
+                if len(t) <= limit:
+                    return t
+                if limit <= len(suffix):
+                    return suffix[:limit]
+                return t[:limit - len(suffix)] + suffix
+            if name in ("parse_number", "to_number") and len(args) == 1:
+                if isinstance(args[0], (int, float)) \
+                        and not isinstance(args[0], bool):
+                    return args[0]
+                value = float(text(args[0]).strip().replace(",", ""))
+                if not math.isfinite(value):
+                    raise SabaError(
+                        f"{name} の結果が有限の数値ではありません。", line)
+                return int(value) if value.is_integer() else value
+            if name in ("to_text", "to_string") and len(args) == 1:
+                return to_text(args[0])
+            if name == "format_number" and len(args) in (1, 2):
+                decimals = int(num(args[1])) if len(args) > 1 else 0
+                return f"{num(args[0]):,.{decimals}f}"
+            if name == "abs_number" and len(args) == 1:
+                return abs(num(args[0]))
+            if name == "floor_number" and len(args) == 1:
+                return math.floor(num(args[0]))
+            if name == "ceil_number" and len(args) == 1:
+                return math.ceil(num(args[0]))
+            if name == "round_number" and len(args) in (1, 2):
+                digits = int(num(args[1])) if len(args) > 1 else 0
+                factor = 10 ** digits
+                rounded = math.floor(
+                    abs(num(args[0])) * factor + 0.5) / factor
+                if num(args[0]) < 0:
+                    rounded = -rounded
+                return int(rounded) if digits <= 0 else rounded
+            if name in ("percent", "format_percent") \
+                    and len(args) in (1, 2):
+                digits = int(num(args[1])) if len(args) > 1 else 1
+                return f"{num(args[0]) * 100:.{digits}f}%"
+            if name == "clamp_number" and len(args) == 3:
+                return min(max(num(args[0]), num(args[1])),
+                           num(args[2]))
+            if name == "min_number" and len(args) == 2:
+                return min(num(args[0]), num(args[1]))
+            if name == "max_number" and len(args) == 2:
+                return max(num(args[0]), num(args[1]))
+            if name == "keys" and len(args) == 1:
+                return list(args[0].keys())
+            if name in ("values", "dict_values") and len(args) == 1:
+                return list(args[0].values())
+            if name in ("entries", "dict_entries") and len(args) == 1:
+                return [{"key": k, "value": v}
+                        for k, v in args[0].items()]
+            if name in ("dict_get", "get_value") \
+                    and len(args) in (2, 3):
+                return args[0].get(
+                    text(args[1]), args[2] if len(args) > 2 else None)
+            if name in ("dict_set", "set_value") and len(args) == 3:
+                args[0][text(args[1])] = args[2]
+                return args[0]
+            if name in ("dict_remove", "remove_key", "delete_key") \
+                    and len(args) == 2:
+                return args[0].pop(text(args[1]), None)
+            if name in ("dict_has", "has_key") and len(args) == 2:
+                return text(args[1]) in args[0]
+            if name in ("dict_merge", "merge_records", "merge") \
+                    and len(args) == 2:
+                merged = dict(args[0])
+                merged.update(args[1])
+                return merged
+            if name == "dict_from_entries" and len(args) == 1:
+                record = {}
+                for item in args[0]:
+                    if isinstance(item, dict) and "key" in item:
+                        record[to_text(item["key"])] = item.get("value")
+                    elif isinstance(item, list) and len(item) == 2:
+                        record[to_text(item[0])] = item[1]
+                    else:
+                        raise SabaError(
+                            "dict_from_entries には key と value を"
+                            "持つレコードのリストが必要です。", line)
+                return record
+            if name == "range" and len(args) in (1, 2, 3):
+                numbers = [int(num(a)) for a in args]
+                if len(numbers) == 1:
+                    start, end, step = 0, numbers[0], 1
+                elif len(numbers) == 2:
+                    start, end, step = numbers[0], numbers[1], 1
+                else:
+                    start, end, step = numbers
+                if step == 0:
+                    raise SabaError("range の刻みは0にできません。", line)
+                result = list(range(start, end, step))
+                if len(result) > LIST_LIMIT:
+                    raise SabaError(
+                        f"range は{LIST_LIMIT}件までです。", line)
+                return result
+            if name == "enumerate" and len(args) == 1:
+                return [{"index": i, "value": v}
+                        for i, v in enumerate(args[0])]
+            if name in ("sort_list", "sorted_list") \
+                    and len(args) in (1, 2):
+                return sorted(
+                    list(args[0]),
+                    reverse=bool(args[1]) if len(args) > 1 else False)
+            if name in ("reverse_list", "reversed_list") \
+                    and len(args) == 1:
+                return list(reversed(args[0]))
+            if name in ("unique_list", "unique") and len(args) == 1:
+                result = []
+                for item in args[0]:
+                    if item not in result:
+                        result.append(item)
+                return result
+            if name == "join" and len(args) in (1, 2):
+                separator = text(args[1]) if len(args) > 1 else "、"
+                return separator.join(to_text(v) for v in args[0])
+            if name in ("first", "last") and len(args) == 1:
+                if not args[0]:
+                    return None
+                return args[0][0] if name == "first" else args[0][-1]
+            if name == "sum" and len(args) == 1:
+                total = sum(num(v) for v in args[0])
+                return int(total) if float(total).is_integer() else total
+
+            # 💡 日付・時刻
+            if name in ("now", "now_text", "today", "current_time") \
+                    and len(args) in (0, 1):
+                zone = ZoneInfo(text(args[0])) if args else ZoneInfo(
+                    self.ir.get("bot", {}).get("timezone")
+                    or "Asia/Tokyo")
+                moment = datetime.now(timezone.utc)
+                record = self._datetime_record(moment, zone)
+                if name == "now":
+                    return record
+                if name == "now_text":
+                    return record["iso"]
+                return record["date"] if name == "today" \
+                    else record["time"]
+            if name == "timestamp" and len(args) in (0, 1):
+                if not args:
+                    return int(datetime.now(timezone.utc).timestamp())
+                return int(self._parse_moment(args[0]).timestamp())
+            if name in ("date_parts", "parse_datetime") \
+                    and len(args) in (1, 2):
+                zone = ZoneInfo(text(args[1])) if len(args) > 1 \
+                    else ZoneInfo(self.ir.get("bot", {}).get(
+                        "timezone") or "Asia/Tokyo")
+                return self._datetime_record(
+                    self._parse_moment(args[0], zone), zone)
+            if name == "format_datetime" and len(args) in (2, 3):
+                zone = ZoneInfo(text(args[2])) if len(args) > 2 \
+                    else ZoneInfo(self.ir.get("bot", {}).get(
+                        "timezone") or "Asia/Tokyo")
+                pattern = text(args[1])
+                if len(pattern) > 100:
+                    raise SabaError(
+                        "format_datetime の形式は100文字までです。", line)
+                allowed = set("YymdHMSjUWwAaBbBpPzZ%")
+                for code in re.findall(r"%(.)", pattern):
+                    if code not in allowed:
+                        raise SabaError(
+                            f"format_datetime で %{code} は使えません。",
+                            line)
+                return self._parse_moment(
+                    args[0], zone).astimezone(zone).strftime(pattern)
+            if name in ("add_seconds", "add_minutes", "add_hours",
+                        "add_days") and len(args) in (2, 3):
+                zone = ZoneInfo(text(args[2])) if len(args) > 2 \
+                    else ZoneInfo(self.ir.get("bot", {}).get(
+                        "timezone") or "Asia/Tokyo")
+                factor = {"add_seconds": 1, "add_minutes": 60,
+                          "add_hours": 3600,
+                          "add_days": 86400}[name]
+                shifted = self._parse_moment(args[0], zone) \
+                    + timedelta(seconds=num(args[1]) * factor)
+                return self._datetime_record(shifted, zone)["iso"]
+            if name in ("seconds_between", "minutes_between",
+                        "hours_between", "days_between",
+                        "is_before", "is_after") and len(args) == 2:
+                first = self._parse_moment(args[0])
+                second = self._parse_moment(args[1])
+                if name == "is_before":
+                    return first < second
+                if name == "is_after":
+                    return first > second
+                factor = {"seconds_between": 1,
+                          "minutes_between": 60,
+                          "hours_between": 3600,
+                          "days_between": 86400}[name]
+                value = (second - first).total_seconds() / factor
+                return int(value) if float(value).is_integer() else value
+            if name in ("weekday", "weekday_name", "is_today") \
+                    and len(args) in (1, 2):
+                zone = ZoneInfo(text(args[1])) if len(args) > 1 \
+                    else ZoneInfo(self.ir.get("bot", {}).get(
+                        "timezone") or "Asia/Tokyo")
+                record = self._datetime_record(
+                    self._parse_moment(args[0], zone), zone)
+                if name == "weekday":
+                    return record["weekday"]
+                if name == "weekday_name":
+                    return record["weekday_name"]
+                today = self._datetime_record(
+                    datetime.now(timezone.utc), zone)["date"]
+                return record["date"] == today
+            if name == "time_until" and len(args) == 1:
+                return int((self._parse_moment(args[0])
+                            - datetime.now(timezone.utc))
+                           .total_seconds())
+            if name == "duration_text" and len(args) == 1:
+                seconds = int(num(args[0]))
+                sign = "-" if seconds < 0 else ""
+                rest = abs(seconds)
+                days, rest = divmod(rest, 86400)
+                hours, rest = divmod(rest, 3600)
+                minutes, secs = divmod(rest, 60)
+                parts = []
+                if days:
+                    parts.append(f"{days}日")
+                if hours:
+                    parts.append(f"{hours}時間")
+                if minutes:
+                    parts.append(f"{minutes}分")
+                if secs or not parts:
+                    parts.append(f"{secs}秒")
+                return sign + "".join(parts)
+        except SabaError:
+            raise
+        except Exception:
+            raise SabaError(
+                f"{name} の引数が正しくありません。", line) from None
+        return _PURE_MISSING
+
+    # 💡 日時文字列・epoch秒・レコードをUTCのdatetimeへ
+    def _parse_moment(self, value: Any,
+                      zone: ZoneInfo | None = None) -> datetime:
+        zone = zone or ZoneInfo(
+            self.ir.get("bot", {}).get("timezone") or "Asia/Tokyo")
+        if isinstance(value, dict):
+            for key in ("timestamp", "iso", "date"):
+                if key in value:
+                    value = value[key]
+                    break
+        if isinstance(value, (int, float)) \
+                and not isinstance(value, bool):
+            return datetime.fromtimestamp(float(value), timezone.utc)
+        text_value = to_text(value).strip()
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text_value):
+            parsed = datetime.strptime(text_value, "%Y-%m-%d")
+            parsed = parsed.replace(tzinfo=zone)
+        elif re.fullmatch(r"\d{2}:\d{2}(:\d{2})?", text_value):
+            today = datetime.now(timezone.utc).astimezone(zone).date()
+            clock = datetime.strptime(
+                text_value,
+                "%H:%M:%S" if len(text_value) == 8 else "%H:%M")
+            parsed = datetime.combine(today, clock.time(), tzinfo=zone)
+        else:
+            parsed = datetime.fromisoformat(
+                text_value.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=zone)
+        return parsed.astimezone(timezone.utc)
+
+    # 💡 日時レコード（Python版と同じ項目）
+    def _datetime_record(self, moment: datetime,
+                         zone: ZoneInfo) -> dict[str, Any]:
+        local = moment.astimezone(zone)
+        weekday_names = ["monday", "tuesday", "wednesday",
+                         "thursday", "friday", "saturday", "sunday"]
+        return {
+            "iso": local.isoformat(timespec="seconds"),
+            "date": local.strftime("%Y-%m-%d"),
+            "time": local.strftime("%H:%M:%S"),
+            "year": local.year, "month": local.month,
+            "day": local.day, "hour": local.hour,
+            "minute": local.minute, "second": local.second,
+            "weekday": local.isoweekday(),
+            "weekday_name": weekday_names[local.weekday()],
+            "timestamp": int(moment.timestamp()),
+            "timezone": str(zone),
+        }

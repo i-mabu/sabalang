@@ -11,7 +11,7 @@ Discordbot専用言語。拡張子は `.saba`、コマンドは `saba` です。
 
 | 項目 | 内容 |
 |---|---|
-| バージョン | v0.26.0 |
+| バージョン | v0.27.0 |
 | 状態 | 第21段階（実接続の堅牢化） |
 | 実装 | Python 3.11+ |
 | ライセンス | MIT |
@@ -82,14 +82,14 @@ python3 -m pip --version
 実Discordへ接続できる形で入れるおすすめは `pipx` です。
 
 ```bash
-pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.26.0"
+pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.27.0"
 saba --version
 ```
 
 `uv` を使っている場合は次でも同じです。
 
 ```bash
-uv tool install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.26.0"
+uv tool install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.27.0"
 ```
 
 リポジトリを手元に置いて開発する場合は、仮想環境の中で次を使います。
@@ -3200,11 +3200,16 @@ saba doctor bot.saba
 
 ## 中間表現（IR）と各言語の実行系
 
-`saba compile` で `.saba` を中間表現（IR版3、JSON）へ
-コンパイルし、Python・Node.js・Go の各実行系が同じIRを
-読みます。store・schedule・modal・command_group
-（サブコマンド）まで対応しています。対応範囲と安全機構は
-[IR.md](IR.md) を参照してください。
+`saba compile` で `.saba` を中間表現（IR版4、JSON）へ
+コンパイルし、Python・Node.js・TypeScript・Go・C#・Java・
+Rustの各実行系が同じIRを読みます。全言語でdry-runと
+実Discord接続に対応し、store・schedule・modal・
+command_group（サブコマンド）・context_menu・prefix_command・
+reminder・history、Embed／ボタン／選択メニュー／投票／
+ページ送りpayload、edit_message・typing、添字代入、
+純粋な文字列・数値・レコード・リスト・日時組み込みまで
+対応しています。対応範囲と安全機構は[IR.md](IR.md)を
+参照してください。
 
 ```bash
 saba compile examples/ir-bot.saba --out ir-bot.ir.json

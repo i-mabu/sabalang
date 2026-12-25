@@ -1,0 +1,308 @@
+// 📌 Go実行系の単体テスト（IR v4・組み込み・安全機構）
+package main
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// 💡 テスト用IRをJSON文字列から作る
+func testVM(t *testing.T, body string) *VM {
+	t.Helper()
+	irJSON := `{"format":"sabalang-ir","version":4,` +
+		`"bot":{"name":"testbot","intents":["guilds"],` +
+		`"prefix":"!","timezone":"Asia/Tokyo"},` +
+		`"handlers":[],"commands":[{"name":"test",` +
+		`"path":["test"],"description":"t","options":[],` +
+		`"body":` + body + `}],"command_groups":[],` +
+		`"stores":[],"schedules":[],"modals":[],` +
+		`"context_menus":[],"prefix_commands":[],` +
+		`"reminders":[],"histories":[],"functions":[]}`
+	ir, err := parseIR([]byte(irJSON))
+	if err != nil {
+		t.Fatalf("IRを読めません: %v", err)
+	}
+	vm, err := newVM(ir)
+	if err != nil {
+		t.Fatalf("VMを作れません: %v", err)
+	}
+	return vm
+}
+
+// 💡 テスト用コンテキスト
+func testContext() map[string]interface{} {
+	return map[string]interface{}{
+		"bot":    map[string]interface{}{"ping": float64(0)},
+		"guild":  map[string]interface{}{"id": "guild1"},
+		"member": map[string]interface{}{"id": "member1"},
+		"author": map[string]interface{}{"id": "member1"},
+		"channel": map[string]interface{}{
+			"id": "channel1"},
+		"message": map[string]interface{}{
+			"content": "おはよう",
+			"author":  map[string]interface{}{"bot": false}},
+	}
+}
+
+// 💡 コマンドを実行してアクションJSONを返す
+func runTestCommand(t *testing.T, vm *VM) string {
+	t.Helper()
+	if err := vm.runCommand("test",
+		map[string]interface{}{}, testContext()); err != nil {
+		t.Fatalf("実行エラー: %v", err)
+	}
+	out, err := marshalJSONValue(vm.actions)
+	if err != nil {
+		t.Fatalf("JSON化エラー: %v", err)
+	}
+	return string(out)
+}
+
+// 🧪 対応版1〜4だけを受け付け、未知の版は日本語エラー
+func TestParseIRVersions(t *testing.T) {
+	for _, version := range []string{"1", "2", "3", "4"} {
+		_, err := parseIR([]byte(
+			`{"format":"sabalang-ir","version":` + version + `}`))
+		if err != nil {
+			t.Errorf("版%sでエラー: %v", version, err)
+		}
+	}
+	_, err := parseIR([]byte(
+		`{"format":"sabalang-ir","version":5}`))
+	if err == nil ||
+		!strings.Contains(err.Error(), "対応していません") {
+		t.Errorf("未知の版を拒否できていません: %v", err)
+	}
+	_, err = parseIR([]byte(`{"format":"other","version":4}`))
+	if err == nil ||
+		!strings.Contains(err.Error(), "形式が違います") {
+		t.Errorf("形式違いを拒否できていません: %v", err)
+	}
+}
+
+// 🧪 payload v4（selects・poll・pages等）とキー順
+func TestPayloadV4(t *testing.T) {
+	vm := testVM(t, `[
+		{"op":"typing","channel":{"kind":"var","name":"channel"}},
+		{"op":"typing","channel":null},
+		{"op":"reply","value":null,"ephemeral":false,"payload":{
+			"content":{"kind":"literal","value":"選んで @everyone"},
+			"embeds":[],"buttons":[],
+			"selects":[{"id":"fruit","kind":"string",
+				"placeholder":{"kind":"literal","value":"果物"},
+				"options":[{"value":{"kind":"literal","value":"apple"},
+					"label":{"kind":"literal","value":"りんご"},
+					"description":null,"emoji":null,"default":true}],
+				"min_values":1,"max_values":2,"disabled":false,
+				"persistent":true,"channel_types":[],"default":null}],
+			"poll":{"question":{"kind":"literal","value":"どちら"},
+				"answers":[{"text":{"kind":"literal","value":"A"},
+					"emoji":null}],
+				"duration_hours":{"kind":"literal","value":48},
+				"multiple":true},
+			"reference":{"kind":"literal","value":"123"},
+			"stickers":[{"kind":"literal","value":"456"}],
+			"media_urls":[["image",
+				{"kind":"literal","value":"https://example.com/a.png"}]],
+			"pages":[{"content":{"kind":"literal","value":"1ページ"},
+				"embeds":[]}],
+			"timeout":60,"owner_only":true,
+			"allow_mentions":[],"allow_targets":[]}},
+		{"op":"edit_message",
+			"target":{"kind":"literal","value":"999"},
+			"value":{"kind":"literal","value":"編集後"},
+			"payload":null}
+	]`)
+	out := runTestCommand(t, vm)
+	for _, want := range []string{
+		`"kind":"typing","channel":"channel1"`,
+		`"kind":"typing","channel":null`,
+		`"content":"選んで @ everyone"`,
+		`"selects":[{"id":"fruit","kind":"string"`,
+		`"poll":{"question":"どちら"`,
+		`"reference":"123"`, `"stickers":["456"]`,
+		`"media_urls":[["image","https://example.com/a.png"]]`,
+		`"pages":[{"content":"1ページ","embeds":[]}]`,
+		`"kind":"edit_message","text":"編集後"`,
+		`"target":"999"`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("出力に %s がありません: %s", want, out)
+		}
+	}
+	// 💡 payloadのキー順はNode.js実行系と同じ並び
+	keys := []string{`"content"`, `"embeds"`, `"buttons"`,
+		`"selects"`, `"poll"`, `"reference"`, `"stickers"`,
+		`"media_urls"`, `"pages"`, `"timeout"`, `"owner_only"`,
+		`"allow_mentions"`, `"allow_targets"`}
+	last := -1
+	for _, key := range keys {
+		at := strings.Index(out, key)
+		if at < 0 || at < last {
+			t.Errorf("キー順が違います: %s の位置 %d", key, at)
+		}
+		last = at
+	}
+}
+
+// 🧪 append・push・assign_indexが元のリスト・レコードへ効く
+func TestAppendAndAssignIndex(t *testing.T) {
+	vm := testVM(t, `[
+		{"op":"let","name":"xs","value":{"kind":"list","items":[
+			{"kind":"literal","value":1}]}},
+		{"op":"expr","value":{"kind":"call","name":"append","args":[
+			{"kind":"var","name":"xs"},
+			{"kind":"literal","value":2}]}},
+		{"op":"expr","value":{"kind":"call","name":"push","args":[
+			{"kind":"var","name":"xs"},
+			{"kind":"literal","value":3}]}},
+		{"op":"assign_index","target":{"kind":"var","name":"xs"},
+			"index":{"kind":"literal","value":0},"assign_op":"=",
+			"value":{"kind":"literal","value":9}},
+		{"op":"let","name":"rec","value":{"kind":"record","items":[
+			["a",{"kind":"literal","value":1}]]}},
+		{"op":"assign_index","target":{"kind":"var","name":"rec"},
+			"index":{"kind":"literal","value":"b"},
+			"assign_op":"+=", "value":{"kind":"literal","value":2}},
+		{"op":"log","value":{"kind":"template","parts":[
+			{"kind":"var","name":"xs"},"/",
+			{"kind":"call","name":"keys","args":[
+				{"kind":"var","name":"rec"}]},"/",
+			{"kind":"index","target":{"kind":"var","name":"rec"},
+				"index":{"kind":"literal","value":"b"}}]}}
+	]`)
+	out := runTestCommand(t, vm)
+	if !strings.Contains(out, `"text":"9,2,3/a,b/2"`) {
+		t.Errorf("append・assign_indexの結果が違います: %s", out)
+	}
+}
+
+// 🧪 純粋な組み込みと日時の代表例
+func TestPureBuiltins(t *testing.T) {
+	cases := []struct {
+		name string
+		args []interface{}
+		want interface{}
+	}{
+		{"trim", []interface{}{"  hi "}, "hi"},
+		{"title_case", []interface{}{"hello world"}, "Hello World"},
+		{"replace", []interface{}{"aaa", "a", "b"}, "bbb"},
+		{"substring", []interface{}{"abcdef", float64(-2)}, "ef"},
+		{"pad_left", []interface{}{"7", float64(3), "0"}, "007"},
+		{"parse_number", []interface{}{"1,234.5"}, 1234.5},
+		{"format_number", []interface{}{1234567.891, float64(2)},
+			"1,234,567.89"},
+		{"round_number", []interface{}{2.5}, float64(3)},
+		{"round_number", []interface{}{-2.5}, float64(-3)},
+		{"percent", []interface{}{0.1234}, "12.3%"},
+		{"join", []interface{}{
+			&listValue{items: []interface{}{"a", "b"}}}, "a、b"},
+		{"sum", []interface{}{&listValue{items: []interface{}{
+			float64(1), float64(2)}}}, float64(3)},
+		{"duration_text", []interface{}{float64(90061)},
+			"1日1時間1分1秒"},
+		{"weekday_name", []interface{}{"2026-12-25"}, "friday"},
+		{"add_days", []interface{}{"2026-12-25", float64(1)},
+			"2026-12-26T00:00:00+09:00"},
+		{"format_datetime", []interface{}{
+			"2026-12-25T10:30:05+09:00", "%Y/%m/%d %H:%M"},
+			"2026/12/25 10:30"},
+	}
+	for _, tc := range cases {
+		got, handled, err := pureBuiltin(tc.name, tc.args)
+		if !handled || err != nil {
+			t.Errorf("%s: handled=%v err=%v", tc.name, handled, err)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("%s: got %v want %v", tc.name, got, tc.want)
+		}
+	}
+	// 💡 日時レコードの項目とキー順
+	got, handled, err := pureBuiltin("date_parts",
+		[]interface{}{"2026-12-25T10:30:00+09:00"})
+	if !handled || err != nil {
+		t.Fatalf("date_parts: %v", err)
+	}
+	encoded, _ := marshalJSONValue(got)
+	if !strings.HasPrefix(string(encoded),
+		`{"iso":"2026-12-25T10:30:00+09:00","date":"2026-12-25"`) {
+		t.Errorf("日時レコードが違います: %s", encoded)
+	}
+	// 💡 知らない名前と引数不足は未対応として返す
+	if _, handled, _ := pureBuiltin("no_such", nil); handled {
+		t.Error("知らない組み込みを処理してしまいました")
+	}
+	if _, handled, _ := pureBuiltin("trim", nil); handled {
+		t.Error("引数不足を処理してしまいました")
+	}
+	// 💡 空の区切りは日本語エラー
+	if _, _, err := pureBuiltin("split",
+		[]interface{}{"abc", ""}); err == nil ||
+		!strings.Contains(err.Error(), "区切りが空") {
+		t.Errorf("splitの空区切りを拒否できていません: %v", err)
+	}
+}
+
+// 🧪 命令数上限で無限ループを止める
+func TestStepLimit(t *testing.T) {
+	vm := testVM(t, `[
+		{"op":"while","condition":{"kind":"literal","value":true},
+			"body":[{"op":"let","name":"x",
+				"value":{"kind":"literal","value":1}}]}
+	]`)
+	err := vm.runCommand("test",
+		map[string]interface{}{}, testContext())
+	if err == nil ||
+		!strings.Contains(err.Error(), "命令数上限 10000") {
+		t.Errorf("命令数上限で止まっていません: %v", err)
+	}
+}
+
+// 🧪 store保存先はホスト指定時だけ読み書きする
+func TestStorePersistence(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.json")
+	t.Setenv("SABA_IR_STORE_PATH", path)
+	body := `[{"op":"assign_property",
+		"target":{"kind":"var","name":"member_store"},
+		"name":"points","assign_op":"+=", 
+		"value":{"kind":"literal","value":1}},
+		{"op":"log","value":{"kind":"template","parts":[
+			{"kind":"property",
+				"target":{"kind":"var","name":"member_store"},
+				"name":"points"}]}}]`
+	irJSON := `{"format":"sabalang-ir","version":4,` +
+		`"bot":{"name":"t","intents":["guilds"]},` +
+		`"handlers":[],"commands":[{"name":"test","path":["test"],` +
+		`"options":[],"body":` + body + `}],` +
+		`"stores":[{"scope":"member","fields":[{"name":"points",` +
+		`"has_default":true,"default":0}]}],` +
+		`"command_groups":[],"schedules":[],"modals":[],` +
+		`"context_menus":[],"prefix_commands":[],"reminders":[],` +
+		`"histories":[],"functions":[]}`
+	for i, want := range []string{`"text":"1"`, `"text":"2"`} {
+		ir, err := parseIR([]byte(irJSON))
+		if err != nil {
+			t.Fatal(err)
+		}
+		vm, err := newVM(ir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := runTestCommand(t, vm)
+		if !strings.Contains(out, want) {
+			t.Errorf("%d回目のstoreが違います: %s", i+1, out)
+		}
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved map[string]interface{}
+	if json.Unmarshal(raw, &saved) != nil {
+		t.Errorf("保存ファイルがJSONではありません: %s", raw)
+	}
+}

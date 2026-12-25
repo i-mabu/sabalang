@@ -1,20 +1,42 @@
 // 📌 中間表現のJava実行系
 // 💡 Java方式: .sabaを一度IR（JSON）へコンパイルし、この実行系が同じIRを読む。
 // 💡 外部依存なしでjavac/javaだけで動く。JSONの読み書きも自前で、標準ライブラリのみを使う。
-// 💡 現在はdry-run実行（ハンドラ・コマンド・context_menu・prefix_command・store・
-// 💡 schedule・modal・reminder・history・Embed／ボタンpayload）までを通す。
-// 💡 JDA実接続は依存の固定と検証ができないため入れていない。理由と代替はREADME.mdを見る。
+// 💡 dry-run実行（ハンドラ・コマンド・context_menu・prefix_command・store・
+// 💡 schedule・modal・reminder・history・Embed／ボタン／選択メニュー／投票payload）と、
+// 💡 --dry-runなしでのDiscord実接続の両方を通す。
+// 💡 実接続は外部依存を増やさずJDK標準ライブラリのみ（java.net.httpの
+// 💡 HttpClientとWebSocket）でGatewayとREST APIへ接続する。JDAは使わない。
+// 💡 依存固定・監査の負担を避け、標準ライブラリで安全に配布するための判断で、
+// 💡 理由と対応範囲はREADME.mdを見る。JDK 11以降を前提にする。
 // 💡 安全機構（命令数上限・メンション無効化・未知版拒否）は他実行系と共通で、
 // 💡 任意コード実行・無制限ファイル／ネットワーク・プロセス起動・
-// 💡 環境変数／トークン読み取りの逃げ道は中間表現の命令にも実行系にも入れない。
-// 💡 実接続しないためトークンは読まない。storeの保存先だけはホストが
-// 💡 SABA_IR_STORE_PATHで指定した場合に限り読み書きし、プログラムからは見えない。
+// 💡 環境変数読み取りの逃げ道は中間表現の命令にも実行系にも入れない。
+// 💡 トークンは実接続時にランタイムだけが環境変数DISCORD_TOKENから読み、
+// 💡 プログラムからは見えない。接続先はDiscordの固定ホストだけに限る。
+// 💡 storeの保存先だけはホストがSABA_IR_STORE_PATHで指定した場合に限り
+// 💡 読み書きし、プログラムからは見えない。
 import java.io.IOException;
+import java.net.URI;
+import java.net.URLEncoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.net.http.WebSocket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.attribute.PosixFilePermission;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.EnumSet;
@@ -23,6 +45,15 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class SabaVm {
     // 💡 安全機構: 命令数上限と対応IR版は全実行系で共通
@@ -67,10 +98,10 @@ public class SabaVm {
         Object version = ir.get("version");
         double v = version instanceof Number
             ? ((Number) version).doubleValue() : Double.NaN;
-        if (v != 1 && v != 2 && v != 3) {
+        if (v != 1 && v != 2 && v != 3 && v != 4) {
             throw new SabaError(
                 "中間表現の版に対応していません: " + toText(version)
-                    + "（対応: 1, 2, 3）。"
+                    + "（対応: 1, 2, 3, 4）。"
                     + "saba compile で作り直してください。");
         }
         this.ir = ir;
@@ -442,15 +473,12 @@ public class SabaVm {
         return v;
     }
 
-    // 📌 Embed・ボタンpayload
-    Map<String, Object> payload(Object raw, Map<String, Object> scope) {
-        Map<String, Object> payload = obj(raw);
-        if (payload == null) {
-            return null;
-        }
-        List<Object> allow = list(payload, "allow_mentions");
-        List<Object> embeds = new ArrayList<Object>();
-        for (Object embedValue : list(payload, "embeds")) {
+    // 📌 Embed・ボタン・選択メニュー・投票payload
+    // 💡 評価済みpayloadのキー順はNode.js実行系のpayload()に合わせる
+    private List<Object> evalEmbeds(List<Object> embeds,
+            List<Object> allow, Map<String, Object> scope) {
+        List<Object> out = new ArrayList<Object>();
+        for (Object embedValue : embeds) {
             Map<String, Object> embed = obj(embedValue);
             Map<String, Object> item = new LinkedHashMap<String, Object>();
             if (embed != null) {
@@ -483,8 +511,19 @@ public class SabaVm {
                 }
                 item.put("fields", fields);
             }
-            embeds.add(item);
+            out.add(item);
         }
+        return out;
+    }
+
+    Map<String, Object> payload(Object raw, Map<String, Object> scope) {
+        Map<String, Object> payload = obj(raw);
+        if (payload == null) {
+            return null;
+        }
+        List<Object> allow = list(payload, "allow_mentions");
+        List<Object> embeds = evalEmbeds(list(payload, "embeds"),
+            allow, scope);
         List<Object> buttons = new ArrayList<Object>();
         for (Object buttonValue : list(payload, "buttons")) {
             Map<String, Object> b = obj(buttonValue);
@@ -506,10 +545,114 @@ public class SabaVm {
                 Boolean.TRUE.equals(b.get("persistent")));
             buttons.add(button);
         }
+        List<Object> selects = new ArrayList<Object>();
+        for (Object selectValue : list(payload, "selects")) {
+            Map<String, Object> sel = obj(selectValue);
+            if (sel == null) {
+                continue;
+            }
+            List<Object> options = new ArrayList<Object>();
+            for (Object optionValue : list(sel, "options")) {
+                Map<String, Object> o = obj(optionValue);
+                if (o == null) {
+                    continue;
+                }
+                Map<String, Object> option =
+                    new LinkedHashMap<String, Object>();
+                option.put("value", expr(obj(o.get("value")), scope));
+                option.put("label", neutralize(
+                    toText(expr(obj(o.get("label")), scope)), allow));
+                option.put("description", o.get("description") != null
+                    ? neutralize(toText(expr(
+                        obj(o.get("description")), scope)), allow) : null);
+                option.put("emoji", o.get("emoji") != null
+                    ? expr(obj(o.get("emoji")), scope) : null);
+                option.put("default",
+                    Boolean.TRUE.equals(o.get("default")));
+                options.add(option);
+            }
+            Map<String, Object> select = new LinkedHashMap<String, Object>();
+            select.put("id", str(sel, "id"));
+            String kind = str(sel, "kind");
+            select.put("kind", kind.isEmpty() ? "string" : kind);
+            select.put("placeholder", sel.get("placeholder") != null
+                ? neutralize(toText(expr(
+                    obj(sel.get("placeholder")), scope)), allow) : null);
+            select.put("options", options);
+            select.put("min_values", sel.get("min_values") != null
+                ? sel.get("min_values") : Double.valueOf(1));
+            select.put("max_values", sel.get("max_values") != null
+                ? sel.get("max_values") : Double.valueOf(1));
+            select.put("disabled", Boolean.TRUE.equals(sel.get("disabled")));
+            select.put("persistent",
+                Boolean.TRUE.equals(sel.get("persistent")));
+            select.put("channel_types", sel.get("channel_types") != null
+                ? sel.get("channel_types") : new ArrayList<Object>());
+            select.put("default", sel.get("default") != null
+                ? expr(obj(sel.get("default")), scope) : null);
+            selects.add(select);
+        }
+        Map<String, Object> poll = null;
+        Map<String, Object> pollRaw = obj(payload.get("poll"));
+        if (pollRaw != null) {
+            List<Object> answers = new ArrayList<Object>();
+            for (Object answerValue : list(pollRaw, "answers")) {
+                Map<String, Object> a = obj(answerValue);
+                if (a == null) {
+                    continue;
+                }
+                Map<String, Object> answer =
+                    new LinkedHashMap<String, Object>();
+                answer.put("text", neutralize(
+                    toText(expr(obj(a.get("text")), scope)), allow));
+                answer.put("emoji", a.get("emoji") != null
+                    ? expr(obj(a.get("emoji")), scope) : null);
+                answers.add(answer);
+            }
+            poll = new LinkedHashMap<String, Object>();
+            poll.put("question", pollRaw.get("question") != null
+                ? neutralize(toText(expr(
+                    obj(pollRaw.get("question")), scope)), allow) : null);
+            poll.put("answers", answers);
+            poll.put("duration_hours",
+                pollRaw.get("duration_hours") != null
+                    ? expr(obj(pollRaw.get("duration_hours")), scope)
+                    : null);
+            poll.put("multiple",
+                Boolean.TRUE.equals(pollRaw.get("multiple")));
+        }
         Object content = null;
         if (payload.get("content") != null) {
             content = neutralize(
                 toText(expr(obj(payload.get("content")), scope)), allow);
+        }
+        List<Object> stickers = new ArrayList<Object>();
+        for (Object stickerValue : list(payload, "stickers")) {
+            stickers.add(expr(obj(stickerValue), scope));
+        }
+        List<Object> mediaUrls = new ArrayList<Object>();
+        for (Object mediaValue : list(payload, "media_urls")) {
+            List<Object> pair = asList(mediaValue);
+            if (pair == null || pair.size() < 2) {
+                continue;
+            }
+            List<Object> item = new ArrayList<Object>();
+            item.add(pair.get(0));
+            item.add(toText(expr(obj(pair.get(1)), scope)));
+            mediaUrls.add(item);
+        }
+        List<Object> pages = new ArrayList<Object>();
+        for (Object pageValue : list(payload, "pages")) {
+            Map<String, Object> page = obj(pageValue);
+            Map<String, Object> item = new LinkedHashMap<String, Object>();
+            item.put("content", page != null
+                    && page.get("content") != null
+                ? neutralize(toText(expr(
+                    obj(page.get("content")), scope)), allow) : null);
+            item.put("embeds", evalEmbeds(
+                page != null ? list(page, "embeds")
+                    : new ArrayList<Object>(), allow, scope));
+            pages.add(item);
         }
         List<Object> targets = new ArrayList<Object>();
         for (Object targetValue : list(payload, "allow_targets")) {
@@ -519,6 +662,13 @@ public class SabaVm {
         out.put("content", content);
         out.put("embeds", embeds);
         out.put("buttons", buttons);
+        out.put("selects", selects);
+        out.put("poll", poll);
+        out.put("reference", payload.get("reference") != null
+            ? expr(obj(payload.get("reference")), scope) : null);
+        out.put("stickers", stickers);
+        out.put("media_urls", mediaUrls);
+        out.put("pages", pages);
         out.put("timeout", payload.get("timeout"));
         out.put("owner_only", Boolean.TRUE.equals(payload.get("owner_only")));
         out.put("allow_mentions", allow);
@@ -545,6 +695,9 @@ public class SabaVm {
             action.put("payload", payload);
             action.put("embeds", payload.get("embeds"));
             action.put("buttons", payload.get("buttons"));
+            action.put("selects", payload.get("selects"));
+            action.put("poll", payload.get("poll"));
+            action.put("pages", payload.get("pages"));
         }
         return action;
     }
@@ -836,6 +989,67 @@ public class SabaVm {
                     break;
                 }
             }
+        } else if ("assign_index".equals(op)) {
+            Object target = expr(obj(stmt.get("target")), scope);
+            Object index = expr(obj(stmt.get("index")), scope);
+            Map<String, Object> record = obj(target);
+            List<Object> array = asList(target);
+            if (record == null && array == null) {
+                throw new SabaError("代入先が見つかりません。"
+                    + "レコードかリストへ代入してください。");
+            }
+            Object value = expr(obj(stmt.get("value")), scope);
+            if (record != null) {
+                String key = toText(index);
+                record.put(key, applyAssign(record.get(key), value,
+                    str(stmt, "assign_op")));
+            } else {
+                int i = (int) asFloat(index);
+                if (i < 0) {
+                    i += array.size();
+                }
+                if (i < 0) {
+                    throw new SabaError(
+                        "範囲外です: " + toText(index) + lineSuffix(stmt));
+                }
+                while (array.size() <= i) {
+                    array.add(null);
+                }
+                array.set(i, applyAssign(array.get(i), value,
+                    str(stmt, "assign_op")));
+            }
+        } else if ("edit_message".equals(op)) {
+            Object target = expr(obj(stmt.get("target")), scope);
+            Map<String, Object> action =
+                messageAction("edit_message", stmt, scope);
+            Map<String, Object> targetMap = obj(target);
+            if (targetMap != null) {
+                Object label = targetMap.get("id") != null
+                    ? targetMap.get("id") : targetMap.get("name");
+                if (label != null) {
+                    action.put("target", label);
+                }
+            } else {
+                action.put("target", toText(target));
+            }
+            actions.add(action);
+        } else if ("typing".equals(op)) {
+            Object channel = stmt.get("channel") != null
+                ? expr(obj(stmt.get("channel")), scope) : null;
+            Map<String, Object> action = new LinkedHashMap<String, Object>();
+            action.put("kind", "typing");
+            Map<String, Object> channelMap = obj(channel);
+            if (channelMap != null) {
+                Object label = channelMap.get("id") != null
+                    ? channelMap.get("id") : channelMap.get("name");
+                if (label != null) {
+                    action.put("channel", label);
+                }
+            } else {
+                action.put("channel",
+                    channel != null ? toText(channel) : null);
+            }
+            actions.add(action);
         } else if ("expr".equals(op)) {
             expr(obj(stmt.get("value")), scope);
         } else {
@@ -1053,14 +1267,16 @@ public class SabaVm {
         for (Object argValue : list(expr, "args")) {
             args.add(expr(obj(argValue), scope));
         }
-        if ("append".equals(name) && args.size() == 2) {
+        if (("append".equals(name) || "push".equals(name))
+                && args.size() == 2) {
             List<Object> arr = asList(args.get(0));
             if (arr == null) {
                 throw new SabaError(
-                    "append の対象はリストにしてください。" + lineSuffix(expr));
+                    name + " の対象はリストにしてください。"
+                    + lineSuffix(expr));
             }
             arr.add(args.get(1));
-            return null;
+            return arr;
         }
         if (("len".equals(name) || "count".equals(name))
                 && args.size() == 1) {
@@ -1216,6 +1432,10 @@ public class SabaVm {
         if ("list_reminders".equals(name) && args.isEmpty()) {
             return cloneValue(pendingReminders());
         }
+        Object pure = pureBuiltin(name, args);
+        if (pure != PURE_MISSING) {
+            return pure;
+        }
         Map<String, Object> fn = functions.get(name);
         if (fn != null) {
             if (callDepth >= MAX_CALL_DEPTH) {
@@ -1245,14 +1465,909 @@ public class SabaVm {
             return null;
         }
         List<String> known = new ArrayList<String>(Arrays.asList(
-            "append", "len", "count", "text", "number", "integer",
-            "member_store_for", "guild_store_for", "append_record",
-            "recent_records", "count_records", "reminder_count",
-            "schedule_reminder", "cancel_reminder", "list_reminders"));
+            "append", "push", "len", "count", "text", "number",
+            "integer", "member_store_for", "guild_store_for",
+            "append_record", "recent_records", "count_records",
+            "reminder_count", "schedule_reminder", "cancel_reminder",
+            "list_reminders", "trim", "strip", "lower", "upper",
+            "title_case", "capitalize", "reverse_text", "lines",
+            "words", "is_blank", "starts_with", "ends_with",
+            "index_of", "find_text", "last_index_of", "remove_prefix",
+            "remove_suffix", "count_text", "replace", "split",
+            "substring", "slice_text", "repeat_text", "pad_left",
+            "pad_right", "truncate_text", "parse_number", "to_number",
+            "to_text", "to_string", "format_number", "round_number",
+            "floor_number", "ceil_number", "abs_number", "percent",
+            "format_percent", "clamp_number", "min_number",
+            "max_number", "keys", "values", "dict_values", "entries",
+            "dict_entries", "dict_get", "get_value", "dict_set",
+            "set_value", "dict_remove", "remove_key", "delete_key",
+            "dict_has", "has_key", "dict_merge", "merge_records",
+            "merge", "dict_from_entries", "range", "enumerate",
+            "sort_list", "sorted_list", "reverse_list",
+            "reversed_list", "unique_list", "unique", "join", "first",
+            "last", "sum", "now", "now_text", "today", "current_time",
+            "timestamp", "date_parts", "parse_datetime",
+            "format_datetime", "add_seconds", "add_minutes",
+            "add_hours", "add_days", "seconds_between",
+            "minutes_between", "hours_between", "days_between",
+            "is_before", "is_after", "weekday", "weekday_name",
+            "is_today", "time_until", "duration_text"));
         known.addAll(functions.keySet());
         throw new SabaError("中間表現の組み込みに対応していません: " + name
             + "。" + suggestion(name, known)
             + "Python版ではそのまま実行できます。" + lineSuffix(expr));
+    }
+
+    // 📌 純粋な組み込み（文字列・数値・レコード・リスト・日時）
+    // 💡 Node.js実行系のpureBuiltinと意味論をそろえる。
+    // 💡 対応しない名前・引数の個数はPURE_MISSINGを返して次へ回す
+    private static final Object PURE_MISSING = new Object();
+
+    private static double num(Object value) {
+        return asFloat(value);
+    }
+
+    private static int truncInt(Object value) {
+        double d = asFloat(value);
+        if (Double.isNaN(d)) {
+            return 0;
+        }
+        if (d > Integer.MAX_VALUE) {
+            return Integer.MAX_VALUE;
+        }
+        if (d < Integer.MIN_VALUE) {
+            return Integer.MIN_VALUE;
+        }
+        return (int) d;
+    }
+
+    private static double roundHalf(double value, int digits) {
+        double factor = Math.pow(10, digits);
+        double rounded = Math.floor(Math.abs(value) * factor + 0.5)
+            / factor;
+        double signed = value < 0 ? -rounded : rounded;
+        return digits <= 0 ? (double) (long) signed : signed;
+    }
+
+    // 💡 JavaScriptのsliceと同じ範囲の丸め方
+    private static String jsSlice(String s, int start, int end) {
+        int from = start < 0 ? Math.max(s.length() + start, 0)
+            : Math.min(start, s.length());
+        int to = end < 0 ? Math.max(s.length() + end, 0)
+            : Math.min(end, s.length());
+        return to >= from ? s.substring(from, to) : "";
+    }
+
+    private static List<Object> stringList(List<String> items) {
+        List<Object> out = new ArrayList<Object>();
+        out.addAll(items);
+        return out;
+    }
+
+    private static Map<String, Object> requireRecord(Object value,
+            String name) {
+        Map<String, Object> record = obj(value);
+        if (record == null) {
+            throw new SabaError(name + " の対象はレコードにしてください。");
+        }
+        return record;
+    }
+
+    private static List<Object> requireList(Object value, String name) {
+        List<Object> list = asList(value);
+        if (list == null) {
+            throw new SabaError(name + " の対象はリストにしてください。");
+        }
+        return list;
+    }
+
+    Object pureBuiltin(String name, List<Object> args) {
+        int argc = args.size();
+        // 📌 文字列の組み込み
+        if ("trim".equals(name) || "strip".equals(name)) {
+            return argc == 1 ? toText(args.get(0)).trim() : PURE_MISSING;
+        }
+        if ("lower".equals(name)) {
+            return argc == 1
+                ? toText(args.get(0)).toLowerCase(java.util.Locale.ROOT)
+                : PURE_MISSING;
+        }
+        if ("upper".equals(name)) {
+            return argc == 1
+                ? toText(args.get(0)).toUpperCase(java.util.Locale.ROOT)
+                : PURE_MISSING;
+        }
+        if ("title_case".equals(name)) {
+            if (argc != 1) {
+                return PURE_MISSING;
+            }
+            String lowered =
+                toText(args.get(0)).toLowerCase(java.util.Locale.ROOT);
+            Matcher m = Pattern.compile("(^|[^A-Za-z])([a-z])")
+                .matcher(lowered);
+            StringBuffer b = new StringBuffer();
+            while (m.find()) {
+                m.appendReplacement(b, Matcher.quoteReplacement(
+                    m.group(1) + m.group(2).toUpperCase(
+                        java.util.Locale.ROOT)));
+            }
+            m.appendTail(b);
+            return b.toString();
+        }
+        if ("capitalize".equals(name)) {
+            if (argc != 1) {
+                return PURE_MISSING;
+            }
+            String s = toText(args.get(0));
+            if (s.isEmpty()) {
+                return s;
+            }
+            return s.substring(0, 1).toUpperCase(java.util.Locale.ROOT)
+                + s.substring(1).toLowerCase(java.util.Locale.ROOT);
+        }
+        if ("reverse_text".equals(name)) {
+            if (argc != 1) {
+                return PURE_MISSING;
+            }
+            int[] points = toText(args.get(0)).codePoints().toArray();
+            StringBuilder b = new StringBuilder();
+            for (int i = points.length - 1; i >= 0; i--) {
+                b.appendCodePoint(points[i]);
+            }
+            return b.toString();
+        }
+        if ("lines".equals(name)) {
+            if (argc != 1) {
+                return PURE_MISSING;
+            }
+            String[] parts = toText(args.get(0)).split("\r\n|\r|\n", -1);
+            List<String> out = new ArrayList<String>();
+            for (int i = 0; i < parts.length && i < 10000; i++) {
+                out.add(parts[i]);
+            }
+            return stringList(out);
+        }
+        if ("words".equals(name) || ("split".equals(name) && argc == 1)) {
+            if (argc != 1) {
+                return PURE_MISSING;
+            }
+            List<String> out = new ArrayList<String>();
+            for (String part : Pattern.compile("\\s+",
+                    Pattern.UNICODE_CHARACTER_CLASS)
+                    .split(toText(args.get(0)))) {
+                if (!part.isEmpty() && out.size() < 10000) {
+                    out.add(part);
+                }
+            }
+            return stringList(out);
+        }
+        if ("is_blank".equals(name)) {
+            return argc == 1
+                ? Boolean.valueOf(toText(args.get(0)).trim().isEmpty())
+                : PURE_MISSING;
+        }
+        if ("starts_with".equals(name)) {
+            return argc == 2 ? Boolean.valueOf(
+                toText(args.get(0)).startsWith(toText(args.get(1))))
+                : PURE_MISSING;
+        }
+        if ("ends_with".equals(name)) {
+            return argc == 2 ? Boolean.valueOf(
+                toText(args.get(0)).endsWith(toText(args.get(1))))
+                : PURE_MISSING;
+        }
+        if ("index_of".equals(name) || "find_text".equals(name)) {
+            return argc == 2 ? Double.valueOf(
+                toText(args.get(0)).indexOf(toText(args.get(1))))
+                : PURE_MISSING;
+        }
+        if ("last_index_of".equals(name)) {
+            return argc == 2 ? Double.valueOf(
+                toText(args.get(0)).lastIndexOf(toText(args.get(1))))
+                : PURE_MISSING;
+        }
+        if ("remove_prefix".equals(name)) {
+            if (argc != 2) {
+                return PURE_MISSING;
+            }
+            String a = toText(args.get(0));
+            String b = toText(args.get(1));
+            return !b.isEmpty() && a.startsWith(b)
+                ? a.substring(b.length()) : a;
+        }
+        if ("remove_suffix".equals(name)) {
+            if (argc != 2) {
+                return PURE_MISSING;
+            }
+            String a = toText(args.get(0));
+            String b = toText(args.get(1));
+            return !b.isEmpty() && a.endsWith(b)
+                ? a.substring(0, a.length() - b.length()) : a;
+        }
+        if ("count_text".equals(name)) {
+            if (argc != 2) {
+                return PURE_MISSING;
+            }
+            String needle = toText(args.get(1));
+            if (needle.isEmpty()) {
+                throw new SabaError("count_text の2番目が空です。");
+            }
+            String haystack = toText(args.get(0));
+            int count = 0;
+            int at = haystack.indexOf(needle);
+            while (at >= 0) {
+                count += 1;
+                at = haystack.indexOf(needle, at + needle.length());
+            }
+            return Double.valueOf(count);
+        }
+        if ("replace".equals(name)) {
+            if (argc != 3) {
+                return PURE_MISSING;
+            }
+            String from = toText(args.get(1));
+            if (from.isEmpty()) {
+                throw new SabaError("replace の2番目が空です。");
+            }
+            String result = toText(args.get(0))
+                .replace(from, toText(args.get(2)));
+            if (result.length() > 100000) {
+                throw new SabaError("replace の結果が長すぎます。");
+            }
+            return result;
+        }
+        if ("split".equals(name)) {
+            if (argc != 2) {
+                return PURE_MISSING;
+            }
+            String separator = toText(args.get(1));
+            if (separator.isEmpty()) {
+                throw new SabaError("split の区切りが空です。");
+            }
+            String text = toText(args.get(0));
+            List<String> out = new ArrayList<String>();
+            int from = 0;
+            int at = text.indexOf(separator, from);
+            while (at >= 0) {
+                out.add(text.substring(from, at));
+                from = at + separator.length();
+                at = text.indexOf(separator, from);
+            }
+            out.add(text.substring(from));
+            if (out.size() > 10000) {
+                throw new SabaError("split の結果は10000件までです。");
+            }
+            return stringList(out);
+        }
+        if ("substring".equals(name) || "slice_text".equals(name)) {
+            if (argc < 2 || argc > 3) {
+                return PURE_MISSING;
+            }
+            String s = toText(args.get(0));
+            int start = truncInt(args.get(1));
+            int end = argc > 2 ? truncInt(args.get(2)) : s.length();
+            if (start < 0) {
+                start += s.length();
+            }
+            if (end < 0) {
+                end += s.length();
+            }
+            start = Math.min(Math.max(start, 0), s.length());
+            end = Math.min(Math.max(end, 0), s.length());
+            return end >= start ? s.substring(start, end) : "";
+        }
+        if ("repeat_text".equals(name)) {
+            if (argc != 2) {
+                return PURE_MISSING;
+            }
+            int count = truncInt(args.get(1));
+            String s = toText(args.get(0));
+            if (count < 0 || count > 10000
+                    || (long) s.length() * count > 100000) {
+                throw new SabaError(
+                    "repeat_text の結果は100000文字までです。");
+            }
+            StringBuilder b = new StringBuilder();
+            for (int i = 0; i < count; i++) {
+                b.append(s);
+            }
+            return b.toString();
+        }
+        if ("pad_left".equals(name) || "pad_right".equals(name)) {
+            if (argc < 2 || argc > 3) {
+                return PURE_MISSING;
+            }
+            int width = truncInt(args.get(1));
+            String fill = argc > 2 ? toText(args.get(2)) : " ";
+            if (width < 0 || width > 10000 || fill.length() != 1) {
+                throw new SabaError(name
+                    + " の幅は0〜10000、埋める文字は1文字にしてください。");
+            }
+            String s = toText(args.get(0));
+            StringBuilder pad = new StringBuilder();
+            while (pad.length() + s.length() < width) {
+                pad.append(fill);
+            }
+            return "pad_left".equals(name)
+                ? pad.toString() + s : s + pad.toString();
+        }
+        if ("truncate_text".equals(name)) {
+            if (argc < 2 || argc > 3) {
+                return PURE_MISSING;
+            }
+            String s = toText(args.get(0));
+            int limit = truncInt(args.get(1));
+            String suffix = argc > 2 ? toText(args.get(2)) : "…";
+            if (s.length() <= limit) {
+                return s;
+            }
+            if (limit <= suffix.length()) {
+                return jsSlice(suffix, 0, limit);
+            }
+            return s.substring(0, limit - suffix.length()) + suffix;
+        }
+        // 📌 数値の組み込み
+        if ("parse_number".equals(name) || "to_number".equals(name)) {
+            if (argc != 1) {
+                return PURE_MISSING;
+            }
+            if (args.get(0) instanceof Number) {
+                return args.get(0);
+            }
+            String text = toText(args.get(0)).trim().replace(",", "");
+            double value;
+            if (text.isEmpty()) {
+                value = 0;
+            } else {
+                try {
+                    value = Double.parseDouble(text);
+                } catch (NumberFormatException e) {
+                    value = Double.NaN;
+                }
+            }
+            if (Double.isNaN(value) || Double.isInfinite(value)) {
+                String shown = toText(args.get(0));
+                throw new SabaError(name + " で数値にできませんでした: "
+                    + shown.substring(0, Math.min(50, shown.length())));
+            }
+            return Double.valueOf(value == Math.rint(value)
+                ? (double) (long) value : value);
+        }
+        if ("to_text".equals(name) || "to_string".equals(name)) {
+            return argc == 1 ? toText(args.get(0)) : PURE_MISSING;
+        }
+        if ("format_number".equals(name)) {
+            if (argc < 1 || argc > 2) {
+                return PURE_MISSING;
+            }
+            int digits = argc > 1 ? truncInt(args.get(1)) : 0;
+            if (digits < 0 || digits > 100) {
+                throw new SabaError(
+                    "format_number の小数桁は0〜100にしてください。");
+            }
+            java.text.DecimalFormat format = new java.text.DecimalFormat(
+                "#,##0", java.text.DecimalFormatSymbols.getInstance(
+                    java.util.Locale.US));
+            format.setMinimumFractionDigits(digits);
+            format.setMaximumFractionDigits(digits);
+            format.setRoundingMode(java.math.RoundingMode.HALF_UP);
+            return format.format(num(args.get(0)));
+        }
+        if ("abs_number".equals(name)) {
+            return argc == 1 ? Double.valueOf(Math.abs(num(args.get(0))))
+                : PURE_MISSING;
+        }
+        if ("floor_number".equals(name)) {
+            return argc == 1
+                ? Double.valueOf(Math.floor(num(args.get(0))))
+                : PURE_MISSING;
+        }
+        if ("ceil_number".equals(name)) {
+            return argc == 1 ? Double.valueOf(Math.ceil(num(args.get(0))))
+                : PURE_MISSING;
+        }
+        if ("round_number".equals(name)) {
+            return argc >= 1 && argc <= 2
+                ? Double.valueOf(roundHalf(num(args.get(0)),
+                    argc > 1 ? truncInt(args.get(1)) : 0))
+                : PURE_MISSING;
+        }
+        if ("percent".equals(name) || "format_percent".equals(name)) {
+            if (argc < 1 || argc > 2) {
+                return PURE_MISSING;
+            }
+            int digits = argc > 1 ? truncInt(args.get(1)) : 1;
+            double value = roundHalf(num(args.get(0)) * 100, digits);
+            if (digits <= 0) {
+                return (long) value + "%";
+            }
+            return String.format(java.util.Locale.US,
+                "%." + digits + "f%%", value);
+        }
+        if ("clamp_number".equals(name)) {
+            return argc == 3 ? Double.valueOf(Math.min(
+                Math.max(num(args.get(0)), num(args.get(1))),
+                num(args.get(2)))) : PURE_MISSING;
+        }
+        if ("min_number".equals(name)) {
+            return argc == 2 ? Double.valueOf(
+                Math.min(num(args.get(0)), num(args.get(1))))
+                : PURE_MISSING;
+        }
+        if ("max_number".equals(name)) {
+            return argc == 2 ? Double.valueOf(
+                Math.max(num(args.get(0)), num(args.get(1))))
+                : PURE_MISSING;
+        }
+        // 📌 レコードの組み込み
+        if ("keys".equals(name)) {
+            if (argc != 1) {
+                return PURE_MISSING;
+            }
+            return stringList(new ArrayList<String>(
+                requireRecord(args.get(0), name).keySet()));
+        }
+        if ("values".equals(name) || "dict_values".equals(name)) {
+            if (argc != 1) {
+                return PURE_MISSING;
+            }
+            return new ArrayList<Object>(
+                requireRecord(args.get(0), name).values());
+        }
+        if ("entries".equals(name) || "dict_entries".equals(name)) {
+            if (argc != 1) {
+                return PURE_MISSING;
+            }
+            List<Object> out = new ArrayList<Object>();
+            for (Map.Entry<String, Object> e
+                    : requireRecord(args.get(0), name).entrySet()) {
+                Map<String, Object> entry =
+                    new LinkedHashMap<String, Object>();
+                entry.put("key", e.getKey());
+                entry.put("value", e.getValue());
+                out.add(entry);
+            }
+            return out;
+        }
+        if ("dict_get".equals(name) || "get_value".equals(name)) {
+            if (argc < 2 || argc > 3) {
+                return PURE_MISSING;
+            }
+            Object value = requireRecord(args.get(0), name)
+                .get(toText(args.get(1)));
+            return value != null ? value
+                : argc > 2 ? args.get(2) : null;
+        }
+        if ("dict_set".equals(name) || "set_value".equals(name)) {
+            if (argc != 3) {
+                return PURE_MISSING;
+            }
+            Map<String, Object> record = requireRecord(args.get(0), name);
+            record.put(toText(args.get(1)), args.get(2));
+            return record;
+        }
+        if ("dict_remove".equals(name) || "remove_key".equals(name)
+                || "delete_key".equals(name)) {
+            if (argc != 2) {
+                return PURE_MISSING;
+            }
+            Object value = requireRecord(args.get(0), name)
+                .remove(toText(args.get(1)));
+            return value;
+        }
+        if ("dict_has".equals(name) || "has_key".equals(name)) {
+            return argc == 2 ? Boolean.valueOf(
+                requireRecord(args.get(0), name)
+                    .containsKey(toText(args.get(1)))) : PURE_MISSING;
+        }
+        if ("dict_merge".equals(name) || "merge_records".equals(name)
+                || "merge".equals(name)) {
+            if (argc != 2) {
+                return PURE_MISSING;
+            }
+            Map<String, Object> out = new LinkedHashMap<String, Object>(
+                requireRecord(args.get(0), name));
+            out.putAll(requireRecord(args.get(1), name));
+            return out;
+        }
+        if ("dict_from_entries".equals(name)) {
+            if (argc != 1) {
+                return PURE_MISSING;
+            }
+            Map<String, Object> record = new LinkedHashMap<String, Object>();
+            for (Object item : requireList(args.get(0), name)) {
+                Map<String, Object> entry = obj(item);
+                List<Object> pair = asList(item);
+                if (entry != null && entry.containsKey("key")) {
+                    record.put(toText(entry.get("key")),
+                        entry.get("value"));
+                } else if (pair != null && pair.size() == 2) {
+                    record.put(toText(pair.get(0)), pair.get(1));
+                } else {
+                    throw new SabaError("dict_from_entries には key と"
+                        + " value を持つレコードのリストが必要です。");
+                }
+            }
+            return record;
+        }
+        // 📌 リストの組み込み
+        if ("range".equals(name)) {
+            if (argc < 1 || argc > 3) {
+                return PURE_MISSING;
+            }
+            int start;
+            int end;
+            int step;
+            if (argc == 1) {
+                start = 0;
+                end = truncInt(args.get(0));
+                step = 1;
+            } else if (argc == 2) {
+                start = truncInt(args.get(0));
+                end = truncInt(args.get(1));
+                step = 1;
+            } else {
+                start = truncInt(args.get(0));
+                end = truncInt(args.get(1));
+                step = truncInt(args.get(2));
+            }
+            if (step == 0) {
+                throw new SabaError("range の刻みは0にできません。");
+            }
+            List<Object> out = new ArrayList<Object>();
+            for (long i = start; step > 0 ? i < end : i > end;
+                    i += step) {
+                out.add(Double.valueOf(i));
+                if (out.size() > 10000) {
+                    throw new SabaError("range は10000件までです。");
+                }
+            }
+            return out;
+        }
+        if ("enumerate".equals(name)) {
+            if (argc != 1) {
+                return PURE_MISSING;
+            }
+            List<Object> items = requireList(args.get(0), name);
+            List<Object> out = new ArrayList<Object>();
+            for (int i = 0; i < items.size(); i++) {
+                Map<String, Object> entry =
+                    new LinkedHashMap<String, Object>();
+                entry.put("index", Double.valueOf(i));
+                entry.put("value", items.get(i));
+                out.add(entry);
+            }
+            return out;
+        }
+        if ("sort_list".equals(name) || "sorted_list".equals(name)) {
+            if (argc < 1 || argc > 2) {
+                return PURE_MISSING;
+            }
+            List<Object> items = new ArrayList<Object>(
+                requireList(args.get(0), name));
+            items.sort((a, b) -> {
+                if (a instanceof Number && b instanceof Number) {
+                    return Double.compare(num(a), num(b));
+                }
+                if (a instanceof String && b instanceof String) {
+                    return ((String) a).compareTo((String) b);
+                }
+                if (a instanceof Boolean && b instanceof Boolean) {
+                    return Boolean.compare((Boolean) a, (Boolean) b);
+                }
+                return toText(a).compareTo(toText(b));
+            });
+            if (argc > 1 && truthy(args.get(1))) {
+                java.util.Collections.reverse(items);
+            }
+            return items;
+        }
+        if ("reverse_list".equals(name)
+                || "reversed_list".equals(name)) {
+            if (argc != 1) {
+                return PURE_MISSING;
+            }
+            List<Object> items = new ArrayList<Object>(
+                requireList(args.get(0), name));
+            java.util.Collections.reverse(items);
+            return items;
+        }
+        if ("unique_list".equals(name) || "unique".equals(name)) {
+            if (argc != 1) {
+                return PURE_MISSING;
+            }
+            List<Object> out = new ArrayList<Object>();
+            Set<String> seen = new LinkedHashSet<String>();
+            for (Object item : requireList(args.get(0), name)) {
+                if (seen.add(Json.write(item))) {
+                    out.add(item);
+                }
+            }
+            return out;
+        }
+        if ("join".equals(name)) {
+            if (argc < 1 || argc > 2) {
+                return PURE_MISSING;
+            }
+            String separator = argc > 1 ? toText(args.get(1)) : "、";
+            StringBuilder b = new StringBuilder();
+            boolean first = true;
+            for (Object item : requireList(args.get(0), name)) {
+                if (!first) {
+                    b.append(separator);
+                }
+                first = false;
+                b.append(toText(item));
+            }
+            return b.toString();
+        }
+        if ("first".equals(name) || "last".equals(name)) {
+            if (argc != 1) {
+                return PURE_MISSING;
+            }
+            List<Object> items = requireList(args.get(0), name);
+            if (items.isEmpty()) {
+                return null;
+            }
+            return "first".equals(name)
+                ? items.get(0) : items.get(items.size() - 1);
+        }
+        if ("sum".equals(name)) {
+            if (argc != 1) {
+                return PURE_MISSING;
+            }
+            double total = 0;
+            for (Object item : requireList(args.get(0), name)) {
+                total += num(item);
+            }
+            return Double.valueOf(total == Math.rint(total)
+                ? (double) (long) total : total);
+        }
+        // 📌 日時の組み込み
+        if ("now".equals(name) || "now_text".equals(name)
+                || "today".equals(name) || "current_time".equals(name)) {
+            if (argc > 1) {
+                return PURE_MISSING;
+            }
+            Map<String, Object> record = datetimeRecord(Instant.now(),
+                argc > 0 ? toText(args.get(0)) : "Asia/Tokyo");
+            if ("now".equals(name)) {
+                return record;
+            }
+            if ("now_text".equals(name)) {
+                return record.get("iso");
+            }
+            return "today".equals(name)
+                ? record.get("date") : record.get("time");
+        }
+        if ("timestamp".equals(name)) {
+            if (argc == 0) {
+                return Double.valueOf(
+                    Math.floorDiv(System.currentTimeMillis(), 1000L));
+            }
+            return argc == 1 ? Double.valueOf(Math.floorDiv(
+                parseMoment(args.get(0), "Asia/Tokyo").toEpochMilli(),
+                1000L)) : PURE_MISSING;
+        }
+        if ("date_parts".equals(name)
+                || "parse_datetime".equals(name)) {
+            if (argc < 1 || argc > 2) {
+                return PURE_MISSING;
+            }
+            String zone = argc > 1 ? toText(args.get(1)) : "Asia/Tokyo";
+            return datetimeRecord(parseMoment(args.get(0), zone), zone);
+        }
+        if ("format_datetime".equals(name)) {
+            if (argc < 2 || argc > 3) {
+                return PURE_MISSING;
+            }
+            String zone = argc > 2 ? toText(args.get(2)) : "Asia/Tokyo";
+            Map<String, Object> record =
+                datetimeRecord(parseMoment(args.get(0), zone), zone);
+            return toText(args.get(1))
+                .replace("%Y", toText(record.get("year")))
+                .replace("%y", pad2(truncInt(record.get("year")) % 100))
+                .replace("%m", pad2(truncInt(record.get("month"))))
+                .replace("%d", pad2(truncInt(record.get("day"))))
+                .replace("%H", pad2(truncInt(record.get("hour"))))
+                .replace("%M", pad2(truncInt(record.get("minute"))))
+                .replace("%S", pad2(truncInt(record.get("second"))))
+                .replace("%%", "%");
+        }
+        if ("add_seconds".equals(name) || "add_minutes".equals(name)
+                || "add_hours".equals(name) || "add_days".equals(name)) {
+            if (argc < 2 || argc > 3) {
+                return PURE_MISSING;
+            }
+            long factor = "add_seconds".equals(name) ? 1
+                : "add_minutes".equals(name) ? 60
+                : "add_hours".equals(name) ? 3600 : 86400;
+            String zone = argc > 2 ? toText(args.get(2)) : "Asia/Tokyo";
+            Instant shifted = parseMoment(args.get(0), zone)
+                .plusMillis((long) (num(args.get(1)) * factor * 1000));
+            return datetimeRecord(shifted, zone).get("iso");
+        }
+        if ("seconds_between".equals(name)
+                || "minutes_between".equals(name)
+                || "hours_between".equals(name)
+                || "days_between".equals(name)
+                || "is_before".equals(name) || "is_after".equals(name)) {
+            if (argc != 2) {
+                return PURE_MISSING;
+            }
+            Instant first = parseMoment(args.get(0), "Asia/Tokyo");
+            Instant second = parseMoment(args.get(1), "Asia/Tokyo");
+            if ("is_before".equals(name)) {
+                return Boolean.valueOf(first.isBefore(second));
+            }
+            if ("is_after".equals(name)) {
+                return Boolean.valueOf(first.isAfter(second));
+            }
+            long factor = "seconds_between".equals(name) ? 1
+                : "minutes_between".equals(name) ? 60
+                : "hours_between".equals(name) ? 3600 : 86400;
+            double value = (second.toEpochMilli()
+                - first.toEpochMilli()) / 1000.0 / factor;
+            return Double.valueOf(value == Math.rint(value)
+                ? (double) (long) value : value);
+        }
+        if ("weekday".equals(name) || "weekday_name".equals(name)
+                || "is_today".equals(name)) {
+            if (argc < 1 || argc > 2) {
+                return PURE_MISSING;
+            }
+            String zone = argc > 1 ? toText(args.get(1)) : "Asia/Tokyo";
+            Map<String, Object> record =
+                datetimeRecord(parseMoment(args.get(0), zone), zone);
+            if ("weekday".equals(name)) {
+                return record.get("weekday");
+            }
+            if ("weekday_name".equals(name)) {
+                return record.get("weekday_name");
+            }
+            return Boolean.valueOf(record.get("date").equals(
+                datetimeRecord(Instant.now(), zone).get("date")));
+        }
+        if ("time_until".equals(name)) {
+            return argc == 1 ? Double.valueOf((long) (
+                (parseMoment(args.get(0), "Asia/Tokyo").toEpochMilli()
+                    - System.currentTimeMillis()) / 1000.0))
+                : PURE_MISSING;
+        }
+        if ("duration_text".equals(name)) {
+            if (argc != 1) {
+                return PURE_MISSING;
+            }
+            long seconds = (long) num(args.get(0));
+            String sign = seconds < 0 ? "-" : "";
+            long rest = Math.abs(seconds);
+            long days = rest / 86400;
+            rest %= 86400;
+            long hours = rest / 3600;
+            rest %= 3600;
+            long minutes = rest / 60;
+            long secs = rest % 60;
+            StringBuilder b = new StringBuilder(sign);
+            if (days > 0) {
+                b.append(days).append("日");
+            }
+            if (hours > 0) {
+                b.append(hours).append("時間");
+            }
+            if (minutes > 0) {
+                b.append(minutes).append("分");
+            }
+            if (secs > 0 || b.length() == sign.length()) {
+                b.append(secs).append("秒");
+            }
+            return b.toString();
+        }
+        return PURE_MISSING;
+    }
+
+    private static String pad2(int value) {
+        return value < 10 ? "0" + value : Integer.toString(value);
+    }
+
+    // 💡 日時レコード（Python版・Node.js版と同じ項目とキー順）
+    static Map<String, Object> datetimeRecord(Instant moment,
+            String zone) {
+        ZoneId zoneId;
+        try {
+            zoneId = ZoneId.of(zone);
+        } catch (RuntimeException e) {
+            throw new SabaError(
+                "タイムゾーン " + zone + " を読み取れませんでした。");
+        }
+        ZonedDateTime local = moment.atZone(zoneId);
+        String[] weekdayNames = {"monday", "tuesday", "wednesday",
+            "thursday", "friday", "saturday", "sunday"};
+        int weekday = local.getDayOfWeek().getValue();
+        String date = String.format(java.util.Locale.ROOT,
+            "%04d-%02d-%02d", local.getYear(), local.getMonthValue(),
+            local.getDayOfMonth());
+        String time = String.format(java.util.Locale.ROOT,
+            "%02d:%02d:%02d", local.getHour(), local.getMinute(),
+            local.getSecond());
+        ZoneOffset offset = local.getOffset();
+        int offsetMinutes = offset.getTotalSeconds() / 60;
+        String offsetText = String.format(java.util.Locale.ROOT,
+            "%s%02d:%02d", offsetMinutes < 0 ? "-" : "+",
+            Math.abs(offsetMinutes) / 60, Math.abs(offsetMinutes) % 60);
+        Map<String, Object> record = new LinkedHashMap<String, Object>();
+        record.put("iso", date + "T" + time + offsetText);
+        record.put("date", date);
+        record.put("time", time);
+        record.put("year", Double.valueOf(local.getYear()));
+        record.put("month", Double.valueOf(local.getMonthValue()));
+        record.put("day", Double.valueOf(local.getDayOfMonth()));
+        record.put("hour", Double.valueOf(local.getHour()));
+        record.put("minute", Double.valueOf(local.getMinute()));
+        record.put("second", Double.valueOf(local.getSecond()));
+        record.put("weekday", Double.valueOf(weekday));
+        record.put("weekday_name", weekdayNames[weekday - 1]);
+        record.put("timestamp",
+            Double.valueOf(Math.floorDiv(moment.toEpochMilli(), 1000L)));
+        record.put("timezone", zone);
+        return record;
+    }
+
+    // 💡 日時文字列・epoch秒・レコードをInstantへ（Node.js版に合わせる）
+    static Instant parseMoment(Object value, String zone) {
+        Object current = value;
+        Map<String, Object> record = obj(current);
+        if (record != null) {
+            if (record.get("timestamp") != null) {
+                current = record.get("timestamp");
+            } else if (record.get("iso") != null) {
+                current = record.get("iso");
+            } else if (record.get("date") != null) {
+                current = record.get("date");
+            }
+        }
+        if (current instanceof Number) {
+            return Instant.ofEpochMilli(
+                (long) (((Number) current).doubleValue() * 1000));
+        }
+        String text = toText(current).trim();
+        try {
+            if (text.matches("\\d{4}-\\d{2}-\\d{2}")) {
+                return LocalDate.parse(text).atStartOfDay(
+                    ZoneOffset.ofHours(9)).toInstant();
+            }
+            try {
+                return OffsetDateTime.parse(text).toInstant();
+            } catch (RuntimeException ignored) {
+                // 💡 オフセットなしは下のローカル日時として読む
+            }
+            try {
+                return Instant.parse(text);
+            } catch (RuntimeException ignored) {
+                // 💡 Z付きでなければ下へ進む
+            }
+            String normalized = text.replace(' ', 'T');
+            return LocalDateTime.parse(normalized)
+                .atZone(ZoneId.systemDefault()).toInstant();
+        } catch (RuntimeException e) {
+            String shown = text.substring(
+                0, Math.min(60, text.length()));
+            throw new SabaError(
+                "日時 " + shown + " を読み取れませんでした。");
+        }
+    }
+
+    // 📌 実接続用の入口
+    // 💡 命令数上限は1回の呼び出しごとに数える。dry-runは全体を通して数える
+    void beginInvocation() {
+        steps = 0;
+        actions.clear();
+    }
+
+    List<Object> drainActions() {
+        List<Object> out = new ArrayList<Object>(actions);
+        actions.clear();
+        return out;
     }
 
     // 📌 ハンドラ・コマンド等の入口
@@ -1710,6 +2825,2656 @@ public class SabaVm {
         }
     }
 
+    // 📌 Discord実接続（JDK標準ライブラリのみ）
+    // 💡 JDA等の外部依存は使わず、java.net.httpのHttpClientとWebSocketで
+    // 💡 GatewayとREST APIへ接続する。接続先はDiscordの固定ホストだけに限る。
+    // 💡 トークンはこのランタイムだけが保持し、プログラムからは見えない。
+    // 💡 VMの実行とREST送信は単一スレッドへ寄せ、storeと命令数上限を守る
+    static class DiscordRuntime implements WebSocket.Listener {
+        private static final String API_BASE =
+            "https://discord.com/api/v10";
+        private final SabaVm vm;
+        private final String token;
+        private final HttpClient http = HttpClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(20)).build();
+        private final ScheduledExecutorService scheduler =
+            Executors.newScheduledThreadPool(2);
+        private final java.util.concurrent.ExecutorService events =
+            Executors.newSingleThreadExecutor();
+        private final Object sendLock = new Object();
+        private final Set<String> guildIds =
+            ConcurrentHashMap.newKeySet();
+        private final Map<String, ScheduledFuture<?>> reminderTasks =
+            new ConcurrentHashMap<String, ScheduledFuture<?>>();
+        private final Map<String, EventContext> reminderContexts =
+            new ConcurrentHashMap<String, EventContext>();
+        private final Map<String, String> componentOwners =
+            new ConcurrentHashMap<String, String>();
+        private final long startedAt = System.currentTimeMillis();
+        private final java.util.concurrent.CountDownLatch done =
+            new java.util.concurrent.CountDownLatch(1);
+        private volatile WebSocket socket;
+        private volatile String sessionId;
+        private volatile String resumeUrl;
+        private volatile Long sequence;
+        private volatile String appId;
+        private volatile String botUserId;
+        private volatile boolean readyOnce;
+        private volatile boolean shuttingDown;
+        private volatile String fatalError;
+        private volatile long pingMs;
+        private volatile long heartbeatSentAt;
+        private volatile boolean heartbeatAcked = true;
+        private ScheduledFuture<?> heartbeatTask;
+        private int reconnectAttempts;
+        private final java.util.concurrent.atomic.AtomicBoolean
+            reconnectPending =
+                new java.util.concurrent.atomic.AtomicBoolean();
+        private final StringBuilder partialText = new StringBuilder();
+
+        DiscordRuntime(SabaVm vm, String token) {
+            this.vm = vm;
+            this.token = token;
+        }
+
+        // 📌 イベントの文脈（チャンネル・ギルド・実行者）
+        static class EventContext {
+            String guildId;
+            String channelId;
+            String userId;
+            String messageId;
+            Map<String, Object> context;
+        }
+
+        // 📌 interactionの応答状態
+        static class InteractionState {
+            String id;
+            String token;
+            String channelId;
+            String guildId;
+            String userId;
+            String messageId;
+            List<Object> messageComponents;
+            boolean component;
+            boolean responded;
+            boolean deferred;
+            boolean deferredUpdate;
+            boolean originalEdited;
+        }
+
+        void run() {
+            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                shuttingDown = true;
+                synchronized (vm) {
+                    vm.saveStore();
+                }
+                WebSocket ws = socket;
+                if (ws != null) {
+                    ws.sendClose(WebSocket.NORMAL_CLOSURE, "")
+                        .exceptionally(e -> null);
+                }
+            }));
+            connect(false);
+            try {
+                done.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new SabaError("Discord接続を中断しました。");
+            } finally {
+                scheduler.shutdownNow();
+                events.shutdownNow();
+            }
+            if (fatalError != null) {
+                throw new SabaError(fatalError);
+            }
+        }
+
+        private void log(String text) {
+            writeLine(false, text);
+        }
+
+        private void logError(String text) {
+            writeLine(true, text);
+        }
+
+        // 📌 REST API（接続先はdiscord.com固定）
+        private Object rest(String method, String path, Object body) {
+            for (int attempt = 0; attempt < 4; attempt++) {
+                HttpRequest.Builder builder = HttpRequest.newBuilder()
+                    .uri(URI.create(API_BASE + path))
+                    .timeout(Duration.ofSeconds(30))
+                    .header("Authorization", "Bot " + token)
+                    .header("User-Agent",
+                        "DiscordBot (sabalang-java, 1.0)");
+                if (body != null) {
+                    builder.header("Content-Type", "application/json")
+                        .method(method, HttpRequest.BodyPublishers
+                            .ofString(Json.write(body),
+                                StandardCharsets.UTF_8));
+                } else {
+                    builder.method(method,
+                        HttpRequest.BodyPublishers.noBody());
+                }
+                HttpResponse<String> response;
+                try {
+                    response = http.send(builder.build(),
+                        HttpResponse.BodyHandlers.ofString(
+                            StandardCharsets.UTF_8));
+                } catch (IOException e) {
+                    throw new SabaError("Discord APIへ接続できません: "
+                        + e.getMessage());
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new SabaError("Discord APIの呼び出しを"
+                        + "中断しました。");
+                }
+                int status = response.statusCode();
+                String text = response.body() == null
+                    ? "" : response.body();
+                if (status == 429 && attempt < 3) {
+                    double waitSeconds = 1;
+                    Map<String, Object> parsed = null;
+                    try {
+                        parsed = obj(Json.parse(text));
+                    } catch (RuntimeException ignored) {
+                        // 💡 読めない場合は既定の待ち時間を使う
+                    }
+                    if (parsed != null
+                            && parsed.get("retry_after") != null) {
+                        waitSeconds = asFloat(parsed.get("retry_after"));
+                    }
+                    try {
+                        Thread.sleep((long) Math.min(
+                            Math.max(waitSeconds, 0.1), 60) * 1000L);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new SabaError("Discord APIの呼び出しを"
+                            + "中断しました。");
+                    }
+                    continue;
+                }
+                if (status < 200 || status >= 300) {
+                    String message = "";
+                    try {
+                        Map<String, Object> parsed = obj(Json.parse(text));
+                        if (parsed != null) {
+                            message = toText(parsed.get("message"));
+                        }
+                    } catch (RuntimeException ignored) {
+                        // 💡 エラー本文がJSONでない場合は状態だけ出す
+                    }
+                    throw new SabaError("Discord APIエラー（HTTP "
+                        + status + "）"
+                        + (message.isEmpty() ? "" : ": " + message));
+                }
+                if (text.trim().isEmpty()) {
+                    return null;
+                }
+                try {
+                    return Json.parse(text);
+                } catch (RuntimeException e) {
+                    throw new SabaError(
+                        "Discord APIの応答を読めませんでした。");
+                }
+            }
+            throw new SabaError("Discord APIのレート制限が続いています。"
+                + "少し待ってから再実行してください。");
+        }
+
+        private Object restQuiet(String method, String path,
+                Object body) {
+            try {
+                return rest(method, path, body);
+            } catch (SabaError e) {
+                logError("エラー: " + e.getMessage());
+                return null;
+            }
+        }
+
+        private static String segment(String value) {
+            try {
+                return URLEncoder.encode(value, "UTF-8")
+                    .replace("+", "%20");
+            } catch (IOException e) {
+                return value;
+            }
+        }
+
+        private static boolean isSnowflake(String value) {
+            return value != null && value.matches("\\d{5,25}");
+        }
+
+        // 📌 Gateway接続
+        private boolean isDiscordHost(String url) {
+            try {
+                URI uri = URI.create(url);
+                String host = uri.getHost();
+                return "wss".equals(uri.getScheme()) && host != null
+                    && (host.equals("discord.com")
+                        || host.endsWith(".discord.com")
+                        || host.equals("discord.gg")
+                        || host.endsWith(".discord.gg"));
+            } catch (RuntimeException e) {
+                return false;
+            }
+        }
+
+        private void connect(boolean resume) {
+            reconnectPending.set(false);
+            if (shuttingDown) {
+                return;
+            }
+            String url = null;
+            if (resume && resumeUrl != null && isDiscordHost(resumeUrl)) {
+                url = resumeUrl;
+            } else {
+                try {
+                    Map<String, Object> gateway = obj(
+                        rest("GET", "/gateway/bot", null));
+                    if (gateway != null) {
+                        url = toText(gateway.get("url"));
+                    }
+                } catch (SabaError e) {
+                    if (e.getMessage().contains("HTTP 401")) {
+                        fatal("Discordへログインできませんでした。"
+                            + "DISCORD_TOKEN が正しいBotトークンか"
+                            + "確認してください。");
+                        return;
+                    }
+                    logError("エラー: " + e.getMessage());
+                    scheduleReconnect(false);
+                    return;
+                }
+            }
+            if (url == null || !isDiscordHost(url)) {
+                fatal("Discord Gatewayの接続先を確認できませんでした。");
+                return;
+            }
+            String target = url + (url.contains("?") ? "&" : "?")
+                + "v=10&encoding=json";
+            http.newWebSocketBuilder()
+                .connectTimeout(Duration.ofSeconds(20))
+                .buildAsync(URI.create(target), this)
+                .thenAccept(ws -> socket = ws)
+                .exceptionally(e -> {
+                    logError("Discord Gatewayへ接続できませんでした。"
+                        + "再接続します。");
+                    scheduleReconnect(sessionId != null);
+                    return null;
+                });
+        }
+
+        private void fatal(String message) {
+            fatalError = message;
+            shuttingDown = true;
+            done.countDown();
+        }
+
+        private void scheduleReconnect(boolean resume) {
+            if (shuttingDown
+                    || !reconnectPending.compareAndSet(false, true)) {
+                return;
+            }
+            reconnectAttempts += 1;
+            long delay = Math.min(60L,
+                1L << Math.min(reconnectAttempts, 6));
+            scheduler.schedule(() -> connect(resume && sessionId != null),
+                delay, TimeUnit.SECONDS);
+        }
+
+        private void sendGateway(Map<String, Object> payload) {
+            WebSocket ws = socket;
+            if (ws == null) {
+                return;
+            }
+            synchronized (sendLock) {
+                ws.sendText(Json.write(payload), true)
+                    .exceptionally(e -> null);
+            }
+        }
+
+        private Map<String, Object> gatewayPayload(int op, Object data) {
+            Map<String, Object> payload =
+                new LinkedHashMap<String, Object>();
+            payload.put("op", Double.valueOf(op));
+            payload.put("d", data);
+            return payload;
+        }
+
+        private int intentsBits() {
+            Map<String, Integer> bits =
+                new LinkedHashMap<String, Integer>();
+            bits.put("guilds", 0);
+            bits.put("guild_members", 1);
+            bits.put("guild_moderation", 2);
+            bits.put("guild_emojis_and_stickers", 3);
+            bits.put("guild_integrations", 4);
+            bits.put("guild_webhooks", 5);
+            bits.put("guild_invites", 6);
+            bits.put("guild_voice_states", 7);
+            bits.put("guild_presences", 8);
+            bits.put("guild_messages", 9);
+            bits.put("guild_reactions", 10);
+            bits.put("guild_message_reactions", 10);
+            bits.put("guild_typing", 11);
+            bits.put("guild_message_typing", 11);
+            bits.put("direct_messages", 12);
+            bits.put("direct_reactions", 13);
+            bits.put("direct_message_reactions", 13);
+            bits.put("direct_typing", 14);
+            bits.put("direct_message_typing", 14);
+            bits.put("message_content", 15);
+            bits.put("guild_scheduled_events", 16);
+            bits.put("auto_moderation_configuration", 20);
+            bits.put("auto_moderation_execution", 21);
+            bits.put("guild_polls", 24);
+            bits.put("guild_message_polls", 24);
+            bits.put("direct_polls", 25);
+            bits.put("direct_message_polls", 25);
+            Map<String, Object> bot = obj(vm.ir.get("bot"));
+            int result = 0;
+            for (Object name : list(bot, "intents")) {
+                Integer bit = bits.get(toText(name));
+                if (bit != null) {
+                    result |= 1 << bit.intValue();
+                }
+            }
+            return result == 0 ? 1 : result;
+        }
+
+        private void identify() {
+            Map<String, Object> properties =
+                new LinkedHashMap<String, Object>();
+            properties.put("os", System.getProperty("os.name", ""));
+            properties.put("browser", "sabalang-java");
+            properties.put("device", "sabalang-java");
+            Map<String, Object> data = new LinkedHashMap<String, Object>();
+            data.put("token", token);
+            data.put("intents", Double.valueOf(intentsBits()));
+            data.put("properties", properties);
+            sendGateway(gatewayPayload(2, data));
+        }
+
+        private void resumeSession() {
+            Map<String, Object> data = new LinkedHashMap<String, Object>();
+            data.put("token", token);
+            data.put("session_id", sessionId);
+            data.put("seq", sequence == null
+                ? null : Double.valueOf(sequence.longValue()));
+            sendGateway(gatewayPayload(6, data));
+        }
+
+        private void sendHeartbeat() {
+            heartbeatSentAt = System.currentTimeMillis();
+            heartbeatAcked = false;
+            sendGateway(gatewayPayload(1, sequence == null
+                ? null : Double.valueOf(sequence.longValue())));
+        }
+
+        private void startHeartbeat(long intervalMs) {
+            stopHeartbeat();
+            heartbeatAcked = true;
+            heartbeatTask = scheduler.scheduleAtFixedRate(() -> {
+                if (!heartbeatAcked) {
+                    logError("Discord Gatewayの応答が途切れたため"
+                        + "再接続します。");
+                    WebSocket ws = socket;
+                    if (ws != null) {
+                        ws.abort();
+                    }
+                    return;
+                }
+                sendHeartbeat();
+            }, intervalMs, intervalMs, TimeUnit.MILLISECONDS);
+        }
+
+        private void stopHeartbeat() {
+            if (heartbeatTask != null) {
+                heartbeatTask.cancel(false);
+                heartbeatTask = null;
+            }
+        }
+
+        @Override
+        public void onOpen(WebSocket webSocket) {
+            socket = webSocket;
+            webSocket.request(1);
+        }
+
+        @Override
+        public CompletionStage<?> onText(WebSocket webSocket,
+                CharSequence data, boolean last) {
+            partialText.append(data);
+            webSocket.request(1);
+            if (!last) {
+                return CompletableFuture.completedFuture(null);
+            }
+            String text = partialText.toString();
+            partialText.setLength(0);
+            Map<String, Object> message;
+            try {
+                message = obj(Json.parse(text));
+            } catch (RuntimeException e) {
+                return CompletableFuture.completedFuture(null);
+            }
+            if (message != null) {
+                handleGateway(message);
+            }
+            return CompletableFuture.completedFuture(null);
+        }
+
+        @Override
+        public CompletionStage<?> onClose(WebSocket webSocket,
+                int statusCode, String reason) {
+            if (socket != null && webSocket != socket) {
+                return CompletableFuture.completedFuture(null);
+            }
+            stopHeartbeat();
+            socket = null;
+            if (shuttingDown) {
+                return CompletableFuture.completedFuture(null);
+            }
+            if (statusCode == 4004) {
+                fatal("Discordへログインできませんでした。"
+                    + "DISCORD_TOKEN が正しいBotトークンか"
+                    + "確認してください。");
+            } else if (statusCode == 4013 || statusCode == 4014) {
+                fatal("Discordのintentが許可されていません。"
+                    + "開発者ポータルで特権intent"
+                    + "（guild_members／guild_presences／"
+                    + "message_content）の有効化を確認してください。");
+            } else if (statusCode == 4010 || statusCode == 4011
+                    || statusCode == 4012) {
+                fatal("Discord Gatewayの設定に対応していません"
+                    + "（コード " + statusCode + "）。");
+            } else {
+                if (statusCode == 4007 || statusCode == 4009) {
+                    sessionId = null;
+                    sequence = null;
+                }
+                logError("Discord Gatewayが切断されました（コード "
+                    + statusCode + "）。再接続します。");
+                scheduleReconnect(sessionId != null);
+            }
+            return CompletableFuture.completedFuture(null);
+        }
+
+        @Override
+        public void onError(WebSocket webSocket, Throwable error) {
+            if (socket != null && webSocket != socket) {
+                return;
+            }
+            socket = null;
+            stopHeartbeat();
+            if (!shuttingDown) {
+                logError("Discord Gatewayでエラーが起きました。"
+                    + "再接続します。");
+                scheduleReconnect(sessionId != null);
+            }
+        }
+
+        private void handleGateway(Map<String, Object> message) {
+            int op = (int) asFloat(message.get("op"));
+            if (message.get("s") instanceof Number) {
+                sequence = Long.valueOf(
+                    ((Number) message.get("s")).longValue());
+            }
+            Object data = message.get("d");
+            if (op == 10) {
+                Map<String, Object> hello = obj(data);
+                long interval = hello == null ? 41250
+                    : (long) asFloat(hello.get("heartbeat_interval"));
+                startHeartbeat(Math.max(interval, 1000));
+                if (sessionId != null) {
+                    resumeSession();
+                } else {
+                    identify();
+                }
+            } else if (op == 11) {
+                heartbeatAcked = true;
+                pingMs = System.currentTimeMillis() - heartbeatSentAt;
+            } else if (op == 1) {
+                sendHeartbeat();
+            } else if (op == 7) {
+                WebSocket ws = socket;
+                if (ws != null) {
+                    ws.sendClose(1000, "reconnect")
+                        .exceptionally(e -> null);
+                }
+            } else if (op == 9) {
+                if (!Boolean.TRUE.equals(data)) {
+                    sessionId = null;
+                    sequence = null;
+                }
+                WebSocket ws = socket;
+                if (ws != null) {
+                    ws.sendClose(1000, "invalid session")
+                        .exceptionally(e -> null);
+                }
+            } else if (op == 0) {
+                String event = toText(message.get("t"));
+                Map<String, Object> payload = obj(data);
+                if (payload == null) {
+                    return;
+                }
+                reconnectAttempts = 0;
+                if ("READY".equals(event)) {
+                    events.execute(() -> onReady(payload));
+                } else if ("RESUMED".equals(event)) {
+                    log("Discordへ再接続しました。");
+                } else if ("GUILD_CREATE".equals(event)) {
+                    guildIds.add(toText(payload.get("id")));
+                } else if ("GUILD_DELETE".equals(event)) {
+                    if (!Boolean.TRUE.equals(payload.get("unavailable"))) {
+                        guildIds.remove(toText(payload.get("id")));
+                    }
+                } else if ("MESSAGE_CREATE".equals(event)) {
+                    events.execute(() -> onMessage(payload));
+                } else if ("INTERACTION_CREATE".equals(event)) {
+                    events.execute(() -> onInteraction(payload));
+                }
+            }
+        }
+
+        // 📌 文脈の組み立て
+        private Map<String, Object> userMap(Map<String, Object> user,
+                Map<String, Object> member) {
+            Map<String, Object> out = new LinkedHashMap<String, Object>();
+            String id = user == null ? "" : toText(user.get("id"));
+            String name = user == null ? "" : toText(user.get("username"));
+            String display = member != null
+                    && member.get("nick") != null
+                ? toText(member.get("nick"))
+                : user != null && user.get("global_name") != null
+                    ? toText(user.get("global_name")) : name;
+            out.put("id", id);
+            out.put("name", name);
+            out.put("display_name", display);
+            out.put("mention", "<@" + id + ">");
+            out.put("bot", Boolean.valueOf(user != null
+                && Boolean.TRUE.equals(user.get("bot"))));
+            out.put("kind", "user");
+            if (member != null) {
+                out.put("nick", member.get("nick"));
+                out.put("roles", member.get("roles") != null
+                    ? member.get("roles") : new ArrayList<Object>());
+            }
+            return out;
+        }
+
+        private EventContext baseContext(String guildId, String channelId,
+                Map<String, Object> user, Map<String, Object> member) {
+            EventContext holder = new EventContext();
+            holder.guildId = guildId;
+            holder.channelId = channelId;
+            holder.userId = user == null ? null : toText(user.get("id"));
+            Map<String, Object> context =
+                new LinkedHashMap<String, Object>();
+            Map<String, Object> bot = new LinkedHashMap<String, Object>();
+            bot.put("ping", Double.valueOf(pingMs));
+            bot.put("uptime", Double.valueOf(
+                (System.currentTimeMillis() - startedAt) / 1000));
+            context.put("bot", bot);
+            Map<String, Object> guild =
+                new LinkedHashMap<String, Object>();
+            guild.put("id", guildId == null ? "dm" : guildId);
+            guild.put("kind", "guild");
+            context.put("guild", guild);
+            Map<String, Object> channel =
+                new LinkedHashMap<String, Object>();
+            channel.put("id", channelId == null ? "" : channelId);
+            channel.put("kind", "channel");
+            if (channelId != null) {
+                channel.put("mention", "<#" + channelId + ">");
+            }
+            context.put("channel", channel);
+            context.put("member", userMap(user, member));
+            context.put("author", userMap(user, null));
+            holder.context = context;
+            return holder;
+        }
+
+        private Map<String, Object> entityMap(String kind, String id,
+                Map<String, Object> resolved) {
+            Map<String, Object> out = new LinkedHashMap<String, Object>();
+            Map<String, Object> users = resolved == null ? null
+                : obj(resolved.get("users"));
+            Map<String, Object> members = resolved == null ? null
+                : obj(resolved.get("members"));
+            Map<String, Object> roles = resolved == null ? null
+                : obj(resolved.get("roles"));
+            Map<String, Object> channels = resolved == null ? null
+                : obj(resolved.get("channels"));
+            Map<String, Object> attachments = resolved == null ? null
+                : obj(resolved.get("attachments"));
+            if ("user".equals(kind) || "member".equals(kind)
+                    || ("mentionable".equals(kind) && users != null
+                        && users.containsKey(id))) {
+                Map<String, Object> user = users == null ? null
+                    : obj(users.get(id));
+                if (user == null) {
+                    user = new LinkedHashMap<String, Object>();
+                    user.put("id", id);
+                }
+                return userMap(user, members == null ? null
+                    : obj(members.get(id)));
+            }
+            if ("role".equals(kind) || "mentionable".equals(kind)) {
+                Map<String, Object> role = roles == null ? null
+                    : obj(roles.get(id));
+                out.put("id", id);
+                out.put("name", role == null ? "" : toText(role.get("name")));
+                out.put("mention", "<@&" + id + ">");
+                out.put("kind", "role");
+                if (role != null) {
+                    out.put("color", role.get("color"));
+                }
+                return out;
+            }
+            if ("channel".equals(kind)) {
+                Map<String, Object> channel = channels == null ? null
+                    : obj(channels.get(id));
+                out.put("id", id);
+                out.put("name", channel == null
+                    ? "" : toText(channel.get("name")));
+                out.put("mention", "<#" + id + ">");
+                out.put("kind", "channel");
+                if (channel != null) {
+                    out.put("type", channel.get("type"));
+                }
+                return out;
+            }
+            if ("attachment".equals(kind)) {
+                Map<String, Object> attachment = attachments == null
+                    ? null : obj(attachments.get(id));
+                out.put("id", id);
+                out.put("kind", "attachment");
+                if (attachment != null) {
+                    out.put("url", attachment.get("url"));
+                    out.put("filename", attachment.get("filename"));
+                    out.put("size", attachment.get("size"));
+                    out.put("content_type",
+                        attachment.get("content_type"));
+                }
+                return out;
+            }
+            out.put("id", id);
+            out.put("kind", kind);
+            return out;
+        }
+
+        // 📌 payloadからDiscordのメッセージ形式へ
+        private Map<String, Object> emojiObject(Object emoji) {
+            if (emoji == null) {
+                return null;
+            }
+            String text = toText(emoji).trim();
+            if (text.isEmpty()) {
+                return null;
+            }
+            Map<String, Object> out = new LinkedHashMap<String, Object>();
+            Matcher custom = Pattern.compile(
+                "<(a?):([^:>]+):(\\d+)>").matcher(text);
+            if (custom.matches()) {
+                out.put("name", custom.group(2));
+                out.put("id", custom.group(3));
+                if ("a".equals(custom.group(1))) {
+                    out.put("animated", Boolean.TRUE);
+                }
+            } else if (isSnowflake(text)) {
+                out.put("id", text);
+            } else {
+                out.put("name", text);
+            }
+            return out;
+        }
+
+        private Object colorValue(Object color) {
+            if (color instanceof Number) {
+                return Double.valueOf(
+                    ((Number) color).intValue() & 0xFFFFFF);
+            }
+            String text = toText(color).trim();
+            try {
+                if (text.startsWith("#")) {
+                    return Double.valueOf(
+                        Integer.parseInt(text.substring(1), 16));
+                }
+                if (!text.isEmpty()) {
+                    return Double.valueOf(Integer.parseInt(text));
+                }
+            } catch (NumberFormatException ignored) {
+                // 💡 読めない色は付けない
+            }
+            return null;
+        }
+
+        private Map<String, Object> embedObject(
+                Map<String, Object> embed) {
+            Map<String, Object> out = new LinkedHashMap<String, Object>();
+            for (String key : new String[] {"title", "description",
+                    "url"}) {
+                if (embed.get(key) != null
+                        && !toText(embed.get(key)).isEmpty()) {
+                    out.put(key, toText(embed.get(key)));
+                }
+            }
+            Object color = colorValue(embed.get("color"));
+            if (color != null) {
+                out.put("color", color);
+            }
+            if (embed.get("author") != null) {
+                Map<String, Object> author =
+                    new LinkedHashMap<String, Object>();
+                author.put("name", toText(embed.get("author")));
+                if (embed.get("author_url") != null) {
+                    author.put("url", toText(embed.get("author_url")));
+                }
+                if (embed.get("author_icon") != null) {
+                    author.put("icon_url",
+                        toText(embed.get("author_icon")));
+                }
+                out.put("author", author);
+            }
+            if (embed.get("thumbnail") != null) {
+                Map<String, Object> thumbnail =
+                    new LinkedHashMap<String, Object>();
+                thumbnail.put("url", toText(embed.get("thumbnail")));
+                out.put("thumbnail", thumbnail);
+            }
+            if (embed.get("image") != null) {
+                Map<String, Object> image =
+                    new LinkedHashMap<String, Object>();
+                image.put("url", toText(embed.get("image")));
+                out.put("image", image);
+            }
+            if (embed.get("footer") != null) {
+                Map<String, Object> footer =
+                    new LinkedHashMap<String, Object>();
+                footer.put("text", toText(embed.get("footer")));
+                if (embed.get("footer_icon") != null) {
+                    footer.put("icon_url",
+                        toText(embed.get("footer_icon")));
+                }
+                out.put("footer", footer);
+            }
+            Object timestamp = embed.get("timestamp");
+            if (timestamp != null && !Boolean.FALSE.equals(timestamp)
+                    && !"".equals(toText(timestamp))) {
+                String text = toText(timestamp);
+                out.put("timestamp", text.contains("T")
+                    ? text : Instant.now().toString());
+            }
+            List<Object> fields = new ArrayList<Object>();
+            for (Object fieldValue : list(embed, "fields")) {
+                Map<String, Object> field = obj(fieldValue);
+                if (field == null) {
+                    continue;
+                }
+                Map<String, Object> item =
+                    new LinkedHashMap<String, Object>();
+                item.put("name", toText(field.get("name")));
+                item.put("value", toText(field.get("value")));
+                item.put("inline",
+                    Boolean.TRUE.equals(field.get("inline")));
+                fields.add(item);
+            }
+            if (!fields.isEmpty()) {
+                out.put("fields", fields);
+            }
+            return out;
+        }
+
+        private List<Object> componentRows(Map<String, Object> action) {
+            List<Object> rows = new ArrayList<Object>();
+            List<Object> buttons = list(action, "buttons");
+            Map<String, Integer> styles =
+                new LinkedHashMap<String, Integer>();
+            styles.put("primary", 1);
+            styles.put("secondary", 2);
+            styles.put("success", 3);
+            styles.put("danger", 4);
+            styles.put("link", 5);
+            for (int i = 0; i < buttons.size(); i += 5) {
+                List<Object> rowItems = new ArrayList<Object>();
+                for (int j = i; j < Math.min(i + 5, buttons.size());
+                        j++) {
+                    Map<String, Object> button = obj(buttons.get(j));
+                    if (button == null) {
+                        continue;
+                    }
+                    Map<String, Object> item =
+                        new LinkedHashMap<String, Object>();
+                    item.put("type", Double.valueOf(2));
+                    String style = str(button, "style");
+                    item.put("style", Double.valueOf(
+                        styles.containsKey(style) ? styles.get(style) : 1));
+                    String label = toText(button.get("label"));
+                    if (!label.isEmpty()) {
+                        item.put("label", label);
+                    }
+                    if ("link".equals(style)
+                            && button.get("url") != null) {
+                        item.put("url", toText(button.get("url")));
+                    } else {
+                        item.put("custom_id", str(button, "id"));
+                    }
+                    Map<String, Object> emoji =
+                        emojiObject(button.get("emoji"));
+                    if (emoji != null) {
+                        item.put("emoji", emoji);
+                    }
+                    if (Boolean.TRUE.equals(button.get("disabled"))) {
+                        item.put("disabled", Boolean.TRUE);
+                    }
+                    rowItems.add(item);
+                }
+                if (!rowItems.isEmpty()) {
+                    Map<String, Object> row =
+                        new LinkedHashMap<String, Object>();
+                    row.put("type", Double.valueOf(1));
+                    row.put("components", rowItems);
+                    rows.add(row);
+                }
+            }
+            Map<String, Integer> selectTypes =
+                new LinkedHashMap<String, Integer>();
+            selectTypes.put("string", 3);
+            selectTypes.put("user", 5);
+            selectTypes.put("role", 6);
+            selectTypes.put("mentionable", 7);
+            selectTypes.put("channel", 8);
+            Map<String, Integer> channelTypes =
+                new LinkedHashMap<String, Integer>();
+            channelTypes.put("text", 0);
+            channelTypes.put("dm", 1);
+            channelTypes.put("voice", 2);
+            channelTypes.put("group", 3);
+            channelTypes.put("category", 4);
+            channelTypes.put("news", 5);
+            channelTypes.put("announcement", 5);
+            channelTypes.put("thread", 11);
+            channelTypes.put("public_thread", 11);
+            channelTypes.put("private_thread", 12);
+            channelTypes.put("stage", 13);
+            channelTypes.put("forum", 15);
+            channelTypes.put("media", 16);
+            for (Object selectValue : list(action, "selects")) {
+                Map<String, Object> select = obj(selectValue);
+                if (select == null) {
+                    continue;
+                }
+                String kind = str(select, "kind");
+                Map<String, Object> item =
+                    new LinkedHashMap<String, Object>();
+                item.put("type", Double.valueOf(selectTypes.containsKey(kind)
+                    ? selectTypes.get(kind) : 3));
+                item.put("custom_id", str(select, "id"));
+                if (select.get("placeholder") != null) {
+                    item.put("placeholder",
+                        toText(select.get("placeholder")));
+                }
+                item.put("min_values", select.get("min_values") != null
+                    ? select.get("min_values") : Double.valueOf(1));
+                item.put("max_values", select.get("max_values") != null
+                    ? select.get("max_values") : Double.valueOf(1));
+                if (Boolean.TRUE.equals(select.get("disabled"))) {
+                    item.put("disabled", Boolean.TRUE);
+                }
+                if ("string".equals(kind)) {
+                    List<Object> options = new ArrayList<Object>();
+                    for (Object optionValue : list(select, "options")) {
+                        Map<String, Object> option = obj(optionValue);
+                        if (option == null) {
+                            continue;
+                        }
+                        Map<String, Object> itemOption =
+                            new LinkedHashMap<String, Object>();
+                        itemOption.put("label",
+                            toText(option.get("label")));
+                        itemOption.put("value",
+                            toText(option.get("value")));
+                        if (option.get("description") != null) {
+                            itemOption.put("description",
+                                toText(option.get("description")));
+                        }
+                        Map<String, Object> emoji =
+                            emojiObject(option.get("emoji"));
+                        if (emoji != null) {
+                            itemOption.put("emoji", emoji);
+                        }
+                        if (Boolean.TRUE.equals(option.get("default"))) {
+                            itemOption.put("default", Boolean.TRUE);
+                        }
+                        options.add(itemOption);
+                    }
+                    if (options.size() > 25) {
+                        options = new ArrayList<Object>(
+                            options.subList(0, 25));
+                    }
+                    item.put("options", options);
+                }
+                if ("channel".equals(kind)) {
+                    List<Object> types = new ArrayList<Object>();
+                    for (Object typeValue
+                            : list(select, "channel_types")) {
+                        Integer type = channelTypes.get(toText(typeValue));
+                        if (type != null) {
+                            types.add(Double.valueOf(type.intValue()));
+                        }
+                    }
+                    if (!types.isEmpty()) {
+                        item.put("channel_types", types);
+                    }
+                }
+                if (!"string".equals(kind)
+                        && select.get("default") != null) {
+                    List<Object> defaults = new ArrayList<Object>();
+                    Object fallback = select.get("default");
+                    List<Object> values = asList(fallback);
+                    if (values == null) {
+                        values = new ArrayList<Object>();
+                        values.add(fallback);
+                    }
+                    for (Object value : values) {
+                        Map<String, Object> valueMap = obj(value);
+                        String id = valueMap != null
+                            ? toText(valueMap.get("id")) : toText(value);
+                        if (!isSnowflake(id)) {
+                            continue;
+                        }
+                        Map<String, Object> entry =
+                            new LinkedHashMap<String, Object>();
+                        entry.put("id", id);
+                        entry.put("type", "mentionable".equals(kind)
+                            ? "user" : kind);
+                        defaults.add(entry);
+                    }
+                    if (!defaults.isEmpty()) {
+                        item.put("default_values", defaults);
+                    }
+                }
+                Map<String, Object> row =
+                    new LinkedHashMap<String, Object>();
+                row.put("type", Double.valueOf(1));
+                List<Object> rowItems = new ArrayList<Object>();
+                rowItems.add(item);
+                row.put("components", rowItems);
+                rows.add(row);
+            }
+            if (rows.size() > 5) {
+                logError("部品の行が5行を超えたため、"
+                    + "超えた分を表示しませんでした。");
+                return new ArrayList<Object>(rows.subList(0, 5));
+            }
+            return rows;
+        }
+
+        private Map<String, Object> discordPayload(
+                Map<String, Object> action) {
+            Map<String, Object> payload = obj(action.get("payload"));
+            Map<String, Object> data = new LinkedHashMap<String, Object>();
+            String content = toText(action.get("text"));
+            List<Object> embeds = list(action, "embeds");
+            // 💡 pagesは最初のページを表示する
+            List<Object> pages = list(action, "pages");
+            if (!pages.isEmpty()) {
+                Map<String, Object> first = obj(pages.get(0));
+                if (first != null) {
+                    if (content.isEmpty()
+                            && first.get("content") != null) {
+                        content = toText(first.get("content"));
+                    }
+                    if (embeds.isEmpty()) {
+                        embeds = list(first, "embeds");
+                    }
+                }
+            }
+            if (payload != null) {
+                for (Object mediaValue : list(payload, "media_urls")) {
+                    List<Object> pair = asList(mediaValue);
+                    if (pair != null && pair.size() >= 2) {
+                        String url = toText(pair.get(1));
+                        if (!url.isEmpty()) {
+                            content = content.isEmpty()
+                                ? url : content + "\n" + url;
+                        }
+                    }
+                }
+            }
+            if (content.length() > 2000) {
+                content = content.substring(0, 1999) + "…";
+            }
+            if (!content.isEmpty()) {
+                data.put("content", content);
+            }
+            List<Object> embedItems = new ArrayList<Object>();
+            for (Object embedValue : embeds) {
+                Map<String, Object> embed = obj(embedValue);
+                if (embed != null) {
+                    embedItems.add(embedObject(embed));
+                }
+            }
+            if (embedItems.size() > 10) {
+                embedItems = new ArrayList<Object>(
+                    embedItems.subList(0, 10));
+            }
+            if (!embedItems.isEmpty()) {
+                data.put("embeds", embedItems);
+            }
+            List<Object> rows = componentRows(action);
+            if (!rows.isEmpty()) {
+                data.put("components", rows);
+            }
+            Map<String, Object> poll = obj(action.get("poll"));
+            if (poll != null) {
+                Map<String, Object> pollData =
+                    new LinkedHashMap<String, Object>();
+                Map<String, Object> question =
+                    new LinkedHashMap<String, Object>();
+                question.put("text", toText(poll.get("question")));
+                pollData.put("question", question);
+                List<Object> answers = new ArrayList<Object>();
+                for (Object answerValue : list(poll, "answers")) {
+                    Map<String, Object> answer = obj(answerValue);
+                    if (answer == null) {
+                        continue;
+                    }
+                    Map<String, Object> media =
+                        new LinkedHashMap<String, Object>();
+                    media.put("text", toText(answer.get("text")));
+                    Map<String, Object> emoji =
+                        emojiObject(answer.get("emoji"));
+                    if (emoji != null) {
+                        media.put("emoji", emoji);
+                    }
+                    Map<String, Object> entry =
+                        new LinkedHashMap<String, Object>();
+                    entry.put("poll_media", media);
+                    answers.add(entry);
+                }
+                if (answers.size() > 10) {
+                    answers = new ArrayList<Object>(
+                        answers.subList(0, 10));
+                }
+                pollData.put("answers", answers);
+                double hours = poll.get("duration_hours") == null
+                    ? 24 : asFloat(poll.get("duration_hours"));
+                pollData.put("duration", Double.valueOf(
+                    Math.min(Math.max((long) hours, 1), 768)));
+                pollData.put("allow_multiselect",
+                    Boolean.TRUE.equals(poll.get("multiple")));
+                data.put("poll", pollData);
+            }
+            if (payload != null && payload.get("reference") != null) {
+                Object reference = payload.get("reference");
+                Map<String, Object> referenceMap = obj(reference);
+                String id = referenceMap != null
+                    ? toText(referenceMap.get("id")) : toText(reference);
+                if (isSnowflake(id)) {
+                    Map<String, Object> messageReference =
+                        new LinkedHashMap<String, Object>();
+                    messageReference.put("message_id", id);
+                    messageReference.put("fail_if_not_exists",
+                        Boolean.FALSE);
+                    data.put("message_reference", messageReference);
+                }
+            }
+            if (payload != null) {
+                List<Object> stickerIds = new ArrayList<Object>();
+                for (Object stickerValue : list(payload, "stickers")) {
+                    Map<String, Object> stickerMap = obj(stickerValue);
+                    String id = stickerMap != null
+                        ? toText(stickerMap.get("id"))
+                        : toText(stickerValue);
+                    if (isSnowflake(id) && stickerIds.size() < 3) {
+                        stickerIds.add(id);
+                    }
+                }
+                if (!stickerIds.isEmpty()) {
+                    data.put("sticker_ids", stickerIds);
+                }
+            }
+            // 🔐 メンションは許可宣言がない限り無効化する
+            Map<String, Object> allowed =
+                new LinkedHashMap<String, Object>();
+            List<Object> parse = new ArrayList<Object>();
+            List<Object> allow = payload == null
+                ? new ArrayList<Object>() : list(payload, "allow_mentions");
+            Set<String> allowSet = new LinkedHashSet<String>();
+            for (Object value : allow) {
+                allowSet.add(toText(value));
+            }
+            if (allowSet.contains("everyone")) {
+                parse.add("everyone");
+            }
+            if (allowSet.contains("users")) {
+                parse.add("users");
+            }
+            if (allowSet.contains("roles")) {
+                parse.add("roles");
+            }
+            allowed.put("parse", parse);
+            if (allowSet.contains("replied_user")) {
+                allowed.put("replied_user", Boolean.TRUE);
+            }
+            if (payload != null) {
+                List<Object> users = new ArrayList<Object>();
+                List<Object> roles = new ArrayList<Object>();
+                for (Object targetValue : list(payload, "allow_targets")) {
+                    Map<String, Object> target = obj(targetValue);
+                    String id = target != null
+                        ? toText(target.get("id")) : toText(targetValue);
+                    if (!isSnowflake(id)) {
+                        continue;
+                    }
+                    if (target != null
+                            && "role".equals(str(target, "kind"))) {
+                        roles.add(id);
+                    } else {
+                        users.add(id);
+                    }
+                }
+                if (!users.isEmpty() && !allowSet.contains("users")) {
+                    allowed.put("users", users);
+                }
+                if (!roles.isEmpty() && !allowSet.contains("roles")) {
+                    allowed.put("roles", roles);
+                }
+            }
+            data.put("allowed_mentions", allowed);
+            if (!data.containsKey("content")
+                    && !data.containsKey("embeds")
+                    && !data.containsKey("components")
+                    && !data.containsKey("poll")
+                    && !data.containsKey("sticker_ids")) {
+                data.put("content", "​");
+            }
+            return data;
+        }
+
+        // 📌 コマンド登録
+        private String truncateText(String text, int limit) {
+            return text.length() <= limit
+                ? text : text.substring(0, limit);
+        }
+
+        private Map<String, Object> optionJson(
+                Map<String, Object> option) {
+            Map<String, Integer> types =
+                new LinkedHashMap<String, Integer>();
+            types.put("string", 3);
+            types.put("integer", 4);
+            types.put("boolean", 5);
+            types.put("user", 6);
+            types.put("member", 6);
+            types.put("channel", 7);
+            types.put("text_channel", 7);
+            types.put("voice_channel", 7);
+            types.put("role", 8);
+            types.put("mentionable", 9);
+            types.put("number", 10);
+            types.put("attachment", 11);
+            Map<String, Object> out = new LinkedHashMap<String, Object>();
+            out.put("name", str(option, "name"));
+            String description = str(option, "description");
+            out.put("description", truncateText(description.isEmpty()
+                ? str(option, "name") : description, 100));
+            String type = str(option, "type");
+            out.put("type", Double.valueOf(
+                types.containsKey(type) ? types.get(type) : 3));
+            out.put("required",
+                Boolean.TRUE.equals(option.get("required")));
+            if ("text_channel".equals(type)) {
+                out.put("channel_types", Arrays.asList(
+                    Double.valueOf(0), Double.valueOf(5)));
+            } else if ("voice_channel".equals(type)) {
+                out.put("channel_types",
+                    Arrays.asList(Double.valueOf(2)));
+            }
+            List<Object> choices = new ArrayList<Object>();
+            for (Object choiceValue : list(option, "choices")) {
+                Map<String, Object> choice = obj(choiceValue);
+                if (choice == null) {
+                    continue;
+                }
+                Map<String, Object> item =
+                    new LinkedHashMap<String, Object>();
+                item.put("name", toText(choice.get("name")));
+                item.put("value", choice.get("value"));
+                choices.add(item);
+            }
+            if (!choices.isEmpty()) {
+                out.put("choices", choices);
+            }
+            if (option.get("minimum") != null) {
+                out.put("min_value", option.get("minimum"));
+            }
+            if (option.get("maximum") != null) {
+                out.put("max_value", option.get("maximum"));
+            }
+            if (option.get("min_length") != null) {
+                out.put("min_length", option.get("min_length"));
+            }
+            if (option.get("max_length") != null) {
+                out.put("max_length", option.get("max_length"));
+            }
+            if (option.get("autocomplete") != null
+                    && !Boolean.FALSE.equals(option.get("autocomplete"))
+                    && !"".equals(toText(option.get("autocomplete")))) {
+                out.put("autocomplete", Boolean.TRUE);
+            }
+            return out;
+        }
+
+        private void applyContexts(Map<String, Object> out,
+                Map<String, Object> cmd) {
+            List<Object> contexts = asList(cmd.get("contexts"));
+            if (contexts != null) {
+                Map<String, Integer> map =
+                    new LinkedHashMap<String, Integer>();
+                map.put("guild", 0);
+                map.put("bot_dm", 1);
+                map.put("private_channel", 2);
+                List<Object> values = new ArrayList<Object>();
+                for (Object value : contexts) {
+                    Integer mapped = map.get(toText(value));
+                    if (mapped != null) {
+                        values.add(Double.valueOf(mapped.intValue()));
+                    }
+                }
+                if (!values.isEmpty()) {
+                    out.put("contexts", values);
+                }
+            } else if (Boolean.TRUE.equals(cmd.get("guild_only"))) {
+                out.put("contexts", Arrays.asList(Double.valueOf(0)));
+            }
+            List<Object> installs = asList(cmd.get("installs"));
+            if (installs != null) {
+                List<Object> values = new ArrayList<Object>();
+                for (Object value : installs) {
+                    if ("guild".equals(toText(value))) {
+                        values.add(Double.valueOf(0));
+                    } else if ("user".equals(toText(value))) {
+                        values.add(Double.valueOf(1));
+                    }
+                }
+                if (!values.isEmpty()) {
+                    out.put("integration_types", values);
+                }
+            }
+            Map<String, Object> nameLocalizations =
+                obj(cmd.get("name_localizations"));
+            if (nameLocalizations != null
+                    && !nameLocalizations.isEmpty()) {
+                out.put("name_localizations", nameLocalizations);
+            }
+            Map<String, Object> descriptionLocalizations =
+                obj(cmd.get("description_localizations"));
+            if (descriptionLocalizations != null
+                    && !descriptionLocalizations.isEmpty()) {
+                out.put("description_localizations",
+                    descriptionLocalizations);
+            }
+        }
+
+        private List<Object> commandJson() {
+            List<Object> top = new ArrayList<Object>();
+            Map<String, Map<String, Object>> byPath =
+                new LinkedHashMap<String, Map<String, Object>>();
+            for (Object cmdValue : list(vm.ir, "commands")) {
+                Map<String, Object> cmd = obj(cmdValue);
+                if (cmd == null) {
+                    continue;
+                }
+                List<String> path = new ArrayList<String>();
+                for (Object part : list(cmd, "path")) {
+                    path.add(toText(part));
+                }
+                if (path.isEmpty()) {
+                    path.add(str(cmd, "name"));
+                }
+                List<Object> declaredOptions =
+                    new ArrayList<Object>(list(cmd, "options"));
+                declaredOptions.sort((a, b) -> {
+                    Map<String, Object> left = obj(a);
+                    Map<String, Object> right = obj(b);
+                    boolean leftRequired = left != null
+                        && Boolean.TRUE.equals(left.get("required"));
+                    boolean rightRequired = right != null
+                        && Boolean.TRUE.equals(right.get("required"));
+                    return Boolean.compare(rightRequired, leftRequired);
+                });
+                List<Object> options = new ArrayList<Object>();
+                for (Object optionValue : declaredOptions) {
+                    Map<String, Object> option = obj(optionValue);
+                    if (option != null) {
+                        options.add(optionJson(option));
+                    }
+                }
+                String description = str(cmd, "description");
+                if (path.size() == 1) {
+                    Map<String, Object> item =
+                        new LinkedHashMap<String, Object>();
+                    item.put("name", str(cmd, "name"));
+                    item.put("description", truncateText(
+                        description.isEmpty() ? str(cmd, "name")
+                            : description, 100));
+                    item.put("options", options);
+                    applyContexts(item, cmd);
+                    top.add(item);
+                    continue;
+                }
+                Map<String, Object> parent = byPath.get(path.get(0));
+                if (parent == null) {
+                    String groupDescription = path.get(0);
+                    for (Object groupValue
+                            : list(vm.ir, "command_groups")) {
+                        Map<String, Object> group = obj(groupValue);
+                        if (group != null && path.get(0).equals(
+                                str(group, "name"))
+                                && !str(group, "description").isEmpty()) {
+                            groupDescription = str(group, "description");
+                        }
+                    }
+                    parent = new LinkedHashMap<String, Object>();
+                    parent.put("name", path.get(0));
+                    parent.put("description",
+                        truncateText(groupDescription, 100));
+                    parent.put("options", new ArrayList<Object>());
+                    applyContexts(parent, cmd);
+                    byPath.put(path.get(0), parent);
+                    top.add(parent);
+                }
+                Map<String, Object> leaf =
+                    new LinkedHashMap<String, Object>();
+                leaf.put("name", path.get(path.size() - 1));
+                leaf.put("type", Double.valueOf(1));
+                leaf.put("description", truncateText(
+                    description.isEmpty() ? str(cmd, "name")
+                        : description, 100));
+                leaf.put("options", options);
+                List<Object> parentOptions = list(parent, "options");
+                if (path.size() == 2) {
+                    parentOptions.add(leaf);
+                } else {
+                    Map<String, Object> sub = null;
+                    for (Object optionValue : parentOptions) {
+                        Map<String, Object> option = obj(optionValue);
+                        if (option != null
+                                && asFloat(option.get("type")) == 2
+                                && path.get(1).equals(str(option, "name"))) {
+                            sub = option;
+                        }
+                    }
+                    if (sub == null) {
+                        sub = new LinkedHashMap<String, Object>();
+                        sub.put("name", path.get(1));
+                        sub.put("type", Double.valueOf(2));
+                        sub.put("description",
+                            truncateText(path.get(1), 100));
+                        sub.put("options", new ArrayList<Object>());
+                        parentOptions.add(sub);
+                    }
+                    list(sub, "options").add(leaf);
+                }
+            }
+            for (Object cmdValue : list(vm.ir, "context_menus")) {
+                Map<String, Object> cmd = obj(cmdValue);
+                if (cmd == null) {
+                    continue;
+                }
+                Map<String, Object> item =
+                    new LinkedHashMap<String, Object>();
+                item.put("name", str(cmd, "name"));
+                item.put("type", Double.valueOf(
+                    "context_message".equals(str(cmd, "kind")) ? 3 : 2));
+                applyContexts(item, cmd);
+                top.add(item);
+            }
+            return top;
+        }
+
+        // 📌 モーダル表示
+        private Map<String, Object> modalData(
+                Map<String, Object> action) {
+            Map<String, Object> data = new LinkedHashMap<String, Object>();
+            data.put("custom_id", str(action, "modal"));
+            String title = str(action, "title");
+            data.put("title", truncateText(
+                title.isEmpty() ? str(action, "modal") : title, 45));
+            Map<String, Object> defaults = obj(action.get("defaults"));
+            List<Object> components = new ArrayList<Object>();
+            Map<String, Integer> selectTypes =
+                new LinkedHashMap<String, Integer>();
+            selectTypes.put("select", 3);
+            selectTypes.put("user_select", 5);
+            selectTypes.put("role_select", 6);
+            selectTypes.put("mentionable_select", 7);
+            selectTypes.put("channel_select", 8);
+            for (Object fieldValue : list(action, "fields")) {
+                Map<String, Object> field = obj(fieldValue);
+                if (field == null) {
+                    continue;
+                }
+                String kind = str(field, "kind");
+                if (kind.isEmpty()) {
+                    kind = "text";
+                }
+                Map<String, Object> item =
+                    new LinkedHashMap<String, Object>();
+                item.put("custom_id", str(field, "name"));
+                item.put("required",
+                    Boolean.TRUE.equals(field.get("required")));
+                if ("text".equals(kind)) {
+                    item.put("type", Double.valueOf(4));
+                    item.put("style", Double.valueOf(
+                        "paragraph".equals(str(field, "style")) ? 2 : 1));
+                    String label = str(field, "label");
+                    item.put("label", truncateText(label.isEmpty()
+                        ? str(field, "name") : label, 45));
+                    if (!str(field, "placeholder").isEmpty()) {
+                        item.put("placeholder",
+                            truncateText(str(field, "placeholder"), 100));
+                    }
+                    Object preset = defaults != null
+                            && defaults.get(str(field, "name")) != null
+                        ? defaults.get(str(field, "name"))
+                        : field.get("default");
+                    if (preset != null && !"".equals(toText(preset))) {
+                        item.put("value", toText(preset));
+                    }
+                    if (field.get("min_length") != null) {
+                        item.put("min_length", field.get("min_length"));
+                    }
+                    if (field.get("max_length") != null) {
+                        item.put("max_length", field.get("max_length"));
+                    }
+                    Map<String, Object> row =
+                        new LinkedHashMap<String, Object>();
+                    row.put("type", Double.valueOf(1));
+                    List<Object> rowItems = new ArrayList<Object>();
+                    rowItems.add(item);
+                    row.put("components", rowItems);
+                    components.add(row);
+                } else {
+                    if ("file_upload".equals(kind)) {
+                        item.put("type", Double.valueOf(19));
+                    } else {
+                        item.put("type", Double.valueOf(
+                            selectTypes.containsKey(kind)
+                                ? selectTypes.get(kind) : 3));
+                    }
+                    if (!str(field, "placeholder").isEmpty()) {
+                        item.put("placeholder",
+                            truncateText(str(field, "placeholder"), 150));
+                    }
+                    if (field.get("min_values") != null) {
+                        item.put("min_values", field.get("min_values"));
+                    }
+                    if (field.get("max_values") != null) {
+                        item.put("max_values", field.get("max_values"));
+                    }
+                    if ("select".equals(kind)) {
+                        List<Object> options = new ArrayList<Object>();
+                        for (Object optionValue : list(field, "options")) {
+                            Map<String, Object> option = obj(optionValue);
+                            if (option == null) {
+                                continue;
+                            }
+                            Map<String, Object> entry =
+                                new LinkedHashMap<String, Object>();
+                            entry.put("label",
+                                toText(option.get("label")));
+                            entry.put("value",
+                                toText(option.get("value")));
+                            if (option.get("description") != null) {
+                                entry.put("description",
+                                    toText(option.get("description")));
+                            }
+                            Map<String, Object> emoji =
+                                emojiObject(option.get("emoji"));
+                            if (emoji != null) {
+                                entry.put("emoji", emoji);
+                            }
+                            if (Boolean.TRUE.equals(
+                                    option.get("default"))) {
+                                entry.put("default", Boolean.TRUE);
+                            }
+                            options.add(entry);
+                        }
+                        item.put("options", options);
+                    }
+                    Map<String, Object> label =
+                        new LinkedHashMap<String, Object>();
+                    label.put("type", Double.valueOf(18));
+                    String labelText = str(field, "label");
+                    label.put("label", truncateText(labelText.isEmpty()
+                        ? str(field, "name") : labelText, 45));
+                    if (!str(field, "description").isEmpty()) {
+                        label.put("description",
+                            truncateText(str(field, "description"), 100));
+                    }
+                    label.put("component", item);
+                    components.add(label);
+                }
+            }
+            if (components.size() > 5) {
+                logError("モーダルの項目が5件を超えたため、"
+                    + "超えた分を表示しませんでした。");
+                components = new ArrayList<Object>(
+                    components.subList(0, 5));
+            }
+            data.put("components", components);
+            return data;
+        }
+
+        // 💡 編集・更新では投票・返信参照・ステッカーを送れない
+        private Map<String, Object> editPayload(
+                Map<String, Object> action) {
+            Map<String, Object> data = discordPayload(action);
+            data.remove("poll");
+            data.remove("message_reference");
+            data.remove("sticker_ids");
+            return data;
+        }
+
+        // 📌 アクションの実行
+        private void registerComponentMessage(
+                Map<String, Object> action, String channelId,
+                String messageId, String ownerId) {
+            Map<String, Object> payload = obj(action.get("payload"));
+            if (payload == null || channelId == null
+                    || messageId == null) {
+                return;
+            }
+            if (Boolean.TRUE.equals(payload.get("owner_only"))
+                    && ownerId != null) {
+                componentOwners.put(messageId, ownerId);
+            }
+            Object timeout = payload.get("timeout");
+            if (timeout instanceof Number
+                    && ((Number) timeout).doubleValue() > 0) {
+                List<Object> rows = componentRows(action);
+                if (rows.isEmpty()) {
+                    return;
+                }
+                long delay = (long) ((Number) timeout).doubleValue();
+                scheduler.schedule(() -> events.execute(() -> {
+                    Map<String, Object> body =
+                        new LinkedHashMap<String, Object>();
+                    body.put("components", disabledRows(rows));
+                    restQuiet("PATCH", "/channels/"
+                        + segment(channelId) + "/messages/"
+                        + segment(messageId), body);
+                    componentOwners.remove(messageId);
+                }), delay, TimeUnit.SECONDS);
+            }
+        }
+
+        private List<Object> disabledRows(List<Object> rows) {
+            List<Object> copy = asList(cloneValue(rows));
+            disableInPlace(copy);
+            return copy;
+        }
+
+        private void disableInPlace(Object node) {
+            Map<String, Object> map = obj(node);
+            if (map != null) {
+                double type = asFloat(map.get("type"));
+                if (type == 2 || type == 3 || type == 5 || type == 6
+                        || type == 7 || type == 8) {
+                    map.put("disabled", Boolean.TRUE);
+                }
+                for (Object value : map.values()) {
+                    disableInPlace(value);
+                }
+                return;
+            }
+            List<Object> list = asList(node);
+            if (list != null) {
+                for (Object value : list) {
+                    disableInPlace(value);
+                }
+            }
+        }
+
+        private String sendToChannel(String channelId,
+                Map<String, Object> action, String ownerId) {
+            if (!isSnowflake(channelId)) {
+                logError("送信先チャンネルを確認できませんでした。");
+                return null;
+            }
+            Map<String, Object> sent = obj(restQuiet("POST",
+                "/channels/" + segment(channelId) + "/messages",
+                discordPayload(action)));
+            String messageId = sent == null
+                ? null : toText(sent.get("id"));
+            registerComponentMessage(action, channelId, messageId,
+                ownerId);
+            return messageId;
+        }
+
+        private void executeChannelActions(EventContext holder,
+                List<Object> actions) {
+            for (Object actionValue : actions) {
+                Map<String, Object> action = obj(actionValue);
+                if (action == null) {
+                    continue;
+                }
+                String kind = str(action, "kind");
+                try {
+                    if ("log".equals(kind)) {
+                        log(toText(action.get("text")));
+                    } else if ("reply".equals(kind)
+                            || "followup".equals(kind)
+                            || "update".equals(kind)) {
+                        Map<String, Object> data = discordPayload(action);
+                        if ("reply".equals(kind)
+                                && holder.messageId != null
+                                && !data.containsKey("message_reference")) {
+                            Map<String, Object> reference =
+                                new LinkedHashMap<String, Object>();
+                            reference.put("message_id", holder.messageId);
+                            reference.put("fail_if_not_exists",
+                                Boolean.FALSE);
+                            data.put("message_reference", reference);
+                        }
+                        if (isSnowflake(holder.channelId)) {
+                            Map<String, Object> sent = obj(restQuiet(
+                                "POST", "/channels/"
+                                    + segment(holder.channelId)
+                                    + "/messages", data));
+                            registerComponentMessage(action,
+                                holder.channelId, sent == null ? null
+                                    : toText(sent.get("id")),
+                                holder.userId);
+                        } else if (!toText(action.get("text")).isEmpty()) {
+                            log(toText(action.get("text")));
+                        }
+                    } else if ("send".equals(kind)) {
+                        String channelId = toText(action.get("channel"));
+                        if (!isSnowflake(channelId)) {
+                            channelId = holder.channelId;
+                        }
+                        sendToChannel(channelId, action, holder.userId);
+                    } else if ("edit_message".equals(kind)) {
+                        String target = toText(action.get("target"));
+                        if (isSnowflake(holder.channelId)
+                                && isSnowflake(target)) {
+                            restQuiet("PATCH", "/channels/"
+                                + segment(holder.channelId) + "/messages/"
+                                + segment(target),
+                                editPayload(action));
+                        } else {
+                            logError("編集するメッセージを"
+                                + "確認できませんでした。");
+                        }
+                    } else if ("typing".equals(kind)) {
+                        String channelId = toText(action.get("channel"));
+                        if (!isSnowflake(channelId)) {
+                            channelId = holder.channelId;
+                        }
+                        if (isSnowflake(channelId)) {
+                            restQuiet("POST", "/channels/"
+                                + segment(channelId) + "/typing", null);
+                        }
+                    } else if ("show_modal".equals(kind)
+                            || "defer".equals(kind)
+                            || "disable_components".equals(kind)) {
+                        logError(kind
+                            + " はコマンドや部品の操作からだけ使えます。");
+                    }
+                    // 💡 remindは予約だけなのでここでは何もしない
+                } catch (RuntimeException e) {
+                    logError("エラー: " + e.getMessage());
+                }
+            }
+        }
+
+        private void interactionCallback(InteractionState state,
+                int type, Map<String, Object> data) {
+            Map<String, Object> body = new LinkedHashMap<String, Object>();
+            body.put("type", Double.valueOf(type));
+            if (data != null) {
+                body.put("data", data);
+            }
+            rest("POST", "/interactions/" + segment(state.id) + "/"
+                + segment(state.token) + "/callback", body);
+            state.responded = true;
+        }
+
+        private void executeInteractionActions(InteractionState state,
+                EventContext holder, List<Object> actions) {
+            for (Object actionValue : actions) {
+                Map<String, Object> action = obj(actionValue);
+                if (action == null) {
+                    continue;
+                }
+                String kind = str(action, "kind");
+                try {
+                    if ("log".equals(kind)) {
+                        log(toText(action.get("text")));
+                    } else if ("show_modal".equals(kind)) {
+                        if (state.responded) {
+                            logError("モーダルは最初の応答でだけ"
+                                + "表示できます。");
+                        } else {
+                            interactionCallback(state, 9,
+                                modalData(action));
+                        }
+                    } else if ("defer".equals(kind)) {
+                        if (!state.responded) {
+                            if (state.component
+                                    && !Boolean.TRUE.equals(
+                                        action.get("thinking"))) {
+                                interactionCallback(state, 6, null);
+                                state.deferredUpdate = true;
+                            } else {
+                                Map<String, Object> data =
+                                    new LinkedHashMap<String, Object>();
+                                if (Boolean.TRUE.equals(
+                                        action.get("ephemeral"))) {
+                                    data.put("flags", Double.valueOf(64));
+                                }
+                                interactionCallback(state, 5, data);
+                            }
+                            state.deferred = true;
+                        }
+                    } else if ("reply".equals(kind)
+                            || "followup".equals(kind)) {
+                        Map<String, Object> data = discordPayload(action);
+                        if (Boolean.TRUE.equals(action.get("ephemeral"))) {
+                            data.put("flags", Double.valueOf(64));
+                        }
+                        if (!state.responded) {
+                            interactionCallback(state, 4, data);
+                            registerFromOriginal(state, action, holder);
+                        } else if (state.deferred
+                                && !state.deferredUpdate
+                                && !state.originalEdited) {
+                            data.remove("flags");
+                            restQuiet("PATCH", "/webhooks/"
+                                + segment(appId) + "/"
+                                + segment(state.token)
+                                + "/messages/@original", data);
+                            state.originalEdited = true;
+                            registerFromOriginal(state, action, holder);
+                        } else {
+                            Map<String, Object> sent = obj(restQuiet(
+                                "POST", "/webhooks/" + segment(appId)
+                                    + "/" + segment(state.token)
+                                    + "?wait=true", data));
+                            registerComponentMessage(action,
+                                state.channelId, sent == null ? null
+                                    : toText(sent.get("id")),
+                                holder.userId);
+                        }
+                    } else if ("update".equals(kind)) {
+                        Map<String, Object> data = editPayload(action);
+                        if (!state.responded) {
+                            interactionCallback(state, 7, data);
+                            registerComponentMessage(action,
+                                state.channelId, state.messageId,
+                                holder.userId);
+                        } else if (isSnowflake(state.channelId)
+                                && isSnowflake(state.messageId)) {
+                            restQuiet("PATCH", "/channels/"
+                                + segment(state.channelId) + "/messages/"
+                                + segment(state.messageId), data);
+                        } else {
+                            restQuiet("PATCH", "/webhooks/"
+                                + segment(appId) + "/"
+                                + segment(state.token)
+                                + "/messages/@original", data);
+                        }
+                    } else if ("disable_components".equals(kind)) {
+                        List<Object> rows = state.messageComponents == null
+                            ? new ArrayList<Object>()
+                            : disabledRows(state.messageComponents);
+                        Map<String, Object> body =
+                            new LinkedHashMap<String, Object>();
+                        body.put("components", rows);
+                        if (isSnowflake(state.channelId)
+                                && isSnowflake(state.messageId)) {
+                            restQuiet("PATCH", "/channels/"
+                                + segment(state.channelId) + "/messages/"
+                                + segment(state.messageId), body);
+                        } else if (state.responded) {
+                            restQuiet("PATCH", "/webhooks/"
+                                + segment(appId) + "/"
+                                + segment(state.token)
+                                + "/messages/@original", body);
+                        }
+                    } else if ("send".equals(kind)) {
+                        String channelId = toText(action.get("channel"));
+                        if (!isSnowflake(channelId)) {
+                            channelId = state.channelId;
+                        }
+                        sendToChannel(channelId, action, holder.userId);
+                    } else if ("edit_message".equals(kind)) {
+                        String target = toText(action.get("target"));
+                        if (isSnowflake(state.channelId)
+                                && isSnowflake(target)) {
+                            restQuiet("PATCH", "/channels/"
+                                + segment(state.channelId) + "/messages/"
+                                + segment(target),
+                                editPayload(action));
+                        } else {
+                            logError("編集するメッセージを"
+                                + "確認できませんでした。");
+                        }
+                    } else if ("typing".equals(kind)) {
+                        String channelId = toText(action.get("channel"));
+                        if (!isSnowflake(channelId)) {
+                            channelId = state.channelId;
+                        }
+                        if (isSnowflake(channelId)) {
+                            restQuiet("POST", "/channels/"
+                                + segment(channelId) + "/typing", null);
+                        }
+                    }
+                } catch (RuntimeException e) {
+                    logError("エラー: " + e.getMessage());
+                }
+            }
+        }
+
+        private void registerFromOriginal(InteractionState state,
+                Map<String, Object> action, EventContext holder) {
+            Map<String, Object> payload = obj(action.get("payload"));
+            if (payload == null || appId == null) {
+                return;
+            }
+            if (!Boolean.TRUE.equals(payload.get("owner_only"))
+                    && !(payload.get("timeout") instanceof Number)) {
+                return;
+            }
+            Map<String, Object> original = obj(restQuiet("GET",
+                "/webhooks/" + segment(appId) + "/"
+                    + segment(state.token) + "/messages/@original",
+                null));
+            if (original != null) {
+                registerComponentMessage(action, state.channelId,
+                    toText(original.get("id")), holder.userId);
+            }
+        }
+
+        // 📌 ready・message・interactionの受け付け
+        private void onReady(Map<String, Object> data) {
+            sessionId = toText(data.get("session_id"));
+            resumeUrl = toText(data.get("resume_gateway_url"));
+            Map<String, Object> user = obj(data.get("user"));
+            if (user != null) {
+                botUserId = toText(user.get("id"));
+            }
+            Map<String, Object> application = obj(data.get("application"));
+            if (application != null) {
+                appId = toText(application.get("id"));
+            }
+            for (Object guildValue : list(data, "guilds")) {
+                Map<String, Object> guild = obj(guildValue);
+                if (guild != null) {
+                    guildIds.add(toText(guild.get("id")));
+                }
+            }
+            if (readyOnce) {
+                log("Discordへ接続しました。");
+                return;
+            }
+            readyOnce = true;
+            log("Discordへ接続しました"
+                + (user == null ? "" : ": " + toText(user.get("username")))
+                + "。");
+            if (appId != null && !appId.isEmpty()) {
+                try {
+                    rest("PUT", "/applications/" + segment(appId)
+                        + "/commands", commandJson());
+                    log("スラッシュコマンドを登録しました。");
+                } catch (SabaError e) {
+                    logError("コマンド登録に失敗しました: "
+                        + e.getMessage());
+                }
+            }
+            EventContext holder = baseContext(null, null, user, null);
+            List<Object> actions;
+            synchronized (vm) {
+                vm.beginInvocation();
+                try {
+                    vm.runHandler("ready", holder.context, null);
+                } catch (RuntimeException e) {
+                    logError("エラー: " + e.getMessage());
+                }
+                actions = vm.drainActions();
+            }
+            executeChannelActions(holder, actions);
+            startSchedules();
+            armReminders(null);
+        }
+
+        private Object convertPrefixValue(String type, String raw) {
+            if (raw == null) {
+                return null;
+            }
+            if ("number".equals(type) || "integer".equals(type)) {
+                try {
+                    return Double.valueOf(Double.parseDouble(raw));
+                } catch (NumberFormatException e) {
+                    return raw;
+                }
+            }
+            if ("boolean".equals(type)) {
+                if ("true".equals(raw)) {
+                    return Boolean.TRUE;
+                }
+                if ("false".equals(raw)) {
+                    return Boolean.FALSE;
+                }
+            }
+            return raw;
+        }
+
+        private void onMessage(Map<String, Object> data) {
+            Map<String, Object> author = obj(data.get("author"));
+            if (author != null
+                    && Boolean.TRUE.equals(author.get("bot"))) {
+                return;
+            }
+            String guildId = data.get("guild_id") == null
+                ? null : toText(data.get("guild_id"));
+            String channelId = toText(data.get("channel_id"));
+            EventContext holder = baseContext(guildId, channelId, author,
+                obj(data.get("member")));
+            holder.messageId = toText(data.get("id"));
+            Map<String, Object> message =
+                new LinkedHashMap<String, Object>();
+            message.put("id", holder.messageId);
+            message.put("content", toText(data.get("content")));
+            message.put("author", userMap(author, null));
+            message.put("channel", holder.context.get("channel"));
+            message.put("guild", holder.context.get("guild"));
+            holder.context.put("message", message);
+            String content = toText(data.get("content"));
+            List<Object> actions;
+            synchronized (vm) {
+                vm.beginInvocation();
+                try {
+                    vm.runHandler("message", holder.context, null);
+                    // 💡 プレフィックスコマンドは宣言した接頭辞と
+                    // 💡 名前・別名だけ受ける
+                    for (Object cmdValue
+                            : list(vm.ir, "prefix_commands")) {
+                        Map<String, Object> cmd = obj(cmdValue);
+                        if (cmd == null) {
+                            continue;
+                        }
+                        Map<String, Object> bot = obj(vm.ir.get("bot"));
+                        String prefix = cmd.get("prefix") != null
+                            ? toText(cmd.get("prefix"))
+                            : bot == null ? "" : str(bot, "prefix");
+                        if (prefix.isEmpty()
+                                || !content.startsWith(prefix)) {
+                            continue;
+                        }
+                        String rest = content.substring(prefix.length())
+                            .trim();
+                        if (rest.isEmpty()) {
+                            continue;
+                        }
+                        String[] parts = rest.split("\\s+");
+                        boolean matched = parts[0].equals(str(cmd, "name"));
+                        for (Object alias : list(cmd, "aliases")) {
+                            if (parts[0].equals(toText(alias))) {
+                                matched = true;
+                            }
+                        }
+                        if (!matched) {
+                            continue;
+                        }
+                        Map<String, Object> options =
+                            new LinkedHashMap<String, Object>();
+                        List<Object> declared = list(cmd, "options");
+                        for (int i = 0; i < declared.size(); i++) {
+                            Map<String, Object> option =
+                                obj(declared.get(i));
+                            if (option == null) {
+                                continue;
+                            }
+                            String raw = null;
+                            if (i + 1 < parts.length) {
+                                if (i == declared.size() - 1) {
+                                    StringBuilder joined =
+                                        new StringBuilder();
+                                    for (int j = i + 1; j < parts.length;
+                                            j++) {
+                                        if (joined.length() > 0) {
+                                            joined.append(' ');
+                                        }
+                                        joined.append(parts[j]);
+                                    }
+                                    raw = joined.toString();
+                                } else {
+                                    raw = parts[i + 1];
+                                }
+                            }
+                            if (raw != null) {
+                                options.put(str(option, "name"),
+                                    convertPrefixValue(
+                                        str(option, "type"), raw));
+                            }
+                        }
+                        vm.runPrefixCommand(parts[0], options,
+                            holder.context);
+                        break;
+                    }
+                } catch (RuntimeException e) {
+                    logError("エラー: " + e.getMessage());
+                }
+                actions = vm.drainActions();
+            }
+            executeChannelActions(holder, actions);
+            armReminders(holder);
+        }
+
+        private void collectOptions(List<Object> options,
+                Map<String, Object> resolved,
+                Map<String, Object> out) {
+            for (Object optionValue : options) {
+                Map<String, Object> option = obj(optionValue);
+                if (option == null) {
+                    continue;
+                }
+                int type = (int) asFloat(option.get("type"));
+                if (type == 1 || type == 2) {
+                    collectOptions(list(option, "options"), resolved, out);
+                    continue;
+                }
+                Object value = option.get("value");
+                String kind = null;
+                if (type == 6) {
+                    kind = "user";
+                } else if (type == 7) {
+                    kind = "channel";
+                } else if (type == 8) {
+                    kind = "role";
+                } else if (type == 9) {
+                    kind = "mentionable";
+                } else if (type == 11) {
+                    kind = "attachment";
+                }
+                out.put(str(option, "name"), kind == null ? value
+                    : entityMap(kind, toText(value), resolved));
+            }
+        }
+
+        private List<String> commandPath(Map<String, Object> data) {
+            List<String> path = new ArrayList<String>();
+            path.add(str(data, "name"));
+            List<Object> options = list(data, "options");
+            for (int depth = 0; depth < 2; depth++) {
+                Map<String, Object> next = null;
+                for (Object optionValue : options) {
+                    Map<String, Object> option = obj(optionValue);
+                    if (option == null) {
+                        continue;
+                    }
+                    int type = (int) asFloat(option.get("type"));
+                    if (type == 1 || type == 2) {
+                        next = option;
+                        break;
+                    }
+                }
+                if (next == null) {
+                    break;
+                }
+                path.add(str(next, "name"));
+                options = list(next, "options");
+            }
+            return path;
+        }
+
+        private void collectModalFields(Object node,
+                Map<String, Object> out) {
+            Map<String, Object> map = obj(node);
+            if (map != null) {
+                if (map.get("custom_id") != null
+                        && (map.containsKey("value")
+                            || map.containsKey("values"))) {
+                    out.put(toText(map.get("custom_id")), map);
+                }
+                for (Object value : map.values()) {
+                    collectModalFields(value, out);
+                }
+                return;
+            }
+            List<Object> list = asList(node);
+            if (list != null) {
+                for (Object value : list) {
+                    collectModalFields(value, out);
+                }
+            }
+        }
+
+        private void onInteraction(Map<String, Object> data) {
+            int type = (int) asFloat(data.get("type"));
+            InteractionState state = new InteractionState();
+            state.id = toText(data.get("id"));
+            state.token = toText(data.get("token"));
+            state.channelId = data.get("channel_id") == null
+                ? null : toText(data.get("channel_id"));
+            state.guildId = data.get("guild_id") == null
+                ? null : toText(data.get("guild_id"));
+            Map<String, Object> member = obj(data.get("member"));
+            Map<String, Object> user = member != null
+                    && obj(member.get("user")) != null
+                ? obj(member.get("user")) : obj(data.get("user"));
+            state.userId = user == null ? null : toText(user.get("id"));
+            Map<String, Object> message = obj(data.get("message"));
+            if (message != null) {
+                state.messageId = toText(message.get("id"));
+                state.messageComponents = list(message, "components");
+            }
+            state.component = type == 3;
+            if (type == 1) {
+                Map<String, Object> pong =
+                    new LinkedHashMap<String, Object>();
+                pong.put("type", Double.valueOf(1));
+                restQuiet("POST", "/interactions/" + segment(state.id)
+                    + "/" + segment(state.token) + "/callback", pong);
+                return;
+            }
+            if (type == 4) {
+                Map<String, Object> body =
+                    new LinkedHashMap<String, Object>();
+                body.put("type", Double.valueOf(8));
+                Map<String, Object> choices =
+                    new LinkedHashMap<String, Object>();
+                choices.put("choices", new ArrayList<Object>());
+                body.put("data", choices);
+                restQuiet("POST", "/interactions/" + segment(state.id)
+                    + "/" + segment(state.token) + "/callback", body);
+                return;
+            }
+            EventContext holder = baseContext(state.guildId,
+                state.channelId, user, member);
+            holder.messageId = state.messageId;
+            Map<String, Object> inner = obj(data.get("data"));
+            if (inner == null) {
+                return;
+            }
+            // 💡 本人だけ操作できる部品は実行者を確認する
+            if (state.component && state.messageId != null) {
+                String owner = componentOwners.get(state.messageId);
+                if (owner != null && !owner.equals(state.userId)) {
+                    Map<String, Object> replyData =
+                        new LinkedHashMap<String, Object>();
+                    replyData.put("content",
+                        "この操作は実行した人だけが使えます。");
+                    replyData.put("flags", Double.valueOf(64));
+                    Map<String, Object> allowed =
+                        new LinkedHashMap<String, Object>();
+                    allowed.put("parse", new ArrayList<Object>());
+                    replyData.put("allowed_mentions", allowed);
+                    try {
+                        interactionCallback(state, 4, replyData);
+                    } catch (RuntimeException e) {
+                        logError("エラー: " + e.getMessage());
+                    }
+                    return;
+                }
+            }
+            List<Object> actions = new ArrayList<Object>();
+            String failure = null;
+            synchronized (vm) {
+                vm.beginInvocation();
+                try {
+                    if (type == 5) {
+                        runModalSubmit(inner, holder);
+                    } else if (type == 3) {
+                        runComponent(inner, holder);
+                    } else if (type == 2) {
+                        runAppCommand(inner, holder);
+                    }
+                } catch (RuntimeException e) {
+                    failure = e.getMessage();
+                    logError("エラー: " + failure);
+                }
+                actions = vm.drainActions();
+            }
+            executeInteractionActions(state, holder, actions);
+            if (failure != null && !state.responded) {
+                Map<String, Object> replyData =
+                    new LinkedHashMap<String, Object>();
+                replyData.put("content",
+                    "エラーが発生しました: " + failure);
+                replyData.put("flags", Double.valueOf(64));
+                Map<String, Object> allowed =
+                    new LinkedHashMap<String, Object>();
+                allowed.put("parse", new ArrayList<Object>());
+                replyData.put("allowed_mentions", allowed);
+                try {
+                    interactionCallback(state, 4, replyData);
+                } catch (RuntimeException e) {
+                    logError("エラー: " + e.getMessage());
+                }
+            }
+            armReminders(holder);
+        }
+
+        private void runAppCommand(Map<String, Object> inner,
+                EventContext holder) {
+            int commandType = (int) asFloat(inner.get("type"));
+            Map<String, Object> resolved = obj(inner.get("resolved"));
+            if (commandType == 2 || commandType == 3) {
+                String targetId = toText(inner.get("target_id"));
+                Map<String, Object> target;
+                if (commandType == 2) {
+                    target = entityMap("user", targetId, resolved);
+                } else {
+                    target = new LinkedHashMap<String, Object>();
+                    target.put("id", targetId);
+                    Map<String, Object> messages = resolved == null
+                        ? null : obj(resolved.get("messages"));
+                    Map<String, Object> message = messages == null
+                        ? null : obj(messages.get(targetId));
+                    target.put("content", message == null
+                        ? "" : toText(message.get("content")));
+                    target.put("kind", "message");
+                }
+                holder.context.put("target", target);
+                vm.runContextMenu(str(inner, "name"),
+                    commandType == 2 ? "context_user" : "context_message",
+                    holder.context);
+                return;
+            }
+            Map<String, Object> options =
+                new LinkedHashMap<String, Object>();
+            collectOptions(list(inner, "options"), resolved, options);
+            vm.runCommand(String.join(" ", commandPath(inner)), options,
+                holder.context);
+        }
+
+        private void runComponent(Map<String, Object> inner,
+                EventContext holder) {
+            int componentType = (int) asFloat(inner.get("component_type"));
+            String customId = str(inner, "custom_id");
+            if (componentType == 2) {
+                vm.runHandler("button", holder.context, customId);
+                return;
+            }
+            List<Object> values = list(inner, "values");
+            Map<String, Object> resolved = obj(inner.get("resolved"));
+            String kind = componentType == 5 ? "user"
+                : componentType == 6 ? "role"
+                : componentType == 7 ? "mentionable"
+                : componentType == 8 ? "channel" : "string";
+            List<Object> items = new ArrayList<Object>();
+            List<Object> ids = new ArrayList<Object>();
+            for (Object value : values) {
+                ids.add(toText(value));
+                items.add("string".equals(kind) ? toText(value)
+                    : entityMap(kind, toText(value), resolved));
+            }
+            Object selected;
+            if (items.isEmpty()) {
+                selected = "";
+            } else if ("string".equals(kind)) {
+                selected = items.get(0);
+            } else {
+                Map<String, Object> first = obj(items.get(0));
+                selected = first != null
+                        && first.get("mention") != null
+                    ? toText(first.get("mention"))
+                    : first == null ? "" : toText(first.get("name"));
+            }
+            holder.context.put("selected", selected);
+            holder.context.put("selected_count",
+                Double.valueOf(items.size()));
+            holder.context.put("selected_items", items);
+            holder.context.put("selected_ids", ids);
+            holder.context.put("value",
+                values.isEmpty() ? null : values.get(0));
+            vm.runHandler("select", holder.context, customId);
+        }
+
+        private void runModalSubmit(Map<String, Object> inner,
+                EventContext holder) {
+            String modalId = str(inner, "custom_id");
+            if (modalId.startsWith("sabalang:")) {
+                modalId = modalId.substring("sabalang:".length());
+            }
+            Map<String, Object> submitted =
+                new LinkedHashMap<String, Object>();
+            collectModalFields(inner.get("components"), submitted);
+            Map<String, Object> resolved = obj(inner.get("resolved"));
+            Map<String, Object> decl = null;
+            for (Object modalValue : list(vm.ir, "modals")) {
+                Map<String, Object> modal = obj(modalValue);
+                if (modal != null && modalId.equals(str(modal, "id"))) {
+                    decl = modal;
+                }
+            }
+            Map<String, Object> values =
+                new LinkedHashMap<String, Object>(holder.context);
+            if (decl != null) {
+                for (Object fieldValue : list(decl, "fields")) {
+                    Map<String, Object> field = obj(fieldValue);
+                    if (field == null) {
+                        continue;
+                    }
+                    String fieldName = str(field, "name");
+                    String kind = str(field, "kind");
+                    Map<String, Object> item =
+                        obj(submitted.get(fieldName));
+                    if (kind.isEmpty() || "text".equals(kind)) {
+                        values.put(fieldName, item == null
+                            ? "" : toText(item.get("value")));
+                        continue;
+                    }
+                    List<Object> rawValues = item == null
+                        ? new ArrayList<Object>() : list(item, "values");
+                    String entityKind = "user_select".equals(kind)
+                        ? "user" : "role_select".equals(kind) ? "role"
+                        : "channel_select".equals(kind) ? "channel"
+                        : "mentionable_select".equals(kind)
+                            ? "mentionable"
+                        : "file_upload".equals(kind) ? "attachment"
+                        : "string";
+                    List<Object> items = new ArrayList<Object>();
+                    for (Object raw : rawValues) {
+                        items.add("string".equals(entityKind)
+                            ? toText(raw)
+                            : entityMap(entityKind, toText(raw),
+                                resolved));
+                    }
+                    int maxValues = field.get("max_values") == null
+                        ? 1 : (int) asFloat(field.get("max_values"));
+                    values.put(fieldName + "_values", items);
+                    values.put(fieldName, maxValues == 1
+                        ? items.isEmpty()
+                            ? "file_upload".equals(kind) ? null : ""
+                            : items.get(0)
+                        : items);
+                }
+            } else {
+                for (Map.Entry<String, Object> entry
+                        : submitted.entrySet()) {
+                    Map<String, Object> item = obj(entry.getValue());
+                    values.put(entry.getKey(), item == null ? ""
+                        : item.get("value") != null
+                            ? toText(item.get("value"))
+                            : item.get("values"));
+                }
+            }
+            vm.runHandler("modal", values, modalId);
+        }
+
+        // 📌 scheduleの周期実行
+        private void startSchedules() {
+            for (Object scheduleValue : list(vm.ir, "schedules")) {
+                Map<String, Object> schedule = obj(scheduleValue);
+                if (schedule == null) {
+                    continue;
+                }
+                String name = str(schedule, "name");
+                if ("interval".equals(str(schedule, "kind"))
+                        && asFloat(schedule.get("interval_seconds")) > 0) {
+                    long interval =
+                        (long) asFloat(schedule.get("interval_seconds"));
+                    scheduler.scheduleAtFixedRate(
+                        () -> events.execute(() -> fireSchedule(schedule)),
+                        interval, interval, TimeUnit.SECONDS);
+                } else if ("daily".equals(str(schedule, "kind"))) {
+                    armDaily(schedule);
+                }
+            }
+        }
+
+        private void armDaily(Map<String, Object> schedule) {
+            String zoneName = str(schedule, "timezone");
+            if (zoneName.isEmpty()) {
+                Map<String, Object> bot = obj(vm.ir.get("bot"));
+                zoneName = bot == null ? "Asia/Tokyo"
+                    : str(bot, "timezone");
+            }
+            ZoneId zone;
+            try {
+                zone = ZoneId.of(zoneName.isEmpty()
+                    ? "Asia/Tokyo" : zoneName);
+            } catch (RuntimeException e) {
+                zone = ZoneId.of("Asia/Tokyo");
+            }
+            String[] parts = str(schedule, "time").split(":");
+            int hour = parts.length > 0 ? parseIntOr(parts[0], 0) : 0;
+            int minute = parts.length > 1 ? parseIntOr(parts[1], 0) : 0;
+            ZonedDateTime now = ZonedDateTime.now(zone);
+            ZonedDateTime next = now.with(LocalTime.of(
+                Math.min(Math.max(hour, 0), 23),
+                Math.min(Math.max(minute, 0), 59)));
+            if (!next.isAfter(now)) {
+                next = next.plusDays(1);
+            }
+            long delay = Duration.between(now, next).getSeconds();
+            scheduler.schedule(() -> {
+                events.execute(() -> fireSchedule(schedule));
+                armDaily(schedule);
+            }, Math.max(delay, 1), TimeUnit.SECONDS);
+        }
+
+        private int parseIntOr(String text, int fallback) {
+            try {
+                return Integer.parseInt(text.trim());
+            } catch (NumberFormatException e) {
+                return fallback;
+            }
+        }
+
+        private void fireSchedule(Map<String, Object> schedule) {
+            List<String> guilds = new ArrayList<String>();
+            if (Boolean.TRUE.equals(schedule.get("per_guild"))
+                    && !guildIds.isEmpty()) {
+                guilds.addAll(guildIds);
+            } else {
+                guilds.add(null);
+            }
+            for (String guildId : guilds) {
+                EventContext holder = baseContext(guildId, null,
+                    botUserId == null ? null
+                        : idOnlyUserMap(botUserId), null);
+                List<Object> actions;
+                synchronized (vm) {
+                    vm.beginInvocation();
+                    try {
+                        vm.runSchedule(str(schedule, "name"),
+                            holder.context);
+                    } catch (RuntimeException e) {
+                        logError("エラー: " + e.getMessage());
+                    }
+                    actions = vm.drainActions();
+                }
+                executeChannelActions(holder, actions);
+                armReminders(holder);
+            }
+        }
+
+        private Map<String, Object> idOnlyUserMap(String id) {
+            Map<String, Object> user = new LinkedHashMap<String, Object>();
+            user.put("id", id);
+            user.put("bot", Boolean.TRUE);
+            return user;
+        }
+
+        // 📌 reminderの遅延実行
+        private Map<String, Object> reminderSideContexts() {
+            Map<String, Object> side = obj(
+                vm.storeData.get("__reminder_contexts__"));
+            if (side == null) {
+                side = new LinkedHashMap<String, Object>();
+                vm.storeData.put("__reminder_contexts__", side);
+            }
+            return side;
+        }
+
+        private void armReminders(EventContext holder) {
+            synchronized (vm) {
+                List<Object> pending = vm.pendingReminders();
+                if (holder == null) {
+                    Map<String, Object> bot = obj(vm.ir.get("bot"));
+                    if (bot != null && "skip".equals(
+                            str(bot, "reminder_restart"))) {
+                        int dropped = 0;
+                        for (Object recordValue
+                                : new ArrayList<Object>(pending)) {
+                            Map<String, Object> record = obj(recordValue);
+                            if (record == null) {
+                                continue;
+                            }
+                            Map<String, Object> side = obj(
+                                reminderSideContexts().get(
+                                    toText(record.get("id"))));
+                            if (side != null
+                                    && side.get("fire_at") != null
+                                    && asFloat(side.get("fire_at"))
+                                        < System.currentTimeMillis()) {
+                                pending.remove(recordValue);
+                                reminderSideContexts().remove(
+                                    toText(record.get("id")));
+                                dropped += 1;
+                            }
+                        }
+                        if (dropped > 0) {
+                            logError("期限切れリマインダー " + dropped
+                                + " 件を reminder_restart skip のため"
+                                + "実行しませんでした。");
+                            vm.saveStore();
+                        }
+                    }
+                }
+                Set<String> pendingIds = new LinkedHashSet<String>();
+                for (Object recordValue : pending) {
+                    Map<String, Object> record = obj(recordValue);
+                    if (record != null) {
+                        pendingIds.add(toText(record.get("id")));
+                    }
+                }
+                for (String id : new ArrayList<String>(
+                        reminderTasks.keySet())) {
+                    if (!pendingIds.contains(id)) {
+                        ScheduledFuture<?> task = reminderTasks.remove(id);
+                        if (task != null) {
+                            task.cancel(false);
+                        }
+                        reminderContexts.remove(id);
+                    }
+                }
+                boolean sideChanged = false;
+                for (Object recordValue : pending) {
+                    Map<String, Object> record = obj(recordValue);
+                    if (record == null) {
+                        continue;
+                    }
+                    String id = toText(record.get("id"));
+                    if (reminderTasks.containsKey(id)) {
+                        continue;
+                    }
+                    Map<String, Object> side =
+                        obj(reminderSideContexts().get(id));
+                    EventContext context = holder;
+                    long fireAt;
+                    if (context == null && side != null) {
+                        context = baseContext(
+                            side.get("guild_id") == null ? null
+                                : toText(side.get("guild_id")),
+                            side.get("channel_id") == null ? null
+                                : toText(side.get("channel_id")),
+                            side.get("member_id") == null ? null
+                                : idOnlyUserMap(
+                                    toText(side.get("member_id"))),
+                            null);
+                    }
+                    if (context == null) {
+                        context = baseContext(null, null, null, null);
+                    }
+                    if (side != null && side.get("fire_at") != null
+                            && holder == null) {
+                        fireAt = (long) asFloat(side.get("fire_at"));
+                    } else if (record.get("at_text") != null) {
+                        try {
+                            fireAt = parseMoment(record.get("at_text"),
+                                "Asia/Tokyo").toEpochMilli();
+                        } catch (RuntimeException e) {
+                            logError("エラー: " + e.getMessage());
+                            fireAt = System.currentTimeMillis();
+                        }
+                    } else {
+                        double delay = record.get("delay_seconds") == null
+                            ? 0 : asFloat(record.get("delay_seconds"));
+                        fireAt = System.currentTimeMillis()
+                            + (long) (Math.max(delay, 0) * 1000);
+                    }
+                    if (holder != null && holder.channelId != null) {
+                        Map<String, Object> entry =
+                            new LinkedHashMap<String, Object>();
+                        entry.put("channel_id", holder.channelId);
+                        entry.put("guild_id", holder.guildId);
+                        entry.put("member_id", holder.userId);
+                        entry.put("fire_at", Double.valueOf(fireAt));
+                        reminderSideContexts().put(id, entry);
+                        sideChanged = true;
+                    }
+                    reminderContexts.put(id, context);
+                    long delayMs = Math.max(0,
+                        fireAt - System.currentTimeMillis());
+                    reminderTasks.put(id, scheduler.schedule(
+                        () -> events.execute(() -> fireReminder(id)),
+                        delayMs, TimeUnit.MILLISECONDS));
+                }
+                if (sideChanged) {
+                    vm.saveStore();
+                }
+            }
+        }
+
+        private void fireReminder(String id) {
+            Map<String, Object> record = null;
+            EventContext holder = reminderContexts.remove(id);
+            reminderTasks.remove(id);
+            synchronized (vm) {
+                List<Object> pending = vm.pendingReminders();
+                for (Object recordValue : new ArrayList<Object>(pending)) {
+                    Map<String, Object> candidate = obj(recordValue);
+                    if (candidate != null
+                            && id.equals(toText(candidate.get("id")))) {
+                        record = candidate;
+                        pending.remove(recordValue);
+                        break;
+                    }
+                }
+                reminderSideContexts().remove(id);
+                vm.saveStore();
+            }
+            if (record == null) {
+                return;
+            }
+            if (holder == null) {
+                holder = baseContext(null, null, null, null);
+            }
+            List<Object> actions;
+            synchronized (vm) {
+                vm.beginInvocation();
+                try {
+                    vm.runReminder(str(record, "name"),
+                        list(record, "args"), holder.context);
+                } catch (RuntimeException e) {
+                    logError("エラー: " + e.getMessage());
+                }
+                actions = vm.drainActions();
+            }
+            executeChannelActions(holder, actions);
+            armReminders(holder);
+        }
+    }
+
     // 📌 入口
     private static Map<String, Object> mapOf(Object... pairs) {
         Map<String, Object> out = new LinkedHashMap<String, Object>();
@@ -1736,7 +5501,7 @@ public class SabaVm {
 
     public static void main(String[] args) {
         if (args.length < 1) {
-            writeLine(true, "使い方: java SabaVm bot.ir.json --dry-run");
+            writeLine(true, "使い方: java SabaVm bot.ir.json [--dry-run]");
             System.exit(2);
         }
         boolean dryRun = false;
@@ -1752,18 +5517,19 @@ public class SabaVm {
             if (ir == null) {
                 throw new SabaError("中間表現を読めません。");
             }
-            // 💡 実接続しないためトークンは読まない。store保存先は
-            // 💡 dry-run時にホストが指定した場合だけ渡す
+            // 💡 store保存先はホストが指定した場合だけ渡す
             SabaVm vm = new SabaVm(ir,
-                dryRun ? System.getenv("SABA_IR_STORE_PATH") : null);
+                System.getenv("SABA_IR_STORE_PATH"));
             if (!dryRun) {
-                Map<String, Object> bot = obj(ir.get("bot"));
-                writeLine(true, "bot: " + str(bot, "name")
-                    + "（ハンドラ " + list(ir, "handlers").size()
-                    + " 件、コマンド " + list(ir, "commands").size() + " 件）");
-                writeLine(true, "JDA接続は未実装です。"
-                    + "Node.js実行系かPython版で実接続してください。"
-                    + "--dry-run で動作確認してください。");
+                // 🔐 トークンはランタイムだけが環境変数から読む
+                String token = System.getenv("DISCORD_TOKEN");
+                if (token == null || token.trim().isEmpty()) {
+                    throw new SabaError("DISCORD_TOKEN が設定されて"
+                        + "いません。環境変数 DISCORD_TOKEN にBot"
+                        + "トークンを設定してください"
+                        + "（--dry-run では不要です）。");
+                }
+                new DiscordRuntime(vm, token.trim()).run();
                 return;
             }
             Map<String, Object> ctx = mapOf(

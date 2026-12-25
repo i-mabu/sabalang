@@ -1,8 +1,9 @@
 // 📌 中間表現のRust実行系
 // 💡 Java方式: .sabaを一度IR（JSON）へコンパイルし、この実行系が同じIRを読む
 // 💡 外部クレートなしでrustcだけで動く形にし、JSONの読み書きも自前で行う
-// 💡 serenityへの実接続は依存の固定と検証を整えるまで入れず、dry-run専用にする
-// 💡 実接続はNode.js実行系かPython版を使ってください（README.md参照）
+// 💡 このファイル単体はdry-run専用で、トークンは読まない
+// 💡 実Discord接続は discord/ のCargoプロジェクトがこのファイルを
+// 💡 include! してVMを再利用する（README.md参照）
 // 💡 使い方: rustc --edition=2021 -O -o saba-vm-rust main.rs
 // 💡 実行: ./saba-vm-rust bot.ir.json --dry-run
 // 🔐 安全機構: 任意コード実行・無制限ファイル/ネットワーク・プロセス起動・
@@ -18,7 +19,7 @@ use std::rc::Rc;
 
 const IR_FORMAT: &str = "sabalang-ir";
 // 💡 対応するIRの版。未知の版は日本語エラーで拒否する
-const SUPPORTED_IR_VERSIONS: [i64; 3] = [1, 2, 3];
+const SUPPORTED_IR_VERSIONS: [i64; 4] = [1, 2, 3, 4];
 // 💡 安全機構: 命令数上限は全実行系で共通
 const MAX_STEPS: usize = 10000;
 // 💡 式とJSONの入れ子の上限（深すぎる入力で落ちないため）
@@ -76,6 +77,19 @@ impl Value {
             }
             entries.push((key.to_string(), value));
         }
+    }
+
+    // 💡 レコードの項目を取り除いて返す
+    fn remove(&self, key: &str) -> Option<Value> {
+        if let Value::Object(entries) = self {
+            let mut entries = entries.borrow_mut();
+            if let Some(pos) =
+                entries.iter().position(|(name, _)| name == key)
+            {
+                return Some(entries.remove(pos).1);
+            }
+        }
+        None
     }
 
     // 💡 レコードの項目一覧を複製する
@@ -242,7 +256,8 @@ fn to_text(value: &Value) -> String {
             .iter()
             .map(|item| match item {
                 Value::Null => String::new(),
-                Value::List(_) | Value::Object(_) => String::new(),
+                // 💡 入れ子のレコードはJSのString()にそろえる
+                Value::Object(_) => "[object Object]".to_string(),
                 other => to_text(other),
             })
             .collect::<Vec<String>>()
@@ -742,6 +757,22 @@ fn line_of(value: &Value) -> usize {
     }
 }
 
+// 💡 チャンネル・メッセージ等の対象をid/name/文字列化で表す
+fn target_label(value: &Value) -> Value {
+    if value.is_object() {
+        let id = field(value, "id");
+        if !matches!(id, Value::Null) {
+            return Value::Str(to_text(&id));
+        }
+        let name = field(value, "name");
+        if !matches!(name, Value::Null) {
+            return Value::Str(to_text(&name));
+        }
+        return Value::Null;
+    }
+    Value::Str(to_text(value))
+}
+
 // 📌 変数の置き場（順序を保つ）
 type Scope = Vec<(String, Value)>;
 
@@ -794,7 +825,7 @@ impl Vm {
         };
         if !supported {
             return Err(format!(
-                "中間表現の版に対応していません: {}（対応: 1, 2, 3）。\
+                "中間表現の版に対応していません: {}（対応: 1, 2, 3, 4）。\
                  saba compile で作り直してください。",
                 to_text(&version)
             ));
@@ -1007,6 +1038,15 @@ impl Vm {
                     .to_string(),
             ),
         }
+    }
+
+    // 💡 実接続側用: イベントごとにアクションと命令数を戻す
+    // 🔐 命令数上限10000はイベント単位で維持する
+    // 💡 dry-run単体では未使用のためdead_codeを許可する
+    #[allow(dead_code)]
+    fn reset_for_event(&mut self) {
+        self.actions.clear();
+        self.steps = 0;
     }
 
     // 💡 ハンドラを実行する
@@ -1382,6 +1422,153 @@ impl Vm {
                 ),
             ]));
         }
+        // 💡 選択メニュー（IR v4）。キー順はNode.js実行系にそろえる
+        let mut selects: Vec<Value> = Vec::new();
+        for select in list_field(raw, "selects") {
+            let placeholder = match self
+                .eval_field(&select, "placeholder", scope)?
+            {
+                Some(value) => Value::Str(neutralize_mentions(
+                    &to_text(&value),
+                    &allow,
+                )),
+                None => Value::Null,
+            };
+            let mut options: Vec<Value> = Vec::new();
+            for option in list_field(&select, "options") {
+                let value = self
+                    .eval_field(&option, "value", scope)?
+                    .unwrap_or(Value::Null);
+                let label = self
+                    .eval_field(&option, "label", scope)?
+                    .unwrap_or(Value::Null);
+                let description = match self
+                    .eval_field(&option, "description", scope)?
+                {
+                    Some(value) => Value::Str(neutralize_mentions(
+                        &to_text(&value),
+                        &allow,
+                    )),
+                    None => Value::Null,
+                };
+                let emoji = self
+                    .eval_field(&option, "emoji", scope)?
+                    .unwrap_or(Value::Null);
+                options.push(Value::object(vec![
+                    ("value".to_string(), value),
+                    (
+                        "label".to_string(),
+                        Value::Str(neutralize_mentions(
+                            &to_text(&label),
+                            &allow,
+                        )),
+                    ),
+                    ("description".to_string(), description),
+                    ("emoji".to_string(), emoji),
+                    (
+                        "default".to_string(),
+                        Value::Bool(bool_field(&option, "default")),
+                    ),
+                ]));
+            }
+            let kind = str_field(&select, "kind");
+            let min_values = field(&select, "min_values");
+            let max_values = field(&select, "max_values");
+            let default = self
+                .eval_field(&select, "default", scope)?
+                .unwrap_or(Value::Null);
+            selects.push(Value::object(vec![
+                ("id".to_string(), Value::Str(str_field(&select, "id"))),
+                (
+                    "kind".to_string(),
+                    Value::Str(if kind.is_empty() {
+                        "string".to_string()
+                    } else {
+                        kind
+                    }),
+                ),
+                ("placeholder".to_string(), placeholder),
+                ("options".to_string(), Value::list(options)),
+                (
+                    "min_values".to_string(),
+                    if matches!(min_values, Value::Null) {
+                        Value::Num(1.0)
+                    } else {
+                        min_values
+                    },
+                ),
+                (
+                    "max_values".to_string(),
+                    if matches!(max_values, Value::Null) {
+                        Value::Num(1.0)
+                    } else {
+                        max_values
+                    },
+                ),
+                (
+                    "disabled".to_string(),
+                    Value::Bool(bool_field(&select, "disabled")),
+                ),
+                (
+                    "persistent".to_string(),
+                    Value::Bool(bool_field(&select, "persistent")),
+                ),
+                (
+                    "channel_types".to_string(),
+                    match select.get("channel_types") {
+                        Some(types) if types.is_list() => types,
+                        _ => Value::list(Vec::new()),
+                    },
+                ),
+                ("default".to_string(), default),
+            ]));
+        }
+        // 💡 投票（IR v4）
+        let poll_raw = field(raw, "poll");
+        let poll = if poll_raw.is_object() {
+            let question = match self
+                .eval_field(&poll_raw, "question", scope)?
+            {
+                Some(value) => Value::Str(neutralize_mentions(
+                    &to_text(&value),
+                    &allow,
+                )),
+                None => Value::Null,
+            };
+            let mut answers: Vec<Value> = Vec::new();
+            for answer in list_field(&poll_raw, "answers") {
+                let text = self
+                    .eval_field(&answer, "text", scope)?
+                    .unwrap_or(Value::Null);
+                let emoji = self
+                    .eval_field(&answer, "emoji", scope)?
+                    .unwrap_or(Value::Null);
+                answers.push(Value::object(vec![
+                    (
+                        "text".to_string(),
+                        Value::Str(neutralize_mentions(
+                            &to_text(&text),
+                            &allow,
+                        )),
+                    ),
+                    ("emoji".to_string(), emoji),
+                ]));
+            }
+            let duration = self
+                .eval_field(&poll_raw, "duration_hours", scope)?
+                .unwrap_or(Value::Null);
+            Value::object(vec![
+                ("question".to_string(), question),
+                ("answers".to_string(), Value::list(answers)),
+                ("duration_hours".to_string(), duration),
+                (
+                    "multiple".to_string(),
+                    Value::Bool(bool_field(&poll_raw, "multiple")),
+                ),
+            ])
+        } else {
+            Value::Null
+        };
         let content = match self.eval_field(raw, "content", scope)? {
             Some(value) => Value::Str(neutralize_mentions(
                 &to_text(&value),
@@ -1389,6 +1576,61 @@ impl Vm {
             )),
             None => Value::Null,
         };
+        // 💡 返信参照・ステッカー・メディアURL（IR v4）
+        let reference = self
+            .eval_field(raw, "reference", scope)?
+            .unwrap_or(Value::Null);
+        let mut stickers: Vec<Value> = Vec::new();
+        for sticker in list_field(raw, "stickers") {
+            stickers.push(self.expr(&sticker, scope)?);
+        }
+        let mut media_urls: Vec<Value> = Vec::new();
+        for media in list_field(raw, "media_urls") {
+            let parts = media.items();
+            if parts.len() < 2 {
+                continue;
+            }
+            let url = self.expr(&parts[1], scope)?;
+            media_urls.push(Value::list(vec![
+                parts[0].clone(),
+                Value::Str(to_text(&url)),
+            ]));
+        }
+        // 💡 ページ送り（各ページは本文とEmbed）
+        let mut pages: Vec<Value> = Vec::new();
+        for page in list_field(raw, "pages") {
+            let page_content = match self
+                .eval_field(&page, "content", scope)?
+            {
+                Some(value) => Value::Str(neutralize_mentions(
+                    &to_text(&value),
+                    &allow,
+                )),
+                None => Value::Null,
+            };
+            let page_raw = Value::object(vec![
+                (
+                    "embeds".to_string(),
+                    match page.get("embeds") {
+                        Some(embeds) => embeds,
+                        None => Value::list(Vec::new()),
+                    },
+                ),
+                (
+                    "allow_mentions".to_string(),
+                    Value::list(allow.clone()),
+                ),
+            ]);
+            let page_payload = self.payload(&page_raw, scope)?;
+            let page_embeds = match &page_payload {
+                Some(value) => field(value, "embeds"),
+                None => Value::list(Vec::new()),
+            };
+            pages.push(Value::object(vec![
+                ("content".to_string(), page_content),
+                ("embeds".to_string(), page_embeds),
+            ]));
+        }
         let mut targets: Vec<Value> = Vec::new();
         for target in list_field(raw, "allow_targets") {
             targets.push(self.expr(&target, scope)?);
@@ -1397,6 +1639,12 @@ impl Vm {
             ("content".to_string(), content),
             ("embeds".to_string(), Value::list(embeds)),
             ("buttons".to_string(), Value::list(buttons)),
+            ("selects".to_string(), Value::list(selects)),
+            ("poll".to_string(), poll),
+            ("reference".to_string(), reference),
+            ("stickers".to_string(), Value::list(stickers)),
+            ("media_urls".to_string(), Value::list(media_urls)),
+            ("pages".to_string(), Value::list(pages)),
             ("timeout".to_string(), field(raw, "timeout")),
             (
                 "owner_only".to_string(),
@@ -1442,9 +1690,7 @@ impl Vm {
             ("text".to_string(), Value::Str(text)),
         ]);
         if let Some(payload_value) = payload {
-            action.set("embeds", field(&payload_value, "embeds"));
-            action.set("buttons", field(&payload_value, "buttons"));
-            // 💡 キーの順序を他実行系（payload, embeds, buttons）にそろえる
+            // 💡 キーの順序を他実行系にそろえる
             let ordered = Value::object(vec![
                 ("kind".to_string(), field(&action, "kind")),
                 ("text".to_string(), field(&action, "text")),
@@ -1454,6 +1700,12 @@ impl Vm {
                     "buttons".to_string(),
                     field(&payload_value, "buttons"),
                 ),
+                (
+                    "selects".to_string(),
+                    field(&payload_value, "selects"),
+                ),
+                ("poll".to_string(), field(&payload_value, "poll")),
+                ("pages".to_string(), field(&payload_value, "pages")),
             ]);
             return Ok(ordered);
         }
@@ -1594,18 +1846,34 @@ impl Vm {
                     .eval_field(stmt, "channel", scope)?
                     .unwrap_or(Value::Null);
                 let action = self.message_action("send", stmt, scope)?;
-                let label = if channel.is_object() {
-                    let id = field(&channel, "id");
-                    if matches!(id, Value::Null) {
-                        to_text(&field(&channel, "name"))
-                    } else {
-                        to_text(&id)
-                    }
-                } else {
-                    to_text(&channel)
-                };
-                action.set("channel", Value::Str(label));
+                action.set("channel", target_label(&channel));
                 self.actions.push(action);
+                Ok(())
+            }
+            "edit_message" => {
+                let target = self
+                    .eval_field(stmt, "target", scope)?
+                    .unwrap_or(Value::Null);
+                let action =
+                    self.message_action("edit_message", stmt, scope)?;
+                action.set("target", target_label(&target));
+                self.actions.push(action);
+                Ok(())
+            }
+            "typing" => {
+                let channel = match self
+                    .eval_field(stmt, "channel", scope)?
+                {
+                    Some(value) => target_label(&value),
+                    None => Value::Null,
+                };
+                self.actions.push(Value::object(vec![
+                    (
+                        "kind".to_string(),
+                        Value::Str("typing".to_string()),
+                    ),
+                    ("channel".to_string(), channel),
+                ]));
                 Ok(())
             }
             "show_modal" => {
@@ -1765,6 +2033,72 @@ impl Vm {
                     &str_field(stmt, "assign_op"),
                 )?;
                 target.set(&name, value);
+                Ok(())
+            }
+            "assign_index" => {
+                let target = self
+                    .eval_field(stmt, "target", scope)?
+                    .unwrap_or(Value::Null);
+                let index = self
+                    .eval_field(stmt, "index", scope)?
+                    .unwrap_or(Value::Null);
+                if !target.is_object() && !target.is_list() {
+                    return fail(
+                        "代入先が見つかりません。\
+                         レコードかリストへ代入してください。"
+                            .to_string(),
+                    );
+                }
+                let current = if target.is_object() {
+                    target
+                        .get(&to_text(&index))
+                        .unwrap_or(Value::Null)
+                } else {
+                    // 💡 リスト添字はNode.js版に合わせ、負の添字は
+                    // 💡 要素ではなくプロパティ扱い（見えない）
+                    let items = target.items();
+                    match index.as_num() {
+                        Some(number)
+                            if number >= 0.0
+                                && number.fract() == 0.0
+                                && (number as usize) < items.len() =>
+                        {
+                            items[number as usize].clone()
+                        }
+                        _ => Value::Null,
+                    }
+                };
+                let value = self
+                    .eval_field(stmt, "value", scope)?
+                    .unwrap_or(Value::Null);
+                let value = self.apply_assign(
+                    current,
+                    value,
+                    &str_field(stmt, "assign_op"),
+                )?;
+                if target.is_object() {
+                    target.set(&to_text(&index), value);
+                } else if let Value::List(items) = &target {
+                    // 💡 範囲外の正の添字は穴（null）で伸ばす。
+                    // 💡 負・非整数・文字列の添字は要素に触れない
+                    if let Some(number) = index.as_num() {
+                        if number >= 0.0
+                            && number.fract() == 0.0
+                            && number <= 10000.0
+                        {
+                            let pos = number as usize;
+                            let mut items = items.borrow_mut();
+                            while items.len() < pos {
+                                items.push(Value::Null);
+                            }
+                            if pos == items.len() {
+                                items.push(value);
+                            } else {
+                                items[pos] = value;
+                            }
+                        }
+                    }
+                }
                 Ok(())
             }
             "reset" => {
@@ -2217,11 +2551,11 @@ impl Vm {
             args.push(self.expr(&arg, scope)?);
         }
         match name.as_str() {
-            "append" if args.len() == 2 => {
+            "append" | "push" if args.len() == 2 => {
                 match &args[0] {
                     Value::List(items) => {
                         items.borrow_mut().push(args[1].clone());
-                        Ok(Value::Null)
+                        Ok(args[0].clone())
                     }
                     _ => fail(
                         "appendの対象はリストにしてください。"
@@ -2462,6 +2796,9 @@ impl Vm {
                 Ok(self.pending_reminders().deep_clone())
             }
             _ => {
+                if let Some(value) = pure_builtin(&name, &args)? {
+                    return Ok(value);
+                }
                 if let Some(function) =
                     self.functions.get(&name).cloned()
                 {
@@ -2500,6 +2837,35 @@ impl Vm {
                     "schedule_reminder",
                     "cancel_reminder",
                     "list_reminders",
+                    "trim", "strip", "lower", "upper", "title_case",
+                    "capitalize", "reverse_text", "lines", "words",
+                    "is_blank", "starts_with", "ends_with",
+                    "index_of", "find_text", "last_index_of",
+                    "remove_prefix", "remove_suffix", "count_text",
+                    "replace", "split", "substring", "slice_text",
+                    "repeat_text", "pad_left", "pad_right",
+                    "truncate_text", "parse_number", "to_number",
+                    "to_text", "to_string", "format_number",
+                    "round_number", "floor_number", "ceil_number",
+                    "abs_number", "percent", "format_percent",
+                    "clamp_number", "min_number", "max_number",
+                    "keys", "values", "dict_values", "entries",
+                    "dict_entries", "dict_get", "get_value",
+                    "dict_set", "set_value", "dict_remove",
+                    "remove_key", "delete_key", "dict_has", "has_key",
+                    "dict_merge", "merge_records", "merge",
+                    "dict_from_entries", "range", "enumerate",
+                    "sort_list", "sorted_list", "reverse_list",
+                    "reversed_list", "unique_list", "unique", "join",
+                    "first", "last", "sum", "now", "now_text",
+                    "today", "current_time", "timestamp",
+                    "date_parts", "parse_datetime",
+                    "format_datetime", "add_seconds", "add_minutes",
+                    "add_hours", "add_days", "seconds_between",
+                    "minutes_between", "hours_between",
+                    "days_between", "is_before", "is_after",
+                    "weekday", "weekday_name", "is_today",
+                    "time_until", "duration_text",
                 ]
                 .iter()
                 .map(|known| known.to_string())
@@ -2517,6 +2883,1162 @@ impl Vm {
             }
         }
     }
+}
+
+// 📌 純粋な組み込み（文字列・数値・レコード・リスト・日時）
+// 💡 Node.js実行系のpureBuiltinと意味論をそろえる。対象外はNone
+// 💡 JSのNumber()相当の変換
+fn js_number(value: &Value) -> f64 {
+    match value {
+        Value::Null => 0.0,
+        Value::Bool(true) => 1.0,
+        Value::Bool(false) => 0.0,
+        Value::Num(number) => *number,
+        Value::Str(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                0.0
+            } else {
+                trimmed.parse::<f64>().unwrap_or(f64::NAN)
+            }
+        }
+        Value::List(_) => {
+            let items = value.items();
+            if items.is_empty() {
+                0.0
+            } else if items.len() == 1 {
+                js_number(&items[0])
+            } else {
+                f64::NAN
+            }
+        }
+        Value::Object(_) => f64::NAN,
+    }
+}
+
+// 💡 UTF-16単位の長さ（JSの文字列長にそろえる）
+fn utf16_len(text: &str) -> usize {
+    text.chars().map(|ch| ch.len_utf16()).sum()
+}
+
+// 💡 四捨五入（Node.js実行系のroundHalfにそろえる）
+fn round_half(value: f64, digits: i64) -> f64 {
+    let factor = 10f64.powi(digits as i32);
+    let rounded = (value.abs() * factor + 0.5).floor() / factor;
+    let signed = if value < 0.0 { -rounded } else { rounded };
+    if digits <= 0 {
+        signed.trunc()
+    } else {
+        signed
+    }
+}
+
+// 💡 レコード・リストからキーで読む
+fn index_get(target: &Value, key: &str) -> Option<Value> {
+    if target.is_object() {
+        return target.get(key);
+    }
+    if target.is_list() {
+        if let Ok(pos) = key.parse::<usize>() {
+            return target.items().get(pos).cloned();
+        }
+    }
+    None
+}
+
+// 💡 純粋な組み込みの本体
+fn pure_builtin(name: &str, args: &[Value]) -> VmResult<Option<Value>> {
+    let t = |value: &Value| to_text(value);
+    let n = |value: &Value| js_number(value);
+    let text_list = |items: Vec<String>| {
+        Value::list(items.into_iter().map(Value::Str).collect())
+    };
+    let result: Value = match name {
+        "trim" | "strip" if args.len() == 1 => {
+            Value::Str(t(&args[0]).trim().to_string())
+        }
+        "lower" if args.len() == 1 => {
+            Value::Str(t(&args[0]).to_lowercase())
+        }
+        "upper" if args.len() == 1 => {
+            Value::Str(t(&args[0]).to_uppercase())
+        }
+        "title_case" if args.len() == 1 => {
+            let lowered = t(&args[0]).to_lowercase();
+            let mut out = String::new();
+            let mut prev_ascii = false;
+            for ch in lowered.chars() {
+                if ch.is_ascii_lowercase() && !prev_ascii {
+                    out.push(ch.to_ascii_uppercase());
+                } else {
+                    out.push(ch);
+                }
+                prev_ascii = ch.is_ascii_alphabetic();
+            }
+            Value::Str(out)
+        }
+        "capitalize" if args.len() == 1 => {
+            let text = t(&args[0]);
+            let mut chars = text.chars();
+            match chars.next() {
+                Some(first) => Value::Str(format!(
+                    "{}{}",
+                    first.to_uppercase(),
+                    chars.as_str().to_lowercase()
+                )),
+                None => Value::Str(String::new()),
+            }
+        }
+        "reverse_text" if args.len() == 1 => {
+            Value::Str(t(&args[0]).chars().rev().collect())
+        }
+        "lines" if args.len() == 1 => {
+            let text = t(&args[0]).replace("\r\n", "\n");
+            text_list(
+                text.split(['\r', '\n'])
+                    .take(10000)
+                    .map(|line| line.to_string())
+                    .collect(),
+            )
+        }
+        "words" if args.len() == 1 => text_list(
+            t(&args[0])
+                .split_whitespace()
+                .take(10000)
+                .map(|word| word.to_string())
+                .collect(),
+        ),
+        "is_blank" if args.len() == 1 => {
+            Value::Bool(t(&args[0]).trim().is_empty())
+        }
+        "starts_with" if args.len() == 2 => {
+            Value::Bool(t(&args[0]).starts_with(&t(&args[1])))
+        }
+        "ends_with" if args.len() == 2 => {
+            Value::Bool(t(&args[0]).ends_with(&t(&args[1])))
+        }
+        "index_of" | "find_text" if args.len() == 2 => {
+            let text = t(&args[0]);
+            let needle = t(&args[1]);
+            match text.find(&needle) {
+                Some(pos) => {
+                    Value::Num(utf16_len(&text[..pos]) as f64)
+                }
+                None => Value::Num(-1.0),
+            }
+        }
+        "last_index_of" if args.len() == 2 => {
+            let text = t(&args[0]);
+            let needle = t(&args[1]);
+            if needle.is_empty() {
+                Value::Num(utf16_len(&text) as f64)
+            } else {
+                match text.rfind(&needle) {
+                    Some(pos) => {
+                        Value::Num(utf16_len(&text[..pos]) as f64)
+                    }
+                    None => Value::Num(-1.0),
+                }
+            }
+        }
+        "remove_prefix" if args.len() == 2 => {
+            let text = t(&args[0]);
+            let prefix = t(&args[1]);
+            if !prefix.is_empty() && text.starts_with(&prefix) {
+                Value::Str(text[prefix.len()..].to_string())
+            } else {
+                Value::Str(text)
+            }
+        }
+        "remove_suffix" if args.len() == 2 => {
+            let text = t(&args[0]);
+            let suffix = t(&args[1]);
+            if !suffix.is_empty() && text.ends_with(&suffix) {
+                Value::Str(
+                    text[..text.len() - suffix.len()].to_string(),
+                )
+            } else {
+                Value::Str(text)
+            }
+        }
+        "count_text" if args.len() == 2 => {
+            let needle = t(&args[1]);
+            if needle.is_empty() {
+                return fail("count_text の2番目が空です。".to_string());
+            }
+            Value::Num(
+                t(&args[0]).matches(&needle).count() as f64,
+            )
+        }
+        "replace" if args.len() == 3 => {
+            let needle = t(&args[1]);
+            if needle.is_empty() {
+                return fail("replace の2番目が空です。".to_string());
+            }
+            let replaced = t(&args[0]).replace(&needle, &t(&args[2]));
+            if utf16_len(&replaced) > 100000 {
+                return fail(
+                    "replace の結果が長すぎます。".to_string(),
+                );
+            }
+            Value::Str(replaced)
+        }
+        "split" if args.len() == 1 => text_list(
+            t(&args[0])
+                .split_whitespace()
+                .take(10000)
+                .map(|part| part.to_string())
+                .collect(),
+        ),
+        "split" if args.len() == 2 => {
+            let separator = t(&args[1]);
+            if separator.is_empty() {
+                return fail("split の区切りが空です。".to_string());
+            }
+            let parts: Vec<String> = t(&args[0])
+                .split(&separator)
+                .map(|part| part.to_string())
+                .collect();
+            if parts.len() > 10000 {
+                return fail(
+                    "split の結果は10000件までです。".to_string(),
+                );
+            }
+            text_list(parts)
+        }
+        "substring" | "slice_text"
+            if args.len() >= 2 && args.len() <= 3 =>
+        {
+            let chars: Vec<char> = t(&args[0]).chars().collect();
+            let length = chars.len() as i64;
+            let mut start = n(&args[1]).trunc() as i64;
+            let mut end = if args.len() > 2 {
+                n(&args[2]).trunc() as i64
+            } else {
+                length
+            };
+            if start < 0 {
+                start += length;
+            }
+            if end < 0 {
+                end += length;
+            }
+            start = start.clamp(0, length);
+            end = end.clamp(0, length);
+            if end >= start {
+                Value::Str(
+                    chars[start as usize..end as usize]
+                        .iter()
+                        .collect(),
+                )
+            } else {
+                Value::Str(String::new())
+            }
+        }
+        "repeat_text" if args.len() == 2 => {
+            let count = n(&args[1]).trunc() as i64;
+            let text = t(&args[0]);
+            if count < 0
+                || count > 10000
+                || utf16_len(&text) as i64 * count > 100000
+            {
+                return fail(
+                    "repeat_text の結果は100000文字までです。"
+                        .to_string(),
+                );
+            }
+            Value::Str(text.repeat(count as usize))
+        }
+        "pad_left" | "pad_right"
+            if args.len() >= 2 && args.len() <= 3 =>
+        {
+            let width = n(&args[1]).trunc() as i64;
+            let fill = if args.len() > 2 {
+                t(&args[2])
+            } else {
+                " ".to_string()
+            };
+            if width < 0 || width > 10000 || utf16_len(&fill) != 1 {
+                return fail(format!(
+                    "{} の幅は0〜10000、埋める文字は1文字に\
+                     してください。",
+                    name
+                ));
+            }
+            let text = t(&args[0]);
+            let missing =
+                (width as usize).saturating_sub(utf16_len(&text));
+            let padding = fill.repeat(missing);
+            if name == "pad_left" {
+                Value::Str(format!("{}{}", padding, text))
+            } else {
+                Value::Str(format!("{}{}", text, padding))
+            }
+        }
+        "truncate_text" if args.len() >= 2 && args.len() <= 3 => {
+            let text = t(&args[0]);
+            let limit = n(&args[1]).trunc() as i64;
+            let suffix = if args.len() > 2 {
+                t(&args[2])
+            } else {
+                "…".to_string()
+            };
+            let chars: Vec<char> = text.chars().collect();
+            if (chars.len() as i64) <= limit {
+                Value::Str(text)
+            } else if limit <= suffix.chars().count() as i64 {
+                Value::Str(
+                    suffix
+                        .chars()
+                        .take(limit.max(0) as usize)
+                        .collect(),
+                )
+            } else {
+                let keep = (limit as usize)
+                    .saturating_sub(suffix.chars().count());
+                Value::Str(format!(
+                    "{}{}",
+                    chars[..keep].iter().collect::<String>(),
+                    suffix
+                ))
+            }
+        }
+        "parse_number" | "to_number" if args.len() == 1 => {
+            if let Value::Num(number) = args[0] {
+                Value::Num(number)
+            } else {
+                let cleaned =
+                    t(&args[0]).trim().replace(',', "");
+                match cleaned.parse::<f64>() {
+                    Ok(value) if value.is_finite() => {
+                        Value::Num(if value.fract() == 0.0 {
+                            value.trunc()
+                        } else {
+                            value
+                        })
+                    }
+                    _ => {
+                        return fail(format!(
+                            "{} で数値にできませんでした: {}",
+                            name,
+                            t(&args[0])
+                                .chars()
+                                .take(50)
+                                .collect::<String>()
+                        ))
+                    }
+                }
+            }
+        }
+        "to_text" | "to_string" if args.len() == 1 => {
+            Value::Str(t(&args[0]))
+        }
+        "format_number" if args.len() >= 1 && args.len() <= 2 => {
+            let digits = if args.len() > 1 {
+                (n(&args[1]).trunc() as i64).clamp(0, 20) as usize
+            } else {
+                0
+            };
+            Value::Str(group_number(n(&args[0]), digits))
+        }
+        "abs_number" if args.len() == 1 => {
+            Value::Num(n(&args[0]).abs())
+        }
+        "floor_number" if args.len() == 1 => {
+            Value::Num(n(&args[0]).floor())
+        }
+        "ceil_number" if args.len() == 1 => {
+            Value::Num(n(&args[0]).ceil())
+        }
+        "round_number" if args.len() >= 1 && args.len() <= 2 => {
+            let digits = if args.len() > 1 {
+                n(&args[1]).trunc() as i64
+            } else {
+                0
+            };
+            Value::Num(round_half(n(&args[0]), digits))
+        }
+        "percent" | "format_percent"
+            if args.len() >= 1 && args.len() <= 2 =>
+        {
+            let digits = if args.len() > 1 {
+                n(&args[1]).trunc() as i64
+            } else {
+                1
+            };
+            let value = round_half(n(&args[0]) * 100.0, digits);
+            if digits <= 0 {
+                Value::Str(format!("{}%", value.trunc() as i64))
+            } else {
+                Value::Str(format!(
+                    "{:.*}%",
+                    digits as usize,
+                    value
+                ))
+            }
+        }
+        "clamp_number" if args.len() == 3 => Value::Num(
+            n(&args[0]).max(n(&args[1])).min(n(&args[2])),
+        ),
+        "min_number" if args.len() == 2 => {
+            Value::Num(n(&args[0]).min(n(&args[1])))
+        }
+        "max_number" if args.len() == 2 => {
+            Value::Num(n(&args[0]).max(n(&args[1])))
+        }
+        "keys" if args.len() == 1 => {
+            if args[0].is_list() {
+                text_list(
+                    (0..args[0].items().len())
+                        .map(|pos| pos.to_string())
+                        .collect(),
+                )
+            } else {
+                text_list(
+                    args[0]
+                        .entries()
+                        .into_iter()
+                        .map(|(key, _)| key)
+                        .collect(),
+                )
+            }
+        }
+        "values" | "dict_values" if args.len() == 1 => {
+            if args[0].is_list() {
+                Value::list(args[0].items())
+            } else {
+                Value::list(
+                    args[0]
+                        .entries()
+                        .into_iter()
+                        .map(|(_, value)| value)
+                        .collect(),
+                )
+            }
+        }
+        "entries" | "dict_entries" if args.len() == 1 => {
+            let pairs: Vec<(String, Value)> = if args[0].is_list() {
+                args[0]
+                    .items()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(pos, value)| (pos.to_string(), value))
+                    .collect()
+            } else {
+                args[0].entries()
+            };
+            Value::list(
+                pairs
+                    .into_iter()
+                    .map(|(key, value)| {
+                        Value::object(vec![
+                            ("key".to_string(), Value::Str(key)),
+                            ("value".to_string(), value),
+                        ])
+                    })
+                    .collect(),
+            )
+        }
+        "dict_get" | "get_value"
+            if args.len() >= 2 && args.len() <= 3 =>
+        {
+            match index_get(&args[0], &t(&args[1])) {
+                Some(value) if !matches!(value, Value::Null) => {
+                    value
+                }
+                _ => {
+                    if args.len() > 2 {
+                        args[2].clone()
+                    } else {
+                        Value::Null
+                    }
+                }
+            }
+        }
+        "dict_set" | "set_value" if args.len() == 3 => {
+            if args[0].is_object() {
+                args[0].set(&t(&args[1]), args[2].clone());
+            }
+            args[0].clone()
+        }
+        "dict_remove" | "remove_key" | "delete_key"
+            if args.len() == 2 =>
+        {
+            args[0].remove(&t(&args[1])).unwrap_or(Value::Null)
+        }
+        "dict_has" | "has_key" if args.len() == 2 => {
+            Value::Bool(index_get(&args[0], &t(&args[1])).is_some())
+        }
+        "dict_merge" | "merge_records" | "merge"
+            if args.len() == 2 =>
+        {
+            let merged = Value::empty_object();
+            for source in [&args[0], &args[1]] {
+                if source.is_list() {
+                    for (pos, value) in
+                        source.items().into_iter().enumerate()
+                    {
+                        merged.set(&pos.to_string(), value);
+                    }
+                } else {
+                    for (key, value) in source.entries() {
+                        merged.set(&key, value);
+                    }
+                }
+            }
+            merged
+        }
+        "dict_from_entries" if args.len() == 1 => {
+            let record = Value::empty_object();
+            for item in args[0].items() {
+                if item.is_object() && item.get("key").is_some() {
+                    record.set(
+                        &t(&field(&item, "key")),
+                        field(&item, "value"),
+                    );
+                } else if item.is_list() && item.items().len() == 2 {
+                    let parts = item.items();
+                    record.set(&t(&parts[0]), parts[1].clone());
+                } else {
+                    return fail(
+                        "dict_from_entries には key と value を持つ\
+                         レコードのリストが必要です。"
+                            .to_string(),
+                    );
+                }
+            }
+            record
+        }
+        "range" if args.len() >= 1 && args.len() <= 3 => {
+            let nums: Vec<i64> = args
+                .iter()
+                .map(|arg| n(arg).trunc() as i64)
+                .collect();
+            let (start, end, step) = if nums.len() == 1 {
+                (0, nums[0], 1)
+            } else if nums.len() == 2 {
+                (nums[0], nums[1], 1)
+            } else {
+                (nums[0], nums[1], nums[2])
+            };
+            if step == 0 {
+                return fail(
+                    "range の刻みは0にできません。".to_string(),
+                );
+            }
+            let mut result: Vec<Value> = Vec::new();
+            let mut current = start;
+            while if step > 0 {
+                current < end
+            } else {
+                current > end
+            } {
+                result.push(Value::Num(current as f64));
+                if result.len() > 10000 {
+                    return fail(
+                        "range は10000件までです。".to_string(),
+                    );
+                }
+                current += step;
+            }
+            Value::list(result)
+        }
+        "enumerate" if args.len() == 1 => Value::list(
+            args[0]
+                .items()
+                .into_iter()
+                .enumerate()
+                .map(|(pos, value)| {
+                    Value::object(vec![
+                        (
+                            "index".to_string(),
+                            Value::Num(pos as f64),
+                        ),
+                        ("value".to_string(), value),
+                    ])
+                })
+                .collect(),
+        ),
+        "sort_list" | "sorted_list"
+            if args.len() >= 1 && args.len() <= 2 =>
+        {
+            let mut items = args[0].items();
+            items.sort_by(|a, b| compare_values(a, b));
+            if args.len() > 1 && args[1].truthy() {
+                items.reverse();
+            }
+            Value::list(items)
+        }
+        "reverse_list" | "reversed_list" if args.len() == 1 => {
+            let mut items = args[0].items();
+            items.reverse();
+            Value::list(items)
+        }
+        "unique_list" | "unique" if args.len() == 1 => {
+            let mut result: Vec<Value> = Vec::new();
+            let mut seen: Vec<String> = Vec::new();
+            for item in args[0].items() {
+                let key = to_json(&item).unwrap_or_default();
+                if !seen.contains(&key) {
+                    seen.push(key);
+                    result.push(item);
+                }
+            }
+            Value::list(result)
+        }
+        "join" if args.len() >= 1 && args.len() <= 2 => {
+            let separator = if args.len() > 1 {
+                t(&args[1])
+            } else {
+                "、".to_string()
+            };
+            Value::Str(
+                args[0]
+                    .items()
+                    .iter()
+                    .map(|item| t(item))
+                    .collect::<Vec<String>>()
+                    .join(&separator),
+            )
+        }
+        "first" | "last" if args.len() == 1 => {
+            let items = args[0].items();
+            if items.is_empty() {
+                Value::Null
+            } else if name == "first" {
+                items[0].clone()
+            } else {
+                items[items.len() - 1].clone()
+            }
+        }
+        "sum" if args.len() == 1 => {
+            let total: f64 =
+                args[0].items().iter().map(|item| n(item)).sum();
+            Value::Num(if total.fract() == 0.0 {
+                total.trunc()
+            } else {
+                total
+            })
+        }
+        // 📌 日時組み込み
+        "now" | "now_text" | "today" | "current_time"
+            if args.len() <= 1 =>
+        {
+            let zone = if args.is_empty() {
+                "Asia/Tokyo".to_string()
+            } else {
+                t(&args[0])
+            };
+            let record = datetime_record(now_seconds(), &zone);
+            match name {
+                "now" => record,
+                "now_text" => field(&record, "iso"),
+                "today" => field(&record, "date"),
+                _ => field(&record, "time"),
+            }
+        }
+        "timestamp" if args.len() <= 1 => {
+            if args.is_empty() {
+                Value::Num(now_seconds().floor())
+            } else {
+                Value::Num(
+                    parse_moment(&args[0], "Asia/Tokyo")?.floor(),
+                )
+            }
+        }
+        "date_parts" | "parse_datetime"
+            if args.len() >= 1 && args.len() <= 2 =>
+        {
+            let zone = if args.len() > 1 {
+                t(&args[1])
+            } else {
+                "Asia/Tokyo".to_string()
+            };
+            datetime_record(parse_moment(&args[0], &zone)?, &zone)
+        }
+        "format_datetime" if args.len() >= 2 && args.len() <= 3 => {
+            let zone = if args.len() > 2 {
+                t(&args[2])
+            } else {
+                "Asia/Tokyo".to_string()
+            };
+            let record =
+                datetime_record(parse_moment(&args[0], &zone)?, &zone);
+            let num = |key: &str| {
+                field(&record, key).as_num().unwrap_or(0.0) as i64
+            };
+            Value::Str(
+                t(&args[1])
+                    .replace("%Y", &num("year").to_string())
+                    .replace(
+                        "%y",
+                        &format!("{:02}", num("year") % 100),
+                    )
+                    .replace("%m", &format!("{:02}", num("month")))
+                    .replace("%d", &format!("{:02}", num("day")))
+                    .replace("%H", &format!("{:02}", num("hour")))
+                    .replace("%M", &format!("{:02}", num("minute")))
+                    .replace("%S", &format!("{:02}", num("second")))
+                    .replace("%%", "%"),
+            )
+        }
+        "add_seconds" | "add_minutes" | "add_hours" | "add_days"
+            if args.len() >= 2 && args.len() <= 3 =>
+        {
+            let factor = match name {
+                "add_seconds" => 1.0,
+                "add_minutes" => 60.0,
+                "add_hours" => 3600.0,
+                _ => 86400.0,
+            };
+            let zone = if args.len() > 2 {
+                t(&args[2])
+            } else {
+                "Asia/Tokyo".to_string()
+            };
+            let shifted =
+                parse_moment(&args[0], &zone)? + n(&args[1]) * factor;
+            field(&datetime_record(shifted, &zone), "iso")
+        }
+        "seconds_between" | "minutes_between" | "hours_between"
+        | "days_between" | "is_before" | "is_after"
+            if args.len() == 2 =>
+        {
+            let first = parse_moment(&args[0], "Asia/Tokyo")?;
+            let second = parse_moment(&args[1], "Asia/Tokyo")?;
+            match name {
+                "is_before" => Value::Bool(first < second),
+                "is_after" => Value::Bool(first > second),
+                _ => {
+                    let factor = match name {
+                        "seconds_between" => 1.0,
+                        "minutes_between" => 60.0,
+                        "hours_between" => 3600.0,
+                        _ => 86400.0,
+                    };
+                    let value = (second - first) / factor;
+                    Value::Num(if value.fract() == 0.0 {
+                        value.trunc()
+                    } else {
+                        value
+                    })
+                }
+            }
+        }
+        "weekday" | "weekday_name" | "is_today"
+            if args.len() >= 1 && args.len() <= 2 =>
+        {
+            let zone = if args.len() > 1 {
+                t(&args[1])
+            } else {
+                "Asia/Tokyo".to_string()
+            };
+            let record =
+                datetime_record(parse_moment(&args[0], &zone)?, &zone);
+            match name {
+                "weekday" => field(&record, "weekday"),
+                "weekday_name" => field(&record, "weekday_name"),
+                _ => Value::Bool(
+                    to_text(&field(&record, "date"))
+                        == to_text(&field(
+                            &datetime_record(now_seconds(), &zone),
+                            "date",
+                        )),
+                ),
+            }
+        }
+        "time_until" if args.len() == 1 => Value::Num(
+            (parse_moment(&args[0], "Asia/Tokyo")? - now_seconds())
+                .trunc(),
+        ),
+        "duration_text" if args.len() == 1 => {
+            let seconds = n(&args[0]).trunc() as i64;
+            let sign = if seconds < 0 { "-" } else { "" };
+            let mut rest = seconds.abs();
+            let days = rest / 86400;
+            rest %= 86400;
+            let hours = rest / 3600;
+            rest %= 3600;
+            let minutes = rest / 60;
+            let secs = rest % 60;
+            let mut parts: Vec<String> = Vec::new();
+            if days != 0 {
+                parts.push(format!("{}日", days));
+            }
+            if hours != 0 {
+                parts.push(format!("{}時間", hours));
+            }
+            if minutes != 0 {
+                parts.push(format!("{}分", minutes));
+            }
+            if secs != 0 || parts.is_empty() {
+                parts.push(format!("{}秒", secs));
+            }
+            Value::Str(format!("{}{}", sign, parts.join("")))
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(result))
+}
+
+// 💡 3桁区切りの数値表記（en-US）
+fn group_number(value: f64, digits: usize) -> String {
+    if !value.is_finite() {
+        return format_number(value);
+    }
+    let fixed = format!("{:.*}", digits, value.abs());
+    let (int_part, frac_part) = match fixed.split_once('.') {
+        Some((int_part, frac_part)) => {
+            (int_part.to_string(), format!(".{}", frac_part))
+        }
+        None => (fixed, String::new()),
+    };
+    let mut grouped = String::new();
+    for (pos, ch) in int_part.chars().enumerate() {
+        if pos > 0 && (int_part.len() - pos) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(ch);
+    }
+    format!(
+        "{}{}{}",
+        if value < 0.0 { "-" } else { "" },
+        grouped,
+        frac_part
+    )
+}
+
+// 💡 並べ替えの比較（JSの<に寄せる）
+fn compare_values(a: &Value, b: &Value) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (Value::Num(x), Value::Num(y)) => {
+            x.partial_cmp(y).unwrap_or(Ordering::Equal)
+        }
+        (Value::Str(x), Value::Str(y)) => x.cmp(y),
+        _ => to_text(a).cmp(&to_text(b)),
+    }
+}
+
+// 📌 日時の変換（外部クレートなし）
+// 💡 現在時刻（UNIX秒）
+fn now_seconds() -> f64 {
+    match std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+    {
+        Ok(duration) => duration.as_secs_f64(),
+        Err(error) => -error.duration().as_secs_f64(),
+    }
+}
+
+// 💡 日数から年月日へ（Howard Hinnantのcivil_from_days）
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
+// 💡 年月日から日数へ（days_from_civil）
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let adjusted = if month <= 2 { year - 1 } else { year };
+    let era = if adjusted >= 0 {
+        adjusted
+    } else {
+        adjusted - 399
+    } / 400;
+    let yoe = adjusted - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 } as i64;
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+// 💡 タイムゾーンのUTCオフセット（秒）。zoneinfoがあれば読む
+fn zone_offset(zone: &str, epoch: f64) -> i64 {
+    match zone {
+        "UTC" | "Etc/UTC" | "GMT" | "Etc/GMT" => return 0,
+        "Asia/Tokyo" | "Japan" => return 9 * 3600,
+        _ => {}
+    }
+    if let Some(offset) = tzif_offset(zone, epoch) {
+        return offset;
+    }
+    // 💡 zoneinfoが無い環境向けの固定オフセット（夏時間なし）
+    match zone {
+        "Asia/Osaka" => 9 * 3600,
+        "Asia/Seoul" => 9 * 3600,
+        "Asia/Shanghai" => 8 * 3600,
+        "Asia/Taipei" => 8 * 3600,
+        "Asia/Singapore" => 8 * 3600,
+        "Asia/Bangkok" => 7 * 3600,
+        "Asia/Kolkata" | "Asia/Calcutta" => 5 * 3600 + 1800,
+        "Europe/London" => 0,
+        "Europe/Paris" | "Europe/Berlin" => 3600,
+        "America/New_York" => -5 * 3600,
+        "America/Chicago" => -6 * 3600,
+        "America/Denver" => -7 * 3600,
+        "America/Los_Angeles" => -8 * 3600,
+        "Australia/Sydney" => 10 * 3600,
+        "Pacific/Auckland" => 12 * 3600,
+        _ => 9 * 3600,
+    }
+}
+
+// 💡 TZif（/usr/share/zoneinfo）からオフセットを読む
+fn tzif_offset(zone: &str, epoch: f64) -> Option<i64> {
+    // 🔐 ゾーン名でパスを抜け出せないよう英数字と/_+-だけ許す
+    if zone.is_empty()
+        || !zone.chars().all(|ch| {
+            ch.is_ascii_alphanumeric()
+                || matches!(ch, '/' | '_' | '-' | '+')
+        })
+        || zone.contains("..")
+    {
+        return None;
+    }
+    let data = fs::read(format!("/usr/share/zoneinfo/{}", zone)).ok()?;
+    if data.len() < 44 || &data[0..4] != b"TZif" {
+        return None;
+    }
+    let read32 = |pos: usize| -> u32 {
+        u32::from_be_bytes([
+            data[pos],
+            data[pos + 1],
+            data[pos + 2],
+            data[pos + 3],
+        ])
+    };
+    let counts = |base: usize| -> [usize; 6] {
+        [
+            read32(base) as usize,
+            read32(base + 4) as usize,
+            read32(base + 8) as usize,
+            read32(base + 12) as usize,
+            read32(base + 16) as usize,
+            read32(base + 20) as usize,
+        ]
+    };
+    let version = data[4];
+    let first = counts(20);
+    let v1_len = 44
+        + first[3] * 5
+        + first[4] * 6
+        + first[5]
+        + first[2] * 8
+        + first[0]
+        + first[1];
+    // 💡 版2以降は64bit遷移時刻のブロックを使う
+    let (base, time_size) = if version >= b'2' && data.len() > v1_len + 44
+    {
+        (v1_len, 8)
+    } else {
+        (0, 4)
+    };
+    let counts = counts(base + 20);
+    let (type_count, time_count) = (counts[4], counts[3]);
+    let times_at = base + 44;
+    let types_at = times_at + time_count * time_size;
+    let infos_at = types_at + time_count;
+    if data.len() < infos_at + type_count * 6 || type_count == 0 {
+        return None;
+    }
+    let read_time = |index: usize| -> i64 {
+        let pos = times_at + index * time_size;
+        if time_size == 8 {
+            let mut buf = [0u8; 8];
+            buf.copy_from_slice(&data[pos..pos + 8]);
+            i64::from_be_bytes(buf)
+        } else {
+            read32(pos) as i32 as i64
+        }
+    };
+    let mut type_index = 0usize;
+    if time_count > 0 {
+        type_index = data[types_at] as usize;
+        for index in 0..time_count {
+            if epoch >= read_time(index) as f64 {
+                type_index = data[types_at + index] as usize;
+            } else {
+                break;
+            }
+        }
+    }
+    if type_index >= type_count {
+        return None;
+    }
+    let pos = infos_at + type_index * 6;
+    Some(read32(pos) as i32 as i64)
+}
+
+// 💡 日時レコード（Python・Node.js版と同じ項目）
+fn datetime_record(epoch: f64, zone: &str) -> Value {
+    let offset = zone_offset(zone, epoch);
+    let local = epoch.floor() as i64 + offset;
+    let days = local.div_euclid(86400);
+    let secs = local.rem_euclid(86400);
+    let (year, month, day) = civil_from_days(days);
+    let (hour, minute, second) =
+        (secs / 3600, (secs % 3600) / 60, secs % 60);
+    // 💡 1970-01-01は木曜。1=月曜〜7=日曜
+    let weekday = (days + 3).rem_euclid(7) + 1;
+    let weekday_name = [
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+    ][(weekday - 1) as usize];
+    let date = format!("{:04}-{:02}-{:02}", year, month, day);
+    let time = format!("{:02}:{:02}:{:02}", hour, minute, second);
+    let sign = if offset < 0 { "-" } else { "+" };
+    let abs = offset.abs();
+    let offset_text = format!(
+        "{}{:02}:{:02}",
+        sign,
+        abs / 3600,
+        (abs % 3600) / 60
+    );
+    Value::object(vec![
+        (
+            "iso".to_string(),
+            Value::Str(format!("{}T{}{}", date, time, offset_text)),
+        ),
+        ("date".to_string(), Value::Str(date)),
+        ("time".to_string(), Value::Str(time)),
+        ("year".to_string(), Value::Num(year as f64)),
+        ("month".to_string(), Value::Num(month as f64)),
+        ("day".to_string(), Value::Num(day as f64)),
+        ("hour".to_string(), Value::Num(hour as f64)),
+        ("minute".to_string(), Value::Num(minute as f64)),
+        ("second".to_string(), Value::Num(second as f64)),
+        ("weekday".to_string(), Value::Num(weekday as f64)),
+        (
+            "weekday_name".to_string(),
+            Value::Str(weekday_name.to_string()),
+        ),
+        ("timestamp".to_string(), Value::Num(epoch.floor())),
+        ("timezone".to_string(), Value::Str(zone.to_string())),
+    ])
+}
+
+// 💡 日時文字列・数値・レコードをUNIX秒へ
+fn parse_moment(value: &Value, zone: &str) -> VmResult<f64> {
+    if value.is_object() {
+        for key in ["timestamp", "iso", "date"] {
+            let inner = field(value, key);
+            if !matches!(inner, Value::Null) {
+                return parse_moment(&inner, zone);
+            }
+        }
+    }
+    if let Value::Num(number) = value {
+        return Ok(*number);
+    }
+    let text = to_text(value).trim().to_string();
+    let parsed = parse_moment_text(&text, zone);
+    match parsed {
+        Some(epoch) => Ok(epoch),
+        None => fail(format!(
+            "日時 {} を読み取れませんでした。",
+            text.chars().take(60).collect::<String>()
+        )),
+    }
+}
+
+// 💡 ISO形式の日時文字列を読む（日付だけは+09:00固定でNode.js版に合わせる）
+fn parse_moment_text(text: &str, zone: &str) -> Option<f64> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+    {
+        return None;
+    }
+    let num = |from: usize, to: usize| -> Option<i64> {
+        text.get(from..to)?.parse::<i64>().ok()
+    };
+    let year = num(0, 4)?;
+    let month = num(5, 7)? as u32;
+    let day = num(8, 10)? as u32;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    if text.len() == 10 {
+        return Some((days * 86400 - 9 * 3600) as f64);
+    }
+    let rest = text.get(10..)?;
+    let rest = rest.strip_prefix(['T', ' '])?;
+    let (hour, minute, second, tail) = {
+        let hour: i64 = rest.get(0..2)?.parse().ok()?;
+        if rest.get(2..3)? != ":" {
+            return None;
+        }
+        let minute: i64 = rest.get(3..5)?.parse().ok()?;
+        let (second, tail) = if rest.get(5..6) == Some(":") {
+            let second: f64 = rest.get(6..8)?.parse().ok()?;
+            let mut tail = &rest[8..];
+            let mut fraction = 0.0;
+            if let Some(stripped) = tail.strip_prefix('.') {
+                let digits: String = stripped
+                    .chars()
+                    .take_while(|ch| ch.is_ascii_digit())
+                    .collect();
+                if digits.is_empty() {
+                    return None;
+                }
+                fraction =
+                    format!("0.{}", digits).parse::<f64>().ok()?;
+                tail = &stripped[digits.len()..];
+            }
+            (second + fraction, tail)
+        } else {
+            (0.0, &rest[5..])
+        };
+        (hour, minute, second, tail)
+    };
+    let local = days * 86400 + hour * 3600 + minute * 60;
+    let epoch = if tail.is_empty() {
+        // 💡 オフセットなしは指定ゾーンの時刻として読む
+        let guess = local as f64;
+        guess - zone_offset(zone, guess) as f64
+    } else if tail == "Z" || tail == "z" {
+        local as f64
+    } else {
+        let sign = match tail.chars().next() {
+            Some('+') => 1i64,
+            Some('-') => -1i64,
+            _ => return None,
+        };
+        let body = &tail[1..];
+        let (off_hour, off_minute) = if let Some(pos) = body.find(':')
+        {
+            (
+                body[..pos].parse::<i64>().ok()?,
+                body[pos + 1..].parse::<i64>().ok()?,
+            )
+        } else if body.len() == 4 {
+            (
+                body[..2].parse::<i64>().ok()?,
+                body[2..].parse::<i64>().ok()?,
+            )
+        } else if body.len() == 2 {
+            (body.parse::<i64>().ok()?, 0)
+        } else {
+            return None;
+        };
+        (local - sign * (off_hour * 3600 + off_minute * 60)) as f64
+    };
+    Some(epoch + second)
 }
 
 // 💡 含むかどうかの判定（文字列・リスト・レコード）
@@ -2723,6 +4245,7 @@ fn exit_with_error(message: &str) -> ! {
     process::exit(1)
 }
 
+#[cfg(not(feature = "live"))]
 fn main() {
     let mut args = env::args_os();
     let _program = args.next();
@@ -2779,7 +4302,7 @@ fn main() {
         Err(message) => exit_with_error(&message),
     };
     if !dry_run {
-        // 💡 serenity接続は依存の固定と検証を整えるまで入れない
+        // 💡 単体ビルドはdry-run専用。実接続はdiscord/側の入口を使う
         eprintln!(
             "bot: {}（ハンドラ {} 件、コマンド {} 件）",
             str_field(&field(&vm.ir, "bot"), "name"),
@@ -2787,9 +4310,9 @@ fn main() {
             vm.section("commands").len()
         );
         eprintln!(
-            "serenity接続は未実装です。Node.js実行系かPython版で\
-             実接続してください。--dry-run で動作確認してください。\
-             トークンは読んでいません。"
+            "この単体ビルドはdry-run専用です。実接続は\
+             runtimes/rust/discord のCargoプロジェクトを使って\
+             ください。トークンは読んでいません。"
         );
         return;
     }
