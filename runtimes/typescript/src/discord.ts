@@ -9,14 +9,20 @@ import {
   ApplicationCommandType,
   ButtonBuilder,
   ButtonStyle,
+  ChannelSelectMenuBuilder,
+  ChannelType,
   Client,
   EmbedBuilder,
   Events,
   GatewayIntentBits,
+  MentionableSelectMenuBuilder,
   MessageFlags,
   ModalBuilder,
+  RoleSelectMenuBuilder,
+  StringSelectMenuBuilder,
   TextInputBuilder,
   TextInputStyle,
+  UserSelectMenuBuilder,
 } from 'discord.js';
 import type {
   ApplicationCommandDataResolvable,
@@ -212,13 +218,24 @@ export async function runDiscord(
     }
     await interaction.showModal(modal);
   };
-  const discordPayload = (action: MessageAction): BaseMessageOptions => {
+  const discordPayload = (
+    action: MessageAction,
+  ): BaseMessageOptions & {
+    poll?: {
+      question: {text: string};
+      answers: Array<{text: string; emoji?: string}>;
+      duration: number;
+      allowMultiselect: boolean;
+    };
+    messageReference?: string;
+    stickers?: string[];
+  } => {
     const parse: MessageMentionTypes[] = [];
     const allow = action.payload?.allow_mentions ?? [];
     if (allow.includes('everyone')) parse.push('everyone');
     if (allow.includes('users')) parse.push('users');
     if (allow.includes('roles')) parse.push('roles');
-    const payload: BaseMessageOptions = {
+    const payload: ReturnType<typeof discordPayload> = {
       content: action.text || undefined,
       allowedMentions: {
         parse,
@@ -292,6 +309,100 @@ export async function runDiscord(
       }
       payload.components = components;
     }
+    if (action.selects?.length) {
+      const rows: Array<ActionRowBuilder<
+        | StringSelectMenuBuilder
+        | UserSelectMenuBuilder
+        | RoleSelectMenuBuilder
+        | ChannelSelectMenuBuilder
+        | MentionableSelectMenuBuilder
+      >> = [];
+      const channelTypes: Record<string, ChannelType> = {
+        text: ChannelType.GuildText,
+        voice: ChannelType.GuildVoice,
+        category: ChannelType.GuildCategory,
+        news: ChannelType.GuildAnnouncement,
+        announcement: ChannelType.GuildAnnouncement,
+        thread: ChannelType.PublicThread,
+        forum: ChannelType.GuildForum,
+        stage: ChannelType.GuildStageVoice,
+      };
+      for (const sel of action.selects) {
+        const builders = {
+          string: StringSelectMenuBuilder,
+          user: UserSelectMenuBuilder,
+          role: RoleSelectMenuBuilder,
+          channel: ChannelSelectMenuBuilder,
+          mentionable: MentionableSelectMenuBuilder,
+        } as const;
+        const Builder =
+          builders[sel.kind as keyof typeof builders] ??
+          StringSelectMenuBuilder;
+        const builder = new Builder()
+          .setCustomId(sel.id)
+          .setMinValues(sel.min_values ?? 1)
+          .setMaxValues(sel.max_values ?? 1)
+          .setDisabled(Boolean(sel.disabled));
+        if (sel.placeholder) builder.setPlaceholder(sel.placeholder);
+        if (sel.kind === 'string' && builder instanceof StringSelectMenuBuilder) {
+          builder.addOptions(
+            sel.options.map((o) => ({
+              label: String(o.label),
+              value: String(o.value),
+              description: o.description || undefined,
+              emoji: o.emoji ? String(o.emoji) : undefined,
+              default: Boolean(o.default),
+            })),
+          );
+        }
+        if (sel.kind === 'channel' && builder instanceof ChannelSelectMenuBuilder) {
+          builder.setChannelTypes(
+            sel.channel_types
+              .map((t) => channelTypes[t])
+              .filter((t): t is ChannelType => t !== undefined),
+          );
+        }
+        rows.push(
+          new ActionRowBuilder<typeof builder>().addComponents(builder),
+        );
+      }
+      payload.components = [...(payload.components ?? []), ...rows];
+    }
+    if (action.poll) {
+      payload.poll = {
+        question: {text: action.poll.question ?? ''},
+        answers: action.poll.answers.map((a) => ({
+          text: a.text,
+          emoji: a.emoji ? String(a.emoji) : undefined,
+        })),
+        duration: Number(action.poll.duration_hours ?? 24),
+        allowMultiselect: Boolean(action.poll.multiple),
+      };
+    }
+    const reference = action.payload?.reference;
+    if (reference) {
+      const id =
+        typeof reference === 'object' && !Array.isArray(reference)
+          ? (reference as Record<string, Value>).id
+          : reference;
+      if (id) payload.messageReference = String(id);
+    }
+    const media = action.payload?.media_urls ?? [];
+    if (media.length) {
+      payload.content = [payload.content, ...media.map(([, url]) => url)]
+        .filter(Boolean)
+        .join('\n');
+    }
+    const stickers = action.payload?.stickers ?? [];
+    if (stickers.length) {
+      payload.stickers = stickers.map((st) =>
+        String(
+          typeof st === 'object' && !Array.isArray(st)
+            ? (st as Record<string, Value>).id
+            : st,
+        ),
+      );
+    }
     return payload;
   };
   const replyPayload = (action: MessageAction): InteractionReplyOptions => ({
@@ -359,6 +470,22 @@ export async function runDiscord(
         if (interaction.isMessageComponent()) {
           await interaction.update(discordPayload(a));
         }
+      } else if (
+        a.kind === 'typing' &&
+        interaction.channel &&
+        'sendTyping' in interaction.channel
+      ) {
+        await interaction.channel.sendTyping();
+      } else if (
+        a.kind === 'edit_message' &&
+        interaction.channel &&
+        'messages' in interaction.channel &&
+        a.target
+      ) {
+        const message = await interaction.channel.messages.fetch(
+          String(a.target),
+        );
+        await message.edit(discordPayload(a));
       } else if (
         a.kind === 'send' &&
         interaction.channel &&
@@ -494,6 +621,22 @@ export async function runDiscord(
           values[field.name] = interaction.fields.getTextInputValue(field.name);
         }
         vm.runModal(interaction.customId, values, base);
+        await runActions(interaction, vm.actions, base);
+        return;
+      }
+      if (
+        interaction.isStringSelectMenu() ||
+        interaction.isUserSelectMenu() ||
+        interaction.isRoleSelectMenu() ||
+        interaction.isChannelSelectMenu() ||
+        interaction.isMentionableSelectMenu()
+      ) {
+        const selected = interaction.values ?? [];
+        vm.runHandler(
+          'select',
+          {...base, selected, value: selected[0] ?? null},
+          interaction.customId,
+        );
         await runActions(interaction, vm.actions, base);
         return;
       }

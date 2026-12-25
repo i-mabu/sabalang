@@ -25,7 +25,7 @@ class IrTest(unittest.TestCase):
     def test_ir_format_and_version(self):
         ir = _ir("ping.saba")
         self.assertEqual(ir["format"], "sabalang-ir")
-        self.assertEqual(ir["version"], 3)
+        self.assertEqual(ir["version"], 4)
         self.assertEqual([c["name"] for c in ir["commands"]],
                          ["ping", "echo"])
 
@@ -62,8 +62,8 @@ class IrTest(unittest.TestCase):
                 '  description "選ぶ"\n'
                 '  reply {\n'
                 '    content "選んでください"\n'
-                '    select fruit "果物" {\n'
-                '      option "apple" "りんご"\n'
+                '    layout {\n'
+                '      text "見出し"\n'
                 '    }\n'
                 '  }\n'
                 '}\n',
@@ -71,6 +71,66 @@ class IrTest(unittest.TestCase):
             with self.assertRaises(SabaError) as exc:
                 compile_program(load_program(str(src)))
             self.assertIn("中間表現", str(exc.exception))
+
+    def test_ir_v4_select_poll_and_reference(self):
+        ir = _ir("ir-bot.saba")
+        self.assertEqual(ir["version"], 4)
+        vm = IrVm(ir)
+        vm.run_command("pick", {}, CTX)
+        action = vm.actions[-1]
+        self.assertEqual(action["selects"][0]["id"], "fruit")
+        self.assertEqual(
+            [o["value"] for o in action["selects"][0]["options"]],
+            ["red", "blue"])
+        vm.run_command("vote", {}, CTX)
+        self.assertEqual(vm.actions[-1]["poll"]["question"],
+                         "どちらがよいですか")
+        self.assertEqual(
+            len(vm.actions[-1]["poll"]["answers"]), 2)
+
+    def test_ir_v4_trailing_reference_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "x.saba"
+            src.write_text(
+                'bot "x" {\n'
+                '  intents guilds, guild_messages, message_content\n'
+                '}\n'
+                'on message {\n'
+                '  reply "返信です" reply_to message\n'
+                '}\n', encoding="utf-8")
+            ir = compile_program(load_program(str(src)))
+            payload = ir["handlers"][0]["body"][0]["payload"]
+            self.assertIsNotNone(payload["reference"])
+
+
+    def test_ir_pure_builtins_and_assign_index(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "x.saba"
+            src.write_text(
+                'bot "x" {\n  intents guilds\n}\n'
+                'command calc {\n'
+                '  description "計算"\n'
+                '  let data = {"upper": 1}\n'
+                '  data["upper"] = upper(trim(" abc "))\n'
+                '  let items = [3, 1, 2]\n'
+                '  append(items, 4)\n'
+                '  reply "{data.upper} {join(sort_list(items))} '
+                '{round_number(2.5)} {percent(0.125)} {sum(items)} '
+                '{duration_text(600)}"\n'
+                '}\n', encoding="utf-8")
+            ir = compile_program(load_program(str(src)))
+            vm = IrVm(ir)
+            vm.run_command("calc", {}, CTX)
+            self.assertEqual(
+                vm.actions[-1]["text"],
+                "ABC 1、2、3、4 3 12.5% 10 10分")
+
+    def test_ir_pages_payload(self):
+        ir = _ir("panel.saba")
+        vm = IrVm(ir)
+        vm.run_command("guide", {}, CTX)
+        self.assertTrue(
+            any(a.get("pages") for a in vm.actions))
 
     def test_node_vm_matches_python(self):
         # 💡 nodeがない環境ではファイルの存在だけ確かめる

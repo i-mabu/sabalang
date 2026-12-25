@@ -1,19 +1,19 @@
 // 📌 中間表現のC#実行系
 // 💡 Java方式: .sabaを一度IR（JSON）へコンパイルし、
 // この実行系が同じIRを読む。外部依存はなく、
-// System.Text.Json（標準ライブラリ）だけでdry-run実行
-// （ハンドラ・コマンド・context_menu・prefix_command・
-// store・schedule・modal・reminder・history・
-// Embed／ボタンpayload）までを通す。
-// 💡 Discord.Netへの実接続は、依存の固定と監査、
-// 実Discordでの検証を整えるまで入れない（dry-runのみ）。
-// 実接続はNode.js実行系かPython版を使う。
+// .NET標準ライブラリ（System.Text.Json、ClientWebSocket、
+// HttpClient）だけでdry-run実行とDiscord実接続
+// （Gateway＋REST API）までを通す。Discord.Netは使わない
+// （依存の固定・監査の負担を避ける判断。README参照）。
 // 💡 安全機構（命令数上限・メンション無効化・未知版拒否）は
 // 他実行系と共通。任意コード実行、無制限のファイル／
-// ネットワーク、プロセス起動、環境変数やトークンの
-// 読み取りへの逃げ道は作らない。トークンは読まない。
+// ネットワーク、プロセス起動、環境変数の読み取りへの
+// 逃げ道は作らない。読む環境変数はホスト指定の
+// SABA_IR_STORE_PATHと、実接続時のみランタイムだけが読む
+// DISCORD_TOKENだけ。接続先はdiscord.com系に固定する。
 // 使い方:
 //   dotnet run --project runtimes/csharp -- bot.ir.json --dry-run
+//   DISCORD_TOKEN=... dotnet run --project runtimes/csharp -- bot.ir.json
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -23,6 +23,7 @@ using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Threading.Tasks;
 
 namespace SabaLang.CSharpRuntime;
 
@@ -653,7 +654,7 @@ internal sealed class Vm
     // 💡 安全機構: ユーザー関数の再帰の深さ上限
     private const int MaxCallDepth = 256;
     private static readonly int[] SupportedVersions =
-        new int[] { 1, 2, 3 };
+        new int[] { 1, 2, 3, 4 };
 
     private readonly Value _ir;
     private readonly Dictionary<string, Value> _functions;
@@ -668,6 +669,33 @@ internal sealed class Vm
     public Value Ir
     {
         get { return _ir; }
+    }
+
+    // 💡 実接続で1イベント分の実行を始める（命令数上限は
+    // イベントごとに数え直す。dry-runは全体で数える）
+    public void BeginRun()
+    {
+        Actions.Clear();
+        _steps = 0;
+    }
+
+    // 💡 未実行リマインダーの一覧（実接続の遅延実行用）
+    public List<Value> PendingRemindersSnapshot()
+    {
+        return new List<Value>(_pendingReminders.Items);
+    }
+
+    // 💡 リマインダーを実行済みにして保存し直す
+    public void CompleteReminder(Value record)
+    {
+        _pendingReminders.Items.Remove(record);
+        SaveStore();
+    }
+
+    // 💡 storeを今すぐ保存する（実接続の終了・予約時）
+    public void SaveStoreNow()
+    {
+        SaveStore();
     }
 
     public Vm(Value ir, string? storePath = null)
@@ -697,7 +725,7 @@ internal sealed class Vm
         {
             throw new SabaException(
                 "中間表現の版に対応していません: " +
-                Display(version) + "（対応: 1, 2, 3）。" +
+                Display(version) + "（対応: 1, 2, 3, 4）。" +
                 "saba compile で作り直してください。");
         }
         _ir = ir;
@@ -1158,6 +1186,32 @@ internal sealed class Vm
             Util.Suggestion(name, names));
     }
 
+    // 💡 任意項目の式を評価する（なければnull）
+    private Value ExprOrNull(Value? expr, Scope scope)
+    {
+        return expr == null || expr.Kind == ValueKind.Null
+            ? Value.Null
+            : Expr(expr, scope);
+    }
+
+    // 💡 任意項目の式をメンション無効化付き文字列にする
+    private Value NeutralizedOrNull(Value? expr, Scope scope,
+        List<string> allow)
+    {
+        return expr == null || expr.Kind == ValueKind.Null
+            ? Value.Null
+            : Value.FromText(Util.NeutralizeMentions(
+                Util.ToText(Expr(expr, scope)), allow));
+    }
+
+    // 💡 数値項目を読む（なければ既定値）
+    private static Value NumberOrDefault(Value? value, double fallback)
+    {
+        return value != null && value.Kind == ValueKind.Number
+            ? value.DeepClone()
+            : Value.FromNumber(fallback);
+    }
+
     // 💡 payloadを評価してアクションへ載せる形にする
     private Value? Payload(Value? raw, Scope scope)
     {
@@ -1243,6 +1297,130 @@ internal sealed class Vm
                 Util.BoolField(button, "persistent")));
             buttons.Items.Add(entry);
         }
+        // 💡 IR v4: 選択メニュー（Node.js実行系とキー順をそろえる）
+        Value selects = Value.NewList();
+        foreach (Value select in Util.ArrField(raw, "selects"))
+        {
+            Value options = Value.NewList();
+            foreach (Value option in Util.ArrField(select, "options"))
+            {
+                Value entry = Value.NewRecord();
+                entry.Set("value",
+                    ExprOrNull(Util.Field(option, "value"), scope));
+                entry.Set("label", Value.FromText(
+                    Util.NeutralizeMentions(Util.ToText(
+                        ExprOrNull(Util.Field(option, "label"),
+                            scope)), allow)));
+                entry.Set("description", NeutralizedOrNull(
+                    Util.Field(option, "description"), scope, allow));
+                entry.Set("emoji",
+                    ExprOrNull(Util.Field(option, "emoji"), scope));
+                entry.Set("default", Value.FromBool(
+                    Util.BoolField(option, "default")));
+                options.Items.Add(entry);
+            }
+            Value channelTypes = Value.NewList();
+            foreach (Value channelType in
+                Util.ArrField(select, "channel_types"))
+            {
+                channelTypes.Items.Add(channelType.DeepClone());
+            }
+            string selectKind = Util.StrField(select, "kind",
+                "string");
+            Value selectEntry = Value.NewRecord();
+            selectEntry.Set("id",
+                Value.FromText(Util.StrField(select, "id")));
+            selectEntry.Set("kind", Value.FromText(
+                selectKind.Length > 0 ? selectKind : "string"));
+            selectEntry.Set("placeholder", NeutralizedOrNull(
+                Util.Field(select, "placeholder"), scope, allow));
+            selectEntry.Set("options", options);
+            selectEntry.Set("min_values", NumberOrDefault(
+                Util.Field(select, "min_values"), 1));
+            selectEntry.Set("max_values", NumberOrDefault(
+                Util.Field(select, "max_values"), 1));
+            selectEntry.Set("disabled", Value.FromBool(
+                Util.BoolField(select, "disabled")));
+            selectEntry.Set("persistent", Value.FromBool(
+                Util.BoolField(select, "persistent")));
+            selectEntry.Set("channel_types", channelTypes);
+            selectEntry.Set("default",
+                ExprOrNull(Util.Field(select, "default"), scope));
+            selects.Items.Add(selectEntry);
+        }
+        // 💡 IR v4: 投票
+        Value poll = Value.Null;
+        Value? rawPoll = Util.Field(raw, "poll");
+        if (rawPoll != null && rawPoll.Kind == ValueKind.Record)
+        {
+            Value answers = Value.NewList();
+            foreach (Value answer in Util.ArrField(rawPoll,
+                "answers"))
+            {
+                Value entry = Value.NewRecord();
+                entry.Set("text", Value.FromText(
+                    Util.NeutralizeMentions(Util.ToText(
+                        ExprOrNull(Util.Field(answer, "text"),
+                            scope)), allow)));
+                entry.Set("emoji",
+                    ExprOrNull(Util.Field(answer, "emoji"), scope));
+                answers.Items.Add(entry);
+            }
+            poll = Value.NewRecord();
+            poll.Set("question", NeutralizedOrNull(
+                Util.Field(rawPoll, "question"), scope, allow));
+            poll.Set("answers", answers);
+            poll.Set("duration_hours", ExprOrNull(
+                Util.Field(rawPoll, "duration_hours"), scope));
+            poll.Set("multiple", Value.FromBool(
+                Util.BoolField(rawPoll, "multiple")));
+        }
+        // 💡 IR v4: 返信参照・ステッカー・メディアURL
+        Value reference =
+            ExprOrNull(Util.Field(raw, "reference"), scope);
+        Value stickers = Value.NewList();
+        foreach (Value stickerExpr in Util.ArrField(raw, "stickers"))
+        {
+            stickers.Items.Add(Expr(stickerExpr, scope));
+        }
+        Value mediaUrls = Value.NewList();
+        foreach (Value media in Util.ArrField(raw, "media_urls"))
+        {
+            Value pair = Value.NewList();
+            if (media.Kind == ValueKind.List &&
+                media.Items.Count >= 2)
+            {
+                pair.Items.Add(media.Items[0].DeepClone());
+                pair.Items.Add(Value.FromText(
+                    Util.ToText(Expr(media.Items[1], scope))));
+            }
+            mediaUrls.Items.Add(pair);
+        }
+        // 💡 IR v4: ページ送り（各ページはcontentとembeds）
+        Value pages = Value.NewList();
+        foreach (Value page in Util.ArrField(raw, "pages"))
+        {
+            Value synthetic = Value.NewRecord();
+            Value? pageEmbeds = Util.Field(page, "embeds");
+            synthetic.Set("embeds", pageEmbeds == null
+                ? Value.NewList()
+                : pageEmbeds);
+            Value? rawAllow = Util.Field(raw, "allow_mentions");
+            synthetic.Set("allow_mentions", rawAllow == null
+                ? Value.NewList()
+                : rawAllow);
+            Value pageContent = NeutralizedOrNull(
+                Util.Field(page, "content"), scope, allow);
+            Value? evaluatedPage = Payload(synthetic, scope);
+            Value entry = Value.NewRecord();
+            entry.Set("content", pageContent);
+            Value? evaluatedEmbeds =
+                Util.Field(evaluatedPage, "embeds");
+            entry.Set("embeds", evaluatedEmbeds == null
+                ? Value.NewList()
+                : evaluatedEmbeds);
+            pages.Items.Add(entry);
+        }
         Value? contentExpr = Util.Field(raw, "content");
         Value content = contentExpr == null ||
             contentExpr.Kind == ValueKind.Null
@@ -1259,6 +1437,12 @@ internal sealed class Vm
         payload.Set("content", content);
         payload.Set("embeds", embeds);
         payload.Set("buttons", buttons);
+        payload.Set("selects", selects);
+        payload.Set("poll", poll);
+        payload.Set("reference", reference);
+        payload.Set("stickers", stickers);
+        payload.Set("media_urls", mediaUrls);
+        payload.Set("pages", pages);
         payload.Set("timeout", timeout == null
             ? Value.Null
             : timeout.DeepClone());
@@ -1267,6 +1451,21 @@ internal sealed class Vm
         payload.Set("allow_mentions", allowValues);
         payload.Set("allow_targets", targets);
         return payload;
+    }
+
+    // 💡 対象の表示名（レコードはid、なければname、それ以外は文字列化）
+    private static string TargetLabel(Value target)
+    {
+        if (target.Kind == ValueKind.Record)
+        {
+            Value? id = target.Get("id");
+            if (id != null && id.Kind != ValueKind.Null)
+            {
+                return Util.ToText(id);
+            }
+            return Util.ToText(target.Get("name"));
+        }
+        return Util.ToText(target);
     }
 
     // 💡 アクション本文とpayloadをそろえる
@@ -1307,6 +1506,18 @@ internal sealed class Vm
             action.Set("buttons", buttons == null
                 ? Value.NewList()
                 : buttons.DeepClone());
+            Value? selects = Util.Field(payload, "selects");
+            Value? poll = Util.Field(payload, "poll");
+            action.Set("selects", selects == null
+                ? Value.NewList()
+                : selects.DeepClone());
+            action.Set("poll", poll == null
+                ? Value.Null
+                : poll.DeepClone());
+            Value? pages = Util.Field(payload, "pages");
+            action.Set("pages", pages == null
+                ? Value.NewList()
+                : pages.DeepClone());
         }
         return action;
     }
@@ -1377,21 +1588,8 @@ internal sealed class Vm
                     ?? Value.Null;
                 Value channel = Expr(channelExpr, scope);
                 Value action = MessageAction("send", stmt, scope);
-                string label;
-                if (channel.Kind == ValueKind.Record)
-                {
-                    Value? id = channel.Get("id");
-                    Value? name = channel.Get("name");
-                    label = id != null &&
-                        id.Kind != ValueKind.Null
-                        ? Util.ToText(id)
-                        : Util.ToText(name);
-                }
-                else
-                {
-                    label = Util.ToText(channel);
-                }
-                action.Set("channel", Value.FromText(label));
+                action.Set("channel",
+                    Value.FromText(TargetLabel(channel)));
                 Actions.Add(action);
                 break;
             }
@@ -1631,6 +1829,78 @@ internal sealed class Vm
                         // 💡 次の反復へ進む
                     }
                 }
+                break;
+            }
+            case "assign_index":
+            {
+                // 💡 IR v4: レコード／リストへの添字代入
+                Value targetExpr = Util.Field(stmt, "target")
+                    ?? Value.Null;
+                Value target = Expr(targetExpr, scope);
+                Value indexExpr = Util.Field(stmt, "index")
+                    ?? Value.Null;
+                Value index = Expr(indexExpr, scope);
+                if (target.Kind != ValueKind.Record &&
+                    target.Kind != ValueKind.List)
+                {
+                    throw Util.ErrorAt(
+                        "代入先が見つかりません。" +
+                        "レコードかリストへ代入してください。", stmt);
+                }
+                Value valueExpr = Util.Field(stmt, "value")
+                    ?? Value.Null;
+                string assignOp =
+                    Util.StrField(stmt, "assign_op", "=");
+                if (target.Kind == ValueKind.Record)
+                {
+                    string key = Util.ToText(index);
+                    target.Set(key, ApplyAssign(target.Get(key),
+                        Expr(valueExpr, scope), assignOp, stmt));
+                }
+                else
+                {
+                    int position = IndexPosition(
+                        ToNumber(index, stmt), target.Items.Count,
+                        stmt);
+                    target.Items[position] = ApplyAssign(
+                        target.Items[position],
+                        Expr(valueExpr, scope), assignOp, stmt);
+                }
+                break;
+            }
+            case "edit_message":
+            {
+                // 💡 IR v4: 対象はid・name・文字列化の順で載せる
+                Value targetExpr = Util.Field(stmt, "target")
+                    ?? Value.Null;
+                Value target = Expr(targetExpr, scope);
+                Value action =
+                    MessageAction("edit_message", stmt, scope);
+                action.Set("target",
+                    Value.FromText(TargetLabel(target)));
+                Actions.Add(action);
+                break;
+            }
+            case "typing":
+            {
+                // 💡 IR v4: チャンネル省略時はnull（文脈の既定先）
+                Value? channelExpr = Util.Field(stmt, "channel");
+                Value action = Value.NewRecord();
+                action.Set("kind", Value.FromText("typing"));
+                if (channelExpr == null ||
+                    channelExpr.Kind == ValueKind.Null)
+                {
+                    action.Set("channel", Value.Null);
+                }
+                else
+                {
+                    Value channel = Expr(channelExpr, scope);
+                    action.Set("channel",
+                        channel.Kind == ValueKind.Null
+                            ? Value.Null
+                            : Value.FromText(TargetLabel(channel)));
+                }
+                Actions.Add(action);
                 break;
             }
             case "expr":
@@ -2216,15 +2486,17 @@ internal sealed class Vm
     {
         string name = Util.StrField(expr, "name");
         List<Value> args = EvalArgs(expr, scope);
-        if (name == "append" && args.Count == 2)
+        if ((name == "append" || name == "push") &&
+            args.Count == 2)
         {
             if (args[0].Kind != ValueKind.List)
             {
                 throw Util.ErrorAt(
-                    "appendの対象はリストにしてください。", expr);
+                    name + "の対象はリストにしてください。", expr);
             }
             args[0].Items.Add(args[1]);
-            return Value.Null;
+            // 💡 append/pushはリスト自体を返す（全実行系共通）
+            return args[0];
         }
         if ((name == "len" || name == "count") && args.Count == 1)
         {
@@ -2298,6 +2570,12 @@ internal sealed class Vm
         {
             return _pendingReminders.DeepClone();
         }
+        // 💡 純粋組み込み（文字列・数値・レコード・リスト・日時）
+        Value? pure = PureBuiltins.TryCall(name, args);
+        if (pure != null)
+        {
+            return pure;
+        }
         Value function;
         if (_functions.TryGetValue(name, out function))
         {
@@ -2309,7 +2587,26 @@ internal sealed class Vm
             "member_store_for", "guild_store_for", "append_record",
             "recent_records", "count_records", "reminder_count",
             "schedule_reminder", "cancel_reminder",
-            "list_reminders",
+            "list_reminders", "trim", "strip", "lower", "upper",
+            "title_case", "capitalize", "reverse_text", "lines",
+            "words", "is_blank", "starts_with", "ends_with",
+            "index_of", "find_text", "last_index_of",
+            "remove_prefix", "remove_suffix", "count_text",
+            "replace", "split", "substring", "slice_text",
+            "repeat_text", "pad_left", "pad_right",
+            "truncate_text", "parse_number", "to_number",
+            "to_text", "to_string", "format_number",
+            "round_number", "floor_number", "ceil_number",
+            "abs_number", "percent", "format_percent",
+            "clamp_number", "min_number", "max_number", "keys",
+            "values", "dict_values", "entries", "dict_entries",
+            "dict_get", "get_value", "dict_set", "set_value",
+            "dict_remove", "remove_key", "delete_key", "dict_has",
+            "has_key", "dict_merge", "merge_records", "merge",
+            "dict_from_entries", "range", "enumerate",
+            "sort_list", "sorted_list", "reverse_list",
+            "reversed_list", "unique_list", "unique", "join",
+            "first", "last", "sum",
         };
         known.AddRange(_functions.Keys);
         throw new SabaException(
@@ -2506,7 +2803,7 @@ internal sealed class Vm
 // 📌 入口
 internal static class Program
 {
-    private static int Main(string[] args)
+    private static async Task<int> Main(string[] args)
     {
         Console.OutputEncoding = new UTF8Encoding(false);
         bool dryRun = args.Length == 2 && args[1] == "--dry-run";
@@ -2515,7 +2812,7 @@ internal static class Program
             args[0] == "--dry-run")
         {
             Console.Error.WriteLine(
-                "使い方: saba-vm bot.ir.json --dry-run");
+                "使い方: saba-vm bot.ir.json [--dry-run]");
             return 2;
         }
         string irPath = args[0];
@@ -2549,7 +2846,7 @@ internal static class Program
         Vm vm;
         try
         {
-            // 💡 保存先はホスト指定のみ。トークンは読まない
+            // 💡 保存先はホスト指定のみ
             string? storePath = Environment.GetEnvironmentVariable(
                 "SABA_IR_STORE_PATH");
             vm = new Vm(ir, storePath);
@@ -2561,21 +2858,37 @@ internal static class Program
         }
         if (!dryRun)
         {
-            Value? bot = Util.Field(vm.Ir, "bot");
-            Console.Error.WriteLine(
-                "bot: " + Util.StrField(bot, "name") +
-                "（ハンドラ " +
-                Util.ArrField(vm.Ir, "handlers").Count + " 件、" +
-                "コマンド " +
-                Util.ArrField(vm.Ir, "commands").Count + " 件）");
-            Console.Error.WriteLine(
-                "Discord.Net接続は未実装です。" +
-                "依存の固定と監査、実Discordでの検証を" +
-                "整えるまでdry-runのみにしています。" +
-                "実接続はNode.js実行系かPython版で" +
-                "行ってください。--dry-run で動作確認" +
-                "してください。");
-            return 0;
+            // 💡 トークンはランタイムだけが環境変数から読む。
+            // プログラム（IR）からは見えず、ログにも出さない
+            string? token = Environment.GetEnvironmentVariable(
+                "DISCORD_TOKEN");
+            if (string.IsNullOrWhiteSpace(token))
+            {
+                Console.Error.WriteLine(
+                    "エラー: 環境変数 DISCORD_TOKEN が" +
+                    "設定されていません。Discord開発者ポータルで" +
+                    "発行したBotトークンを DISCORD_TOKEN に" +
+                    "設定して再実行してください。" +
+                    "動作確認だけなら --dry-run を付けてください。");
+                return 1;
+            }
+            try
+            {
+                await DiscordRuntime.RunAsync(vm, token.Trim());
+                return 0;
+            }
+            catch (SabaException ex)
+            {
+                Console.Error.WriteLine("エラー: " + ex.Message);
+                return 1;
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine(
+                    "エラー: Discord接続で問題が起きました: " +
+                    ex.Message);
+                return 1;
+            }
         }
         try
         {

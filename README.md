@@ -7,7 +7,7 @@ the `.saba` extension and the command is `saba`.
 
 | Item | Detail |
 |---|---|
-| Version | v0.26.0 |
+| Version | v0.27.0 |
 | Status | Phase 21 (real-connection hardening) |
 | Implementation | Python 3.11+ |
 | License | MIT |
@@ -92,14 +92,14 @@ python3 -m pip --version
 For a real Discord connection, `pipx` is recommended:
 
 ```bash
-pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.26.0"
+pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.27.0"
 saba --version
 ```
 
 With `uv`, the equivalent is:
 
 ```bash
-uv tool install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.26.0"
+uv tool install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.27.0"
 ```
 
 When developing from a local checkout, install inside a virtual
@@ -247,4 +247,4 @@ saba test examples
 
 MIT License ([LICENSE](LICENSE)).
 
-- Intermediate representation: `saba compile` emits IR JSON (version 3, including store / schedule / modal / command_group / context_menu / prefix_command / reminder / history and Embed/button payloads) read by Python / Node.js / TypeScript / Go / C# / Java / Rust runtimes (see [IR.md](IR.md))
+- Intermediate representation: `saba compile` emits IR JSON (version 4, including store / schedule / modal / command_group / context_menu / prefix_command / reminder / history, Embed/button/select-menu/poll/page payloads, edit_message/typing, index assignment, and pure string/number/record/list/datetime builtins) read by Python / Node.js / TypeScript / Go / C# / Java / Rust runtimes, all with real Discord connection support (see [IR.md](IR.md))

@@ -1,0 +1,22 @@
+# 📌 SabaLang Rust実接続（Discord Gateway + REST）
+# 💡 dry-run単体（../main.rs）は外部クレートなしのままにし、
+# 💡 TLS/WebSocketが要る実接続だけをこのCargoプロジェクトへ分ける
+[package]
+name = "saba-vm-rust-discord"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[features]
+# 💡 ../main.rs のdry-run用mainを止め、このcrateの入口を使う
+default = ["live"]
+live = []
+
+[dependencies]
+# 💡 依存は最小構成。版はCargo.lockで固定する
+serde_json = "1"
+tungstenite = { version = "0.28", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
+# 💡 暗号プロバイダはringに固定し、aws-lcのCビルドを避ける
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }

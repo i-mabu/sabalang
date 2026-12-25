@@ -1,25 +1,20 @@
 # 📌 SabaLang Rust実行系
 
 `.saba` をコンパイルした中間表現（IR、形式 `sabalang-ir`、対応版
-1・2・3）を読み、dry-run実行するRust実行系です。未知の版は
-日本語エラーで拒否します。
+1・2・3・4）を読み、dry-run実行とDiscordへの実接続を行う
+Rust実行系です。未知の版は日本語エラーで拒否します。
 
-外部クレートは使いません。JSONの読み書きも含めて `main.rs`
-1ファイルで完結し、`rustc` だけでビルドできます。
+構成は2つに分かれています。
 
-## 💡 serenity実接続について
-
-Discordへの実接続（serenity）は未実装で、この実行系はdry-run
-専用です。依存クレートのバージョン固定（`Cargo.lock` 等）と
-実接続の検証が整っていない状態で接続コードを入れると、
-安全機構（メンション無効化・命令数上限など）の強さが
-実行系ごとに変わってしまうため、検証できる形になるまで
-入れていません。
-
-実接続したい場合は、Node.js実行系
-（`runtimes/node/saba-vm.mjs`、discord.js接続）かPython版を
-使ってください。`--dry-run` を付けずに実行すると、その旨を
-表示して終了します。トークンは読みません。
+- `main.rs`: VM本体。外部クレートなしで `rustc` だけでビルド
+  できるdry-run専用単体。JSONの読み書きも自前です。
+  トークンは読みません。
+- `discord/`: 実接続用のCargoプロジェクト。TLS/WebSocketが
+  必要なため分け、`../main.rs` を `include!` してVMを
+  再利用します（VMの重複はありません）。依存は
+  tungstenite（rustls）・ureq・serde_json・rustls（ring）の
+  最小構成で、版は `discord/Cargo.lock` で固定します。
+  serenityのような大きな依存は使いません。
 
 ## 💡 使い方
 
@@ -28,45 +23,78 @@ Discordへの実接続（serenity）は未実装で、この実行系はdry-run
 PYTHONPATH=src python3 -m sabalang.cli compile examples/ir-bot.saba \
   --out /tmp/ir-bot.ir.json
 
-# rustcだけでビルドする（外部クレートなし）
+# dry-run単体（外部クレートなし）
 rustc --edition=2021 -D warnings -O \
   -o /tmp/saba-vm-rust runtimes/rust/main.rs
-
-# dry-run実行（標準出力はUTF-8のJSON1行）
 /tmp/saba-vm-rust /tmp/ir-bot.ir.json --dry-run
+
+# 実接続（Cargoプロジェクト）
+cd runtimes/rust/discord
+cargo build --locked --release
+DISCORD_TOKEN=（Botトークン） \
+  ./target/release/saba-vm-rust-discord /tmp/ir-bot.ir.json
+
+# 実接続バイナリでもdry-runできる（トークン不要）
+./target/release/saba-vm-rust-discord /tmp/ir-bot.ir.json --dry-run
 ```
 
 dry-runは ready / message ハンドラ、commands、context_menus、
 prefix_commands、modals、schedules、reminders の順に実行し、
-アクション（reply / log / send / show_modal / remind 等）の
-JSON配列を1行で出します。順序とアクション形式はNode.js・Go
-実行系とそろえています。
+アクション（reply / log / send / edit_message / typing /
+show_modal / remind 等）のJSON配列を1行で出します。順序と
+アクション形式・キー順はNode.js実行系とそろえています。
 
 storeの保存先ファイルは、ホストが環境変数
 `SABA_IR_STORE_PATH` で指定した場合だけ読み書きします。
-プログラムからは場所が見えません。
+プログラムからは場所が見えません。実接続でも同じです。
 
-## 💡 対応範囲
+## 💡 実接続の対応範囲
 
-- IR版1・2・3（形式 `sabalang-ir`）。未知の版・形式は拒否。
-- ハンドラ（ready / message / modal / button等）、
+- Gateway接続（identify / heartbeat / resume / 再接続）、
+  ready、messageCreate、interactionCreate（スラッシュ
+  コマンド・サブコマンド・context menu・ボタン・選択
+  メニュー・モーダル送信）。
+- コマンド登録（全体置き換え）、reply / followup / update /
+  send / edit_message / typing / defer / show_modal /
+  disable_components。
+- Embed・ボタン・選択メニュー（string / user / role /
+  channel / mentionable）・投票・返信参照・メディアURL・
+  ステッカー。pagesは最初のページ表示までです。
+- scheduleの周期実行（interval / daily、ゾーン指定）、
+  reminderの遅延実行（再起動時に残っていた分も仕掛け直し）、
+  prefixコマンド、store保存（`SABA_IR_STORE_PATH`）。
+- プレゼンス（status / activity）とintent宣言の反映。
+  チャンネル名でのsendは、接続中に覚えたチャンネル名だけ
+  解決します（ID指定が確実です）。
+
+## 💡 対応範囲（IR）
+
+- IR版1・2・3・4（形式 `sabalang-ir`）。未知の版・形式は拒否。
+- ハンドラ（ready / message / modal / button / select等）、
   スラッシュコマンド（command_groupのサブコマンドを含む）、
   context_menu、prefix_command（別名を含む）、modal
   （show_modalと送信ハンドラ）、schedule、reminder。
-- 文: reply / send / update / followup / defer / log /
-  show_modal / remind / disable_components、let / assign /
-  assign_property / reset、if / for / while / break /
-  continue / try / throw / stop / return / expr。
+- 文: reply / send / update / followup / edit_message /
+  typing / defer / log / show_modal / remind /
+  disable_components、let / assign / assign_property /
+  assign_index / reset、if / for / while / break / continue /
+  try / throw / stop / return / expr。
 - 式: literal / template / var / property / method / unary /
   binary / list / record / index / call。
-- 組み込み: append / len / count / text / number / integer /
-  member_store_for / guild_store_for、append_record /
-  recent_records / count_records、reminder_count /
-  schedule_reminder / cancel_reminder / list_reminders。
-  ユーザー関数にも対応します。
+- 組み込み: append / push（リスト自体を返す）/ len / count /
+  text / number / integer、member_store_for /
+  guild_store_for、append_record / recent_records /
+  count_records、reminder_count / schedule_reminder /
+  cancel_reminder / list_reminders、純粋組み込み
+  （文字列・数値・レコード・リスト）と日時組み込み
+  （now / timestamp / date_parts / format_datetime /
+  add_days / weekday等）。ユーザー関数にも対応します。
+  日時のゾーンは `/usr/share/zoneinfo` があれば読み、
+  無ければ主要ゾーンの固定オフセットで代用します。
 - store（guild / member / global、項目の代入・reset）、
   history（上限で古い記録を落とす）、reminderの予約・取消・
-  一覧、Embed・ボタン等のペイロード。
+  一覧、Embed・ボタン・選択メニュー・投票・pages等の
+  ペイロード。
 
 ## 🔐 安全機構
 
@@ -78,21 +106,32 @@ Rust実行系でもこの前提は変わりません。
   読み取りは、IRの命令にも実行系の機能にも入れていません。
   読み書きするのは、引数で渡されたIRファイルと、ホストが
   `SABA_IR_STORE_PATH` で指定した保存先ファイルだけです。
-  実接続しないためトークンは読みません。
+- トークンは環境変数 `DISCORD_TOKEN` を実接続ランタイム
+  だけが読み、プログラムからは見えません。dry-run単体は
+  トークンを読みません。
+- 接続先は `discord.com` のRESTと、そこが返すGateway
+  （`*.discord.gg` / `*.discord.com` のみ検証）へ固定し、
+  IRやプログラムから接続先を変える口はありません。
 - メンションは許可宣言（allow_mentions）がない限り
-  `@everyone` / `@here` を無効化します。
-- 命令数上限は10000で、無限ループは日本語エラーで止めます。
-  式・呼び出し・JSONの入れ子にも上限があります。
+  `@everyone` / `@here` を無効化し、送信時は
+  `allowed_mentions: {parse: []}` を付けます。
+- 命令数上限は10000（実接続ではイベント単位）で、無限
+  ループは日本語エラーで止めます。式・呼び出し・JSONの
+  入れ子にも上限があります。
 - エラー文は日本語で、近い名前が1件だけある場合は
   「もしかして」候補を出します。
 
 ## 💡 残件
 
-- serenityによる実接続（依存の固定と監査、実接続での検証を
-  整えたうえで、同じ命令表へ足す形で追加する）。
-- scheduleの周期実行とreminderの遅延実行は、dry-runでは
-  1件ずつの実行と予約の記録までです。実接続側の責務として
-  Node.js実行系・Python版にあります。
+- 実Discord接続での目視確認（テスト用Botでの接続・
+  コマンド登録・各アクションの実送信）は未実施です。
+  ビルドとdry-run一致、トークンなし時の日本語エラー
+  までは確認済みです。
+- pagesのページ送り操作（ボタンでの遷移）は未対応で、
+  最初のページだけ表示します。
+- オートコンプリートは空の候補で応答します。
+- reminderの再起動時挙動は、残っていた分を起動時点から
+  遅延し直す形です（期限切れ分の即時実行はしません）。
 - IRへ変換できない構文（Discord操作の文など）は
   コンパイル時に日本語エラーになります。Python版では
   そのまま実行できます。
@@ -104,17 +143,11 @@ PYTHONPATH=src python3 -m sabalang.cli compile examples/ir-bot.saba \
   --out /tmp/ir-bot.ir.json
 rustc --edition=2021 -D warnings -O \
   -o /tmp/saba-vm-rust runtimes/rust/main.rs
-/tmp/saba-vm-rust /tmp/ir-bot.ir.json --dry-run
-```
-
-Node.js実行系と結果が一致するかは、次で確かめられます。
-
-```bash
+/tmp/saba-vm-rust /tmp/ir-bot.ir.json --dry-run > /tmp/rust.json
 node runtimes/node/saba-vm.mjs /tmp/ir-bot.ir.json --dry-run \
-  > /tmp/node-actions.json
-/tmp/saba-vm-rust /tmp/ir-bot.ir.json --dry-run \
-  > /tmp/rust-actions.json
-python3 -c "import json; \
-  assert json.load(open('/tmp/node-actions.json')) == \
-  json.load(open('/tmp/rust-actions.json'))"
+  > /tmp/node.json
+diff /tmp/node.json /tmp/rust.json
+cd runtimes/rust/discord
+cargo build --locked
+cargo audit
 ```
