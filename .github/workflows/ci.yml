@@ -276,7 +276,8 @@ jobs:
       - name: Run recompiled C# project
         run: |
           PYTHONPATH=src python -m sabalang.cli recompile examples/ir-bot.saba --to csharp --out /tmp/recomp-csharp
-          dotnet run --project /tmp/recomp-csharp -c Release -- --dry-run > /tmp/recomp-csharp.json
+          dotnet build /tmp/recomp-csharp -c Release --nologo -v q
+          dotnet /tmp/recomp-csharp/bin/Release/net8.0/saba-vm.dll --dry-run > /tmp/recomp-csharp.json
           diff /tmp/node.json /tmp/recomp-csharp.json
       # 💡 トークンなしの実接続は日本語エラーで止まること
       - name: Check missing token error

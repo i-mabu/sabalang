@@ -82,7 +82,8 @@ class RecompileTest(unittest.TestCase):
             base = subprocess.run(
                 [node, str(ROOT / "runtimes/node/saba-vm.mjs"),
                  self._ir_json(tmp), "--dry-run"],
-                capture_output=True, text=True, check=True)
+                capture_output=True, text=True,
+                encoding="utf-8", check=True)
             for target, command in (
                     ("python", [sys.executable, "bot.py"]),
                     ("node", [node, "bot.mjs"])):
@@ -93,7 +94,8 @@ class RecompileTest(unittest.TestCase):
                 env["PYTHONPATH"] = str(ROOT / "src")
                 result = subprocess.run(
                     command + ["--dry-run"], cwd=out, env=env,
-                    capture_output=True, text=True, check=True)
+                    capture_output=True, text=True,
+                encoding="utf-8", check=True)
                 self.assertEqual(
                     json.loads(base.stdout),
                     json.loads(result.stdout), target)

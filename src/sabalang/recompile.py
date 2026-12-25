@@ -237,9 +237,11 @@ def _write(dest: Path, text: str) -> None:
     dest.write_text(text, encoding="utf-8")
 
 
-def _quoted_chunks(text: str, size: int = 4000) -> list[str]:
-    # 💡 大きな文字列リテラルを分割する（Java / C# 用）
-    return [text[i:i + size] for i in range(0, len(text), size)] or [""]
+def _quoted_chunks(text: str) -> list[str]:
+    # 💡 大きな文字列リテラルを行単位で分割する（Java / C# 用）。
+    # 💡 文字の途中で切るとエスケープやサロゲートペアが壊れる
+    lines = text.split("\n")
+    return [line + "\n" for line in lines[:-1]] + lines[-1:]
 
 
 def _gen_python(out: Path, source_name: str, ir: dict[str, Any],
@@ -281,9 +283,11 @@ def main() -> int:
         vm = IrVm(json.loads(PROGRAM_IR_JSON),
                   os.environ.get("SABA_IR_STORE_PATH") or None)
         actions = vm.run_dry_run()
-        sys.stdout.write(
-            json.dumps(actions, ensure_ascii=False,
-                       separators=(",", ":")) + "\\n")
+        # 💡 Windowsの改行変換を避けてUTF-8のまま出す
+        sys.stdout.buffer.write(
+            (json.dumps(actions, ensure_ascii=False,
+                        separators=(",", ":")) + "\\n")
+            .encode("utf-8"))
         return 0
     # 🔐 トークンは環境変数からだけ読む。コードへは書かない
     token = os.environ.get("DISCORD_TOKEN", "")
@@ -446,15 +450,22 @@ def _gen_java(out: Path, runtimes: Path, source_name: str,
               ir: dict[str, Any]) -> list[str]:
     _copy(runtimes / "java" / "SabaVm.java", out / "SabaVm.java")
     ir_json = json.dumps(ir, ensure_ascii=False, indent=2)
-    chunks = " +\n        ".join(
-        json.dumps(chunk, ensure_ascii=False)
+    # 💡 定数プールの上限（64KB）を避けるため実行時に組み立てる
+    appends = "\n        ".join(
+        "builder.append("
+        + json.dumps(chunk, ensure_ascii=False) + ");"
         for chunk in _quoted_chunks(ir_json))
     header = _header("//", source_name, "java", ir)
     bot = f'''{header}// 💡 中間表現（IR）は PROGRAM_IR に、元の .saba の
 // 💡 宣言順のまま入っています
 public class Bot {{
-    private static final String PROGRAM_IR =
-        {chunks};
+    private static final String PROGRAM_IR = buildProgramIr();
+
+    private static String buildProgramIr() {{
+        StringBuilder builder = new StringBuilder();
+        {appends}
+        return builder.toString();
+    }}
 
     public static void main(String[] args) {{
         // 🔐 トークンは実行系が環境変数 DISCORD_TOKEN からだけ読む
