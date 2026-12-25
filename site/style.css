@@ -60,7 +60,10 @@ main{position:relative;z-index:1;max-width:1060px;margin:0 auto;padding:0 5vw 40
 h1{font-size:clamp(2.1rem,6vw,3.6rem);line-height:1.25;margin:0 0 18px}
 .lead{max-width:760px;color:var(--muted);font-size:1.06rem}
 .hero-actions{display:flex;gap:12px;flex-wrap:wrap;margin:26px 0 34px}
+.fact-list{list-style:none;display:flex;flex-wrap:wrap;gap:8px;margin:0 0 26px;padding:0}
+.fact-list li{border:1px solid var(--border);border-radius:999px;padding:4px 14px;color:var(--muted);font-size:.9rem;background:var(--surface)}
 .hero-grid{display:grid;grid-template-columns:1.15fr .85fr;gap:22px;align-items:start}
+.hero-grid>*{min-width:0}
 /* 🐟 カードは銀の腹、上辺に青緑の背と縞 */
 .card{background:linear-gradient(180deg,var(--surface2),var(--surface));border:1px solid var(--border);
   border-top:5px solid var(--accent);border-radius:18px;padding:20px 22px;box-shadow:var(--shadow)}
@@ -98,9 +101,12 @@ html[data-theme="light"] th{background:linear-gradient(180deg,#1b8b9b,#0e7c8c)}
 footer{position:relative;z-index:1;text-align:center;color:var(--muted);padding:36px 5vw 48px;border-top:2px solid var(--accent)}
 .foot-fish{width:56px;height:23px;vertical-align:middle}
 @media (max-width:760px){
-  .hero-grid{grid-template-columns:1fr}
+  .fact-list{list-style:none;display:flex;flex-wrap:wrap;gap:8px;margin:0 0 26px;padding:0}
+.fact-list li{border:1px solid var(--border);border-radius:999px;padding:4px 14px;color:var(--muted);font-size:.9rem;background:var(--surface)}
+.hero-grid{grid-template-columns:1fr}
   .swim.s1{width:220px;top:150px}
   .site-header nav{order:3;width:100%}
   .link-list{columns:1}
   .hero{padding-top:36px}
 }
+pre.wrap{white-space:pre-wrap;word-break:break-word}

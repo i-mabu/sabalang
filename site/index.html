@@ -5,6 +5,12 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SabaLang 公式サイト | Discordbot専用言語</title>
 <meta name="description" content="SabaLangは、安全機構の上で動く初心者向けDiscordbot専用言語です。英語構文・日本語エラーで、最初の1体から実運用まで。">
+<link rel="canonical" href="https://sabalang.vercel.app/">
+<meta property="og:type" content="website">
+<meta property="og:title" content="SabaLang 公式サイト | Discordbot専用言語">
+<meta property="og:description" content="安全機構の上で動く初心者向けDiscordbot専用言語。英語構文・日本語エラー、接続なしで確認できる検査・dry-run・テスト付き。">
+<meta property="og:url" content="https://sabalang.vercel.app/">
+<meta name="twitter:card" content="summary">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%90%9F%3C/text%3E%3C/svg%3E">
 <link rel="stylesheet" href="style.css">
 <script>try{var t=localStorage.getItem('sabalang-theme');if(t)document.documentElement.dataset.theme=t;}catch(e){}</script>
@@ -32,8 +38,9 @@
 <header class="site-header">
   <a class="brand" href="#top"><svg class="brand-fish"><use href="#saba"/></svg>SabaLang</a>
   <nav aria-label="ページ内">
-    <a href="#about">概要</a><a href="#start">はじめ方</a><a href="#samples">サンプル</a>
-    <a href="#languages">対応言語</a><a href="#trouble">つまずき</a>
+    <a href="#about">概要</a><a href="#start">はじめ方</a><a href="#syntax">構文</a>
+    <a href="#safety">安全機構</a><a href="#samples">サンプル</a>
+    <a href="#languages">対応言語</a><a href="#changelog">更新履歴</a><a href="#trouble">つまずき</a>
   </nav>
   <div class="header-actions">
     <button id="theme-toggle" type="button" aria-label="テーマを切り替える">🌊 浅瀬</button>
@@ -46,12 +53,19 @@
     <svg class="hero-saba" aria-hidden="true"><use href="#saba"/></svg>
     <p class="eyebrow">鯖（サーバー）で泳ぐDiscordbot専用言語 ・ v0.26.0 ・ MIT License</p>
     <h1>安全機構の上で、<br>Discordbotを書く。</h1>
-    <p class="lead">SabaLangは初心者向けのDiscordbot専用言語です。構文は英語、エラーは行番号付きの日本語。トークンは環境変数だけ、メンションは既定で無効、危険な操作は明示宣言が必要です。任意のコード実行や無制限のファイル・ネットワーク操作はできません。</p>
+    <p class="lead">SabaLangは、汎用プログラミング言語ではなく、Discordbotを書くためだけの初心者向け言語です。構文は英語、エラーは行番号付きの日本語。トークンは環境変数だけ、メンションは既定で無効、危険な操作は明示宣言が必要です。任意のコード実行や無制限のファイル・ネットワーク操作はできません。</p>
     <div class="hero-actions">
       <a class="button primary" href="#start">最初の1体を作る</a>
       <a class="button" href="https://github.com/i-mabu/sabalang/blob/main/README.ja.md">日本語マニュアル</a>
       <a class="button" href="https://github.com/i-mabu/sabalang/releases">リリース</a>
     </div>
+    <ul class="fact-list" aria-label="基本情報">
+      <li>拡張子 <code>.saba</code></li>
+      <li>Python 3.11以上</li>
+      <li>導入手順はWindows / macOS / Linux別</li>
+      <li>対応範囲表140件中133件対応</li>
+      <li>MIT License</li>
+    </ul>
     <div class="hero-grid">
       <div class="card code-card">
         <div class="card-head"><span>bot.saba</span><button class="copy" data-copy="code-ping" type="button">コピー</button></div>
@@ -140,6 +154,74 @@ saba run bot.saba</code></pre></div>
     <p>詳しい最短手順は <a href="https://github.com/i-mabu/sabalang/blob/main/GETTING_STARTED.ja.md">GETTING_STARTED.ja.md</a> にあります。</p>
   </section>
 
+  <section id="syntax" class="section">
+    <h2>構文の見取り図</h2>
+    <p>書くのは「Botの宣言」「起きたことへの反応」「コマンド」の3つが中心です。<code>async</code>/<code>await</code>、Gateway、再接続、レート制限は言語の内側で処理するので、書く側は意識しません。詳しい文法は日本語マニュアルの<a href="https://github.com/i-mabu/sabalang/blob/main/README.ja.md#%E6%A7%8B%E6%96%87">「構文」節</a>が正本です。</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>書くもの</th><th>形</th><th>できること</th></tr></thead>
+      <tbody>
+        <tr><td>Bot宣言</td><td><code>bot "名前" { intents ... }</code></td><td>名前と、使うintentだけを明示する</td></tr>
+        <tr><td>イベント</td><td><code>on ready { ... }</code> / <code>on message { ... }</code></td><td>起動、メッセージ、メンバー参加などへの反応</td></tr>
+        <tr><td>コマンド</td><td><code>command ping { description "..." reply "..." }</code></td><td>スラッシュコマンド、サブコマンド、コンテキストメニュー、プレフィックスコマンド</td></tr>
+        <tr><td>画面部品</td><td>ボタン・選択メニュー・モーダル・Embed</td><td>押して使うパネル、入力フォーム、見やすい埋め込み表示</td></tr>
+        <tr><td>保存と定時実行</td><td><code>store</code> / <code>schedule</code> / リマインダー</td><td>ポイントや設定の保存、決まった時刻の実行、遅延実行</td></tr>
+        <tr><td>文と式</td><td><code>if</code> / <code>while</code> / 関数 / リスト</td><td>条件分岐、繰り返し（上限あり）、関数、集計とランキング</td></tr>
+      </tbody>
+    </table></div>
+    <div class="hero-grid">
+      <div class="card code-card">
+        <div class="card-head"><span>greeting.saba（イベントの例）</span><button class="copy" data-copy="code-greeting" type="button">コピー</button></div>
+<pre id="code-greeting"><code>bot "greetingbot" {
+  intents guilds, guild_messages, message_content
+}
+
+on message {
+  if message.author.bot {
+    stop
+  }
+  if message.content contains "おはよう" {
+    reply "おはようございます、{member.mention} さん"
+  }
+}</code></pre>
+      </div>
+      <div class="card">
+        <h3>エラーは日本語で、直し方まで</h3>
+        <p>打ち間違いでは、近い名前があれば「もしかして」候補を出します。実例です。</p>
+        <pre class="wrap"><code>$ saba check bot.saba
+エラー: bot.saba:1: 知らない intent guild です。もしかして guilds ですか。</code></pre>
+        <p class="note">接続する前に <code>saba check</code> で見つかるので、Discordへつないでから慌てる形になりません。</p>
+      </div>
+    </div>
+    <h3>コマンド（CLI）</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th>コマンド</th><th>役割</th><th>接続</th></tr></thead>
+      <tbody>
+        <tr><td><code>saba new</code></td><td>新しいBotプロジェクトを作る</td><td>不要</td></tr>
+        <tr><td><code>saba check</code></td><td>構文と定義を検査する</td><td>不要</td></tr>
+        <tr><td><code>saba test</code></td><td>偽Discordで動作確認する</td><td>不要</td></tr>
+        <tr><td><code>saba doctor</code></td><td>環境と設定を診断する</td><td>不要</td></tr>
+        <tr><td><code>saba run --dry-run</code></td><td>送信せずに実行結果を見る</td><td>不要</td></tr>
+        <tr><td><code>saba compile</code></td><td>中間表現（IR）へコンパイルする</td><td>不要</td></tr>
+        <tr><td><code>saba sync</code></td><td>コマンド登録だけを同期する</td><td>必要</td></tr>
+        <tr><td><code>saba run</code></td><td>Botを実行する</td><td>必要</td></tr>
+      </tbody>
+    </table></div>
+  </section>
+
+  <section id="safety" class="section">
+    <h2>安全機構</h2>
+    <p>SabaLangは「安全機構の上で動作する初心者向け」が前提で、上級者向けの逃げ道は、よほどのことがない限り足しません。書ける範囲が、そのまま安全の境界です。任意のコード実行、無制限のファイル・ネットワーク操作、クラス、非同期の直接記述は意図的に対象外です。</p>
+    <div class="cards">
+      <article class="card"><h3>トークンは環境変数だけ</h3><p>トークンは環境変数 <code>DISCORD_TOKEN</code> でのみ渡し、プログラムからは見えません。値は表示されず、ログでも伏せられます。トークンらしき文字列は検査時に警告します。</p></article>
+      <article class="card"><h3>メンションは既定で無効</h3><p><code>@everyone</code> やロールメンションは送信時に無効化されます。許可する場合は、送信ごとに明示し、対象と種別を限ります。</p></article>
+      <article class="card"><h3>権限とintentは明示宣言</h3><p>危険な操作には権限宣言が必須で、実行者とBot双方の権限を確認します。メッセージ本文を読むには <code>message_content</code> intent の明示が必要です。</p></article>
+      <article class="card"><h3>外部HTTPは許可ホスト制</h3><p>許可ホストの明示、HTTPS既定、SSRF検査、タイムアウト、応答サイズ上限が必須です。リダイレクトは既定で追いません。</p></article>
+      <article class="card"><h3>ファイルはBotフォルダ内だけ</h3><p>添付ファイルはBotフォルダ内の相対パスだけを扱い、URL・絶対パス・<code>..</code>・実行形式の拡張子を弾きます。受け取ったファイルを実行することはありません。</p></article>
+      <article class="card"><h3>上限のある実行</h3><p>繰り返しや一括削除、履歴取得などには上限があり、暴走しにくい形です。接続なしの検査・dry-run・テストで、実サーバーへ入れる前に確かめられます。</p></article>
+    </div>
+    <p>詳しくは日本語マニュアルの<a href="https://github.com/i-mabu/sabalang/blob/main/README.ja.md#%E5%AE%89%E5%85%A8%E5%81%B4%E3%81%AE%E6%97%A2%E5%AE%9A%E5%80%A4">「安全側の既定値」節</a>を見てください。</p>
+  </section>
+
   <section id="samples" class="section">
     <h2>サンプルと読む順番</h2>
     <p>検査・dry-run・テストではトークンは不要です。まずはこの順番で読むのがおすすめです。</p>
@@ -173,7 +255,18 @@ saba test examples</code></pre></div>
         <tr><td>Rust</td><td>対応</td><td>未対応</td><td>外部クレートなし</td></tr>
       </tbody>
     </table></div>
+    <p>言語としての対応範囲は、対応範囲表140件のうち意図的に対応しない7件を除く133件が対応済みです。任意ファイル読み書き、非同期の直接記述、クラス、URL再生、Go Live（画面共有）は意図的に対象外です。詳しくは日本語マニュアルの<a href="https://github.com/i-mabu/sabalang/blob/main/README.ja.md#%E6%9C%AA%E5%AE%9F%E8%A3%85%E7%AF%84%E5%9B%B2">「未実装範囲」節</a>を見てください。</p>
     <p class="note">Go / C# / Java / Rustの実接続は、Discordライブラリの依存固定・脆弱性監査・実接続検証を整えてから追加します。実接続にはPython本体、Node.js、TypeScriptを使ってください。仕様は <a href="https://github.com/i-mabu/sabalang/blob/main/IR.md">IR.md</a> にあります。</p>
+  </section>
+
+  <section id="changelog" class="section">
+    <h2>更新履歴</h2>
+    <div class="cards">
+      <article class="card"><h3>v0.26.0（2026-12-25）</h3><p>導入から最初の1体までの案内を整え、IRを版3へ上げ、TypeScript・C#・Java・Rustのdry-run実行系を追加しました。</p></article>
+      <article class="card"><h3>v0.25.0（2026-12-25）</h3><p>IRの対応範囲を広げ（store・schedule・modal・サブコマンドなど）、打ち間違いへの「もしかして」候補を強めました。</p></article>
+      <article class="card"><h3>v0.24.0（2026-12-25）</h3><p>中間表現（IR）と各言語の実行系を用意し、同じ <code>.saba</code> を複数の言語で実行できる形にしました。</p></article>
+    </div>
+    <p>全履歴は <a href="https://github.com/i-mabu/sabalang/blob/main/CHANGELOG.md">CHANGELOG.md</a>、配布ファイルは <a href="https://github.com/i-mabu/sabalang/releases">リリース</a> にあります。今後の計画は <a href="https://github.com/i-mabu/sabalang/blob/main/ROADMAP.md">ROADMAP.md</a> を見てください。</p>
   </section>
 
   <section id="trouble" class="section">
@@ -198,6 +291,11 @@ saba test examples</code></pre></div>
       <li><a href="https://github.com/i-mabu/sabalang/blob/main/examples/README.md">サンプル索引</a></li>
       <li><a href="https://github.com/i-mabu/sabalang/blob/main/IR.md">中間表現（IR）と各言語の実行系</a></li>
       <li><a href="https://github.com/i-mabu/sabalang/releases">リリース</a></li>
+      <li><a href="https://github.com/i-mabu/sabalang/blob/main/CHANGELOG.md">更新履歴（CHANGELOG）</a></li>
+      <li><a href="https://github.com/i-mabu/sabalang/blob/main/README.md">English README</a></li>
+      <li><a href="https://github.com/i-mabu/sabalang/blob/main/GETTING_STARTED.md">Getting Started (English)</a></li>
+      <li><a href="https://github.com/i-mabu/sabalang/issues">イシュー（不具合・要望）</a></li>
+      <li><a href="https://github.com/i-mabu/sabalang/blob/main/CONTRIBUTING.ja.md">貢献の手引き</a></li>
     </ul>
     <p>SabaLangは <a href="https://github.com/i-mabu/sabalang/blob/main/LICENSE">MIT License</a> です。Copyright (c) 2026 i-mabu。</p>
   </section>
