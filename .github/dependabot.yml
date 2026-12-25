@@ -1,0 +1,23 @@
+# 📌 依存更新はPRで提案し、CIが通ったものだけ取り込む
+version: 2
+updates:
+  # 💡 Python依存はminor/patchをまとめ、majorは分けて提案させる
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      minor-and-patch:
+        update-types:
+          - minor
+          - patch
+  # 💡 Actionsも同じくminor/patchをまとめ、majorは分ける
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      minor-and-patch:
+        update-types:
+          - minor
+          - patch

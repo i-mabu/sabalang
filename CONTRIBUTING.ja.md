@@ -5,7 +5,7 @@
 ## 開発
 
 ```bash
-pip install -e ".[discord,image]"
+pip install -e ".[discord,image]" -c requirements.lock.txt
 python -m unittest discover -s tests
 saba test examples
 ```
@@ -22,6 +22,27 @@ saba test examples
   ください。
 - 挙動を変えたら、同じ変更でREADME（該当する場合は英日両方）と
   `CHANGELOG.md` も更新してください。
+
+## 依存関係の更新
+
+- 直接依存は `pyproject.toml` で版を固定し、推移的依存は
+  `requirements.lock.txt` で固定します。範囲指定へ戻さないで
+  ください。例外は PyPI に無い `discord-ext-voice-recv` のみです。
+- 更新は Dependabot の PR（minor/patch はグループ化、major は
+  個別）で提案されます。CI（テスト・ロック一致・依存監査）が
+  緑のものだけ取り込んでください。major 更新は変更内容を確認し、
+  実接続まわりの影響を見てから取り込んでください。
+- 手で上げる場合は、`pyproject.toml` の固定と
+  `requirements.lock.txt` を同じ変更で更新し、
+  `python scripts/check_dependencies.py --installed` と
+  `pip-audit -r requirements.lock.txt --no-deps --disable-pip`
+  を通してください。片方だけの更新は CI の一致検査で止まります。
+- 監査の除外は、修正版が無い場合だけ理由と確認日を添えて
+  1件ずつ入れてください（現在は Pillow 13.0.0 の
+  CVE-2026-137940、2026-12-25確認）。修正版が出たら除外を
+  外して版を上げてください。
+- 戻す場合は、更新コミットを revert するだけで宣言とロックが
+  一緒に戻ります。ロックだけ・宣言だけを戻さないでください。
 
 ## バージョン管理
 

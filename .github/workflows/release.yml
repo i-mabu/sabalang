@@ -25,7 +25,9 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: pyproject.toml
+          cache-dependency-path: |
+            pyproject.toml
+            requirements.lock.txt
 
       # 💡 タグとpyproject.tomlの版が食い違ったら止める
       - name: Check version matches tag
@@ -42,7 +44,10 @@ jobs:
 
       - name: Install
         # 💡 テストはdiscord/image拡張に依存するためextras込みで入れる
-        run: python -m pip install -e ".[discord,image]" "build>=1.2,<2"
+        # 💡 依存の版はロックで固定し、buildも固定する
+        run: >-
+          python -m pip install -e ".[discord,image]" "build==1.6.1"
+          -c requirements.lock.txt
 
       - name: Test
         run: |

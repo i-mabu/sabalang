@@ -5,7 +5,7 @@
 ## Development
 
 ```bash
-pip install -e ".[discord,image]"
+pip install -e ".[discord,image]" -c requirements.lock.txt
 python -m unittest discover -s tests
 saba test examples
 ```
@@ -23,6 +23,28 @@ saba test examples
   or production data.
 - When behavior changes, update the README (both languages where
   applicable) and `CHANGELOG.md` in the same change.
+
+## Updating dependencies
+
+- Direct dependencies are pinned in `pyproject.toml` and transitive
+  dependencies in `requirements.lock.txt`. Do not loosen them back
+  to ranges. The only exception is `discord-ext-voice-recv`, which
+  is not on PyPI.
+- Updates are proposed by Dependabot pull requests (minor/patch
+  grouped, major separate). Merge only when CI (tests, lock
+  consistency, dependency audit) is green. For major updates, check
+  the changelog and real-connection impact first.
+- To update by hand, change the pins in `pyproject.toml` and
+  `requirements.lock.txt` in the same change, then pass
+  `python scripts/check_dependencies.py --installed` and
+  `pip-audit -r requirements.lock.txt --no-deps --disable-pip`.
+  Updating only one side fails the CI consistency check.
+- Audit ignores are allowed one at a time, only when no fix exists,
+  with the reason and check date (currently Pillow 13.0.0
+  CVE-2026-137940, checked 2026-12-25). Remove the ignore and bump
+  as soon as a fix is released.
+- To roll back, revert the update commit so the declaration and the
+  lock return together. Never revert only one side.
 
 ## Versioning
 
