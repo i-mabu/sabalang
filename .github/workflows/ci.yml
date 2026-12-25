@@ -168,15 +168,34 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version: "1.22"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - name: Compile IR sample
         run: |
           PYTHONPATH=src python -m sabalang.cli compile examples/ir-bot.saba --out /tmp/ir-bot.ir.json
           PYTHONPATH=src python -m sabalang.cli compile examples/ping.saba --out /tmp/ping.ir.json
-      - name: Run Go runtime
+      # 💡 外部依存なし（標準ライブラリのみ）でvetを通す
+      - name: Vet Go runtime
+        working-directory: runtimes/go
+        run: go vet ./...
+      # 💡 dry-run出力がNode.js実行系と一致すること
+      - name: Run Go runtime dry-run
         run: |
-          go vet runtimes/go/main.go
-          go run runtimes/go/main.go /tmp/ir-bot.ir.json --dry-run
-          go run runtimes/go/main.go /tmp/ping.ir.json --dry-run
+          (cd runtimes/go && go run . /tmp/ir-bot.ir.json --dry-run) > /tmp/go.json
+          (cd runtimes/go && go run . /tmp/ping.ir.json --dry-run) > /dev/null
+          node runtimes/node/saba-vm.mjs /tmp/ir-bot.ir.json --dry-run > /tmp/node.json
+          diff /tmp/node.json /tmp/go.json
+      # 💡 トークンなしの実接続は日本語エラーで止まること
+      - name: Check missing token error
+        run: |
+          set +e
+          output="$(cd runtimes/go && env -u DISCORD_TOKEN go run . /tmp/ir-bot.ir.json 2>&1)"
+          status=$?
+          set -e
+          echo "$output"
+          test "$status" -ne 0
+          echo "$output" | grep -q "DISCORD_TOKEN"
 
   # 📌 TypeScript実行系を実実行してIRの意味論がそろうことを確かめる
   typescript-runtime:
@@ -215,10 +234,30 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "8.0.x"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - name: Compile IR sample
         run: PYTHONPATH=src python -m sabalang.cli compile examples/ir-bot.saba --out /tmp/ir-bot.ir.json
-      - name: Run C# runtime
-        run: dotnet run --project runtimes/csharp -- /tmp/ir-bot.ir.json --dry-run
+      # 💡 外部依存なし（標準ライブラリのみ）でビルドできること
+      - name: Build C# runtime
+        run: dotnet build runtimes/csharp -c Release
+      # 💡 dry-run出力がNode.js実行系と一致すること
+      - name: Run C# runtime dry-run
+        run: |
+          dotnet run --project runtimes/csharp -c Release --no-build -- /tmp/ir-bot.ir.json --dry-run > /tmp/csharp.json
+          node runtimes/node/saba-vm.mjs /tmp/ir-bot.ir.json --dry-run > /tmp/node.json
+          diff /tmp/node.json /tmp/csharp.json
+      # 💡 トークンなしの実接続は日本語エラーで止まること
+      - name: Check missing token error
+        run: |
+          set +e
+          output="$(env -u DISCORD_TOKEN dotnet run --project runtimes/csharp -c Release --no-build -- /tmp/ir-bot.ir.json 2>&1)"
+          status=$?
+          set -e
+          echo "$output"
+          test "$status" -ne 0
+          echo "$output" | grep -q "DISCORD_TOKEN が設定されていません"
 
   # 📌 Java実行系を実実行してIRの意味論がそろうことを確かめる
   java-runtime:
@@ -234,12 +273,30 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - name: Compile IR sample
         run: PYTHONPATH=src python -m sabalang.cli compile examples/ir-bot.saba --out /tmp/ir-bot.ir.json
-      - name: Run Java runtime
+      # 💡 外部依存なし（JDK標準ライブラリのみ）でコンパイルできること
+      - name: Compile Java runtime
+        run: javac -encoding UTF-8 -d /tmp/saba-java runtimes/java/SabaVm.java
+      # 💡 dry-run出力がNode.js実行系と一致すること
+      - name: Run Java runtime dry-run
         run: |
-          javac -encoding UTF-8 -d /tmp/saba-java runtimes/java/SabaVm.java
-          java -cp /tmp/saba-java SabaVm /tmp/ir-bot.ir.json --dry-run
+          java -cp /tmp/saba-java SabaVm /tmp/ir-bot.ir.json --dry-run > /tmp/java.json
+          node runtimes/node/saba-vm.mjs /tmp/ir-bot.ir.json --dry-run > /tmp/node.json
+          diff /tmp/node.json /tmp/java.json
+      # 💡 トークンなしの実接続は日本語エラーで止まること
+      - name: Check missing token error
+        run: |
+          set +e
+          output="$(env -u DISCORD_TOKEN java -cp /tmp/saba-java SabaVm /tmp/ir-bot.ir.json 2>&1)"
+          status=$?
+          set -e
+          echo "$output"
+          test "$status" -ne 0
+          echo "$output" | grep -q "DISCORD_TOKEN が設定されていません"
 
   # 📌 Rust実行系を実実行してIRの意味論がそろうことを確かめる
   rust-runtime:
@@ -252,9 +309,40 @@ jobs:
         with:
           python-version: "3.12"
       - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - name: Compile IR sample
         run: PYTHONPATH=src python -m sabalang.cli compile examples/ir-bot.saba --out /tmp/ir-bot.ir.json
-      - name: Run Rust runtime
+      # 💡 dry-run単体は外部クレートなしでビルドできること
+      - name: Build Rust dry-run runtime
+        run: rustc --edition=2021 -D warnings -O -o /tmp/saba-vm-rust runtimes/rust/main.rs
+      # 💡 dry-run出力がNode.js実行系と一致すること
+      - name: Run Rust runtime dry-run
         run: |
-          rustc --edition=2021 -D warnings -O -o /tmp/saba-vm-rust runtimes/rust/main.rs
-          /tmp/saba-vm-rust /tmp/ir-bot.ir.json --dry-run
+          /tmp/saba-vm-rust /tmp/ir-bot.ir.json --dry-run > /tmp/rust.json
+          node runtimes/node/saba-vm.mjs /tmp/ir-bot.ir.json --dry-run > /tmp/node.json
+          diff /tmp/node.json /tmp/rust.json
+      # 💡 実接続Cargoプロジェクトは依存固定のままビルドできること
+      - name: Build Rust Discord runtime
+        working-directory: runtimes/rust/discord
+        run: cargo build --locked
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      # 💡 依存の脆弱性監査（Cargo.lock固定のまま確認する）
+      - name: Audit Rust dependencies
+        working-directory: runtimes/rust/discord
+        run: |
+          cargo tree --locked --depth 1
+          cargo audit
+      # 💡 トークンなしの実接続は日本語エラーで止まること
+      - name: Check missing token error
+        run: |
+          set +e
+          output="$(env -u DISCORD_TOKEN runtimes/rust/discord/target/debug/saba-vm-rust-discord /tmp/ir-bot.ir.json 2>&1)"
+          status=$?
+          set -e
+          echo "$output"
+          test "$status" -ne 0
+          echo "$output" | grep -q "DISCORD_TOKEN"

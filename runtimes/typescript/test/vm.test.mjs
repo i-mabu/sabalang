@@ -17,7 +17,7 @@ const reply = (text) => ({
 });
 const baseIr = (extra = {}) => ({
   format: 'sabalang-ir',
-  version: 3,
+  version: 4,
   bot: {name: 'test', intents: [], prefix: '!'},
   handlers: [],
   commands: [],
@@ -36,13 +36,13 @@ const baseIr = (extra = {}) => ({
 test('未知の版と違う形式は日本語エラーで拒否する', () => {
   assert.throws(
     () => parseIr(baseIr({version: 99})),
-    /中間表現の版に対応していません: 99（対応: 1, 2, 3）/,
+    /中間表現の版に対応していません: 99（対応: 1, 2, 3, 4）/,
   );
   assert.throws(
     () => parseIr(baseIr({format: 'other'})),
     /中間表現の形式が違います: other/,
   );
-  for (const version of [1, 2, 3]) {
+  for (const version of [1, 2, 3, 4]) {
     assert.equal(parseIr(baseIr({version})).version, version);
   }
 });

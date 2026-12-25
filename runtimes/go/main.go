@@ -1,39 +1,109 @@
 // 📌 中間表現のGo実行系
-// Java方式: .sabaを一度IR（JSON）へコンパイルし、
-// この実行系が同じIRを読む。標準ライブラリのみで
-// dry-run実行（ハンドラ・コマンド・context_menu・
-// prefix_command・store・schedule・modal・reminder・history・
-// Embed／ボタンpayload）までを通す。discordgoへの接続は
-// 依存の固定と監査を整えたうえで同じ命令表へ足す。
-// 安全機構（命令数上限・メンション無効化・
-// 未知版拒否）は他実行系と共通。
+// 💡 Java方式: .sabaを一度IR（JSON）へコンパイルし、この実行系が同じIRを読む
+// 💡 標準ライブラリのみでdry-runとDiscord実接続（Gateway・REST）を通す
+// 🔐 安全機構（命令数上限・メンション無効化・未知版拒否）は他実行系と共通
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"math"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 )
 
+// 💡 命令数上限は全実行系で共通の10000
 const maxSteps = 10000
 
+// 💡 対応するIRの版は1・2・3・4だけ
+var supportedIRVersions = []int{1, 2, 3, 4}
+
+// 📌 IR全体の入れ物
 type IR struct {
-	Format    string                   `json:"format"`
-	Version   int                      `json:"version"`
-	Bot       map[string]interface{}   `json:"bot"`
-	Handlers  []map[string]interface{} `json:"handlers"`
-	Commands  []map[string]interface{} `json:"commands"`
-	Stores    []map[string]interface{} `json:"stores"`
-	Schedules []map[string]interface{} `json:"schedules"`
-	Modals    []map[string]interface{} `json:"modals"`
-	ContextMenus []map[string]interface{} `json:"context_menus"`
+	Format         string                   `json:"format"`
+	Version        int                      `json:"version"`
+	Bot            map[string]interface{}   `json:"bot"`
+	Handlers       []map[string]interface{} `json:"handlers"`
+	Commands       []map[string]interface{} `json:"commands"`
+	CommandGroups  []map[string]interface{} `json:"command_groups"`
+	Stores         []map[string]interface{} `json:"stores"`
+	Schedules      []map[string]interface{} `json:"schedules"`
+	Modals         []map[string]interface{} `json:"modals"`
+	ContextMenus   []map[string]interface{} `json:"context_menus"`
 	PrefixCommands []map[string]interface{} `json:"prefix_commands"`
-	Reminders []map[string]interface{} `json:"reminders"`
-	Histories []map[string]interface{} `json:"histories"`
-	Functions []map[string]interface{} `json:"functions"`
+	Reminders      []map[string]interface{} `json:"reminders"`
+	Histories      []map[string]interface{} `json:"histories"`
+	Functions      []map[string]interface{} `json:"functions"`
+}
+
+// 📌 キー順を保つJSONオブジェクト
+// 💡 Node.js実行系のpayload・アクションとキー順までそろえるために使う
+type ordered struct {
+	keys []string
+	vals map[string]interface{}
+}
+
+// 💡 キーと値の並びから順序付きオブジェクトを作る
+func newOrdered(pairs ...interface{}) *ordered {
+	o := &ordered{vals: map[string]interface{}{}}
+	for i := 0; i+1 < len(pairs); i += 2 {
+		o.set(toText(pairs[i]), pairs[i+1])
+	}
+	return o
+}
+
+// 💡 既存キーは位置を保ったまま値を差し替える
+func (o *ordered) set(key string, value interface{}) {
+	if _, exists := o.vals[key]; !exists {
+		o.keys = append(o.keys, key)
+	}
+	o.vals[key] = value
+}
+
+// 💡 無いキーはnilを返す
+func (o *ordered) get(key string) interface{} {
+	if o == nil {
+		return nil
+	}
+	return o.vals[key]
+}
+
+// 💡 HTML符号化をせずNode.jsのJSON.stringifyへそろえて書き出す
+func marshalJSONValue(v interface{}) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimRight(buf.Bytes(), "\n"), nil
+}
+
+// 💡 挿入順のままJSONへ変換する
+func (o *ordered) MarshalJSON() ([]byte, error) {
+	var buf bytes.Buffer
+	buf.WriteByte('{')
+	for i, key := range o.keys {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		keyJSON, err := marshalJSONValue(key)
+		if err != nil {
+			return nil, err
+		}
+		buf.Write(keyJSON)
+		buf.WriteByte(':')
+		valueJSON, err := marshalJSONValue(o.vals[key])
+		if err != nil {
+			return nil, err
+		}
+		buf.Write(valueJSON)
+	}
+	buf.WriteByte('}')
+	return buf.Bytes(), nil
 }
 
 type flow struct {
@@ -46,15 +116,17 @@ func (f *flow) Error() string {
 	return "flow: " + f.kind
 }
 
+// 📌 IRを実行する仮想機械
 type VM struct {
 	ir        *IR
-	actions   []map[string]interface{}
+	actions   []*ordered
 	steps     int
 	functions map[string]map[string]interface{}
 	storeData map[string]interface{}
 	storePath string
 }
 
+// 💡 値の文字列化（Node.js実行系のString()へそろえる）
 func toText(v interface{}) string {
 	switch t := v.(type) {
 	case nil:
@@ -65,15 +137,220 @@ func toText(v interface{}) string {
 		}
 		return "false"
 	case float64:
-		if t == math.Trunc(t) && math.Abs(t) < 1e15 {
-			return fmt.Sprintf("%d", int64(t))
-		}
-		return fmt.Sprintf("%v", t)
+		return jsNumberText(t)
+	case int:
+		return fmt.Sprintf("%d", t)
+	case int64:
+		return fmt.Sprintf("%d", t)
 	case string:
 		return t
+	case *listValue:
+		parts := make([]string, len(t.items))
+		for i, item := range t.items {
+			if item != nil {
+				parts[i] = toText(item)
+			}
+		}
+		return strings.Join(parts, ",")
+	case []interface{}:
+		return toText(&listValue{items: t})
 	default:
-		return fmt.Sprintf("%v", t)
+		// 💡 レコードの文字列化はNode.jsと同じ表記にする
+		return "[object Object]"
 	}
+}
+
+// 💡 数値の文字列化（整数は小数点を付けない）
+func jsNumberText(t float64) string {
+	if math.IsNaN(t) {
+		return "NaN"
+	}
+	if math.IsInf(t, 1) {
+		return "Infinity"
+	}
+	if math.IsInf(t, -1) {
+		return "-Infinity"
+	}
+	if t == math.Trunc(t) && math.Abs(t) < 1e21 {
+		return fmt.Sprintf("%.0f", t)
+	}
+	return fmt.Sprintf("%v", t)
+}
+
+// 📌 参照型のリスト（append・添字代入が元の変数へ効くようにする）
+type listValue struct {
+	items []interface{}
+}
+
+// 💡 リストをJSON配列として書き出す
+func (l *listValue) MarshalJSON() ([]byte, error) {
+	if l == nil || l.items == nil {
+		return []byte("[]"), nil
+	}
+	return marshalJSONValue(l.items)
+}
+
+// 💡 リストとして読める値なら中身を返す
+func listItems(v interface{}) ([]interface{}, bool) {
+	switch t := v.(type) {
+	case *listValue:
+		return t.items, true
+	case []interface{}:
+		return t, true
+	}
+	return nil, false
+}
+
+// 💡 値の深い複製（store既定値・履歴・reminder一覧で使う）
+func cloneValue(v interface{}) interface{} {
+	switch t := v.(type) {
+	case *listValue:
+		items := make([]interface{}, len(t.items))
+		for i, item := range t.items {
+			items[i] = cloneValue(item)
+		}
+		return &listValue{items: items}
+	case []interface{}:
+		items := make([]interface{}, len(t))
+		for i, item := range t {
+			items[i] = cloneValue(item)
+		}
+		return &listValue{items: items}
+	case *ordered:
+		out := newOrdered()
+		for _, key := range t.keys {
+			out.set(key, cloneValue(t.vals[key]))
+		}
+		return out
+	case map[string]interface{}:
+		out := map[string]interface{}{}
+		for key, item := range t {
+			out[key] = cloneValue(item)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+// 💡 JSONから読んだ配列を参照型リストへ変換する（保存先の読み戻し用）
+func wrapLists(v interface{}) interface{} {
+	switch t := v.(type) {
+	case []interface{}:
+		items := make([]interface{}, len(t))
+		for i, item := range t {
+			items[i] = wrapLists(item)
+		}
+		return &listValue{items: items}
+	case map[string]interface{}:
+		for key, item := range t {
+			// 💡 履歴・reminderの内部配列は素の配列のまま保つ
+			if key == "__histories__" || key == "__reminders__" ||
+				key == "__reminder_contexts__" {
+				continue
+			}
+			t[key] = wrapLists(item)
+		}
+		return t
+	default:
+		return v
+	}
+}
+
+// 💡 オブジェクトのキー一覧（順序付きは挿入順、リストは添字）
+func objectKeys(v interface{}) ([]string, bool) {
+	if o, ok := v.(*ordered); ok {
+		return append([]string{}, o.keys...), true
+	}
+	if m, ok := v.(map[string]interface{}); ok {
+		keys := make([]string, 0, len(m))
+		for key := range m {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		return keys, true
+	}
+	if items, ok := listItems(v); ok {
+		keys := make([]string, len(items))
+		for i := range items {
+			keys[i] = fmt.Sprintf("%d", i)
+		}
+		return keys, true
+	}
+	if text, ok := v.(string); ok {
+		keys := make([]string, textLen(text))
+		for i := range keys {
+			keys[i] = fmt.Sprintf("%d", i)
+		}
+		return keys, true
+	}
+	return nil, false
+}
+
+// 💡 オブジェクト・リストからキーで値を取る
+func objectGet(v interface{}, key string) (interface{}, bool) {
+	if text, ok := v.(string); ok {
+		i, err := parseIndexKey(key)
+		runes := []rune(text)
+		if err == nil && i >= 0 && i < len(runes) {
+			return string(runes[i]), true
+		}
+		return nil, false
+	}
+	if items, ok := listItems(v); ok {
+		i, err := parseIndexKey(key)
+		if err == nil && i >= 0 && i < len(items) {
+			return items[i], true
+		}
+		return nil, false
+	}
+	if m := obj(v); m != nil {
+		value, exists := m[key]
+		return value, exists
+	}
+	return nil, false
+}
+
+// 💡 オブジェクトへキーで値を入れる（順序付きはキー順も保つ）
+func objectSet(v interface{}, key string, value interface{}) bool {
+	if o, ok := v.(*ordered); ok {
+		o.set(key, value)
+		return true
+	}
+	if m, ok := v.(map[string]interface{}); ok {
+		m[key] = value
+		return true
+	}
+	return false
+}
+
+// 💡 オブジェクトからキーを消して元の値を返す
+func objectDelete(v interface{}, key string) (interface{}, bool) {
+	if o, ok := v.(*ordered); ok {
+		value, exists := o.vals[key]
+		if exists {
+			delete(o.vals, key)
+			for i, k := range o.keys {
+				if k == key {
+					o.keys = append(o.keys[:i], o.keys[i+1:]...)
+					break
+				}
+			}
+		}
+		return value, exists
+	}
+	if m, ok := v.(map[string]interface{}); ok {
+		value, exists := m[key]
+		delete(m, key)
+		return value, exists
+	}
+	return nil, false
+}
+
+// 💡 添字キーを整数として読む
+func parseIndexKey(key string) (int, error) {
+	n, err := strconv.Atoi(key)
+	return n, err
 }
 
 func neutralize(text string, allow ...[]interface{}) string {
@@ -183,11 +460,39 @@ func list(m map[string]interface{}, key string) []interface{} {
 	return nil
 }
 
+// 💡 値がオブジェクトならmapとして返す
 func obj(v interface{}) map[string]interface{} {
 	if m, ok := v.(map[string]interface{}); ok {
 		return m
 	}
+	if o, ok := v.(*ordered); ok {
+		return o.vals
+	}
 	return nil
+}
+
+// 💡 値が配列ならそのまま、違えば空配列を返す
+func listOf(v interface{}) []interface{} {
+	if arr, ok := v.([]interface{}); ok {
+		return arr
+	}
+	return []interface{}{}
+}
+
+// 💡 真偽値として読む（真以外は偽）
+func boolOf(v interface{}) bool {
+	return v == true
+}
+
+// 💡 対象のid・name・文字列化の順で表示名を取る
+func targetLabel(v interface{}) interface{} {
+	if m := obj(v); m != nil {
+		if m["id"] != nil {
+			return m["id"]
+		}
+		return m["name"]
+	}
+	return toText(v)
 }
 
 func (vm *VM) storeFor(scopeName string,
@@ -232,7 +537,7 @@ func (vm *VM) storeFor(scopeName string,
 		f := obj(fv)
 		if _, exists := bucket[str(f, "name")]; !exists {
 			if f["has_default"] == true {
-				bucket[str(f, "name")] = f["default"]
+				bucket[str(f, "name")] = cloneValue(f["default"])
 			} else {
 				bucket[str(f, "name")] = nil
 			}
@@ -293,20 +598,16 @@ func (vm *VM) applyAssign(current, value interface{},
 	}
 	switch op {
 	case "+=":
-		if bs, ok := base.(string); ok {
-			return bs + toText(value), nil
-		}
-		return asFloat(base) + asFloat(value), nil
+		return plusValues(base, value), nil
 	case "-=":
-		return asFloat(base) - asFloat(value), nil
+		return toNumber(base) - toNumber(value), nil
 	case "*=":
-		return asFloat(base) * asFloat(value), nil
+		return toNumber(base) * toNumber(value), nil
 	case "/=":
-		return asFloat(base) / asFloat(value), nil
+		return toNumber(base) / toNumber(value), nil
 	}
 	return nil, fmt.Errorf("代入演算子に対応していません: %s", op)
 }
-
 
 func (vm *VM) histories() map[string]interface{} {
 	h := obj(vm.storeData["__histories__"])
@@ -330,17 +631,41 @@ func (vm *VM) setPendingReminders(v []interface{}) {
 	vm.storeData["__reminders__"] = v
 }
 
+// 💡 式があれば評価し、無ければnilを返す
+func (vm *VM) exprOrNil(raw interface{},
+	scope map[string]interface{}) (interface{}, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	return vm.expr(obj(raw), scope)
+}
+
+// 💡 式を評価してメンション無効化済みの文字列にする
+func (vm *VM) textExpr(raw interface{},
+	scope map[string]interface{},
+	allow []interface{}) (interface{}, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	v, err := vm.expr(obj(raw), scope)
+	if err != nil {
+		return nil, err
+	}
+	return neutralize(toText(v), allow), nil
+}
+
+// 📌 payloadの評価（Node.js実行系のpayload()が正本でキー順もそろえる）
 func (vm *VM) payload(raw interface{},
-	scope map[string]interface{}) (map[string]interface{}, error) {
+	scope map[string]interface{}) (*ordered, error) {
 	payload := obj(raw)
 	if payload == nil {
 		return nil, nil
 	}
 	allow := list(payload, "allow_mentions")
-	var embeds []interface{}
+	embeds := []interface{}{}
 	for _, ev := range list(payload, "embeds") {
 		embed := obj(ev)
-		item := map[string]interface{}{}
+		item := newOrdered()
 		for _, iv := range list(embed, "items") {
 			parts, _ := iv.([]interface{})
 			if len(parts) < 2 {
@@ -353,76 +678,173 @@ func (vm *VM) payload(raw interface{},
 			if text, ok := v.(string); ok {
 				v = neutralize(text, allow)
 			}
-			item[toText(parts[0])] = v
+			item.set(toText(parts[0]), v)
 		}
-		var fields []interface{}
+		fields := []interface{}{}
 		for _, fv := range list(embed, "fields") {
 			f := obj(fv)
-			name, err := vm.expr(obj(f["name"]), scope)
+			name, err := vm.textExpr(f["name"], scope, allow)
 			if err != nil {
 				return nil, err
 			}
-			value, err := vm.expr(obj(f["value"]), scope)
+			value, err := vm.textExpr(f["value"], scope, allow)
 			if err != nil {
 				return nil, err
 			}
-			fields = append(fields, map[string]interface{}{
-				"name": neutralize(toText(name), allow),
-				"value": neutralize(toText(value), allow),
-				"inline": f["inline"] == true})
+			fields = append(fields, newOrdered(
+				"name", name, "value", value,
+				"inline", f["inline"] == true))
 		}
-		if fields == nil {
-			fields = []interface{}{}
-		}
-		item["fields"] = fields
+		item.set("fields", fields)
 		embeds = append(embeds, item)
 	}
-	if embeds == nil {
-		embeds = []interface{}{}
-	}
-	var buttons []interface{}
+	buttons := []interface{}{}
 	for _, bv := range list(payload, "buttons") {
 		b := obj(bv)
-		label, err := vm.expr(obj(b["label"]), scope)
+		label, err := vm.textExpr(b["label"], scope, allow)
 		if err != nil {
 			return nil, err
 		}
-		var url, emoji interface{}
-		if b["url"] != nil {
-			url, err = vm.expr(obj(b["url"]), scope)
-			if err != nil {
-				return nil, err
-			}
+		url, err := vm.exprOrNil(b["url"], scope)
+		if err != nil {
+			return nil, err
 		}
-		if b["emoji"] != nil {
-			emoji, err = vm.expr(obj(b["emoji"]), scope)
-			if err != nil {
-				return nil, err
-			}
+		emoji, err := vm.exprOrNil(b["emoji"], scope)
+		if err != nil {
+			return nil, err
 		}
 		style := str(b, "style")
 		if style == "" {
 			style = "primary"
 		}
-		buttons = append(buttons, map[string]interface{}{
-			"id": str(b, "id"),
-			"label": neutralize(toText(label), allow),
-			"style": style, "url": url, "emoji": emoji,
-			"disabled": b["disabled"] == true,
-			"persistent": b["persistent"] == true})
+		buttons = append(buttons, newOrdered(
+			"id", str(b, "id"), "label", label, "style", style,
+			"url", url, "emoji", emoji,
+			"disabled", b["disabled"] == true,
+			"persistent", b["persistent"] == true))
 	}
-	if buttons == nil {
-		buttons = []interface{}{}
-	}
-	var content interface{}
-	if payload["content"] != nil {
-		v, err := vm.expr(obj(payload["content"]), scope)
+	selects := []interface{}{}
+	for _, sv := range list(payload, "selects") {
+		sel := obj(sv)
+		kind := str(sel, "kind")
+		if kind == "" {
+			kind = "string"
+		}
+		placeholder, err := vm.textExpr(
+			sel["placeholder"], scope, allow)
 		if err != nil {
 			return nil, err
 		}
-		content = neutralize(toText(v), allow)
+		options := []interface{}{}
+		for _, ov := range list(sel, "options") {
+			o := obj(ov)
+			value, err := vm.exprOrNil(o["value"], scope)
+			if err != nil {
+				return nil, err
+			}
+			label, err := vm.textExpr(o["label"], scope, allow)
+			if err != nil {
+				return nil, err
+			}
+			description, err := vm.textExpr(
+				o["description"], scope, allow)
+			if err != nil {
+				return nil, err
+			}
+			emoji, err := vm.exprOrNil(o["emoji"], scope)
+			if err != nil {
+				return nil, err
+			}
+			options = append(options, newOrdered(
+				"value", value, "label", label,
+				"description", description, "emoji", emoji,
+				"default", o["default"] == true))
+		}
+		minValues := sel["min_values"]
+		if minValues == nil {
+			minValues = float64(1)
+		}
+		maxValues := sel["max_values"]
+		if maxValues == nil {
+			maxValues = float64(1)
+		}
+		channelTypes := list(sel, "channel_types")
+		if channelTypes == nil {
+			channelTypes = []interface{}{}
+		}
+		def, err := vm.exprOrNil(sel["default"], scope)
+		if err != nil {
+			return nil, err
+		}
+		selects = append(selects, newOrdered(
+			"id", str(sel, "id"), "kind", kind,
+			"placeholder", placeholder, "options", options,
+			"min_values", minValues, "max_values", maxValues,
+			"disabled", sel["disabled"] == true,
+			"persistent", sel["persistent"] == true,
+			"channel_types", channelTypes, "default", def))
 	}
-	var targets []interface{}
+	var poll interface{}
+	if rawPoll := obj(payload["poll"]); rawPoll != nil {
+		question, err := vm.textExpr(
+			rawPoll["question"], scope, allow)
+		if err != nil {
+			return nil, err
+		}
+		answers := []interface{}{}
+		for _, av := range list(rawPoll, "answers") {
+			a := obj(av)
+			text, err := vm.textExpr(a["text"], scope, allow)
+			if err != nil {
+				return nil, err
+			}
+			emoji, err := vm.exprOrNil(a["emoji"], scope)
+			if err != nil {
+				return nil, err
+			}
+			answers = append(answers, newOrdered(
+				"text", text, "emoji", emoji))
+		}
+		duration, err := vm.exprOrNil(
+			rawPoll["duration_hours"], scope)
+		if err != nil {
+			return nil, err
+		}
+		poll = newOrdered(
+			"question", question, "answers", answers,
+			"duration_hours", duration,
+			"multiple", rawPoll["multiple"] == true)
+	}
+	content, err := vm.textExpr(payload["content"], scope, allow)
+	if err != nil {
+		return nil, err
+	}
+	reference, err := vm.exprOrNil(payload["reference"], scope)
+	if err != nil {
+		return nil, err
+	}
+	stickers := []interface{}{}
+	for _, stv := range list(payload, "stickers") {
+		v, err := vm.expr(obj(stv), scope)
+		if err != nil {
+			return nil, err
+		}
+		stickers = append(stickers, v)
+	}
+	mediaURLs := []interface{}{}
+	for _, mv := range list(payload, "media_urls") {
+		pair, _ := mv.([]interface{})
+		if len(pair) < 2 {
+			continue
+		}
+		v, err := vm.expr(obj(pair[1]), scope)
+		if err != nil {
+			return nil, err
+		}
+		mediaURLs = append(mediaURLs,
+			[]interface{}{pair[0], toText(v)})
+	}
+	targets := []interface{}{}
 	for _, tv := range list(payload, "allow_targets") {
 		v, err := vm.expr(obj(tv), scope)
 		if err != nil {
@@ -430,29 +852,49 @@ func (vm *VM) payload(raw interface{},
 		}
 		targets = append(targets, v)
 	}
-	if targets == nil {
-		targets = []interface{}{}
+	pages := []interface{}{}
+	for _, pv := range list(payload, "pages") {
+		page := obj(pv)
+		pageContent, err := vm.textExpr(
+			page["content"], scope, allow)
+		if err != nil {
+			return nil, err
+		}
+		// 💡 ページ内Embedはpayload評価を再利用する
+		inner, err := vm.payload(map[string]interface{}{
+			"embeds":         page["embeds"],
+			"allow_mentions": allow}, scope)
+		if err != nil {
+			return nil, err
+		}
+		pages = append(pages, newOrdered(
+			"content", pageContent,
+			"embeds", inner.get("embeds")))
 	}
 	if allow == nil {
 		allow = []interface{}{}
 	}
-	return map[string]interface{}{
-		"content": content, "embeds": embeds, "buttons": buttons,
-		"timeout": payload["timeout"],
-		"owner_only": payload["owner_only"] == true,
-		"allow_mentions": allow, "allow_targets": targets}, nil
+	return newOrdered(
+		"content", content, "embeds", embeds,
+		"buttons", buttons, "selects", selects, "poll", poll,
+		"reference", reference, "stickers", stickers,
+		"media_urls", mediaURLs, "pages", pages,
+		"timeout", payload["timeout"],
+		"owner_only", payload["owner_only"] == true,
+		"allow_mentions", allow, "allow_targets", targets), nil
 }
 
+// 💡 メッセージ系アクションを組み立てる（selects・pollも直下へ載せる）
 func (vm *VM) messageAction(kind string,
 	stmt map[string]interface{},
-	scope map[string]interface{}) (map[string]interface{}, error) {
+	scope map[string]interface{}) (*ordered, error) {
 	payload, err := vm.payload(stmt["payload"], scope)
 	if err != nil {
 		return nil, err
 	}
 	text := ""
-	if payload != nil && payload["content"] != nil {
-		text = toText(payload["content"])
+	if payload != nil && payload.get("content") != nil {
+		text = toText(payload.get("content"))
 	} else if stmt["value"] != nil {
 		v, err := vm.expr(obj(stmt["value"]), scope)
 		if err != nil {
@@ -460,26 +902,80 @@ func (vm *VM) messageAction(kind string,
 		}
 		var allow []interface{}
 		if payload != nil {
-			allow, _ = payload["allow_mentions"].([]interface{})
+			allow = listOf(payload.get("allow_mentions"))
 		}
 		text = neutralize(toText(v), allow)
 	}
-	action := map[string]interface{}{"kind": kind, "text": text}
+	action := newOrdered("kind", kind, "text", text)
 	if payload != nil {
-		action["payload"] = payload
-		action["embeds"] = payload["embeds"]
-		action["buttons"] = payload["buttons"]
+		action.set("payload", payload)
+		action.set("embeds", payload.get("embeds"))
+		action.set("buttons", payload.get("buttons"))
+		action.set("selects", payload.get("selects"))
+		action.set("poll", payload.get("poll"))
+		action.set("pages", payload.get("pages"))
 	}
 	return action, nil
 }
 
+// 💡 モーダル項目をIRのキー順（name・label・style…）で並べ直す
+func modalFields(modal map[string]interface{}) []interface{} {
+	keys := []string{"name", "label", "style", "required",
+		"placeholder", "default", "min_length", "max_length",
+		"kind", "description", "options", "channel_types"}
+	fields := []interface{}{}
+	for _, fv := range list(modal, "fields") {
+		f := obj(fv)
+		item := newOrdered()
+		for _, key := range keys {
+			if v, exists := f[key]; exists {
+				item.set(key, v)
+			}
+		}
+		// 💡 知らないキーは落とさず後ろへ足す
+		var extra []string
+		for key := range f {
+			found := false
+			for _, known := range keys {
+				if key == known {
+					found = true
+				}
+			}
+			if !found {
+				extra = append(extra, key)
+			}
+		}
+		sort.Strings(extra)
+		for _, key := range extra {
+			item.set(key, f[key])
+		}
+		fields = append(fields, item)
+	}
+	return fields
+}
+
+// 💡 式の行番号（無ければ1行目）
+func exprLine(expr map[string]interface{}) int {
+	line := int(asFloat(expr["line"]))
+	if line <= 0 {
+		return 1
+	}
+	return line
+}
+
+// 💡 文1件を実行する（命令数上限を超えたら日本語エラーで止める）
 func (vm *VM) stmt(stmt map[string]interface{},
 	scope map[string]interface{}) error {
 	vm.steps++
 	if vm.steps > maxSteps {
+		line := int(asFloat(stmt["line"]))
+		if line <= 0 {
+			line = 1
+		}
 		return fmt.Errorf(
 			"実行が長すぎるため止めました（命令数上限 %d）。"+
-				"ループの条件を確認してください。", maxSteps)
+				"ループの条件を確認してください。（%d行目）",
+			maxSteps, line)
 	}
 	op := str(stmt, "op")
 	switch op {
@@ -488,7 +984,7 @@ func (vm *VM) stmt(stmt map[string]interface{},
 		if err != nil {
 			return err
 		}
-		action["ephemeral"] = stmt["ephemeral"] == true
+		action.set("ephemeral", stmt["ephemeral"] == true)
 		vm.actions = append(vm.actions, action)
 	case "remind":
 		var args []interface{}
@@ -519,14 +1015,15 @@ func (vm *VM) stmt(stmt map[string]interface{},
 		}
 		pending := vm.pendingReminders()
 		record := map[string]interface{}{
-			"id": fmt.Sprintf("%d", len(pending)+1),
+			"id":   fmt.Sprintf("%d", len(pending)+1),
 			"name": str(stmt, "name"), "args": args,
 			"delay_seconds": delay, "at_text": atText}
 		vm.setPendingReminders(append(pending, record))
-		action := map[string]interface{}{"kind": "remind"}
-		for k, v := range record {
-			action[k] = v
-		}
+		action := newOrdered("kind", "remind",
+			"id", record["id"], "name", record["name"],
+			"args", record["args"],
+			"delay_seconds", record["delay_seconds"],
+			"at_text", record["at_text"])
 		vm.actions = append(vm.actions, action)
 	case "log":
 		v, err := vm.expr(obj(stmt["value"]), scope)
@@ -537,8 +1034,8 @@ func (vm *VM) stmt(stmt map[string]interface{},
 		if level == "" {
 			level = "info"
 		}
-		vm.actions = append(vm.actions, map[string]interface{}{
-			"kind": "log", "text": toText(v), "level": level})
+		vm.actions = append(vm.actions, newOrdered(
+			"kind", "log", "text", toText(v), "level", level))
 	case "send":
 		channel, err := vm.expr(obj(stmt["channel"]), scope)
 		if err != nil {
@@ -548,15 +1045,7 @@ func (vm *VM) stmt(stmt map[string]interface{},
 		if err != nil {
 			return err
 		}
-		label := toText(channel)
-		if cm := obj(channel); cm != nil {
-			if cm["id"] != nil {
-				label = toText(cm["id"])
-			} else {
-				label = toText(cm["name"])
-			}
-		}
-		action["channel"] = label
+		action.set("channel", targetLabel(channel))
 		vm.actions = append(vm.actions, action)
 	case "show_modal":
 		var modal map[string]interface{}
@@ -580,18 +1069,18 @@ func (vm *VM) stmt(stmt map[string]interface{},
 			}
 			defaults = v
 		}
-		vm.actions = append(vm.actions, map[string]interface{}{
-			"kind": "show_modal", "modal": str(stmt, "modal"),
-			"title": str(modal, "title"),
-			"fields": modal["fields"], "defaults": defaults})
+		vm.actions = append(vm.actions, newOrdered(
+			"kind", "show_modal", "modal", str(stmt, "modal"),
+			"title", str(modal, "title"),
+			"fields", modalFields(modal), "defaults", defaults))
 	case "defer":
-		vm.actions = append(vm.actions, map[string]interface{}{
-			"kind": "defer",
-			"ephemeral": stmt["ephemeral"] == true,
-			"thinking":  stmt["thinking"] == true})
+		vm.actions = append(vm.actions, newOrdered(
+			"kind", "defer",
+			"ephemeral", stmt["ephemeral"] == true,
+			"thinking", stmt["thinking"] == true))
 	case "disable_components":
 		vm.actions = append(vm.actions,
-			map[string]interface{}{"kind": "disable_components"})
+			newOrdered("kind", "disable_components"))
 	case "if":
 		cond, err := vm.expr(obj(stmt["condition"]), scope)
 		if err != nil {
@@ -638,7 +1127,7 @@ func (vm *VM) stmt(stmt map[string]interface{},
 		if err != nil {
 			return err
 		}
-		target[str(stmt, "name")] = nv
+		objectSet(targetV, str(stmt, "name"), nv)
 	case "reset":
 		targetExpr := obj(stmt["target"])
 		targetV, err := vm.expr(obj(targetExpr["target"]), scope)
@@ -655,8 +1144,9 @@ func (vm *VM) stmt(stmt map[string]interface{},
 				}
 			}
 		}
-		if target := obj(targetV); target != nil {
-			target[str(targetExpr, "name")] = fallback
+		if obj(targetV) != nil {
+			objectSet(targetV, str(targetExpr, "name"),
+				cloneValue(fallback))
 		}
 	case "stop":
 		return &flow{kind: "stop"}
@@ -723,18 +1213,19 @@ func (vm *VM) stmt(stmt map[string]interface{},
 			key, value interface{}
 		}
 		var entries []entry
-		if arr, ok := iterable.([]interface{}); ok {
-			for _, item := range arr {
+		if items, ok := listItems(iterable); ok {
+			for _, item := range items {
 				entries = append(entries, entry{item, nil})
 			}
-		} else if m := obj(iterable); m != nil {
-			keys := make([]string, 0, len(m))
-			for k := range m {
-				keys = append(keys, k)
+		} else if text, ok := iterable.(string); ok {
+			for _, r := range text {
+				entries = append(entries,
+					entry{string(r), nil})
 			}
-			sort.Strings(keys)
+		} else if keys, ok := objectKeys(iterable); ok {
 			for _, k := range keys {
-				entries = append(entries, entry{k, m[k]})
+				value, _ := objectGet(iterable, k)
+				entries = append(entries, entry{k, value})
 			}
 		}
 		for _, e := range entries {
@@ -785,11 +1276,98 @@ func (vm *VM) stmt(stmt map[string]interface{},
 				break
 			}
 		}
+	case "assign_index":
+		target, err := vm.expr(obj(stmt["target"]), scope)
+		if err != nil {
+			return err
+		}
+		index, err := vm.expr(obj(stmt["index"]), scope)
+		if err != nil {
+			return err
+		}
+		if obj(target) == nil {
+			if _, isList := listItems(target); !isList {
+				return fmt.Errorf(
+					"代入先が見つかりません。" +
+						"レコードかリストへ代入してください。")
+			}
+		}
+		var current interface{}
+		if items, isList := listItems(target); isList {
+			i := truncInt(toNumber(index))
+			if i < 0 {
+				i += len(items)
+			}
+			if i >= 0 && i < len(items) {
+				current = items[i]
+			}
+		} else {
+			current, _ = objectGet(target, toText(index))
+		}
+		v, err := vm.expr(obj(stmt["value"]), scope)
+		if err != nil {
+			return err
+		}
+		nv, err := vm.applyAssign(current, v,
+			str(stmt, "assign_op"))
+		if err != nil {
+			return err
+		}
+		if list, isList := target.(*listValue); isList {
+			i := truncInt(toNumber(index))
+			if i < 0 {
+				i += len(list.items)
+			}
+			if i < 0 {
+				return fmt.Errorf("範囲外です: %d",
+					int(toNumber(index)))
+			}
+			for len(list.items) <= i {
+				list.items = append(list.items, nil)
+			}
+			list.items[i] = nv
+		} else if items, isList := listItems(target); isList {
+			i := truncInt(toNumber(index))
+			if i < 0 || i >= len(items) {
+				return fmt.Errorf("範囲外です: %d", i)
+			}
+			items[i] = nv
+		} else {
+			objectSet(target, toText(index), nv)
+		}
+	case "edit_message":
+		target, err := vm.expr(obj(stmt["target"]), scope)
+		if err != nil {
+			return err
+		}
+		action, err := vm.messageAction("edit_message", stmt, scope)
+		if err != nil {
+			return err
+		}
+		action.set("target", targetLabel(target))
+		vm.actions = append(vm.actions, action)
+	case "typing":
+		var channel interface{}
+		if stmt["channel"] != nil {
+			v, err := vm.expr(obj(stmt["channel"]), scope)
+			if err != nil {
+				return err
+			}
+			channel = targetLabel(v)
+		}
+		vm.actions = append(vm.actions, newOrdered(
+			"kind", "typing", "channel", channel))
 	case "expr":
 		_, err := vm.expr(obj(stmt["value"]), scope)
 		return err
 	default:
-		return fmt.Errorf("中間表現の命令に対応していません: %s", op)
+		line := int(asFloat(stmt["line"]))
+		if line <= 0 {
+			line = 1
+		}
+		return fmt.Errorf(
+			"中間表現の命令に対応していません: %s（%d行目）",
+			op, line)
 	}
 	return nil
 }
@@ -823,13 +1401,14 @@ func (vm *VM) expr(expr map[string]interface{},
 					names = append(names, k)
 				}
 			}
-			return nil, fmt.Errorf("知らない名前です: %s。%s",
+			return nil, fmt.Errorf("知らない名前です: %s。%s（%d行目）",
 				str(expr, "name"),
-				suggestion(str(expr, "name"), names))
+				suggestion(str(expr, "name"), names),
+				exprLine(expr))
 		}
 		return v, nil
 	case "record":
-		out := map[string]interface{}{}
+		out := newOrdered()
 		for _, item := range list(expr, "items") {
 			pair, _ := item.([]interface{})
 			if len(pair) == 2 {
@@ -837,7 +1416,7 @@ func (vm *VM) expr(expr map[string]interface{},
 				if err != nil {
 					return nil, err
 				}
-				out[toText(pair[0])] = v
+				out.set(toText(pair[0]), v)
 			}
 		}
 		return out, nil
@@ -854,13 +1433,21 @@ func (vm *VM) expr(expr map[string]interface{},
 		if len(args) > 0 {
 			label = toText(args[0])
 		}
-		return map[string]interface{}{
-			"id": label, "name": label,
-			"kind": str(expr, "name")}, nil
+		return newOrdered(
+			"id", label, "name", label,
+			"kind", str(expr, "name")), nil
 	case "property":
 		target, err := vm.expr(obj(expr["target"]), scope)
 		if err != nil {
 			return nil, err
+		}
+		if str(expr, "name") == "length" {
+			if items, ok := listItems(target); ok {
+				return float64(len(items)), nil
+			}
+			if text, ok := target.(string); ok {
+				return float64(len([]rune(text))), nil
+			}
 		}
 		if m := obj(target); m != nil {
 			return m[str(expr, "name")], nil
@@ -877,19 +1464,16 @@ func (vm *VM) expr(expr map[string]interface{},
 		case "exists":
 			return v != nil, nil
 		default:
-			return -asFloat(v), nil
+			return -toNumber(v), nil
 		}
 	case "list":
-		var out []interface{}
+		out := &listValue{items: []interface{}{}}
 		for _, item := range list(expr, "items") {
 			v, err := vm.expr(obj(item), scope)
 			if err != nil {
 				return nil, err
 			}
-			out = append(out, v)
-		}
-		if out == nil {
-			out = []interface{}{}
+			out.items = append(out.items, v)
 		}
 		return out, nil
 	case "index":
@@ -901,15 +1485,27 @@ func (vm *VM) expr(expr map[string]interface{},
 		if err != nil {
 			return nil, err
 		}
-		if arr, ok := target.([]interface{}); ok {
-			i := int(asFloat(index))
-			if i < 0 || i >= len(arr) {
-				return nil, fmt.Errorf("範囲外です: %d", i)
+		if items, ok := listItems(target); ok {
+			i := truncInt(toNumber(index))
+			if i < 0 {
+				i += len(items)
 			}
-			return arr[i], nil
+			if i < 0 || i >= len(items) {
+				return nil, nil
+			}
+			return items[i], nil
 		}
-		if m := obj(target); m != nil {
-			return m[toText(index)], nil
+		if text, ok := target.(string); ok {
+			runes := []rune(text)
+			i := truncInt(toNumber(index))
+			if i < 0 || i >= len(runes) {
+				return nil, nil
+			}
+			return string(runes[i]), nil
+		}
+		if obj(target) != nil {
+			value, _ := objectGet(target, toText(index))
+			return value, nil
 		}
 		return nil, nil
 	case "binary":
@@ -917,16 +1513,45 @@ func (vm *VM) expr(expr map[string]interface{},
 	case "call":
 		return vm.call(expr, scope)
 	}
-	return nil, fmt.Errorf("中間表現の式に対応していません: %s", kind)
+	return nil, fmt.Errorf(
+		"中間表現の式に対応していません: %s（%d行目）",
+		kind, exprLine(expr))
 }
 
+// 💡 値の等しさ（複合型は同じ実体かどうかで比べる）
+func valuesEqual(left, right interface{}) bool {
+	if left == nil || right == nil {
+		return left == nil && right == nil
+	}
+	if ll, ok := left.(*listValue); ok {
+		rl, ok := right.(*listValue)
+		return ok && ll == rl
+	}
+	if lo, ok := left.(*ordered); ok {
+		ro, ok := right.(*ordered)
+		return ok && lo == ro
+	}
+	if _, ok := left.(map[string]interface{}); ok {
+		_, ok := right.(map[string]interface{})
+		return ok && fmt.Sprintf("%p", left) ==
+			fmt.Sprintf("%p", right)
+	}
+	if _, ok := left.([]interface{}); ok {
+		_, ok := right.([]interface{})
+		return ok && fmt.Sprintf("%p", left) ==
+			fmt.Sprintf("%p", right)
+	}
+	return left == right
+}
+
+// 💡 contains演算（文字列の部分・リストの要素）
 func contains(left, right interface{}) bool {
 	if s, ok := left.(string); ok {
 		return strings.Contains(s, toText(right))
 	}
-	if arr, ok := left.([]interface{}); ok {
-		for _, item := range arr {
-			if item == right {
+	if items, ok := listItems(left); ok {
+		for _, item := range items {
+			if valuesEqual(item, right) {
 				return true
 			}
 		}
@@ -934,6 +1559,46 @@ func contains(left, right interface{}) bool {
 	return false
 }
 
+// 💡 in演算（リスト・文字列・レコードのキー）
+func valueIn(left, right interface{}) bool {
+	if obj(right) != nil {
+		_, exists := objectGet(right, toText(left))
+		return exists
+	}
+	return contains(right, left)
+}
+
+// 💡 加算（文字列・リスト・レコードが混ざれば文字列連結）
+func plusValues(left, right interface{}) interface{} {
+	_, leftList := listItems(left)
+	_, rightList := listItems(right)
+	_, leftText := left.(string)
+	_, rightText := right.(string)
+	if leftText || rightText || leftList || rightList ||
+		obj(left) != nil || obj(right) != nil {
+		return toText(left) + toText(right)
+	}
+	return toNumber(left) + toNumber(right)
+}
+
+// 💡 大小比較（文字列同士は辞書順、それ以外は数値）
+func compareValues(left, right interface{}) int {
+	ls, lok := left.(string)
+	rs, rok := right.(string)
+	if lok && rok {
+		return strings.Compare(ls, rs)
+	}
+	ln, rn := toNumber(left), toNumber(right)
+	if ln < rn {
+		return -1
+	}
+	if ln > rn {
+		return 1
+	}
+	return 0
+}
+
+// 💡 二項演算を実行する
 func (vm *VM) binary(expr map[string]interface{},
 	scope map[string]interface{}) (interface{}, error) {
 	op := str(expr, "op")
@@ -955,37 +1620,31 @@ func (vm *VM) binary(expr map[string]interface{},
 	case "and", "or":
 		return truthy(right), nil
 	case "==":
-		return left == right, nil
+		return valuesEqual(left, right), nil
 	case "!=":
-		return left != right, nil
+		return !valuesEqual(left, right), nil
 	case "<":
-		return asFloat(left) < asFloat(right), nil
+		return compareValues(left, right) < 0, nil
 	case "<=":
-		return asFloat(left) <= asFloat(right), nil
+		return compareValues(left, right) <= 0, nil
 	case ">":
-		return asFloat(left) > asFloat(right), nil
+		return compareValues(left, right) > 0, nil
 	case ">=":
-		return asFloat(left) >= asFloat(right), nil
+		return compareValues(left, right) >= 0, nil
 	case "+":
-		if ls, ok := left.(string); ok {
-			return ls + toText(right), nil
-		}
-		if rs, ok := right.(string); ok {
-			return toText(left) + rs, nil
-		}
-		return asFloat(left) + asFloat(right), nil
+		return plusValues(left, right), nil
 	case "-":
-		return asFloat(left) - asFloat(right), nil
+		return toNumber(left) - toNumber(right), nil
 	case "*":
-		return asFloat(left) * asFloat(right), nil
+		return toNumber(left) * toNumber(right), nil
 	case "/":
-		return asFloat(left) / asFloat(right), nil
+		return toNumber(left) / toNumber(right), nil
 	case "%":
-		return math.Mod(asFloat(left), asFloat(right)), nil
+		return math.Mod(toNumber(left), toNumber(right)), nil
 	case "contains":
 		return contains(left, right), nil
 	case "in":
-		return contains(right, left), nil
+		return valueIn(left, right), nil
 	}
 	return nil, fmt.Errorf("中間表現の演算子に対応していません: %s", op)
 }
@@ -1002,19 +1661,26 @@ func (vm *VM) call(expr map[string]interface{},
 		args = append(args, v)
 	}
 	switch {
-	case name == "append" && len(args) == 2:
-		if arr, ok := args[0].([]interface{}); ok {
-			_ = append(arr, args[1])
+	case (name == "append" || name == "push") && len(args) == 2:
+		if list, ok := args[0].(*listValue); ok {
+			list.items = append(list.items, args[1])
+			return list, nil
 		}
-		return nil, nil
+		if items, ok := listItems(args[0]); ok {
+			return &listValue{
+				items: append(items, args[1])}, nil
+		}
+		return nil, fmt.Errorf(
+			"%s の1番目はリストにしてください。", name)
 	case (name == "len" || name == "count") && len(args) == 1:
-		switch t := args[0].(type) {
-		case string:
-			return float64(len([]rune(t))), nil
-		case []interface{}:
-			return float64(len(t)), nil
-		case map[string]interface{}:
-			return float64(len(t)), nil
+		if text, ok := args[0].(string); ok {
+			return float64(len([]rune(text))), nil
+		}
+		if items, ok := listItems(args[0]); ok {
+			return float64(len(items)), nil
+		}
+		if keys, ok := objectKeys(args[0]); ok {
+			return float64(len(keys)), nil
 		}
 		return float64(0), nil
 	case (name == "member_store_for" ||
@@ -1033,9 +1699,9 @@ func (vm *VM) call(expr map[string]interface{},
 	case name == "text" && len(args) == 1:
 		return toText(args[0]), nil
 	case name == "number" && len(args) == 1:
-		return asFloat(args[0]), nil
+		return toNumber(args[0]), nil
 	case name == "integer" && len(args) == 1:
-		return math.Trunc(asFloat(args[0])), nil
+		return math.Trunc(toNumber(args[0])), nil
 	case name == "append_record" && len(args) == 3:
 		historyName := toText(args[0])
 		var decl map[string]interface{}
@@ -1057,7 +1723,7 @@ func (vm *VM) call(expr map[string]interface{},
 			memberID = args[1]
 		}
 		entries = append(entries, map[string]interface{}{
-			"member_id": memberID, "record": args[2]})
+			"member_id": memberID, "record": cloneValue(args[2])})
 		limit := int(asFloat(decl["limit"]))
 		if limit <= 0 {
 			limit = 10000
@@ -1101,12 +1767,10 @@ func (vm *VM) call(expr map[string]interface{},
 		if len(entries) > limit {
 			entries = entries[len(entries)-limit:]
 		}
-		var records []interface{}
+		records := &listValue{items: []interface{}{}}
 		for i := len(entries) - 1; i >= 0; i-- {
-			records = append(records, obj(entries[i])["record"])
-		}
-		if records == nil {
-			records = []interface{}{}
+			records.items = append(records.items,
+				cloneValue(obj(entries[i])["record"]))
 		}
 		return records, nil
 	case name == "reminder_count" && len(args) == 0:
@@ -1139,7 +1803,7 @@ func (vm *VM) call(expr map[string]interface{},
 		}
 		pending := vm.pendingReminders()
 		record := map[string]interface{}{
-			"id": fmt.Sprintf("%d", len(pending)+1),
+			"id":   fmt.Sprintf("%d", len(pending)+1),
 			"name": toText(args[0]), "args": params,
 			"delay_seconds": args[1], "at_text": nil}
 		vm.setPendingReminders(append(pending, record))
@@ -1158,7 +1822,11 @@ func (vm *VM) call(expr map[string]interface{},
 		vm.setPendingReminders(kept)
 		return len(kept) != len(pending), nil
 	case name == "list_reminders" && len(args) == 0:
-		return vm.pendingReminders(), nil
+		return cloneValue(vm.pendingReminders()), nil
+	}
+	// 💡 純粋な組み込み（文字列・数値・レコード・リスト・日時）
+	if pure, handled, err := pureBuiltin(name, args); handled {
+		return pure, err
 	}
 	if fn, ok := vm.functions[name]; ok {
 		inner := map[string]interface{}{}
@@ -1186,11 +1854,11 @@ func (vm *VM) call(expr map[string]interface{},
 		}
 		return nil, nil
 	}
-	known := []string{"append", "len", "count", "text",
-		"number", "integer", "member_store_for",
+	known := append([]string{"append", "push", "len", "count",
+		"text", "number", "integer", "member_store_for",
 		"guild_store_for", "append_record", "recent_records",
 		"count_records", "reminder_count", "schedule_reminder",
-		"cancel_reminder", "list_reminders"}
+		"cancel_reminder", "list_reminders"}, pureBuiltinNames...)
 	for fnName := range vm.functions {
 		known = append(known, fnName)
 	}
@@ -1281,7 +1949,6 @@ func (vm *VM) runSchedule(name string,
 		name, suggestion(name, names))
 }
 
-
 func (vm *VM) runContextMenu(name, kind string,
 	context map[string]interface{}) error {
 	var names []string
@@ -1370,33 +2037,42 @@ func (vm *VM) runReminder(name string, args []interface{},
 		name, suggestion(name, names))
 }
 
-func main() {
-	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "使い方: saba-vm bot.ir.json --dry-run")
-		os.Exit(2)
-	}
-	data, err := os.ReadFile(os.Args[1])
+// 💡 IRファイルを読み、形式と版を検査する（未知の版は日本語エラー）
+func loadIR(path string) (*IR, error) {
+	data, err := os.ReadFile(path)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "エラー:", err)
-		os.Exit(1)
+		return nil, fmt.Errorf(
+			"中間表現ファイルを読めません: %s。"+
+				"saba compile で作ったIRファイルの場所を確認してください。",
+			path)
 	}
+	return parseIR(data)
+}
+
+// 💡 IRのJSONを読み、形式と版を検査する
+func parseIR(data []byte) (*IR, error) {
 	var ir IR
 	if err := json.Unmarshal(data, &ir); err != nil {
-		fmt.Fprintln(os.Stderr, "エラー: 中間表現を読めません:", err)
-		os.Exit(1)
+		return nil, fmt.Errorf(
+			"中間表現を読めません。saba compile で作り直してください。")
 	}
 	if ir.Format != "sabalang-ir" {
-		fmt.Fprintln(os.Stderr,
-			"エラー: 中間表現の形式が違います:", ir.Format)
-		os.Exit(1)
+		return nil, fmt.Errorf(
+			"中間表現の形式が違います: %s", ir.Format)
 	}
-	if ir.Version != 1 && ir.Version != 2 && ir.Version != 3 {
-		fmt.Fprintln(os.Stderr,
-			"エラー: 中間表現の版に対応していません:", ir.Version,
-			"（対応: 1, 2, 3）。saba compile で作り直してください。")
-		os.Exit(1)
+	for _, v := range supportedIRVersions {
+		if ir.Version == v {
+			return &ir, nil
+		}
 	}
-	vm := &VM{ir: &ir,
+	return nil, fmt.Errorf(
+		"中間表現の版に対応していません: %d（対応: 1, 2, 3, 4）。"+
+			"saba compile で作り直してください。", ir.Version)
+}
+
+// 💡 store保存先はホストが環境変数で指定した場合だけ読み書きする
+func newVM(ir *IR) (*VM, error) {
+	vm := &VM{ir: ir,
 		functions: map[string]map[string]interface{}{},
 		storeData: map[string]interface{}{},
 		storePath: os.Getenv("SABA_IR_STORE_PATH")}
@@ -1406,27 +2082,23 @@ func main() {
 	if vm.storePath != "" {
 		if raw, err := os.ReadFile(vm.storePath); err == nil {
 			if err := json.Unmarshal(raw, &vm.storeData); err != nil {
-				fmt.Fprintln(os.Stderr,
-					"エラー: storeの保存ファイルを読めません。"+
+				return nil, fmt.Errorf(
+					"storeの保存ファイルを読めません。" +
 						"壊れている場合は退避してから再実行してください。")
-				os.Exit(1)
 			}
 		}
 	}
-	dryRun := false
-	for _, arg := range os.Args[2:] {
-		if arg == "--dry-run" {
-			dryRun = true
-		}
-	}
-	if !dryRun {
-		fmt.Fprintf(os.Stderr,
-			"bot: %s（ハンドラ %d 件、コマンド %d 件）\n"+
-				"discordgo接続は未実装です。Node.js実行系かPython版で実接続してください。"+
-				"--dry-run で動作確認してください。\n",
-			str(ir.Bot, "name"), len(ir.Handlers), len(ir.Commands))
-		return
-	}
+	// 💡 読み戻した配列は参照型リストへ変換する
+	wrapLists(vm.storeData)
+	// 💡 履歴と未実行リマインダーの入れ物を先に用意する
+	vm.histories()
+	vm.pendingReminders()
+	return vm, nil
+}
+
+// 📌 dry-run: 他実行系と同じ順で実行しアクションJSONを1行出す
+func runDryRun(vm *VM) error {
+	ir := vm.ir
 	ctx := map[string]interface{}{
 		"bot":    map[string]interface{}{"ping": float64(0), "uptime": float64(0)},
 		"guild":  map[string]interface{}{"id": "dry-run-guild"},
@@ -1440,14 +2112,12 @@ func main() {
 			"id": "dry-run-target", "name": "テスト",
 			"display_name": "テスト", "content": "引用元"},
 	}
-	fail := func(err error) {
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "エラー:", err)
-			os.Exit(1)
-		}
+	if err := vm.runHandler("ready", ctx, ""); err != nil {
+		return err
 	}
-	fail(vm.runHandler("ready", ctx, ""))
-	fail(vm.runHandler("message", ctx, ""))
+	if err := vm.runHandler("message", ctx, ""); err != nil {
+		return err
+	}
 	for _, cmd := range ir.Commands {
 		options := map[string]interface{}{}
 		for _, ov := range list(cmd, "options") {
@@ -1463,10 +2133,16 @@ func main() {
 		if len(path) == 0 {
 			path = []string{str(cmd, "name")}
 		}
-		fail(vm.runCommand(strings.Join(path, " "), options, ctx))
+		if err := vm.runCommand(
+			strings.Join(path, " "), options, ctx); err != nil {
+			return err
+		}
 	}
 	for _, cmd := range ir.ContextMenus {
-		fail(vm.runContextMenu(str(cmd, "name"), str(cmd, "kind"), ctx))
+		if err := vm.runContextMenu(
+			str(cmd, "name"), str(cmd, "kind"), ctx); err != nil {
+			return err
+		}
 	}
 	for _, cmd := range ir.PrefixCommands {
 		options := map[string]interface{}{}
@@ -1476,7 +2152,10 @@ func main() {
 				options[str(o, "name")] = "テスト"
 			}
 		}
-		fail(vm.runPrefixCommand(str(cmd, "name"), options, ctx))
+		if err := vm.runPrefixCommand(
+			str(cmd, "name"), options, ctx); err != nil {
+			return err
+		}
 	}
 	for _, modal := range ir.Modals {
 		values := map[string]interface{}{}
@@ -1486,22 +2165,75 @@ func main() {
 		for _, fv := range list(modal, "fields") {
 			values[str(obj(fv), "name")] = "テスト"
 		}
-		fail(vm.runHandler("modal", values, str(modal, "id")))
+		if err := vm.runHandler(
+			"modal", values, str(modal, "id")); err != nil {
+			return err
+		}
 	}
 	for _, sc := range ir.Schedules {
-		fail(vm.runSchedule(str(sc, "name"), ctx))
+		if err := vm.runSchedule(str(sc, "name"), ctx); err != nil {
+			return err
+		}
 	}
 	for _, decl := range ir.Reminders {
 		var args []interface{}
 		for range list(decl, "params") {
 			args = append(args, "テスト")
 		}
-		fail(vm.runReminder(str(decl, "name"), args, ctx))
+		if err := vm.runReminder(
+			str(decl, "name"), args, ctx); err != nil {
+			return err
+		}
 	}
 	if vm.actions == nil {
-		vm.actions = []map[string]interface{}{}
+		vm.actions = []*ordered{}
 	}
-	out, err := json.Marshal(vm.actions)
-	fail(err)
+	out, err := marshalJSONValue(vm.actions)
+	if err != nil {
+		return err
+	}
 	fmt.Println(string(out))
+	return nil
+}
+
+// 📌 入口（--dry-runが無ければDiscordへ実接続する）
+func main() {
+	if len(os.Args) < 2 {
+		fmt.Fprintln(os.Stderr,
+			"使い方: saba-vm bot.ir.json [--dry-run]")
+		fmt.Fprintln(os.Stderr,
+			"実接続では環境変数DISCORD_TOKENにBotトークンを設定してください。")
+		os.Exit(2)
+	}
+	ir, err := loadIR(os.Args[1])
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "エラー:", err)
+		os.Exit(1)
+	}
+	vm, err := newVM(ir)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "エラー:", err)
+		os.Exit(1)
+	}
+	dryRun := false
+	for _, arg := range os.Args[2:] {
+		if arg == "--dry-run" {
+			dryRun = true
+		} else {
+			fmt.Fprintln(os.Stderr,
+				"エラー: 知らない引数です:", arg,
+				"（使えるのは --dry-run だけです）")
+			os.Exit(2)
+		}
+	}
+	if dryRun {
+		err = runDryRun(vm)
+	} else {
+		// 🔐 トークンはランタイムだけが環境変数から読む
+		err = runDiscord(ir, vm, os.Getenv("DISCORD_TOKEN"))
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "エラー:", err)
+		os.Exit(1)
+	}
 }

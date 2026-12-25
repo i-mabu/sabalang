@@ -143,3 +143,35 @@ command remind_demo {
   let pending = reminder_count()
   reply "予約しました。未実行は {pending} 件です"
 }
+
+# 💡 選択メニュー（IR v4）
+command pick {
+  description "好きな色を選ぶメニューを表示します"
+  reply {
+    content "好きな色を選んでください"
+    select fruit "色を選んでください" {
+      option "red" "赤"
+      option "blue" "青"
+    }
+  }
+}
+
+on select fruit {
+  reply ephemeral "選ばれたのは {selected} です"
+}
+
+# 💡 投票（IR v4）
+command vote {
+  description "投票を表示します"
+  permission send_polls
+  guild_only
+  reply {
+    content "投票です"
+    poll {
+      question "どちらがよいですか"
+      answer "A案"
+      answer "B案"
+      duration 1 days
+    }
+  }
+}

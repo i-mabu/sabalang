@@ -16,9 +16,9 @@ from . import ast_nodes as ast
 from .errors import SabaError
 
 IR_FORMAT = "sabalang-ir"
-IR_VERSION = 3
+IR_VERSION = 4
 # 💡 実行系が読める版（古いIRもそのまま実行できる）
-SUPPORTED_IR_VERSIONS = (1, 2, 3)
+SUPPORTED_IR_VERSIONS = (1, 2, 3, 4)
 
 
 # 💡 未対応の構文は黙って落とさず、行番号付きで知らせる
@@ -113,16 +113,77 @@ def _button(button: Any) -> dict[str, Any]:
     }
 
 
+
+# 💡 選択メニュー1件をIRへ
+def _select(select: Any) -> dict[str, Any]:
+    return {
+        "id": select.id, "kind": select.kind,
+        "placeholder": _expr(select.placeholder)
+        if select.placeholder is not None else None,
+        "options": [{
+            "value": _expr(o.value), "label": _expr(o.label),
+            "description": _expr(o.description)
+            if o.description is not None else None,
+            "emoji": _expr(o.emoji) if o.emoji is not None else None,
+            "default": o.default, "line": o.line,
+        } for o in select.options],
+        "min_values": select.min_values,
+        "max_values": select.max_values,
+        "disabled": select.disabled,
+        "persistent": select.persistent,
+        "channel_types": list(select.channel_types),
+        "default": _expr(select.default)
+        if select.default is not None else None,
+        "line": select.line,
+    }
+
+
+# 💡 投票をIRへ
+def _poll(poll: Any) -> dict[str, Any] | None:
+    if poll is None:
+        return None
+    return {
+        "question": _expr(poll.question)
+        if poll.question is not None else None,
+        "answers": [{
+            "text": _expr(text),
+            "emoji": _expr(emoji) if emoji is not None else None,
+            "line": line,
+        } for text, emoji, line in poll.answers],
+        "duration_hours": _expr(poll.duration_hours)
+        if poll.duration_hours is not None else None,
+        "multiple": poll.multiple,
+        "line": poll.line,
+    }
+
 # 💡 reply等のpayloadをIRへ。Embedとボタン以外は黙って落とさない
 def _payload(stmt: Any) -> dict[str, Any] | None:
     payload = getattr(stmt, "payload", None)
-    if payload is None:
+    options = getattr(stmt, "options", {}) or {}
+    if payload is None and not options:
         return None
-    if (payload.selects or payload.pages or payload.layout is not None
-            or payload.poll is not None or payload.attachments
-            or payload.stickers or payload.media_urls
-            or payload.reference is not None
-            or payload.clear_attachments):
+    if options.get("attachments"):
+        raise _unsupported(stmt)
+    if payload is None:
+        # 💡 単文送信の後置修飾（reply_to等）もpayloadとして保持する
+        return {
+            "line": stmt.line, "content": None, "embeds": [],
+            "buttons": [], "timeout": None, "owner_only": False,
+            "allow_mentions": list(options.get("allow_mentions", [])),
+            "allow_targets": [_expr(t) for t in
+                              options.get("allow_targets", [])],
+            "selects": [], "poll": None,
+            "reference": _expr(options["reference"])
+            if options.get("reference") is not None else None,
+            "stickers": [_expr(st) for st in
+                         options.get("stickers", [])],
+            "media_urls": [[kind, _expr(url)] for kind, url in
+                           options.get("media_urls", [])],
+            "pages": [],
+        }
+    # 💡 添付ファイルはファイルアクセスになるためIRへ入れない
+    if (payload.layout is not None
+            or payload.attachments or payload.clear_attachments):
         raise _unsupported(stmt)
     return {
         "line": payload.line,
@@ -134,6 +195,19 @@ def _payload(stmt: Any) -> dict[str, Any] | None:
         "owner_only": payload.owner_only,
         "allow_mentions": list(payload.allow_mentions),
         "allow_targets": [_expr(t) for t in payload.allow_targets],
+        "selects": [_select(sel) for sel in payload.selects],
+        "poll": _poll(payload.poll),
+        "reference": _expr(payload.reference)
+        if payload.reference is not None else None,
+        "stickers": [_expr(st) for st in payload.stickers],
+        "media_urls": [[kind, _expr(url)]
+                       for kind, url in payload.media_urls],
+        "pages": [{
+            "content": _expr(page.content)
+            if page.content is not None else None,
+            "embeds": [_embed(e) for e in page.embeds],
+            "line": page.line,
+        } for page in payload.pages],
     }
 
 def _stmt(stmt: Any) -> dict[str, Any]:
@@ -231,6 +305,23 @@ def _stmt(stmt: Any) -> dict[str, Any]:
                 if stmt.delay_seconds is not None else None,
                 "at_text": _expr(stmt.at_text)
                 if stmt.at_text is not None else None,
+                "line": stmt.line}
+    if isinstance(stmt, ast.Assign) and isinstance(
+            stmt.target, ast.Index):
+        return {"op": "assign_index",
+                "target": _expr(stmt.target.target),
+                "index": _expr(stmt.target.index),
+                "assign_op": stmt.op,
+                "value": _expr(stmt.value), "line": stmt.line}
+    if isinstance(stmt, ast.EditMessage):
+        return {"op": "edit_message", "target": _expr(stmt.target),
+                "value": _expr(stmt.value)
+                if stmt.value is not None else None,
+                "payload": _payload(stmt), "line": stmt.line}
+    if isinstance(stmt, ast.Typing):
+        return {"op": "typing",
+                "channel": _expr(stmt.channel)
+                if stmt.channel is not None else None,
                 "line": stmt.line}
     if isinstance(stmt, ast.ExprStmt):
         return {"op": "expr", "value": _expr(stmt.value),

@@ -45,7 +45,7 @@ Windows:
 ```powershell
 py -m pip install --user pipx
 py -m pipx ensurepath
-pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.26.0"
+pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.27.0"
 ```
 
 macOS／Linux:
@@ -53,13 +53,13 @@ macOS／Linux:
 ```bash
 python3 -m pip install --user pipx
 python3 -m pipx ensurepath
-pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.26.0"
+pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.27.0"
 ```
 
 `uv` を使っている場合は次でも同じです。
 
 ```bash
-uv tool install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.26.0"
+uv tool install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.27.0"
 ```
 
 `pipx` や `uv` を使わない場合は、仮想環境へ入れる形が安全です。
@@ -69,7 +69,7 @@ Windows:
 ```powershell
 py -m venv .venv
 .venv\Scripts\Activate.ps1
-python -m pip install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.26.0"
+python -m pip install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.27.0"
 ```
 
 macOS／Linux:
@@ -77,14 +77,14 @@ macOS／Linux:
 ```bash
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.26.0"
+python -m pip install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.27.0"
 ```
 
 GitHub Releaseからwheel（`.whl`）をダウンロードした場合は、
 ダウンロードしたフォルダで次を実行しても導入できます。
 
 ```bash
-python -m pip install "./sabalang-0.26.0-py3-none-any.whl[discord]"
+python -m pip install "./sabalang-0.27.0-py3-none-any.whl[discord]"
 ```
 
 導入できたか確認します。

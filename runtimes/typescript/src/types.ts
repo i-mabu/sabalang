@@ -6,7 +6,7 @@
 export const IR_FORMAT = 'sabalang-ir';
 
 /** この実行系が読めるIRの版。未知の版は日本語エラーで拒否する。 */
-export const SUPPORTED_IR_VERSIONS: readonly number[] = [1, 2, 3];
+export const SUPPORTED_IR_VERSIONS: readonly number[] = [1, 2, 3, 4];
 
 /** 命令数上限。全実行系で共通の安全機構。 */
 export const MAX_STEPS = 10000;
@@ -132,11 +132,46 @@ export interface IrButton {
 }
 
 /** reply / send等に付くpayload。 */
+export interface IrSelect {
+  id: string;
+  kind?: string;
+  placeholder?: IrExpr | null;
+  options?: Array<{
+    value: IrExpr;
+    label: IrExpr;
+    description?: IrExpr | null;
+    emoji?: IrExpr | null;
+    default?: boolean;
+    line?: number;
+  }>;
+  min_values?: number;
+  max_values?: number;
+  disabled?: boolean;
+  persistent?: boolean;
+  channel_types?: string[];
+  default?: IrExpr | null;
+  line?: number;
+}
+
+export interface IrPoll {
+  question?: IrExpr | null;
+  answers?: Array<{text: IrExpr; emoji?: IrExpr | null; line?: number}>;
+  duration_hours?: IrExpr | null;
+  multiple?: boolean;
+  line?: number;
+}
+
 export interface IrPayload {
   line?: number;
   content?: IrExpr | null;
   embeds?: IrEmbed[];
   buttons?: IrButton[];
+  selects?: IrSelect[];
+  poll?: IrPoll | null;
+  reference?: IrExpr | null;
+  stickers?: IrExpr[];
+  media_urls?: Array<[string, IrExpr]>;
+  pages?: Array<{content?: IrExpr | null; embeds?: IrEmbed[]; line?: number}>;
   timeout?: number | null;
   owner_only?: boolean;
   allow_mentions?: string[];
@@ -283,6 +318,26 @@ export interface IrExprStmt extends IrStmtBase {
   value: IrExpr;
 }
 
+export interface IrEditMessageStmt extends IrStmtBase {
+  op: 'edit_message';
+  target: IrExpr;
+  value?: IrExpr | null;
+  payload?: IrPayload | null;
+}
+
+export interface IrTypingStmt extends IrStmtBase {
+  op: 'typing';
+  channel?: IrExpr | null;
+}
+
+export interface IrAssignIndexStmt extends IrStmtBase {
+  op: 'assign_index';
+  target: IrExpr;
+  index: IrExpr;
+  assign_op?: string;
+  value: IrExpr;
+}
+
 /** IRの命令（文単位）。 */
 export type IrStmt =
   | IrReplyStmt
@@ -306,7 +361,10 @@ export type IrStmt =
   | IrTryStmt
   | IrThrowStmt
   | IrRemindStmt
-  | IrExprStmt;
+  | IrExprStmt
+  | IrEditMessageStmt
+  | IrTypingStmt
+  | IrAssignIndexStmt;
 
 // 📌 宣言
 /** bot宣言。 */
@@ -506,10 +564,42 @@ export interface ButtonPayload {
 }
 
 /** 評価済みpayload。メンションは許可宣言がない限り無効化済み。 */
+export interface SelectPayload {
+  id: string;
+  kind: string;
+  placeholder: string | null;
+  options: Array<{
+    value: Value;
+    label: string;
+    description: string | null;
+    emoji: Value;
+    default: boolean;
+  }>;
+  min_values: number;
+  max_values: number;
+  disabled: boolean;
+  persistent: boolean;
+  channel_types: string[];
+  default: Value;
+}
+
+export interface PollPayload {
+  question: string | null;
+  answers: Array<{text: string; emoji: Value}>;
+  duration_hours: Value;
+  multiple: boolean;
+}
+
 export interface MessagePayload {
   content: string | null;
   embeds: EmbedPayload[];
   buttons: ButtonPayload[];
+  selects: SelectPayload[];
+  poll: PollPayload | null;
+  reference: Value;
+  stickers: Value[];
+  media_urls: Array<[string, string]>;
+  pages: Array<{content: string | null; embeds: EmbedPayload[]}>;
   timeout: number | null;
   owner_only: boolean;
   allow_mentions: string[];
@@ -518,13 +608,22 @@ export interface MessagePayload {
 
 /** reply / send / update / followupのアクション。 */
 export interface MessageAction {
-  kind: 'reply' | 'send' | 'update' | 'followup';
+  kind: 'reply' | 'send' | 'update' | 'followup' | 'edit_message';
   text: string;
   payload?: MessagePayload;
   embeds?: EmbedPayload[];
   buttons?: ButtonPayload[];
+  selects?: SelectPayload[];
+  poll?: PollPayload | null;
+  pages?: Array<{content: string | null; embeds: EmbedPayload[]}>;
   ephemeral?: boolean;
   channel?: Value;
+  target?: Value;
+}
+
+export interface TypingAction {
+  kind: 'typing';
+  channel: Value;
 }
 
 /** logのアクション。 */
@@ -576,7 +675,8 @@ export type Action =
   | ShowModalAction
   | RemindAction
   | DeferAction
-  | DisableComponentsAction;
+  | DisableComponentsAction
+  | TypingAction;
 
 /** 履歴1件。 */
 export interface HistoryEntry {

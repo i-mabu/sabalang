@@ -18,6 +18,8 @@ import type {
   IrStmt,
   MessageAction,
   MessagePayload,
+  PollPayload,
+  SelectPayload,
   ReminderRecord,
   Value,
 } from './types.js';
@@ -130,6 +132,385 @@ export function parseIr(data: unknown): IrProgram {
 }
 
 /** IRを実行するVM。アクションを積み、ホストがDiscordへ反映する。 */
+// 💡 純粋な組み込み（文字列・数値・レコード・リスト）
+const PURE_MISSING = Symbol("pure-missing");
+function pureBuiltin(name: string, args: Value[]): Value | typeof PURE_MISSING {
+  const t = (v: Value): string => toText(v);
+  const n = (v: Value): number => Number(v);
+  const roundHalf = (v: number, d: number): number => {
+    const f = 10 ** d;
+    const r = Math.floor(Math.abs(v) * f + 0.5) / f;
+    const signed = v < 0 ? -r : r;
+    return d <= 0 ? Math.trunc(signed) : signed;
+  };
+  switch (name) {
+    case "trim": case "strip":
+      return args.length === 1 ? t(args[0]).trim() : PURE_MISSING;
+    case "lower": return args.length === 1 ? t(args[0]).toLowerCase() : PURE_MISSING;
+    case "upper": return args.length === 1 ? t(args[0]).toUpperCase() : PURE_MISSING;
+    case "title_case":
+      return args.length === 1
+        ? t(args[0]).toLowerCase().replace(/(^|[^A-Za-z])([a-z])/g,
+            (_, p, c) => p + c.toUpperCase()) : PURE_MISSING;
+    case "capitalize":
+      return args.length === 1
+        ? t(args[0]).charAt(0).toUpperCase() +
+          t(args[0]).slice(1).toLowerCase() : PURE_MISSING;
+    case "reverse_text":
+      return args.length === 1 ? [...t(args[0])].reverse().join("") : PURE_MISSING;
+    case "lines":
+      return args.length === 1 ? t(args[0]).split(/\r\n|\r|\n/).slice(0, 10000) : PURE_MISSING;
+    case "words":
+      return args.length === 1 ? t(args[0]).split(/\s+/).filter(Boolean).slice(0, 10000) : PURE_MISSING;
+    case "is_blank": return args.length === 1 ? !t(args[0]).trim() : PURE_MISSING;
+    case "starts_with": return args.length === 2 ? t(args[0]).startsWith(t(args[1])) : PURE_MISSING;
+    case "ends_with": return args.length === 2 ? t(args[0]).endsWith(t(args[1])) : PURE_MISSING;
+    case "index_of": case "find_text":
+      return args.length === 2 ? t(args[0]).indexOf(t(args[1])) : PURE_MISSING;
+    case "last_index_of":
+      return args.length === 2 ? t(args[0]).lastIndexOf(t(args[1])) : PURE_MISSING;
+    case "remove_prefix": {
+      if (args.length !== 2) return PURE_MISSING;
+      const [a, b] = [t(args[0]), t(args[1])];
+      return b && a.startsWith(b) ? a.slice(b.length) : a;
+    }
+    case "remove_suffix": {
+      if (args.length !== 2) return PURE_MISSING;
+      const [a, b] = [t(args[0]), t(args[1])];
+      return b && a.endsWith(b) ? a.slice(0, -b.length) : a;
+    }
+    case "count_text": {
+      if (args.length !== 2) return PURE_MISSING;
+      if (!t(args[1])) throw new Error("count_text の2番目が空です。");
+      return t(args[0]).split(t(args[1])).length - 1;
+    }
+    case "replace": {
+      if (args.length !== 3) return PURE_MISSING;
+      if (!t(args[1])) throw new Error("replace の2番目が空です。");
+      const r = t(args[0]).split(t(args[1])).join(t(args[2]));
+      if (r.length > 100000) throw new Error("replace の結果が長すぎます。");
+      return r;
+    }
+    case "split": {
+      if (args.length === 1) return t(args[0]).split(/\s+/).filter(Boolean).slice(0, 10000);
+      if (args.length !== 2) return PURE_MISSING;
+      if (!t(args[1])) throw new Error("split の区切りが空です。");
+      const parts = t(args[0]).split(t(args[1]));
+      if (parts.length > 10000) throw new Error("split の結果は10000件までです。");
+      return parts;
+    }
+    case "substring": case "slice_text": {
+      if (args.length < 2 || args.length > 3) return PURE_MISSING;
+      const s = t(args[0]);
+      let start = Math.trunc(n(args[1]));
+      let end = args.length > 2 ? Math.trunc(n(args[2])) : s.length;
+      if (start < 0) start += s.length;
+      if (end < 0) end += s.length;
+      start = Math.min(Math.max(start, 0), s.length);
+      end = Math.min(Math.max(end, 0), s.length);
+      return end >= start ? s.slice(start, end) : "";
+    }
+    case "repeat_text": {
+      if (args.length !== 2) return PURE_MISSING;
+      const c = Math.trunc(n(args[1]));
+      if (c < 0 || c > 10000 || t(args[0]).length * c > 100000) {
+        throw new Error("repeat_text の結果は100000文字までです。");
+      }
+      return t(args[0]).repeat(c);
+    }
+    case "pad_left": case "pad_right": {
+      if (args.length < 2 || args.length > 3) return PURE_MISSING;
+      const width = Math.trunc(n(args[1]));
+      const fill = args.length > 2 ? t(args[2]) : " ";
+      if (width < 0 || width > 10000 || fill.length !== 1) {
+        throw new Error(`${name} の幅は0〜10000、埋める文字は1文字にしてください。`);
+      }
+      return name === "pad_left"
+        ? t(args[0]).padStart(width, fill)
+        : t(args[0]).padEnd(width, fill);
+    }
+    case "truncate_text": {
+      if (args.length < 2 || args.length > 3) return PURE_MISSING;
+      const s = t(args[0]); const limit = Math.trunc(n(args[1]));
+      const suffix = args.length > 2 ? t(args[2]) : "…";
+      if (s.length <= limit) return s;
+      if (limit <= suffix.length) return suffix.slice(0, limit);
+      return s.slice(0, limit - suffix.length) + suffix;
+    }
+    case "parse_number": case "to_number": {
+      if (args.length !== 1) return PURE_MISSING;
+      if (typeof args[0] === "number") return args[0];
+      const v = Number(t(args[0]).trim().replaceAll(",", ""));
+      if (!Number.isFinite(v)) {
+        throw new Error(`${name} で数値にできませんでした: ${t(args[0]).slice(0, 50)}`);
+      }
+      return Number.isInteger(v) ? Math.trunc(v) : v;
+    }
+    case "to_text": case "to_string":
+      return args.length === 1 ? toText(args[0]) : PURE_MISSING;
+    case "format_number": {
+      if (args.length < 1 || args.length > 2) return PURE_MISSING;
+      const d = args.length > 1 ? Math.trunc(n(args[1])) : 0;
+      return n(args[0]).toLocaleString("en-US",
+        {minimumFractionDigits: d, maximumFractionDigits: d});
+    }
+    case "abs_number": return args.length === 1 ? Math.abs(n(args[0])) : PURE_MISSING;
+    case "floor_number": return args.length === 1 ? Math.floor(n(args[0])) : PURE_MISSING;
+    case "ceil_number": return args.length === 1 ? Math.ceil(n(args[0])) : PURE_MISSING;
+    case "round_number":
+      return args.length >= 1 && args.length <= 2
+        ? roundHalf(n(args[0]), args.length > 1 ? Math.trunc(n(args[1])) : 0)
+        : PURE_MISSING;
+    case "percent": case "format_percent": {
+      if (args.length < 1 || args.length > 2) return PURE_MISSING;
+      const d = args.length > 1 ? Math.trunc(n(args[1])) : 1;
+      const v = roundHalf(n(args[0]) * 100, d);
+      return d <= 0 ? `${Math.trunc(v)}%` : `${v.toFixed(d)}%`;
+    }
+    case "clamp_number":
+      return args.length === 3
+        ? Math.min(Math.max(n(args[0]), n(args[1])), n(args[2])) : PURE_MISSING;
+    case "min_number":
+      return args.length === 2 ? Math.min(n(args[0]), n(args[1])) : PURE_MISSING;
+    case "max_number":
+      return args.length === 2 ? Math.max(n(args[0]), n(args[1])) : PURE_MISSING;
+    case "keys": return args.length === 1 ? Object.keys(args[0] as Record<string, Value>) : PURE_MISSING;
+    case "values": case "dict_values":
+      return args.length === 1 ? Object.values(args[0] as Record<string, Value>) : PURE_MISSING;
+    case "entries": case "dict_entries":
+      return args.length === 1
+        ? Object.entries(args[0] as Record<string, Value>).map(([key, value]) => ({key, value}))
+        : PURE_MISSING;
+    case "dict_get": case "get_value":
+      return args.length >= 2 && args.length <= 3
+        ? ((args[0] as Record<string, Value>)[t(args[1])] ?? (args.length > 2 ? args[2] : null))
+        : PURE_MISSING;
+    case "dict_set": case "set_value":
+      if (args.length !== 3) return PURE_MISSING;
+      (args[0] as Record<string, Value>)[t(args[1])] = args[2];
+      return args[0];
+    case "dict_remove": case "remove_key": case "delete_key": {
+      if (args.length !== 2) return PURE_MISSING;
+      const v = (args[0] as Record<string, Value>)[t(args[1])] ?? null;
+      delete (args[0] as Record<string, Value>)[t(args[1])];
+      return v;
+    }
+    case "dict_has": case "has_key":
+      return args.length === 2 ? Object.hasOwn(args[0] as Record<string, Value>, t(args[1])) : PURE_MISSING;
+    case "dict_merge": case "merge_records": case "merge":
+      return args.length === 2 ? {...(args[0] as Record<string, Value>), ...(args[1] as Record<string, Value>)} : PURE_MISSING;
+    case "dict_from_entries": {
+      if (args.length !== 1) return PURE_MISSING;
+      const record: Record<string, Value> = {};
+      for (const item of args[0] as Value[]) {
+        if (item && typeof item === 'object' && !Array.isArray(item) && 'key' in item) {
+          record[toText((item as Record<string, Value>).key)] = (item as Record<string, Value>).value ?? null;
+        } else if (Array.isArray(item) && item.length === 2) {
+          record[toText(item[0])] = item[1];
+        } else {
+          throw new Error("dict_from_entries には key と value を持つレコードのリストが必要です。");
+        }
+      }
+      return record;
+    }
+    case "range": {
+      if (args.length < 1 || args.length > 3) return PURE_MISSING;
+      const nums = args.map((a) => Math.trunc(n(a)));
+      const [start = 0, end = 0, step = 1] = nums.length === 1
+        ? [0, nums[0], 1]
+        : nums.length === 2 ? [nums[0], nums[1], 1] : nums;
+      if (step === 0) throw new Error("range の刻みは0にできません。");
+      const result: Value[] = [];
+      for (let i = start; step > 0 ? i < end : i > end; i += step) {
+        result.push(i);
+        if (result.length > 10000) throw new Error("range は10000件までです。");
+      }
+      return result;
+    }
+    case "enumerate":
+      return args.length === 1
+        ? (args[0] as Value[]).map((value, index) => ({index, value})) : PURE_MISSING;
+    case "sort_list": case "sorted_list": {
+      if (args.length < 1 || args.length > 2) return PURE_MISSING;
+      const items = [...(args[0] as Value[])];
+      items.sort((a, b) => ((a as number) < (b as number) ? -1 : (a as number) > (b as number) ? 1 : 0));
+      if (args.length > 1 && args[1]) items.reverse();
+      return items;
+    }
+    case "reverse_list": case "reversed_list":
+      return args.length === 1 ? [...(args[0] as Value[])].reverse() : PURE_MISSING;
+    case "unique_list": case "unique": {
+      if (args.length !== 1) return PURE_MISSING;
+      const result: Value[] = [];
+      for (const item of args[0] as Value[]) {
+        if (!result.some((r) => JSON.stringify(r) === JSON.stringify(item))) {
+          result.push(item);
+        }
+      }
+      return result;
+    }
+    case "join":
+      return args.length >= 1 && args.length <= 2
+        ? (args[0] as Value[]).map((v) => toText(v))
+            .join(args.length > 1 ? t(args[1]) : "、")
+        : PURE_MISSING;
+    case "first": case "last":
+      return args.length === 1
+        ? ((args[0] as Value[]).length ? (name === 'first' ? (args[0] as Value[])[0] : (args[0] as Value[])[(args[0] as Value[]).length - 1]) : null)
+        : PURE_MISSING;
+    case "sum": {
+      if (args.length !== 1) return PURE_MISSING;
+      const total = (args[0] as Value[]).reduce((acc: number, v: Value) => acc + n(v), 0);
+      return Number.isInteger(total) ? Math.trunc(total) : total;
+    }
+
+    case "now": case "now_text": case "today": case "current_time": {
+      if (args.length > 1) return PURE_MISSING;
+      const record = datetimeRecord(new Date(),
+        args.length ? t(args[0]) : "Asia/Tokyo");
+      if (name === "now") return record;
+      if (name === "now_text") return record.iso;
+      return name === "today" ? record.date : record.time;
+    }
+    case "timestamp":
+      return args.length === 0
+        ? Math.floor(Date.now() / 1000)
+        : args.length === 1
+          ? Math.floor(parseMoment(args[0]).getTime() / 1000)
+          : PURE_MISSING;
+    case "date_parts": case "parse_datetime":
+      return args.length >= 1 && args.length <= 2
+        ? datetimeRecord(parseMoment(args[0],
+            args.length > 1 ? t(args[1]) : "Asia/Tokyo"),
+            args.length > 1 ? t(args[1]) : "Asia/Tokyo")
+        : PURE_MISSING;
+    case "format_datetime": {
+      if (args.length < 2 || args.length > 3) return PURE_MISSING;
+      const zone = args.length > 2 ? t(args[2]) : "Asia/Tokyo";
+      const record = datetimeRecord(parseMoment(args[0], zone), zone);
+      const pad = (v: Value, w = 2) => String(v).padStart(w, "0");
+      return t(args[1])
+        .replaceAll("%Y", String(record.year))
+        .replaceAll("%y", pad(Number(record.year) % 100))
+        .replaceAll("%m", pad(record.month))
+        .replaceAll("%d", pad(record.day))
+        .replaceAll("%H", pad(record.hour))
+        .replaceAll("%M", pad(record.minute))
+        .replaceAll("%S", pad(record.second))
+        .replaceAll("%%", "%");
+    }
+    case "add_seconds": case "add_minutes":
+    case "add_hours": case "add_days": {
+      if (args.length < 2 || args.length > 3) return PURE_MISSING;
+      const factor = {add_seconds: 1, add_minutes: 60,
+        add_hours: 3600, add_days: 86400}[name];
+      const zone = args.length > 2 ? t(args[2]) : "Asia/Tokyo";
+      const shifted = new Date(parseMoment(args[0], zone).getTime() +
+        n(args[1]) * (factor ?? 1) * 1000);
+      return datetimeRecord(shifted, zone).iso;
+    }
+    case "seconds_between": case "minutes_between":
+    case "hours_between": case "days_between":
+    case "is_before": case "is_after": {
+      if (args.length !== 2) return PURE_MISSING;
+      const first = parseMoment(args[0]);
+      const second = parseMoment(args[1]);
+      if (name === "is_before") return first < second;
+      if (name === "is_after") return first > second;
+      const factor = {seconds_between: 1, minutes_between: 60,
+        hours_between: 3600, days_between: 86400}[name];
+      const value = (second.getTime() - first.getTime()) / 1000 / (factor ?? 1);
+      return Number.isInteger(value) ? Math.trunc(value) : value;
+    }
+    case "weekday": case "weekday_name": case "is_today": {
+      if (args.length < 1 || args.length > 2) return PURE_MISSING;
+      const zone = args.length > 1 ? t(args[1]) : "Asia/Tokyo";
+      const record = datetimeRecord(parseMoment(args[0], zone), zone);
+      if (name === "weekday") return record.weekday;
+      if (name === "weekday_name") return record.weekday_name;
+      return record.date === datetimeRecord(new Date(), zone).date;
+    }
+    case "time_until":
+      return args.length === 1
+        ? Math.trunc((parseMoment(args[0]).getTime() - Date.now()) / 1000)
+        : PURE_MISSING;
+    case "duration_text": {
+      if (args.length !== 1) return PURE_MISSING;
+      let seconds = Math.trunc(n(args[0]));
+      const sign = seconds < 0 ? "-" : "";
+      let rest = Math.abs(seconds);
+      const days = Math.floor(rest / 86400); rest %= 86400;
+      const hours = Math.floor(rest / 3600); rest %= 3600;
+      const minutes = Math.floor(rest / 60);
+      const secs = rest % 60;
+      const parts = [];
+      if (days) parts.push(`${days}日`);
+      if (hours) parts.push(`${hours}時間`);
+      if (minutes) parts.push(`${minutes}分`);
+      if (secs || !parts.length) parts.push(`${secs}秒`);
+      return sign + parts.join("");
+    }
+    default:
+      return PURE_MISSING;
+  }
+}
+
+
+// 💡 日時レコード（Python版と同じ項目）
+function datetimeRecord(moment: Date, zone: string): Record<string, Value> {
+  const parts: Record<string, string> = {};
+  for (const part of new Intl.DateTimeFormat("en-CA", {
+    timeZone: zone, year: "numeric", month: "2-digit",
+    day: "2-digit", hour: "2-digit", minute: "2-digit",
+    second: "2-digit", hourCycle: "h23", weekday: "short",
+  }).formatToParts(moment)) {
+    parts[part.type] = part.value;
+  }
+  const weekdayNames = {Mon: "monday", Tue: "tuesday",
+    Wed: "wednesday", Thu: "thursday", Fri: "friday",
+    Sat: "saturday", Sun: "sunday"};
+  const weekdayNumbers = {monday: 1, tuesday: 2, wednesday: 3,
+    thursday: 4, friday: 5, saturday: 6, sunday: 7};
+  const weekdayName = weekdayNames[parts.weekday as keyof typeof weekdayNames];
+  const date = `${parts.year}-${parts.month}-${parts.day}`;
+  const time = `${parts.hour}:${parts.minute}:${parts.second}`;
+  // 💡 isoのオフセットはUTCとの差から求める
+  const asUtc = Date.UTC(Number(parts.year), Number(parts.month) - 1,
+    Number(parts.day), Number(parts.hour), Number(parts.minute),
+    Number(parts.second));
+  const offsetMinutes = Math.round((asUtc - moment.getTime()) / 60000);
+  const sign = offsetMinutes < 0 ? "-" : "+";
+  const abs = Math.abs(offsetMinutes);
+  const offset = `${sign}${String(Math.floor(abs / 60)).padStart(2, "0")}:` +
+    `${String(abs % 60).padStart(2, "0")}`;
+  return {
+    iso: `${date}T${time}${offset}`, date, time,
+    year: Number(parts.year), month: Number(parts.month),
+    day: Number(parts.day), hour: Number(parts.hour),
+    minute: Number(parts.minute), second: Number(parts.second),
+    weekday: weekdayNumbers[weekdayName as keyof typeof weekdayNumbers],
+    weekday_name: weekdayName,
+    timestamp: Math.floor(moment.getTime() / 1000),
+    timezone: zone,
+  };
+}
+function parseMoment(value: Value, zone = 'Asia/Tokyo'): Date {
+  if (value && typeof value === "object") {
+    value = (value as Record<string, Value>).timestamp ?? (value as Record<string, Value>).iso ?? (value as Record<string, Value>).date ?? value;
+  }
+  if (typeof value === "number") return new Date(value * 1000);
+  const text = toText(value).trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(text)) {
+    return new Date(`${text}T00:00:00+09:00`);
+  }
+  const parsed = new Date(text);
+  if (Number.isNaN(parsed.getTime())) {
+    throw new Error(`日時 ${text.slice(0, 60)} を読み取れませんでした。`);
+  }
+  return parsed;
+}
+
+
 export class IrVm {
   readonly ir: IrProgram;
   actions: Action[] = [];
@@ -403,12 +784,74 @@ export class IrVm {
       disabled: Boolean(button.disabled),
       persistent: Boolean(button.persistent),
     }));
+    const selects: SelectPayload[] = (payload.selects ?? []).map((sel) => ({
+      id: sel.id,
+      kind: sel.kind ?? 'string',
+      placeholder: sel.placeholder
+        ? neutralizeMentions(toText(this.expr(sel.placeholder, scope)), allow)
+        : null,
+      options: (sel.options ?? []).map((o) => ({
+        value: this.expr(o.value, scope),
+        label: neutralizeMentions(toText(this.expr(o.label, scope)), allow),
+        description: o.description
+          ? neutralizeMentions(toText(this.expr(o.description, scope)), allow)
+          : null,
+        emoji: o.emoji ? this.expr(o.emoji, scope) : null,
+        default: Boolean(o.default),
+      })),
+      min_values: sel.min_values ?? 1,
+      max_values: sel.max_values ?? 1,
+      disabled: Boolean(sel.disabled),
+      persistent: Boolean(sel.persistent),
+      channel_types: sel.channel_types ?? [],
+      default: sel.default ? this.expr(sel.default, scope) : null,
+    }));
+    const poll: PollPayload | null = payload.poll
+      ? {
+          question: payload.poll.question
+            ? neutralizeMentions(
+                toText(this.expr(payload.poll.question, scope)),
+                allow,
+              )
+            : null,
+          answers: (payload.poll.answers ?? []).map((a) => ({
+            text: neutralizeMentions(toText(this.expr(a.text, scope)), allow),
+            emoji: a.emoji ? this.expr(a.emoji, scope) : null,
+          })),
+          duration_hours: payload.poll.duration_hours
+            ? this.expr(payload.poll.duration_hours, scope)
+            : null,
+          multiple: Boolean(payload.poll.multiple),
+        }
+      : null;
     return {
       content: payload.content
         ? neutralizeMentions(toText(this.expr(payload.content, scope)), allow)
         : null,
       embeds,
       buttons,
+      selects,
+      poll,
+      reference: payload.reference
+        ? this.expr(payload.reference, scope)
+        : null,
+      stickers: (payload.stickers ?? []).map((st) => this.expr(st, scope)),
+      media_urls: (payload.media_urls ?? []).map(
+        ([kind, url]): [string, string] => [
+          kind,
+          toText(this.expr(url, scope)),
+        ],
+      ),
+      pages: (payload.pages ?? []).map((page) => ({
+        content: page.content
+          ? neutralizeMentions(toText(this.expr(page.content, scope)), allow)
+          : null,
+        embeds:
+          this.payload(
+            {embeds: page.embeds ?? [], allow_mentions: allow},
+            scope,
+          )?.embeds ?? [],
+      })),
       timeout: payload.timeout ?? null,
       owner_only: Boolean(payload.owner_only),
       allow_mentions: allow,
@@ -437,6 +880,9 @@ export class IrVm {
       action.payload = payload;
       action.embeds = payload.embeds;
       action.buttons = payload.buttons;
+      action.selects = payload.selects;
+      action.poll = payload.poll;
+      action.pages = payload.pages;
     }
     return action;
   }
@@ -652,6 +1098,47 @@ export class IrVm {
           }
         }
         break;
+      case 'assign_index': {
+        const target = this.expr(stmt.target, scope);
+        const index = this.expr(stmt.index, scope);
+        if (!target || typeof target !== 'object') {
+          throw new Error(
+            '代入先が見つかりません。レコードかリストへ代入してください。',
+          );
+        }
+        const record = target as Record<string, Value>;
+        record[String(index)] = this.applyAssign(
+          record[String(index)],
+          this.expr(stmt.value, scope),
+          stmt.assign_op ?? '=',
+        );
+        break;
+      }
+      case 'edit_message': {
+        const target = this.expr(stmt.target, scope);
+        const action = this.messageAction('edit_message', stmt, scope);
+        action.target =
+          target && typeof target === 'object' && !Array.isArray(target)
+            ? ((target as Record<string, Value>).id ??
+              (target as Record<string, Value>).name)
+            : toText(target);
+        this.actions.push(action);
+        break;
+      }
+      case 'typing': {
+        const channel = stmt.channel ? this.expr(stmt.channel, scope) : null;
+        this.actions.push({
+          kind: 'typing',
+          channel:
+            channel && typeof channel === 'object' && !Array.isArray(channel)
+              ? ((channel as Record<string, Value>).id ??
+                (channel as Record<string, Value>).name)
+              : channel !== null
+                ? toText(channel)
+                : null,
+        });
+        break;
+      }
       case 'expr':
         this.expr(stmt.value, scope);
         break;
@@ -818,9 +1305,9 @@ export class IrVm {
     scope: Record<string, Value>,
   ): Value {
     const args = expr.args.map((a) => this.expr(a, scope));
-    if (expr.name === 'append' && args.length === 2) {
+    if ((expr.name === 'append' || expr.name === 'push') && args.length === 2) {
       (args[0] as Value[]).push(args[1]);
-      return null;
+      return args[0];
     }
     if ((expr.name === 'len' || expr.name === 'count') && args.length === 1) {
       const target = args[0] as {length?: number};
@@ -916,6 +1403,8 @@ export class IrVm {
     if (expr.name === 'list_reminders' && args.length === 0) {
       return structuredClone(this.pendingReminders);
     }
+    const pure = pureBuiltin(expr.name, args);
+    if (pure !== PURE_MISSING) return pure;
     const fn = this.functions.get(expr.name);
     if (fn) {
       const inner: Record<string, Value> = {...scope};

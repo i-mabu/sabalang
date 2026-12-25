@@ -9,10 +9,10 @@ Javaの方式を参考に、`.saba` を一度中間表現（バイトコード�
 bot.saba ── saba compile ──> bot.ir.json ──┬─ Python実行系（参照実装）
                                            ├─ Node.js実行系（discord.js接続）
                                            ├─ TypeScript実行系
-                                           ├─ Go実行系（dry-run）
-                                           ├─ C#実行系（dry-run）
-                                           ├─ Java実行系（dry-run）
-                                           └─ Rust実行系（dry-run）
+                                           ├─ Go実行系（標準ライブラリ接続）
+                                           ├─ C#実行系（標準ライブラリ接続）
+                                           ├─ Java実行系（標準ライブラリ接続）
+                                           └─ Rust実行系（Cargo接続）
 ```
 
 ## 方式の比較と結論
@@ -31,23 +31,27 @@ bot.saba ── saba compile ──> bot.ir.json ──┬─ Python実行系（
 | Python | `src/sabalang/ir_vm.py`、本体はdiscord.py | 対応 | 本体で対応 | 参照実装。IRの意味論の正本 |
 | Node.js | `runtimes/node/saba-vm.mjs` | 対応 | discord.jsで対応 | slash／context menu／prefix／button／modal／schedule／reminder、Embed・ボタンpayload |
 | TypeScript | `runtimes/typescript/` | 対応 | discord.jsで対応 | 型付き入口。依存はpackage-lockで固定 |
-| Go | `runtimes/go/main.go` | 対応 | 未対応 | 標準ライブラリのみ。discordgoは依存固定・監査・実接続検証を整えてから追加 |
-| C# | `runtimes/csharp/` | 対応 | 未対応 | 外部依存なし。Discord.Netは依存固定と検証を整えてから追加 |
-| Java | `runtimes/java/` | 対応 | 未対応 | 外部依存なし。JDAは依存固定と検証を整えてから追加 |
-| Rust | `runtimes/rust/` | 対応 | 未対応 | 外部クレートなし。serenityは依存固定と検証を整えてから追加 |
+| Go | `runtimes/go/` | 対応 | 標準ライブラリで対応 | 外部依存なし。Gateway WebSocketとRESTを標準ライブラリで実装 |
+| C# | `runtimes/csharp/` | 対応 | 標準ライブラリで対応 | 外部依存なし。ClientWebSocketとHttpClientで実装 |
+| Java | `runtimes/java/` | 対応 | 標準ライブラリで対応 | 外部依存なし。java.net.httpで実装（JDK 11以降） |
+| Rust | `runtimes/rust/` | 対応 | Cargoプロジェクトで対応 | dry-run単体は外部クレートなし。実接続は`runtimes/rust/discord/`、依存はCargo.lockで固定 |
 
-dry-run対応の言語でも、IRの宣言・文・式・store・history・
-reminder・Embed／ボタンpayloadは同じ意味で実行します。
-実接続が未対応の言語でBotを動かす場合は、Python本体か
-Node.js実行系を使ってください。Go／C#／Java／Rustの実接続を
-入れない理由は、Discordライブラリの依存を固定し、脆弱性監査と
-実接続検証まで含めて安全に配布する形がまだ整っていないためです。
-依存を雑に足すと、初心者が古い・危ない版を掴む危険があるため、
-dry-runで意味をそろえたうえで段階的に追加します。
+全言語で、IRの宣言・文・式・store・history・reminder・
+Embed／ボタン／選択メニュー／投票payloadは同じ意味で実行します。
+実接続のトークンは、どの言語でもランタイムだけが環境変数
+`DISCORD_TOKEN` から読み、プログラムからは見えません。
+Go／C#／JavaはDiscordライブラリへ依存せず標準ライブラリだけで
+接続するため、依存固定と脆弱性監査の対象は言語自体の更新だけです。
+Rust実接続は最小依存（tungstenite／serde_json／ureq）を
+Cargo.lockで固定し、CIで`cargo build --locked`と監査を行います。
+実Discord接続の検証は、テスト用Botとテスト用サーバーで
+コマンド登録・返信・ボタン／選択メニュー操作を一度ずつ行う手順を
+各ランタイムREADMEに置いています。未検証の言語は、その旨を
+READMEとリリース文に明記します。
 
 ## 現在の対応範囲
 
-- IRの版は3。各実行系は版1・2・3を読み、未知の版は
+- IRの版は4。各実行系は版1・2・3・4を読み、未知の版は
   日本語エラーで拒否する
 - bot宣言（intents・プレゼンス・prefix・timezone・
   reminder_restart）、`on ready` / `on message` /
@@ -58,8 +62,11 @@ dry-runで意味をそろえたうえで段階的に追加します。
 - 関数、reply / send / update / followup / defer / log、
   if / for / while / break / continue / try / throw、変数と式
   （レコード・メソッド呼び出しを含む）
-- Embed・ボタンpayload（content、Embed項目・field、ボタン、
-  timeout、owner_only、allow_mentions、allow_targets）
+- Embed・ボタン・選択メニュー（string／user／role／channel／
+  mentionable）・投票・ページ送りpayload（content、Embed項目・
+  field、ボタン、選択肢、投票の質問と回答、timeout、owner_only、
+  allow_mentions、allow_targets、返信参照、ステッカー、
+  メディアURL）
 - store（guild / member / global、項目の代入・reset・
   member_store_for / guild_store_for）。保存先ファイルは
   ホストが指定した場合だけ実行系が書き、プログラムからは
@@ -74,10 +81,15 @@ dry-runで意味をそろえたうえで段階的に追加します。
   実行できる
 - modal（宣言・show_modal・送信ハンドラ）。Node.js実接続では
   入力フォームを表示し、送信値を受け取る
-- 選択メニュー、ページ送り、Components V2レイアウト、投票、
-  添付・ステッカー・メディアURL、返信参照、Discord操作の文は
+- edit_message文、typing文、レコード／リストへの添字代入
+- 純粋な組み込み（文字列・数値・レコード・リスト・日時の
+  変換と整形）。ファイル・ネットワーク・プロセス・環境変数へ
+  触れる組み込みはIRに入れない
+- Components V2レイアウト、添付ファイル、Discord操作の文
+  （モデレーション・スレッド・ボイス・ギルド操作など）は
   IR未対応で、変換時に原因と次の一手を含む日本語エラーになる。
-  Python版ではそのまま実行できる
+  Python版ではそのまま実行できる。添付はファイルアクセスに
+  つながるため、安全機構の境界としてIRへ入れない
 
 ## IR仕様
 
@@ -88,7 +100,7 @@ IRはUTF-8のJSONオブジェクトです。
 | キー | 型 | 内容 |
 |---|---|---|
 | `format` | string | 常に `sabalang-ir` |
-| `version` | number | 現在は `3`。実行系は未知の版を拒否する |
+| `version` | number | 現在は `4`。実行系は未知の版を拒否する |
 | `bot` | object | `name`、`intents`、プレゼンス、`prefix`、`timezone`、`reminder_restart` |
 | `handlers` | array | `event`、`target_id`、`permissions`、`guild_only`、`body`、`line` |
 | `commands` | array | スラッシュコマンド。`path` はサブコマンド経路 |
@@ -118,6 +130,9 @@ IRはUTF-8のJSONオブジェクトです。
 | `if` | `condition`、`then`、`else` | 条件分岐 |
 | `let` / `assign` | `name`、`value`、`assign_op` | 変数への代入 |
 | `assign_property` | `target`、`name`、`value`、`assign_op` | store項目などへの代入 |
+| `assign_index` | `target`、`index`、`value`、`assign_op` | レコード／リストへの添字代入 |
+| `edit_message` | `target`、`value`、`payload` | 既存メッセージの編集 |
+| `typing` | `channel` | 入力中表示 |
 | `reset` | `target` | store項目を既定値へ戻す |
 | `show_modal` | `modal`、`defaults` | モーダル表示 |
 | `defer` | `ephemeral`、`thinking` | 考え中表示 |
@@ -132,15 +147,24 @@ IRはUTF-8のJSONオブジェクトです。
 | `expr` | `value` | 式文 |
 
 `payload` は `null` か、`content`（式またはnull）、`embeds`、
-`buttons`、`timeout`、`owner_only`、`allow_mentions`、
-`allow_targets` を持つオブジェクトです。Embedは `items`
-（`[キー, 式, 行]` の並び）と `fields`（`name` / `value` の式、
-`inline`）を持ちます。ボタンは `id`、`label`（式）、`style`、
-`url`（式またはnull）、`emoji`（式またはnull）、`disabled`、
-`persistent` を持ちます。
+`buttons`、`selects`、`poll`、`reference`、`stickers`、
+`media_urls`、`pages`、`timeout`、`owner_only`、
+`allow_mentions`、`allow_targets` を持つオブジェクトです。
+Embedは `items`（`[キー, 式, 行]` の並び）と `fields`
+（`name` / `value` の式、`inline`）を持ちます。ボタンは `id`、
+`label`（式）、`style`、`url`（式またはnull）、`emoji`
+（式またはnull）、`disabled`、`persistent` を持ちます。
+選択メニューは `id`、`kind`、`placeholder`（式）、`options`
+（`value` / `label` / `description` / `emoji` / `default`）、
+`min_values`、`max_values`、`disabled`、`persistent`、
+`channel_types`、`default`（式またはnull）を持ちます。投票は
+`question`（式）、`answers`（`text` / `emoji`）、
+`duration_hours`（式）、`multiple` を持ちます。ページは
+`content`（式またはnull）と `embeds` の並びです。
 
 dry-runのアクションでは、評価済みpayloadを `payload`、`embeds`、
-`buttons` として出し、本文は `text` に入れます。
+`buttons`、`selects`、`poll`、`pages` として出し、本文は
+`text` に入れます。
 
 ### 式（expression）
 
@@ -164,8 +188,14 @@ dry-runのアクションでは、評価済みpayloadを `payload`、`embeds`、
 `integer`、`member_store_for`、`guild_store_for`、
 `append_record`、`recent_records`、`count_records`、
 `reminder_count`、`schedule_reminder`、`cancel_reminder`、
-`list_reminders` です。知らない名前のエラーには、近い名前が
-1件だけある場合に「もしかして ○○ ですか」を付けてください。
+`list_reminders` に加え、純粋な文字列・数値・レコード・
+リスト・日時組み込み（`trim`、`upper`、`join`、`sort_list`、
+`round_number`、`percent`、`keys`、`range`、`now`、
+`format_datetime`、`duration_text` など）です。正確な一覧と
+意味論はPython参照実装 `src/sabalang/ir_vm.py` とNode.js実行系
+`runtimes/node/saba-vm.mjs` の純粋組み込み実装を正本とします。
+知らない名前のエラーには、近い名前が1件だけある場合に
+「もしかして ○○ ですか」を付けてください。
 
 ### dry-runの実行順とアクション
 
@@ -183,7 +213,7 @@ dry-runのアクションでは、評価済みpayloadを `payload`、`embeds`、
 
 アクションはJSON配列で、主な `kind` は `reply`、`send`、
 `update`、`followup`、`log`、`show_modal`、`defer`、
-`disable_components`、`remind` です。標準出力はUTF-8の
+`disable_components`、`remind`、`edit_message`、`typing` です。標準出力はUTF-8の
 JSON1行に固定してください。
 
 ### 新しいランタイムを書く手順
@@ -210,8 +240,8 @@ go run runtimes/go/main.go ir-bot.ir.json --dry-run
 
 各言語の入口とビルド方法は、それぞれの
 `runtimes/<言語>/README.md` を参照してください。実接続は
-Python本体、Node.js実行系、TypeScript実行系を使います。Node.js／TypeScript実接続では
-トークンを環境変数 `DISCORD_TOKEN` で渡します。
+Python本体と全ランタイムで使えます。どの言語でもトークンは
+環境変数 `DISCORD_TOKEN` で渡し、プログラムからは見えません。
 
 ## 安全機構と初心者向けの方針
 

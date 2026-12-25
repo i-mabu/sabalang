@@ -51,7 +51,7 @@
 <main id="top">
   <section class="hero">
     <svg class="hero-saba" aria-hidden="true"><use href="#saba"/></svg>
-    <p class="eyebrow">鯖（サーバー）で泳ぐDiscordbot専用言語 ・ v0.26.0 ・ MIT License</p>
+    <p class="eyebrow">鯖（サーバー）で泳ぐDiscordbot専用言語 ・ v0.27.0 ・ MIT License</p>
     <h1>安全機構の上で、<br>Discordbotを書く。</h1>
     <p class="lead">SabaLangは、汎用プログラミング言語ではなく、Discordbotを書くためだけの初心者向け言語です。構文は英語、エラーは行番号付きの日本語。トークンは環境変数だけ、メンションは既定で無効、危険な操作は明示宣言が必要です。任意のコード実行や無制限のファイル・ネットワーク操作はできません。</p>
     <div class="hero-actions">
@@ -115,7 +115,7 @@ python3 --version</code></pre></div>
       <li>
         <h3>2. 1コマンドで導入する</h3>
         <p>おすすめは <code>pipx</code> です。<code>uv</code> でも同じ形で入れられます。</p>
-        <div class="code-block"><button class="copy" data-copy="code-install" type="button">コピー</button><pre id="code-install"><code>pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.26.0"
+        <div class="code-block"><button class="copy" data-copy="code-install" type="button">コピー</button><pre id="code-install"><code>pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.27.0"
 saba --version</code></pre></div>
         <p class="note"><code>pip</code> が使えない場合は <code>python -m pip</code>（Windowsは <code>py -m pip</code>）。<code>externally-managed-environment</code> と出たら、OS全体へ無理に入れず pipx / uv tool / 仮想環境を使ってください。</p>
       </li>
@@ -242,21 +242,22 @@ saba test examples</code></pre></div>
 
   <section id="languages" class="section">
     <h2>対応言語と対応範囲</h2>
-    <p><code>.saba</code> を一度中間表現（IR、現在は版3）へコンパイルし、各言語の実行系が同じIRを読みます。意味論はIRに一本化され、行番号と日本語エラーもIRに保持されます。</p>
+    <p><code>.saba</code> を一度中間表現（IR、現在は版4）へコンパイルし、各言語の実行系が同じIRを読みます。意味論はIRに一本化され、行番号と日本語エラーもIRに保持されます。</p>
     <div class="table-wrap"><table>
       <thead><tr><th>言語</th><th>dry-run</th><th>実Discord接続</th><th>備考</th></tr></thead>
       <tbody>
         <tr><td>Python</td><td>対応</td><td>本体で対応</td><td>参照実装。IRの意味論の正本</td></tr>
         <tr><td>Node.js</td><td>対応</td><td>discord.jsで対応</td><td>slash / context menu / prefix / button / modal / schedule / reminder</td></tr>
         <tr><td>TypeScript</td><td>対応</td><td>discord.jsで対応</td><td>型付き入口。依存はpackage-lockで固定</td></tr>
-        <tr><td>Go</td><td>対応</td><td>未対応</td><td>標準ライブラリのみ</td></tr>
-        <tr><td>C#</td><td>対応</td><td>未対応</td><td>外部依存なし</td></tr>
-        <tr><td>Java</td><td>対応</td><td>未対応</td><td>外部依存なし</td></tr>
-        <tr><td>Rust</td><td>対応</td><td>未対応</td><td>外部クレートなし</td></tr>
+        <tr><td>Go</td><td>対応</td><td>対応</td><td>標準ライブラリのみで接続</td></tr>
+        <tr><td>C#</td><td>対応</td><td>対応</td><td>外部依存なし、標準ライブラリで接続</td></tr>
+        <tr><td>Java</td><td>対応</td><td>対応</td><td>外部依存なし、JDK標準ライブラリで接続</td></tr>
+        <tr><td>Rust</td><td>対応</td><td>対応</td><td>dry-run単体は外部クレートなし、実接続はCargo.lockで依存固定</td></tr>
       </tbody>
     </table></div>
     <p>言語としての対応範囲は、対応範囲表140件のうち意図的に対応しない7件を除く133件が対応済みです。任意ファイル読み書き、非同期の直接記述、クラス、URL再生、Go Live（画面共有）は意図的に対象外です。詳しくは日本語マニュアルの<a href="https://github.com/i-mabu/sabalang/blob/main/README.ja.md#%E6%9C%AA%E5%AE%9F%E8%A3%85%E7%AF%84%E5%9B%B2">「未実装範囲」節</a>を見てください。</p>
-    <p class="note">Go / C# / Java / Rustの実接続は、Discordライブラリの依存固定・脆弱性監査・実接続検証を整えてから追加します。実接続にはPython本体、Node.js、TypeScriptを使ってください。仕様は <a href="https://github.com/i-mabu/sabalang/blob/main/IR.md">IR.md</a> にあります。</p>
+   
+    <p class="note">全言語で実Discord接続に対応しました。Go / C# / JavaはDiscordライブラリへ依存せず標準ライブラリだけで接続し、Rust実接続は最小依存をCargo.lockで固定してCIで監査します。トークンはどの言語でもランタイムだけが環境変数 DISCORD_TOKEN から読み、プログラムからは見えません。選択メニュー・投票・ページ送り・返信参照・純粋組み込みもIR版4で全言語共通になりました。仕様は <a href="https://github.com/i-mabu/sabalang/blob/main/IR.md">IR.md</a> にあります。</p>
   </section>
 
   <section id="changelog" class="section">
@@ -302,7 +303,7 @@ saba test examples</code></pre></div>
 </main>
 
 <footer>
-  <p><svg class="foot-fish"><use href="#saba"/></svg> SabaLang v0.26.0 — 安全機構の上で動く初心者向けDiscordbot専用言語</p>
+  <p><svg class="foot-fish"><use href="#saba"/></svg> SabaLang v0.27.0 — 安全機構の上で動く初心者向けDiscordbot専用言語</p>
   <p><a href="https://github.com/i-mabu/sabalang">github.com/i-mabu/sabalang</a></p>
 </footer>
 <script src="main.js"></script>
