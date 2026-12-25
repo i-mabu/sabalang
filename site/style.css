@@ -173,3 +173,131 @@ pre.wrap{white-space:pre-wrap;word-break:break-word}
   .button.small{padding:8px 12px}
   h1{font-size:1.75rem}
 }
+
+/* 🐟 モーション: 鯖の群れ・泡・波・浮き上がり。transformとopacity中心で軽く保つ */
+/* 💡 尾びれと胸びれのしなり（symbol内の元要素へ効かせ、useの複製にも反映させる） */
+.saba-tail{transform-box:fill-box;transform-origin:0% 50%;animation:tail-wag 1.15s ease-in-out infinite alternate}
+.saba-fin{transform-box:fill-box;transform-origin:18% 0%;animation:fin-flap 1.15s ease-in-out infinite alternate}
+@keyframes tail-wag{from{transform:rotate(-6deg)}to{transform:rotate(6deg)}}
+@keyframes fin-flap{from{transform:rotate(-4deg)}to{transform:rotate(9deg)}}
+/* 🐟 群れの流れ: 向きごとに分け、速度と位相をずらして泳がせる */
+.swim.s4{width:190px;top:218px;right:17vw;opacity:.1}
+.swim.s5{width:122px;top:calc(46% + 96px);left:7vw;opacity:.08}
+.swim.s6{width:96px;bottom:21%;right:23vw;opacity:.09}
+.swim.s1,.swim.s4,.swim.s6{animation:swim-left 11s ease-in-out infinite alternate}
+.swim.s3{animation:swim-left 9s ease-in-out -2s infinite alternate}
+.swim.s2,.swim.s5{animation:swim-right 14s ease-in-out infinite alternate}
+.swim.s4{animation-delay:-4s}
+.swim.s5{animation-delay:-6s}
+.swim.s6{animation-delay:-2.5s}
+@keyframes swim-left{
+  from{transform:translate(0,0) scaleX(-1) rotate(1.2deg)}
+  to{transform:translate(-52px,16px) scaleX(-1) rotate(-1.6deg)}}
+@keyframes swim-right{
+  from{transform:translate(0,0) rotate(-1deg)}
+  to{transform:translate(58px,-14px) rotate(1.4deg)}}
+/* 🫧 泡: JSが大小・速度・ゆらぎの違う泡を生成し、下から立ち上らせる */
+.bubble{position:absolute;bottom:-44px;left:var(--x);width:var(--s);height:var(--s);
+  border-radius:50%;border:1px solid rgba(191,243,226,.55);
+  background:radial-gradient(circle at 32% 30%,rgba(255,255,255,.75),rgba(191,243,226,.12) 55%,transparent 72%);
+  opacity:0;animation:bubble-rise var(--d) linear var(--delay) infinite}
+html[data-theme="light"] .bubble{border-color:rgba(14,124,140,.4);
+  background:radial-gradient(circle at 32% 30%,rgba(255,255,255,.9),rgba(63,208,201,.14) 55%,transparent 72%)}
+@keyframes bubble-rise{
+  0%{transform:translate3d(0,0,0);opacity:0}
+  8%{opacity:var(--o)}
+  30%{transform:translate3d(var(--sway),-34vh,0)}
+  55%{transform:translate3d(calc(var(--sway) * -1),-58vh,0)}
+  80%{transform:translate3d(var(--sway),-86vh,0);opacity:var(--o)}
+  100%{transform:translate3d(0,-112vh,0);opacity:0}}
+/* 🌊 底の波のうねり: 横へゆっくり往復させて寄せては返す */
+.waves{left:-60px;right:-60px;animation:wave-sway 9s ease-in-out infinite alternate}
+@keyframes wave-sway{
+  from{transform:translate3d(-26px,4px,0)}
+  to{transform:translate3d(26px,-5px,0)}}
+/* 🌊 見出しの下線: 鯖の縞が潮の流れのように進む */
+.section h2{position:relative;border-bottom:none;padding-bottom:14px}
+.section h2::after{content:"";position:absolute;left:0;right:0;bottom:0;height:6px;border-radius:3px;
+  background-image:repeating-linear-gradient(90deg,var(--accent) 0 16px,transparent 16px 28px);
+  background-size:28px 100%;animation:dash-flow 1.7s linear infinite}
+@keyframes dash-flow{from{background-position:0 0}to{background-position:28px 0}}
+/* 🐟 ヒーローの鯖はゆったり漂い、要素は順に浮かび上がる */
+.hero-saba{animation:hero-float 5.5s ease-in-out infinite alternate}
+@keyframes hero-float{
+  from{transform:translateY(0) rotate(.4deg)}
+  to{transform:translateY(-11px) rotate(-.8deg)}}
+.hero .eyebrow,.hero h1,.hero .lead,.hero-actions,.fact-list{
+  animation:rise-in .8s cubic-bezier(.22,.8,.32,1) both}
+.hero h1{animation-delay:.08s}
+.hero .lead{animation-delay:.16s}
+.hero-actions{animation-delay:.24s}
+.fact-list{animation-delay:.32s}
+@keyframes rise-in{from{opacity:0;transform:translateY(18px)}to{opacity:1;transform:translateY(0)}}
+/* 🫧 スクロールで節とカードが浮かび上がる（JSが.revealを付けたときだけ隠す） */
+html.reveal .reveal-target{opacity:0;transform:translateY(20px);
+  transition:opacity .7s ease,transform .7s cubic-bezier(.22,.8,.32,1),
+    box-shadow .35s ease,border-color .35s ease}
+html.reveal .reveal-target.in{opacity:1;transform:translateY(0)}
+/* ✨ カードとボタンのホバー: 浮き上がりと鯖色の縁の光 */
+.card,.steps>li,.feature-list li,.fact-list li{
+  transition:transform .35s cubic-bezier(.22,.8,.32,1),box-shadow .35s ease,border-color .35s ease}
+.card:hover,.steps>li:hover{transform:translateY(-4px);border-color:var(--accent);
+  box-shadow:var(--shadow),0 0 0 1px var(--accent),0 14px 34px rgba(39,163,165,.28)}
+.feature-list li:hover{transform:translateX(5px);border-color:var(--accent)}
+.fact-list li:hover{transform:translateY(-2px);border-color:var(--accent);color:var(--text)}
+.button,#theme-toggle,.copy{
+  transition:transform .25s cubic-bezier(.22,.8,.32,1),box-shadow .25s ease,
+    border-color .25s ease,color .25s ease,background-color .25s ease}
+.button:hover,#theme-toggle:hover{transform:translateY(-2px);border-color:var(--accent);
+  box-shadow:0 10px 24px rgba(39,163,165,.3)}
+.button:active,#theme-toggle:active,.copy:active{transform:translateY(0) scale(.97)}
+.button.primary{position:relative;overflow:hidden}
+.button.primary::after{content:"";position:absolute;inset:0;
+  background:linear-gradient(115deg,transparent 32%,rgba(255,255,255,.38) 50%,transparent 68%);
+  transform:translateX(-120%);transition:transform .65s ease;pointer-events:none}
+.button.primary:hover::after{transform:translateX(120%)}
+.copy:hover{border-color:var(--accent);color:var(--accent)}
+.copy.copied{animation:copy-pop .45s cubic-bezier(.22,.8,.32,1)}
+@keyframes copy-pop{0%{transform:scale(1)}40%{transform:scale(1.14)}100%{transform:scale(1)}}
+/* 🧭 ナビの下線が伸び、表の行とリンクが小さく反応する */
+.site-header{transition:box-shadow .35s ease}
+.site-header.scrolled{box-shadow:0 12px 32px rgba(0,0,0,.28)}
+.site-header nav a{position:relative;padding-bottom:3px;transition:color .25s ease}
+.site-header nav a::after{content:"";position:absolute;left:0;right:0;bottom:0;height:2px;
+  border-radius:2px;background:var(--accent);transform:scaleX(0);transform-origin:left;
+  transition:transform .3s cubic-bezier(.22,.8,.32,1)}
+.site-header nav a:hover::after,.site-header nav a:focus-visible::after{transform:scaleX(1)}
+.brand:hover .brand-fish{animation:brand-wiggle .7s ease-in-out}
+@keyframes brand-wiggle{0%,100%{transform:rotate(0)}30%{transform:rotate(-4deg)}65%{transform:rotate(3deg)}}
+.foot-fish{animation:hero-float 4.5s ease-in-out infinite alternate}
+tbody tr{transition:background-color .25s ease}
+tbody tr:hover{background:rgba(63,208,201,.1)}
+.link-list a{display:inline-block;transition:transform .25s ease,color .25s ease}
+.link-list a:hover{transform:translateX(4px)}
+a:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:3px;border-radius:6px}
+/* 🌗 テーマ切替: 色のクロスフェードと、旧背景色の幕が薄れていく */
+html.theme-anim body,html.theme-anim .site-header,html.theme-anim .card,
+html.theme-anim .steps>li,html.theme-anim .feature-list li,html.theme-anim .fact-list li,
+html.theme-anim .button,html.theme-anim #theme-toggle,html.theme-anim table,
+html.theme-anim footer,html.theme-anim .table-wrap{
+  transition:background-color .5s ease,color .5s ease,border-color .5s ease}
+.theme-veil{position:fixed;inset:0;z-index:40;pointer-events:none;opacity:1;
+  transition:opacity .55s ease}
+.theme-veil.fade{opacity:0}
+/* 📱 スマートフォン: 群れを減らし、ナビの下線は丸い札に合わせる */
+@media (max-width:760px){
+  .swim.s4{width:130px;top:300px;right:4vw}
+  .swim.s5{width:92px}
+  .swim.s6{display:none}
+  .site-header nav a{padding-bottom:7px}
+  .site-header nav a::after{display:none}
+  .card:hover,.steps>li:hover{transform:none}
+}
+/* 🛑 動きを減らす設定では、常時アニメーションと出現の隠しを止める */
+@media (prefers-reduced-motion:reduce){
+  html{scroll-behavior:auto}
+  *,*::before,*::after{animation:none!important;transition:none!important}
+  html.reveal .reveal-target{opacity:1;transform:none}
+}
+/* 🖨️ 印刷では出現待ちの要素もすべて出す */
+@media print{html.reveal .reveal-target{opacity:1;transform:none}}
