@@ -1036,8 +1036,6 @@ func (vm *VM) call(expr map[string]interface{},
 		return asFloat(args[0]), nil
 	case name == "integer" && len(args) == 1:
 		return math.Trunc(asFloat(args[0])), nil
-	}
-
 	case name == "append_record" && len(args) == 3:
 		historyName := toText(args[0])
 		var decl map[string]interface{}
@@ -1161,6 +1159,7 @@ func (vm *VM) call(expr map[string]interface{},
 		return len(kept) != len(pending), nil
 	case name == "list_reminders" && len(args) == 0:
 		return vm.pendingReminders(), nil
+	}
 	if fn, ok := vm.functions[name]; ok {
 		inner := map[string]interface{}{}
 		for k, v := range scope {
