@@ -47,6 +47,34 @@ class DependencyLockTest(unittest.TestCase):
             buffer.getvalue().decode("utf-8"),
             "依存関係は一致しています: 17件")
 
+    # 💡 素の環境では同梱道具類を対象にしないよう検査自体を止めること
+    def test_installed_check_requires_virtualenv(self) -> None:
+        lock = {f"pkg{i}": "1.0" for i in range(12)}
+        with self.assertRaises(SystemExit):
+            check_dependencies.check_installed(
+                lock, installed=dict(lock), virtualenv=False)
+        self.assertTrue(check_dependencies.in_virtualenv(
+            prefix="/x/.venv", base_prefix="/x"))
+        self.assertFalse(check_dependencies.in_virtualenv(
+            prefix="/x", base_prefix="/x"))
+
+    # 💡 仮想環境内でもロック外の依存と未導入の空回りは弾くこと
+    def test_installed_check_scoped_to_virtualenv(self) -> None:
+        lock = {f"pkg{i}": "1.0" for i in range(12)}
+        # 💡 ロックどおりなら通る（pip等の土台は対象外）
+        check_dependencies.check_installed(
+            lock, installed={**lock, "pip": "1.0"}, virtualenv=True)
+        with self.assertRaises(SystemExit):
+            check_dependencies.check_installed(
+                lock, installed={**lock, "extra-pkg": "1.0"},
+                virtualenv=True)
+        with self.assertRaises(SystemExit):
+            check_dependencies.check_installed(
+                lock, installed={"pip": "1.0"}, virtualenv=True)
+        with self.assertRaises(SystemExit):
+            check_dependencies.check_installed(
+                lock, installed={**lock, "pkg0": "2.0"}, virtualenv=True)
+
     # 💡 固定でない行や件数不足は空回りとして弾くこと
     def test_lock_rejects_unpinned_and_short(self) -> None:
         with self.assertRaises(SystemExit):

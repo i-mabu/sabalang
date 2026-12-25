@@ -18,6 +18,9 @@ jobs:
     name: test (${{ matrix.os }}, Python ${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
+    env:
+      # 💡 仮想環境のpython（WindowsはScripts配下）
+      VENV_PYTHON: ${{ matrix.os == 'windows-latest' && '.venv/Scripts/python.exe' || '.venv/bin/python' }}
     strategy:
       # 💡 1つの版が落ちても他の版の結果を最後まで出す
       fail-fast: false
@@ -40,19 +43,24 @@ jobs:
       # 💡 宣言とロックがずれていたら導入前に止める
       - name: Check dependency lock
         run: python scripts/check_dependencies.py
+      # 💡 導入先を仮想環境にし、ランナー同梱の道具類と切り分ける
+      - name: Create virtualenv
+        run: python -m venv .venv
       # 💡 テストはdiscord/image拡張に依存するためextras込みで入れ、版はロックで固定する
       - name: Install
+        shell: bash
         run: >-
-          python -m pip install -e ".[discord,image]"
+          "$VENV_PYTHON" -m pip install -e ".[discord,image]"
           -c requirements.lock.txt
-      # 💡 導入された実体がロックどおりか確かめる
+      # 💡 導入された実体がロックどおりか確かめる（対象は仮想環境内だけ）
       - name: Check installed dependencies
-        run: python scripts/check_dependencies.py --installed
+        shell: bash
+        run: '"$VENV_PYTHON" scripts/check_dependencies.py --installed'
       # 💡 テストファイルの取りこぼしで件数が減ったら気づけるようにする
       - name: Check test count
         shell: bash
         run: |
-          python - <<'PY'
+          "$VENV_PYTHON" - <<'PY'
           import unittest
           suite = unittest.TestLoader().discover("tests")
           count = suite.countTestCases()
@@ -64,13 +72,13 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          if ! python -m unittest discover -s tests -v 2>&1 | tee test-output.txt; then
+          if ! "$VENV_PYTHON" -m unittest discover -s tests -v 2>&1 | tee test-output.txt; then
             # 💡 ログを開かなくても失敗したテスト名が読めるようにする
             grep -E "^(FAIL|ERROR):" test-output.txt | while IFS= read -r line; do
               echo "::error::$line"
             done
             # 💡 annotationは件数上限があるため末尾は1件にまとめる
-            python -c "import pathlib; t=pathlib.Path('test-output.txt').read_text(encoding='utf-8',errors='replace'); tail=chr(10).join(t.splitlines()[-40:]); print('::error::'+tail.replace('%','%25').replace(chr(13),'%0D').replace(chr(10),'%0A'))"
+            "$VENV_PYTHON" -c "import pathlib; t=pathlib.Path('test-output.txt').read_text(encoding='utf-8',errors='replace'); tail=chr(10).join(t.splitlines()[-40:]); print('::error::'+tail.replace('%','%25').replace(chr(13),'%0D').replace(chr(10),'%0A'))"
             exit 1
           fi
           if grep -Eq "skipped=[1-9]|\.\.\. skipped" test-output.txt; then
@@ -80,6 +88,8 @@ jobs:
       - name: Check examples
         shell: bash
         run: |
+          # 💡 sabaコマンドは仮想環境側のものを使う
+          export PATH="$PWD/.venv/bin:$PWD/.venv/Scripts:$PATH"
           # 💡 examples追加時に検査漏れしないよう全件を回す
           for f in examples/*.saba; do
             echo "check $f"

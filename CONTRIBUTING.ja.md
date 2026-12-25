@@ -5,10 +5,15 @@
 ## 開発
 
 ```bash
-pip install -e ".[discord,image]" -c requirements.lock.txt
-python -m unittest discover -s tests
-saba test examples
+python -m venv .venv
+.venv/bin/pip install -e ".[discord,image]" -c requirements.lock.txt
+.venv/bin/python -m unittest discover -s tests
+.venv/bin/saba test examples
 ```
+
+- 導入と検査は仮想環境で行います。素の環境ではOSやCIランナーに
+  最初から入っている道具類まで依存検査の対象になるためです
+  （Windowsでは `.venv/Scripts/` 配下を使います）。
 
 - テストは偽Discord環境で回します。テストから実Discordへ接続せず、
   テスト・examples・フィクスチャに実トークンを使わないでください。
@@ -34,7 +39,7 @@ saba test examples
   実接続まわりの影響を見てから取り込んでください。
 - 手で上げる場合は、`pyproject.toml` の固定と
   `requirements.lock.txt` を同じ変更で更新し、
-  `python scripts/check_dependencies.py --installed` と
+  仮想環境のpythonで `scripts/check_dependencies.py --installed` と
   `pip-audit -r requirements.lock.txt --no-deps --disable-pip`
   を通してください。片方だけの更新は CI の一致検査で止まります。
 - 監査の除外は、修正版が無い場合だけ理由と確認日を添えて

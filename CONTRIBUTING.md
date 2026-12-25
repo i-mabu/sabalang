@@ -5,10 +5,15 @@
 ## Development
 
 ```bash
-pip install -e ".[discord,image]" -c requirements.lock.txt
-python -m unittest discover -s tests
-saba test examples
+python -m venv .venv
+.venv/bin/pip install -e ".[discord,image]" -c requirements.lock.txt
+.venv/bin/python -m unittest discover -s tests
+.venv/bin/saba test examples
 ```
+
+- Install and check inside a virtualenv. In a bare environment the
+  dependency check would also see tools bundled with the OS or CI
+  runner (on Windows use `.venv/Scripts/` instead).
 
 - Tests run against the fake Discord environment; never connect to
   real Discord from tests, and never use a real token in tests,
@@ -36,7 +41,8 @@ saba test examples
   the changelog and real-connection impact first.
 - To update by hand, change the pins in `pyproject.toml` and
   `requirements.lock.txt` in the same change, then pass
-  `python scripts/check_dependencies.py --installed` and
+  `scripts/check_dependencies.py --installed` with the
+  virtualenv python and
   `pip-audit -r requirements.lock.txt --no-deps --disable-pip`.
   Updating only one side fails the CI consistency check.
 - Audit ignores are allowed one at a time, only when no fix exists,

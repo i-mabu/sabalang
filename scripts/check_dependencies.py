@@ -3,7 +3,9 @@
 
 使い方:
     python scripts/check_dependencies.py              # 宣言とロックの一致
-    python scripts/check_dependencies.py --installed  # 実体（導入済み）とも一致
+    .venv の python scripts/check_dependencies.py --installed
+        # 実体（導入済み）とも一致。仮想環境で実行すること
+        # （素の環境ではランナー同梱の道具類まで対象になるため）
 """
 
 from __future__ import annotations
@@ -84,13 +86,39 @@ def parse_declared() -> dict[str, str]:
     return declared
 
 
-def check_installed(lock: dict[str, str]) -> None:
-    """導入済みパッケージがロックどおりか確かめる。"""
-    installed = {
-        normalize(dist.metadata["Name"]): dist.version
-        for dist in importlib.metadata.distributions()
-        if dist.metadata["Name"]
-    }
+def in_virtualenv(prefix: str | None = None,
+                  base_prefix: str | None = None) -> bool:
+    """仮想環境の中で実行されているか確かめる。"""
+    return (prefix or sys.prefix) != (base_prefix or sys.base_prefix)
+
+
+def check_installed(lock: dict[str, str],
+                    installed: dict[str, str] | None = None,
+                    virtualenv: bool | None = None) -> None:
+    """導入済みパッケージがロックどおりか確かめる。
+
+    対象はプロジェクトが導入した依存だけに絞るため、仮想環境での
+    実行を必須にする。素の環境ではOSやCIランナーに最初から入って
+    いる道具類（pipx等）まで「ロックに無い」として引っかかる。
+    """
+    if virtualenv is None:
+        virtualenv = in_virtualenv()
+    if not virtualenv:
+        raise SystemExit(
+            "導入実体の検査は仮想環境で実行してください"
+            "（素の環境では同梱の道具類まで対象になります）")
+    if installed is None:
+        installed = {
+            normalize(dist.metadata["Name"]): dist.version
+            for dist in importlib.metadata.distributions()
+            if dist.metadata["Name"]
+        }
+    # 💡 何も入っていない環境で空回りしないよう、実体の件数も見る
+    present = [name for name in lock if name in installed]
+    if len(present) < MIN_LOCK_ENTRIES:
+        raise SystemExit(
+            f"ロックの依存が導入されていません: {len(present)}件"
+            f"（最低{MIN_LOCK_ENTRIES}件）")
     for name, version in lock.items():
         # 💡 環境条件で入らないもの（tzdata等）は未導入を許す
         if name in installed and installed[name] != version:
