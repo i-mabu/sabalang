@@ -5653,9 +5653,6 @@ public class SabaVm {
         } catch (SabaError e) {
             writeLine(true, "エラー: " + e.getMessage());
             System.exit(1);
-        } catch (IOException e) {
-            writeLine(true, "エラー: " + e.getMessage());
-            System.exit(1);
         } catch (StackOverflowError e) {
             writeLine(true, "エラー: 実行が深すぎるため止めました。"
                 + "再帰や入れ子の深さを確認してください。");
