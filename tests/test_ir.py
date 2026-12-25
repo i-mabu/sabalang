@@ -25,7 +25,7 @@ class IrTest(unittest.TestCase):
     def test_ir_format_and_version(self):
         ir = _ir("ping.saba")
         self.assertEqual(ir["format"], "sabalang-ir")
-        self.assertEqual(ir["version"], 1)
+        self.assertEqual(ir["version"], 2)
         self.assertEqual([c["name"] for c in ir["commands"]],
                          ["ping", "echo"])
 
@@ -58,7 +58,8 @@ class IrTest(unittest.TestCase):
             src = Path(tmp) / "x.saba"
             src.write_text(
                 'bot "x" {\n  intents guilds\n}\n'
-                'store guild {\n  points: integer\n}\n',
+                'context_menu user "プロフィール" {\n'
+                '  reply ephemeral "x"\n}\n',
                 encoding="utf-8")
             with self.assertRaises(SabaError) as exc:
                 compile_program(load_program(str(src)))
@@ -100,7 +101,7 @@ class IrTest(unittest.TestCase):
         vm = IrVm(ir)
         vm.run_command("echo", {"text": "@everyone やあ"}, CTX)
         self.assertNotIn("@everyone", vm.actions[0]["text"])
-        loop = {"format": "sabalang-ir", "version": 1,
+        loop = {"format": "sabalang-ir", "version": 2,
                 "bot": {"name": "x", "intents": []},
                 "handlers": [{"event": "ready", "line": 1, "body": [
                     {"op": "while", "line": 2,
@@ -113,11 +114,107 @@ class IrTest(unittest.TestCase):
         with self.assertRaises(SabaError):
             IrVm(loop).run_handler("ready", CTX)
 
+    def test_ir_bot_store_schedule_modal_group(self):
+        # 💡 store・schedule・modal・command_groupがIRで動くこと
+        ir = _ir("ir-bot.saba")
+        self.assertEqual(len(ir["stores"]), 2)
+        self.assertEqual(len(ir["schedules"]), 2)
+        self.assertEqual(len(ir["modals"]), 1)
+        self.assertEqual(ir["command_groups"][0]["name"], "point")
+        ctx = dict(CTX)
+        ctx["guild"] = {"id": "g1"}
+        ctx["member"] = {"id": "m1", "mention": "@テスト"}
+        ctx["message"] = {"content": "おはよう",
+                          "author": {"bot": False}}
+        vm = IrVm(ir)
+        vm.run_handler("ready", ctx)
+        vm.run_handler("message", ctx)
+        vm.run_command("point show", {}, ctx)
+        vm.run_command("feedback", {}, ctx)
+        vm.run_modal("feedback", {"message": "よかった"}, ctx)
+        vm.run_schedule("morning", ctx)
+        vm.run_command("point reset", {}, ctx)
+        vm.run_command("point show", {}, ctx)
+        texts = [a.get("text", "") for a in vm.actions]
+        self.assertIn("ポイント: 1", texts)
+        self.assertIn("ポイント: 0", texts)
+        self.assertEqual(vm.actions[3]["kind"], "show_modal")
+        self.assertIn("ありがとうございます: よかった", texts)
+
+    def test_ir_store_persists_to_host_file(self):
+        # 💡 保存先はホスト指定時のみで、再起動相当でも残ること
+        ir = _ir("ir-bot.saba")
+        ctx = dict(CTX)
+        ctx["guild"] = {"id": "g1"}
+        ctx["member"] = {"id": "m1", "mention": "@テスト"}
+        ctx["message"] = {"content": "おはよう",
+                          "author": {"bot": False}}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "store.json")
+            IrVm(ir, store_path=path).run_handler("message", ctx)
+            vm = IrVm(ir, store_path=path)
+            vm.run_command("point show", {}, ctx)
+            self.assertEqual(vm.actions[0]["text"], "ポイント: 1")
+
+    def test_ir_errors_suggest_close_names(self):
+        vm = IrVm(_ir("ir-bot.saba"))
+        with self.assertRaises(SabaError) as exc:
+            vm.run_command("point sho", {}, CTX)
+        self.assertIn("もしかして point show ですか",
+                      str(exc.exception))
+        with self.assertRaises(SabaError) as exc:
+            vm.run_schedule("mornin", CTX)
+        self.assertIn("もしかして morning ですか",
+                      str(exc.exception))
+
+    def test_node_vm_ir_bot_matches_python(self):
+        vm_path = ROOT / "runtimes/node/saba-vm.mjs"
+        if shutil.which("node") is None:
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            ir_path = Path(tmp) / "ir-bot.ir.json"
+            ir_path.write_text(
+                json.dumps(_ir("ir-bot.saba"),
+                           ensure_ascii=False),
+                encoding="utf-8")
+            out = subprocess.run(
+                ["node", str(vm_path), str(ir_path), "--dry-run"],
+                capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(
+                out.returncode, 0,
+                f"stdout={out.stdout!r} stderr={out.stderr!r}")
+            actions = json.loads(out.stdout)
+            texts = [a.get("text", "") for a in actions]
+            self.assertIn("ポイント: 1", texts)
+            self.assertTrue(any(
+                a["kind"] == "show_modal" for a in actions))
+
     def test_go_runtime_reads_same_ir(self):
         main_go = (ROOT / "runtimes/go/main.go").read_text(
             encoding="utf-8")
         self.assertIn("sabalang-ir", main_go)
         self.assertIn("Version", main_go)
+        self.assertIn("--dry-run", main_go)
+        self.assertIn("show_modal", main_go)
+        # 💡 Goツールチェーンがある環境では実実行も確かめる
+        if shutil.which("go") is None:
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            ir_path = Path(tmp) / "ir-bot.ir.json"
+            ir_path.write_text(
+                json.dumps(_ir("ir-bot.saba"),
+                           ensure_ascii=False),
+                encoding="utf-8")
+            out = subprocess.run(
+                ["go", "run", str(ROOT / "runtimes/go/main.go"),
+                 str(ir_path), "--dry-run"],
+                capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(
+                out.returncode, 0,
+                f"stdout={out.stdout!r} stderr={out.stderr!r}")
+            actions = json.loads(out.stdout)
+            texts = [a.get("text", "") for a in actions]
+            self.assertIn("ポイント: 1", texts)
 
 
 if __name__ == "__main__":

@@ -9,7 +9,7 @@ Discordbot専用言語。拡張子は `.saba`、コマンドは `saba` です。
 
 | 項目 | 内容 |
 |---|---|
-| バージョン | v0.24.0 |
+| バージョン | v0.25.0 |
 | 状態 | 第21段階（実接続の堅牢化） |
 | 実装 | Python 3.11+ |
 | ライセンス | MIT |
@@ -3103,6 +3103,20 @@ saba run --shared-store /var/lib/sabalang/shared.db bot.saba
 saba new mybot --template points
 saba test .
 saba doctor bot.saba
+```
+
+## 中間表現（IR）と各言語の実行系
+
+`saba compile` で `.saba` を中間表現（IR版2、JSON）へ
+コンパイルし、Python・Node.js・Go の各実行系が同じIRを
+読みます。store・schedule・modal・command_group
+（サブコマンド）まで対応しています。対応範囲と安全機構は
+[IR.md](IR.md) を参照してください。
+
+```bash
+saba compile examples/ir-bot.saba --out ir-bot.ir.json
+node runtimes/node/saba-vm.mjs ir-bot.ir.json --dry-run
+go run runtimes/go/main.go ir-bot.ir.json --dry-run
 ```
 
 ## テスト用API（偽Discord環境）

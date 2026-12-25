@@ -65,7 +65,7 @@ jobs:
           suite = unittest.TestLoader().discover("tests")
           count = suite.countTestCases()
           print(f"discovered tests: {count}")
-          assert count >= 585, f"テスト件数が減っています: {count}"
+          assert count >= 614, f"テスト件数が減っています: {count}"
           PY
       # 💡 黙ってskipされたテストがあれば失敗として出す
       - name: Test
@@ -130,6 +130,8 @@ jobs:
           saba run --dry-run examples/phase20.saba --command panel_state
           saba doctor examples/ping.saba
           saba test examples
+          saba compile examples/ir-bot.saba --out /tmp/ir-bot.ir.json
+          node runtimes/node/saba-vm.mjs /tmp/ir-bot.ir.json --dry-run
 
   # 📌 既知の脆弱性がある依存で失敗させる
   audit:
@@ -152,3 +154,26 @@ jobs:
         run: >-
           pip-audit -r requirements.lock.txt --no-deps --disable-pip
           --ignore-vuln CVE-2026-137940
+
+  # 📌 Go実行系を実実行してIRの意味論がそろうことを確かめる
+  go-runtime:
+    name: go runtime dry-run
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.22"
+      - name: Compile IR sample
+        run: |
+          PYTHONPATH=src python -m sabalang.cli compile examples/ir-bot.saba --out /tmp/ir-bot.ir.json
+          PYTHONPATH=src python -m sabalang.cli compile examples/ping.saba --out /tmp/ping.ir.json
+      - name: Run Go runtime
+        run: |
+          go vet runtimes/go/main.go
+          go run runtimes/go/main.go /tmp/ir-bot.ir.json --dry-run
+          go run runtimes/go/main.go /tmp/ping.ir.json --dry-run

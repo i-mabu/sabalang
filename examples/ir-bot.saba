@@ -1,0 +1,79 @@
+# 📌 中間表現（IR）対応のサンプル
+# 💡 store・schedule・modal・command_group を含む形です。
+# saba compile examples/ir-bot.saba --out ir-bot.ir.json で
+# Python・Node.js・Go の各実行系へ渡せます。
+bot "irbot" {
+  intents guilds, guild_messages, message_content
+}
+
+# 💡 メンバーごとの保存領域
+store member {
+  points: number default 0
+}
+
+# 💡 サーバーごとの保存領域
+store guild {
+  greetings: number default 0
+}
+
+on ready {
+  log "IR Botが起動しました"
+}
+
+on message {
+  if message.content contains "おはよう" {
+    guild_store.greetings += 1
+    member_store.points += 1
+    reply "おはようございます。ポイントは {member_store.points}、あいさつは {guild_store.greetings} 回目です"
+  }
+}
+
+# 💡 サブコマンド（/point show、/point reset）
+command_group point {
+  description "ポイントの操作です"
+
+  command show {
+    description "自分のポイントを確認します"
+    reply ephemeral "ポイント: {member_store.points}"
+  }
+
+  command reset {
+    description "自分のポイントを初期化します"
+    reset member_store.points
+    reply ephemeral "ポイントを初期化しました"
+  }
+}
+
+# 💡 モーダル（入力フォーム）
+modal feedback {
+  title "感想を聞かせてください"
+  field message {
+    label "感想"
+    style paragraph
+    required
+    placeholder "自由に書いてください"
+    max_length 500
+  }
+}
+
+command feedback {
+  description "感想フォームを開きます"
+  show_modal feedback
+}
+
+on modal feedback {
+  reply ephemeral "ありがとうございます: {message}"
+}
+
+# 💡 毎日7時の定時実行
+schedule morning {
+  daily at "07:00" timezone "Asia/Tokyo"
+  log "おはようございます。あいさつは通算 {guild_store.greetings} 回です"
+}
+
+# 💡 30分ごとの定時実行
+schedule heartbeat {
+  every 30 minutes
+  global
+  log "稼働確認です"
+}

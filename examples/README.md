@@ -36,6 +36,7 @@ saba test examples
 | `guild-access.saba` | 許可サーバー管理（退出・共有履歴・環境変数上書き） |
 | `local-ai.saba` | 同一マシンのAI・文字起こし連携 |
 | `phase20.saba` | storeの辞書型、セッション状態、招待追跡、数値整形など |
+| `ir-bot.saba` | 中間表現（IR）対応。store・schedule・modal・command_groupをPython／Node.js／Go実行系で共有 |
 
 ## 参考にした考え方
 

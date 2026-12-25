@@ -16,16 +16,29 @@ from . import ast_nodes as ast
 from .errors import SabaError
 
 IR_FORMAT = "sabalang-ir"
-IR_VERSION = 1
+IR_VERSION = 2
+# 💡 実行系が読める版（古いIRもそのまま実行できる）
+SUPPORTED_IR_VERSIONS = (1, 2)
 
 
 # 💡 未対応の構文は黙って落とさず、行番号付きで知らせる
 def _unsupported(node: Any) -> SabaError:
     line = getattr(node, "line", 1)
+    names = {
+        "Reply": "Embedやボタン付きのreply",
+        "Send": "Embedやボタン付きのsend",
+        "Update": "Embedやボタン付きのupdate",
+        "Followup": "Embedやボタン付きのfollowup",
+        "ActionStmt": "Discord操作の文",
+        "Call": "メソッド呼び出し",
+    }
+    label = names.get(type(node).__name__, type(node).__name__)
     return SabaError(
         f"中間表現への変換はまだ対応していません: "
-        f"{type(node).__name__}（{line}行目）。"
-        f"Python版ではそのまま実行できます。", line)
+        f"{label}（{line}行目）。"
+        f"Python版ではそのまま実行できます。"
+        f"IRで使える範囲はIR.mdの「現在の対応範囲」を"
+        f"確認してください。", line)
 
 
 def _expr(expr: Any) -> dict[str, Any]:
@@ -51,6 +64,9 @@ def _expr(expr: Any) -> dict[str, Any]:
     if isinstance(expr, ast.ListLiteral):
         return {"kind": "list", "line": expr.line,
                 "items": [_expr(i) for i in expr.items]}
+    if isinstance(expr, ast.RecordLiteral):
+        return {"kind": "record", "line": expr.line,
+                "items": [[k, _expr(v)] for k, v in expr.items]}
     if isinstance(expr, ast.Index):
         return {"kind": "index", "target": _expr(expr.target),
                 "index": _expr(expr.index), "line": expr.line}
@@ -58,6 +74,12 @@ def _expr(expr: Any) -> dict[str, Any]:
         func = expr.func
         if isinstance(func, ast.Var):
             return {"kind": "call", "name": func.name,
+                    "args": [_expr(a) for a in expr.args],
+                    "line": expr.line}
+        if isinstance(func, ast.Property):
+            return {"kind": "method",
+                    "target": _expr(func.target),
+                    "name": func.name,
                     "args": [_expr(a) for a in expr.args],
                     "line": expr.line}
     raise _unsupported(expr)
@@ -102,10 +124,106 @@ def _stmt(stmt: Any) -> dict[str, Any]:
                 "condition": _expr(stmt.condition),
                 "body": [_stmt(s) for s in stmt.body],
                 "line": stmt.line}
+    if isinstance(stmt, ast.Assign) and isinstance(
+            stmt.target, ast.Property):
+        return {"op": "assign_property",
+                "target": _expr(stmt.target.target),
+                "name": stmt.target.name,
+                "assign_op": stmt.op,
+                "value": _expr(stmt.value), "line": stmt.line}
+    if isinstance(stmt, ast.Reset):
+        return {"op": "reset", "target": _expr(stmt.target),
+                "line": stmt.line}
+    if isinstance(stmt, ast.ShowModal):
+        return {"op": "show_modal", "modal": stmt.modal_id,
+                "defaults": _expr(stmt.defaults)
+                if stmt.defaults is not None else None,
+                "line": stmt.line}
+    if isinstance(stmt, ast.Send):
+        if stmt.payload is not None:
+            raise _unsupported(stmt)
+        return {"op": "send", "channel": _expr(stmt.channel),
+                "value": _expr(stmt.value), "line": stmt.line}
+    if isinstance(stmt, ast.Update):
+        if stmt.payload is not None:
+            raise _unsupported(stmt)
+        return {"op": "update", "value": _expr(stmt.value),
+                "line": stmt.line}
+    if isinstance(stmt, ast.Followup):
+        if stmt.payload is not None:
+            raise _unsupported(stmt)
+        return {"op": "followup", "value": _expr(stmt.value),
+                "ephemeral": stmt.ephemeral, "line": stmt.line}
+    if isinstance(stmt, ast.Defer):
+        return {"op": "defer", "ephemeral": stmt.ephemeral,
+                "thinking": stmt.thinking, "line": stmt.line}
+    if isinstance(stmt, ast.DisableComponents):
+        return {"op": "disable_components", "line": stmt.line}
+    if isinstance(stmt, ast.Break):
+        return {"op": "break", "line": stmt.line}
+    if isinstance(stmt, ast.Continue):
+        return {"op": "continue", "line": stmt.line}
+    if isinstance(stmt, ast.Try):
+        return {"op": "try",
+                "body": [_stmt(s) for s in stmt.body],
+                "catch_name": stmt.catch_name,
+                "catch_body": [_stmt(s) for s in stmt.catch_body],
+                "finally_body": [_stmt(s)
+                                 for s in stmt.finally_body],
+                "has_catch": stmt.has_catch, "line": stmt.line}
+    if isinstance(stmt, ast.Throw):
+        return {"op": "throw", "value": _expr(stmt.value),
+                "line": stmt.line}
     if isinstance(stmt, ast.ExprStmt):
         return {"op": "expr", "value": _expr(stmt.value),
                 "line": stmt.line}
     raise _unsupported(stmt)
+
+
+# 💡 オプション1件をIRへ（選択肢と制限も保持する）
+def _option(o: Any) -> dict[str, Any]:
+    return {
+        "name": o.name, "type": o.type_name,
+        "description": o.description,
+        "required": o.required,
+        "default": o.default if o.has_default else None,
+        "has_default": o.has_default,
+        "minimum": o.minimum, "maximum": o.maximum,
+        "min_length": o.min_length, "max_length": o.max_length,
+        "choices": [{"name": c.name, "value": c.value}
+                    for c in o.choices],
+        "autocomplete": o.autocomplete,
+    }
+
+
+# 💡 コマンド1件をIRへ（サブコマンドは経路付きで平らにする）
+def _command(cmd: Any) -> dict[str, Any]:
+    return {
+        "name": cmd.name,
+        "path": list(cmd.path) if cmd.path else [cmd.name],
+        "description": cmd.description,
+        "line": cmd.line,
+        "permissions": list(cmd.permissions),
+        "bot_permissions": list(cmd.bot_permissions),
+        "bot_owner_only": cmd.bot_owner_only,
+        "guild_only": cmd.guild_only,
+        "options": [_option(o) for o in cmd.options],
+        "body": [_stmt(s) for s in cmd.body],
+    }
+
+
+# 💡 コマンドグループの入れ子を登録用メタデータとして保持する
+def _group(group: Any) -> dict[str, Any]:
+    return {
+        "name": group.name,
+        "path": list(group.path) if group.path else [group.name],
+        "description": group.description,
+        "line": group.line,
+        "permissions": list(group.permissions),
+        "guild_only": group.guild_only,
+        "commands": [c.name for c in group.commands],
+        "groups": [_group(g) for g in group.groups],
+    }
 
 
 # 📌 プログラム全体をIRへ
@@ -113,43 +231,76 @@ def compile_program(program: ast.Program) -> dict[str, Any]:
     """検査済みプログラムを中間表現（dict）へ変換する。"""
     if program.bot is None:
         raise SabaError("bot宣言がありません。", 1)
-    if (program.modals or program.stores or program.schedules
-            or program.command_groups or program.context_menus
-            or program.prefix_commands or program.reminders
-            or program.histories):
+    # 💡 未対応の宣言は、どれが原因か分かる形で知らせる
+    unsupported = [
+        name for name, decls in (
+            ("context_menu", program.context_menus),
+            ("prefix_command", program.prefix_commands),
+            ("reminder", program.reminders),
+            ("history", program.histories),
+        ) if decls]
+    if unsupported:
         raise SabaError(
             "中間表現への変換はまだ対応していません: "
-            "modal / store / schedule / command_group / "
-            "context_menu / prefix_command / reminder / "
-            "history のいずれかを含むプログラム。"
-            "Python版ではそのまま実行できます。", 1)
+            + " / ".join(unsupported)
+            + " を含むプログラム（1行目）。"
+            "Python版ではそのまま実行できます。"
+            "IRで使える範囲はIR.mdの「現在の対応範囲」を"
+            "確認してください。", 1)
     commands = []
-    for cmd in program.commands:
-        if cmd.kind != "slash" or len(cmd.path) > 1:
+    for cmd in program.slash_commands():
+        if cmd.kind != "slash":
             raise _unsupported(cmd)
-        commands.append({
-            "name": cmd.name,
-            "description": cmd.description,
-            "line": cmd.line,
-            "options": [{
-                "name": o.name, "type": o.type_name,
-                "description": o.description,
-                "required": o.required,
-                "default": o.default if o.has_default else None,
-                "has_default": o.has_default,
-            } for o in cmd.options],
-            "body": [_stmt(s) for s in cmd.body],
-        })
+        commands.append(_command(cmd))
     return {
         "format": IR_FORMAT,
         "version": IR_VERSION,
         "bot": {"name": program.bot.name,
-                "intents": list(program.bot.intents)},
+                "intents": list(program.bot.intents),
+                "presence_status": program.bot.presence_status,
+                "presence_activity": program.bot.presence_activity,
+                "presence_text": program.bot.presence_text},
         "handlers": [{
-            "event": h.event, "line": h.line,
+            "event": h.event, "target_id": h.target_id,
+            "line": h.line,
+            "permissions": list(h.permissions),
+            "guild_only": h.guild_only,
             "body": [_stmt(s) for s in h.body],
         } for h in program.handlers],
         "commands": commands,
+        "command_groups": [_group(g)
+                           for g in program.command_groups],
+        "stores": [{
+            "scope": st.scope, "shared": st.shared,
+            "line": st.line,
+            "fields": [{
+                "name": f.name, "type": f.type_name,
+                "default": f.default if f.has_default else None,
+                "has_default": f.has_default,
+                "shared": st.is_shared(f),
+            } for f in st.fields],
+        } for st in program.stores],
+        "schedules": [{
+            "name": sc.name, "kind": sc.kind,
+            "time": sc.time_text,
+            "timezone": sc.timezone_name,
+            "interval_seconds": sc.interval_seconds,
+            "per_guild": sc.per_guild, "line": sc.line,
+            "body": [_stmt(s) for s in sc.body],
+        } for sc in program.schedules],
+        "modals": [{
+            "id": m.id, "title": m.title, "line": m.line,
+            "fields": [{
+                "name": f.name, "label": f.label,
+                "style": f.style, "required": f.required,
+                "placeholder": f.placeholder,
+                "default": f.default,
+                "min_length": f.min_length,
+                "max_length": f.max_length,
+                "kind": f.kind,
+                "description": f.description,
+            } for f in m.fields],
+        } for m in program.modals],
         "functions": [{
             "name": f.name,
             "params": [p[0] for p in f.params],

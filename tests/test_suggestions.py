@@ -65,6 +65,31 @@ class CheckerSuggestionTest(unittest.TestCase):
         self.assertNotIn("もしかして", message)
 
 
+class CheckerNameSuggestionTest(unittest.TestCase):
+    # 💡 変数・関数・store項目の打ち間違いで候補が出ること
+    def test_variable_typo(self) -> None:
+        message = check_error(
+            'bot "b" { intents guilds }\n'
+            'command ping { description "x" '
+            'reply "{memberr.mention}" }\n')
+        self.assertIn("もしかして member ですか", message)
+
+    def test_function_typo(self) -> None:
+        message = check_error(
+            'bot "b" { intents guilds }\n'
+            'command ping { description "x" '
+            'let x = coun([1]) reply "ok" }\n')
+        self.assertIn("もしかして count ですか", message)
+
+    def test_store_field_typo(self) -> None:
+        message = check_error(
+            'bot "b" { intents guilds }\n'
+            'store member { points: number default 0 }\n'
+            'command ping { description "x" '
+            'reply "{member_store.point}" }\n')
+        self.assertIn("もしかして points ですか", message)
+
+
 class ExamplesIndexTest(unittest.TestCase):
     # 💡 索引に全サンプルが載り、載っているファイルが実在すること
     def test_index_covers_all_examples(self) -> None:

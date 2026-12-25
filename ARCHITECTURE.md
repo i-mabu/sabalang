@@ -498,4 +498,4 @@ src/sabalang/
 
 ## 中間表現（IR）
 
-Java方式で、`.saba` を中間表現へコンパイルし各言語の実行系が読む。設計は [IR.md](IR.md) を参照。
+Java方式で、`.saba` を中間表現（IR版2）へコンパイルし各言語の実行系が読む。store・schedule・modal・command_groupまで対応し、Go実行系もdry-run実行できる。設計は [IR.md](IR.md) を参照。

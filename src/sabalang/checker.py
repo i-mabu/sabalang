@@ -2975,7 +2975,8 @@ class Checker:
             if name not in scope:
                 raise self.error(
                     f"変数 {name} がありません。"
-                    "最初は let で宣言してください。", stmt.line)
+                    + suggestion_suffix(name, scope)
+                    + "最初は let で宣言してください。", stmt.line)
             expected = scope[name]
             if expected.startswith("store_"):
                 raise self.error(
@@ -4766,7 +4767,12 @@ class Checker:
                     raise self.error(
                         f"この場所では {expr.name} を使えません。",
                         expr.line)
-                raise self.error(f"変数 {expr.name} がありません。", expr.line)
+                raise self.error(
+                    f"変数 {expr.name} がありません。"
+                    + suggestion_suffix(expr.name, scope)
+                    + "最初は let で宣言するか、"
+                    "コマンドの option で受け取ってください。",
+                    expr.line)
             if expr.name == "voice":
                 self._require_voice_intent(expr.line, "voice")
             return scope[expr.name]
@@ -4807,7 +4813,11 @@ class Checker:
                                     else field_decl.type_name)
                     raise self.error(
                         f"{target_type.removeprefix('store_')}_store に"
-                        f"項目 {expr.name} がありません。使えるのは "
+                        f"項目 {expr.name} がありません。"
+                        + suggestion_suffix(
+                            expr.name,
+                            [f.name for f in decl.fields])
+                        + "使えるのは "
                         + "、".join(f.name for f in decl.fields)
                         + " です。", expr.line)
             if target_type == "record":
@@ -4838,7 +4848,8 @@ class Checker:
             if expr.name not in props:
                 raise self.error(
                     f"{_TYPE_NAMES_JA.get(target_type, target_type)}には"
-                    f"プロパティ {expr.name} がありません。",
+                    f"プロパティ {expr.name} がありません。"
+                    + suggestion_suffix(expr.name, props),
                     expr.line,
                 )
             return props[expr.name]
@@ -4970,8 +4981,14 @@ class Checker:
                 name, expr, scope, context, permissions, guild_only)
             if builtin_result is not None:
                 return builtin_result
+            known = [f.name for f in self.program.functions] + [
+                "append", "count", "len", "text", "number",
+                "integer", "random", "choice", "member_store_for",
+                "guild_store_for", "env", "env_list"]
             raise self.error(
-                f"{name} は呼び出せません。関数は fn {name}(...) "
+                f"{name} は呼び出せません。"
+                + suggestion_suffix(name, known)
+                + f"関数は fn {name}(...) "
                 "で宣言してください。", expr.line)
         if isinstance(expr.func, ast.Property):
             target_type = self._check_expr(

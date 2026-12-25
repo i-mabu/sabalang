@@ -7,7 +7,7 @@ Javaの方式を参考に、`.saba` を一度中間表現（バイトコード�
 ```text
 bot.saba ── saba compile ──> bot.ir.json ──┬─ Python実行系（discord.py）
                                            ├─ Node.js実行系（discord.js）
-                                           └─ Go実行系（discordgo、後から追加）
+                                           └─ Go実行系（discordgo接続は後から追加）
 ```
 
 ## 方式の比較と結論
@@ -47,27 +47,43 @@ bot.saba ── saba compile ──> bot.ir.json ──┬─ Python実行系（
 - Node.js実行系（`runtimes/node/saba-vm.mjs`）: IRを読み、
   dry-run実行と discord.js 接続（ready / messageCreate /
   interactionCreate、スラッシュコマンド登録）を行う。
-- Go実行系（`runtimes/go/main.go`）: 同じIRを読む最小形。
-  標準ライブラリのみでIRの読み取りと検証までを通し、
-  discordgo接続は同じ命令表へ足す形で後から追加する。
+- Go実行系（`runtimes/go/main.go`）: 同じIRを読む。
+  標準ライブラリのみでdry-run実行（ハンドラ・コマンド・
+  store・schedule・modal）までを通し、discordgo接続は
+  同じ命令表へ足す形で後から追加する。CIで実実行する。
 
 ## 使い方
 
 ```bash
-saba compile examples/ping.saba --out ping.ir.json
-node runtimes/node/saba-vm.mjs ping.ir.json --dry-run
+saba compile examples/ir-bot.saba --out ir-bot.ir.json
+node runtimes/node/saba-vm.mjs ir-bot.ir.json --dry-run
+go run runtimes/go/main.go ir-bot.ir.json --dry-run
 DISCORD_TOKEN=... node runtimes/node/saba-vm.mjs ping.ir.json
 ```
 
 ## 現在の対応範囲
 
-- bot宣言（intents）、`on ready` / `on message` 等のハンドラ、
-  スラッシュコマンドとオプション（string / boolean / integer /
-  number 等）、関数、reply / log、if / for / while、変数と式。
-- modal / store / schedule / command_group / context_menu /
-  prefix_command / reminder / history、Embed等のペイロードは
-  未対応で、変換時に日本語エラーになる。IRの版を上げながら
-  命令を足して広げる。
+- IRの版は2。各実行系は版1と版2の両方を読み、未知の版は
+  日本語エラーで拒否する。
+- bot宣言（intents・プレゼンス）、`on ready` / `on message` /
+  `on modal` 等のハンドラ、スラッシュコマンドとオプション
+  （選択肢・制限・オートコンプリート名を含む）、
+  command_group（サブコマンド）、関数、reply / send /
+  update / followup / defer / log、if / for / while /
+  break / continue / try / throw、変数と式（レコード・
+  メソッド呼び出しを含む）。
+- store（guild / member / global、項目の代入・reset・
+  member_store_for / guild_store_for）。保存先ファイルは
+  ホストが `SABA_IR_STORE_PATH` 等で指定した場合だけ
+  実行系が書き、プログラムからは場所が見えない。
+- schedule（daily / interval）。Node.js実接続では周期実行し、
+  Python・Goはdry-runで1件ずつ実行できる。
+- modal（宣言・show_modal・送信ハンドラ）。Node.js実接続では
+  入力フォームを表示し、送信値を受け取る。
+- context_menu / prefix_command / reminder / history、
+  Embed・ボタン等のペイロード、Discord操作の文は未対応で、
+  変換時に原因と次の一手を含む日本語エラーになる。
+  Python版ではそのまま実行できる。
 
 ## 安全機構と初心者向けの方針
 
