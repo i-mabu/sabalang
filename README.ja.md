@@ -2,6 +2,8 @@
 
 [English](README.md) | [日本語](README.ja.md)
 
+公式サイト: https://sabalang.vercel.app
+
 Discordbot専用言語。拡張子は `.saba`、コマンドは `saba` です。
 この日本語版が詳細マニュアルの正本で、英語版
 （[README.md](README.md)）は概要です。細部で食い違う場合は
