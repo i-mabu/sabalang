@@ -7,7 +7,7 @@ the `.saba` extension and the command is `saba`.
 
 | Item | Detail |
 |---|---|
-| Version | v0.22.0 |
+| Version | v0.23.0 |
 | Status | Phase 21 (real-connection hardening) |
 | Implementation | Python 3.11+ |
 | License | MIT |

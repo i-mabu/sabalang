@@ -1,6 +1,24 @@
 # 📌 エラー型
 """行番号付き日本語エラー。"""
 
+import difflib
+from collections.abc import Iterable
+
+
+# 📌 打ち間違いの候補
+def suggestion_suffix(name: str, candidates: Iterable[str]) -> str:
+    """近い名前が1件だけある場合に「もしかして」案内を返す。
+
+    候補が遠い場合は空文字列を返し、誤った案内を出さない。
+    """
+    # 💡 短い名前は似ていない候補を出しやすいため、基準を上げる
+    cutoff = 0.6 if len(name) >= 5 else 0.75
+    matches = difflib.get_close_matches(
+        name, sorted(set(candidates)), n=1, cutoff=cutoff)
+    if not matches:
+        return ""
+    return f"もしかして {matches[0]} ですか。"
+
 
 class SabaError(Exception):
     """利用者へそのまま見せられるエラー。"""

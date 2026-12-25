@@ -32,7 +32,7 @@ from .commands import (
     resolve_commands,
 )
 from .env_config import env_name_problem, owner_configured
-from .errors import SabaError
+from .errors import SabaError, suggestion_suffix
 from .http_client import (
     parse_allow_local,
     valid_allow_host,
@@ -1035,7 +1035,10 @@ class Checker:
         seen_intents: set[str] = set()
         for intent in bot.intents:
             if intent not in KNOWN_INTENTS:
-                raise self.error(f"知らない intent {intent} です。", bot.line)
+                raise self.error(
+                    f"知らない intent {intent} です。"
+                    + suggestion_suffix(intent, KNOWN_INTENTS),
+                    bot.line)
             if intent in seen_intents:
                 raise self.error(f"intent {intent} が重なっています。", bot.line)
             seen_intents.add(intent)
@@ -1647,8 +1650,9 @@ class Checker:
                 for channel_type in field_decl.channel_types:
                     if channel_type not in CHANNEL_TYPES:
                         raise self.error(
-                            f"知らないチャンネルの種類 {channel_type} "
-                            "です。使えるのは "
+                            f"知らないチャンネルの種類 {channel_type} です。"
+                            + suggestion_suffix(channel_type, CHANNEL_TYPES)
+                            + "使えるのは "
                             + "、".join(sorted(CHANNEL_TYPES))
                             + " です。", line)
             elif field_decl.channel_types:
@@ -2032,7 +2036,9 @@ class Checker:
             for context in contexts:
                 if context not in CONTEXT_NAMES:
                     raise self.error(
-                        f"知らない実行文脈 {context} です。使えるのは "
+                        f"知らない実行文脈 {context} です。"
+                        + suggestion_suffix(context, CONTEXT_NAMES)
+                        + "使えるのは "
                         "guild、bot_dm、private_channel です。", line)
             if (target.guild_only and contexts != ["guild"]):  # type: ignore[attr-defined]
                 raise self.error(
@@ -2047,7 +2053,8 @@ class Checker:
                 if install not in INSTALL_NAMES:
                     raise self.error(
                         f"知らないインストール種別 {install} です。"
-                        "使えるのは guild、user です。", line)
+                        + suggestion_suffix(install, INSTALL_NAMES)
+                        + "使えるのは guild、user です。", line)
         effective_installs = installs if installs is not None else ["guild"]
         if (contexts is not None and "private_channel" in contexts
                 and "user" not in effective_installs):
@@ -2257,7 +2264,8 @@ class Checker:
             if option.type_name not in OPTION_TYPES:
                 raise self.error(
                     f"知らないオプション型 {option.type_name} です。"
-                    "使えるのは string、number、integer、boolean、"
+                    + suggestion_suffix(option.type_name, OPTION_TYPES)
+                    + "使えるのは string、number、integer、boolean、"
                     "member、channel、text_channel、voice_channel、"
                     "role、user、mentionable、attachment です。",
                     option.line)
@@ -2528,7 +2536,9 @@ class Checker:
         for permission in permissions:
             if permission not in PERMISSIONS:
                 raise self.error(
-                    f"知らない権限 {permission} です。使えるのは "
+                    f"知らない権限 {permission} です。"
+                    + suggestion_suffix(permission, PERMISSIONS)
+                    + "使えるのは "
                     + "、".join(PERMISSIONS) + " です。", line)
             if permission in seen:
                 raise self.error(
@@ -3068,7 +3078,9 @@ class Checker:
                 name = item.value
                 if name not in PERMISSIONS:
                     raise self.error(
-                        f"知らない権限 {name} です。使えるのは "
+                        f"知らない権限 {name} です。"
+                        + suggestion_suffix(name, PERMISSIONS)
+                        + "使えるのは "
                         + "、".join(PERMISSIONS) + " です。", line)
                 if name in seen:
                     raise self.error(
@@ -3991,7 +4003,9 @@ class Checker:
         for kind in options.get("allow_mentions", []):
             if kind not in MENTION_KINDS:
                 raise self.error(
-                    f"知らないメンション種別 {kind} です。使えるのは "
+                    f"知らないメンション種別 {kind} です。"
+                    + suggestion_suffix(kind, MENTION_KINDS)
+                    + "使えるのは "
                     "users、roles、everyone、replied_user です。", line)
         for expr in options.get("allow_targets", []):
             target_type = self._check_expr(
@@ -4303,10 +4317,11 @@ class Checker:
                 for channel_type in select.channel_types:
                     if channel_type not in CHANNEL_TYPES:
                         raise self.error(
-                            f"知らないチャンネルの種類 {channel_type} "
-                            "です。使えるのは "
-                            + "、".join(sorted(CHANNEL_TYPES))
-                            + " です。", select.line)
+                            f"知らないチャンネルの種類 {channel_type} です。"
+                                + suggestion_suffix(channel_type, CHANNEL_TYPES)
+                                + "使えるのは "
+                                + "、".join(sorted(CHANNEL_TYPES))
+                                + " です。", select.line)
             elif select.channel_types:
                 raise self.error(
                     "channel_types は channel 選択だけに書けます。",
@@ -5095,7 +5110,9 @@ class Checker:
         for name in names:
             if name not in PERMISSIONS:
                 raise self.error(
-                    f"知らない権限 {name} です。使えるのは "
+                    f"知らない権限 {name} です。"
+                    + suggestion_suffix(name, PERMISSIONS)
+                    + "使えるのは "
                     + "、".join(PERMISSIONS) + " です。", expr.line)
 
     # 📌 メンバー・ロール・チャンネル系組み込みの検査
@@ -5558,7 +5575,10 @@ class Checker:
                                 not in AUDIT_LOG_ACTIONS):
                             raise self.error(
                                 "知らない監査ログの操作 "
-                                f"{value.value} です。", expr.line)
+                                f"{value.value} です。"
+                                + suggestion_suffix(
+                                    value.value, AUDIT_LOG_ACTIONS),
+                                expr.line)
             return "list"
         if name == "create_automod_rule":
             self._require_permission(
