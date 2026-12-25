@@ -8,6 +8,12 @@ import { readFileSync } from "node:fs";
 
 const IR_FORMAT = "sabalang-ir";
 const IR_VERSION = 1;
+// 💡 安全機構: 命令数上限とメンション無効化は全実行系で共通
+const MAX_STEPS = 10000;
+function neutralizeMentions(text) {
+  return text.replaceAll("@everyone", "@ everyone")
+    .replaceAll("@here", "@ here");
+}
 
 class Stop extends Error {}
 class ReturnValue extends Error {
@@ -30,6 +36,7 @@ export class IrVm {
     }
     this.ir = ir;
     this.actions = [];
+    this.steps = 0;
     this.functions = new Map(
       (ir.functions ?? []).map((f) => [f.name, f]));
   }
@@ -64,11 +71,17 @@ export class IrVm {
   }
 
   stmt(stmt, scope) {
+    this.steps += 1;
+    if (this.steps > MAX_STEPS) {
+      throw new Error(
+        `実行が長すぎるため止めました（命令数上限 ${MAX_STEPS}）。` +
+        `ループの条件を確認してください。（${stmt.line ?? 1}行目）`);
+    }
     switch (stmt.op) {
       case "reply":
         this.actions.push({
           kind: "reply",
-          text: toText(this.expr(stmt.value, scope)),
+          text: neutralizeMentions(toText(this.expr(stmt.value, scope))),
           ephemeral: Boolean(stmt.ephemeral),
         });
         break;

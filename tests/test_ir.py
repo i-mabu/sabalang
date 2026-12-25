@@ -82,6 +82,24 @@ class IrTest(unittest.TestCase):
             self.assertEqual(actions[0]["text"], "ログインしました")
             self.assertIn("pong", actions[1]["text"])
 
+    def test_safety_mention_neutralized_and_step_limit(self):
+        ir = _ir("ping.saba")
+        vm = IrVm(ir)
+        vm.run_command("echo", {"text": "@everyone やあ"}, CTX)
+        self.assertNotIn("@everyone", vm.actions[0]["text"])
+        loop = {"format": "sabalang-ir", "version": 1,
+                "bot": {"name": "x", "intents": []},
+                "handlers": [{"event": "ready", "line": 1, "body": [
+                    {"op": "while", "line": 2,
+                     "condition": {"kind": "literal", "value": True,
+                                   "line": 2},
+                     "body": [{"op": "log", "line": 3, "value": {
+                         "kind": "literal", "value": "x",
+                         "line": 3}}]}]}],
+                "commands": [], "functions": []}
+        with self.assertRaises(SabaError):
+            IrVm(loop).run_handler("ready", CTX)
+
     def test_go_runtime_reads_same_ir(self):
         main_go = (ROOT / "runtimes/go/main.go").read_text(
             encoding="utf-8")

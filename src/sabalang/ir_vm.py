@@ -32,8 +32,21 @@ def to_text(value: Any) -> str:
     return str(value)
 
 
+MAX_STEPS = 10000
+
+
+# 💡 メンション無効化（許可宣言がない限り全実行系で既定）
+def neutralize_mentions(text: str) -> str:
+    return (text.replace("@everyone", "@ everyone")
+            .replace("@here", "@ here"))
+
+
 class IrVm:
-    """中間表現を実行し、アクションを記録する。"""
+    """中間表現を実行し、アクションを記録する。
+
+    安全機構: 命令数上限、メンション無効化、任意コード実行や
+    ファイル・ネットワーク・プロセス・環境変数への逃げ道なし。
+    """
 
     def __init__(self, ir: dict[str, Any]) -> None:
         if ir.get("format") != IR_FORMAT:
@@ -46,6 +59,7 @@ class IrVm:
                 f"{ir.get('version')}（対応: {IR_VERSION}）", 1)
         self.ir = ir
         self.actions: list[dict[str, Any]] = []
+        self.steps = 0
         self.functions = {
             f["name"]: f for f in ir.get("functions", [])}
 
@@ -81,11 +95,19 @@ class IrVm:
             pass
 
     def _stmt(self, stmt: dict, scope: dict[str, Any]) -> None:
+        self.steps += 1
+        if self.steps > MAX_STEPS:
+            raise SabaError(
+                "実行が長すぎるため止めました"
+                f"（命令数上限 {MAX_STEPS}）。"
+                "ループの条件を確認してください。",
+                stmt.get("line", 1))
         op = stmt["op"]
         if op == "reply":
             self.actions.append({
                 "kind": "reply",
-                "text": to_text(self._expr(stmt["value"], scope)),
+                "text": neutralize_mentions(
+                    to_text(self._expr(stmt["value"], scope))),
                 "ephemeral": bool(stmt.get("ephemeral"))})
         elif op == "log":
             self.actions.append({
