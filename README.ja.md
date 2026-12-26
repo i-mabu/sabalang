@@ -3225,6 +3225,18 @@ python3 scripts/package_vscode.py
 code --install-extension dist/sabalang-vscode-0.1.0.vsix
 ```
 
+## プレイグラウンド（ブラウザ）
+
+公式サイトに、インストール前に基本形を試せるプレイグラウンドを
+用意しています（https://sabalang.vercel.app/playground ）。
+短いサンプル（ping・greeting・points）を書き換えて、簡易検査と
+dry-run相当をブラウザ内だけで実行できます。Discordへは接続せず、
+入力したコードは外部へ送信しません。トークンなどの秘密値は読みも
+表示もせず、トークンらしき文字列があると実行を止めます。
+対応範囲外の構文は「プレイグラウンド未対応。本体では `saba check`
+で確認」と表示し、検査できたことにはしません。全体の確認は
+導入後に `saba check` と `saba run --dry-run` で行ってください。
+
 ## 中間表現（IR）と各言語の実行系
 
 `saba compile` で `.saba` を中間表現（IR版4、JSON）へ
