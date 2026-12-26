@@ -34,6 +34,7 @@ class ReferenceTest(unittest.TestCase):
         result = subprocess.run(
             [sys.executable, "-m", "sabalang.cli", "reference", "reply"],
             cwd=ROOT, capture_output=True, text=True,
+            encoding="utf-8", errors="replace",
             env={**os.environ, "PYTHONPATH": str(ROOT / "src")})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("reply（文）", result.stdout)
