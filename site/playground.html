@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="ja" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>プレイグラウンド | SabaLang 公式サイト</title>
+<meta name="description" content="SabaLangをブラウザで試せるプレイグラウンド。Discordへ接続せず、入力を外部へ送らずに、簡易検査とdry-run相当をブラウザ内だけで実行します。">
+<link rel="canonical" href="https://sabalang.vercel.app/playground">
+<meta property="og:type" content="website">
+<meta property="og:title" content="プレイグラウンド | SabaLang 公式サイト">
+<meta property="og:description" content="インストール前に、ブラウザ内だけでSabaLangの基本形を試せます。Discordへ接続せず、入力は外部へ送りません。">
+<meta property="og:url" content="https://sabalang.vercel.app/playground">
+<meta name="twitter:card" content="summary">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%90%9F%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+<script>try{var t=localStorage.getItem('sabalang-theme');if(t)document.documentElement.dataset.theme=t;}catch(e){}</script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+<symbol id="saba" viewBox="0 0 330 130">
+  <!-- 🐟 自作の鯖: 青緑の背・縞模様・銀の腹・二又の尾 -->
+  <path class="saba-tail" d="M286 65 L322 28 L312 65 L322 102 Z" fill="#2e7f8f"/>
+  <path d="M150 22 Q190 2 228 18 Q192 26 168 34 Z" fill="#1f6f7a"/>
+  <path d="M18 65 Q70 18 170 16 Q252 18 292 65 Q252 112 170 114 Q70 112 18 65 Z" fill="#dfe9ec"/>
+  <path d="M18 65 Q70 18 170 16 Q252 18 292 65 Q220 82 150 80 Q70 78 18 65 Z" fill="#1b7f8c"/>
+  <path d="M18 65 Q70 18 170 16 Q252 18 292 65 Q240 76 190 79 Q110 80 18 65 Z" fill="#27a3a5" opacity=".55"/>
+  <g fill="none" stroke="#0d3f57" stroke-width="7" stroke-linecap="round" opacity=".8">
+    <path d="M105 24 q10 18 2 38"/><path d="M140 20 q10 20 2 42"/><path d="M175 19 q10 20 2 43"/>
+    <path d="M210 22 q10 18 2 40"/><path d="M243 32 q8 14 2 30"/>
+  </g>
+  <path d="M84 34 Q66 65 84 96" fill="none" stroke="#7fa8b3" stroke-width="5" stroke-linecap="round"/>
+  <path class="saba-fin" d="M120 88 Q140 112 168 108 Q146 92 132 82 Z" fill="#8fc3c9"/>
+  <circle cx="52" cy="56" r="8" fill="#fff"/><circle cx="54" cy="56" r="4.5" fill="#10222b"/>
+  <path d="M20 70 Q34 76 46 72" fill="none" stroke="#5d8894" stroke-width="4" stroke-linecap="round"/>
+  <g fill="#bff3e2"><circle cx="128" cy="52" r="3"/><circle cx="164" cy="50" r="3"/><circle cx="200" cy="52" r="3"/></g>
+</symbol></defs></svg>
+<div class="sea" aria-hidden="true"><div class="bubbles"></div><svg class="swim s1"><use href="#saba"/></svg><svg class="swim s2"><use href="#saba"/></svg><svg class="swim s3"><use href="#saba"/></svg><svg class="swim s4"><use href="#saba"/></svg><svg class="swim s5"><use href="#saba"/></svg><svg class="swim s6"><use href="#saba"/></svg><div class="waves"></div></div>
+<header class="site-header">
+  <a class="brand" href="index.html"><svg class="brand-fish"><use href="#saba"/></svg>SabaLang</a>
+  <nav aria-label="サイト内">
+    <a href="index.html#about">概要</a><a href="index.html#start">はじめ方</a>
+    <a href="index.html#syntax">構文</a><a href="index.html#samples">サンプル</a>
+    <a href="playground.html" aria-current="page">プレイグラウンド</a>
+  </nav>
+  <div class="header-actions">
+    <button id="theme-toggle" type="button" aria-label="テーマを切り替える">🌊 浅瀬</button>
+    <a class="button small" href="https://github.com/i-mabu/sabalang">GitHub</a>
+  </div>
+</header>
+
+<main id="top">
+  <section class="hero pg-hero">
+    <svg class="hero-saba" aria-hidden="true"><use href="#saba"/></svg>
+    <p class="eyebrow">インストール前に試せる ・ ブラウザ内完結</p>
+    <h1>ブラウザで試す<br>プレイグラウンド</h1>
+    <p class="lead">SabaLangの基本形（<code>bot</code>宣言・<code>intents</code>・<code>command</code>・<code>reply</code>・<code>on message</code>など）を、ここで書いて簡易検査とdry-run相当を試せます。Discordへは接続せず、入力したコードはブラウザの外へ送りません。トークンは書かないでください（トークンらしき文字列があると実行を止めます）。</p>
+    <ul class="fact-list" aria-label="プレイグラウンドの前提">
+      <li>Discordへ接続しない</li>
+      <li>入力を外部送信しない</li>
+      <li>秘密値は読みも表示もしない</li>
+      <li>対応範囲外は「未対応」と表示</li>
+    </ul>
+  </section>
+
+  <section class="section pg-section" aria-labelledby="pg-title">
+    <h2 id="pg-title">試してみる</h2>
+    <div class="card pg-card">
+      <div class="pg-controls">
+        <label class="pg-field pg-field-sample">サンプル
+          <select id="pg-sample"></select>
+        </label>
+        <label class="pg-field">dry-runで実行するコマンド名
+          <input id="pg-command" type="text" list="pg-commands"
+            placeholder="例: ping" autocomplete="off" spellcheck="false">
+          <datalist id="pg-commands"></datalist>
+        </label>
+        <label class="pg-field">dry-runで流すメッセージ
+          <input id="pg-message" type="text"
+            placeholder="例: おはよう" autocomplete="off">
+        </label>
+      </div>
+      <label class="pg-code-label" for="pg-code">コード（.saba）</label>
+      <textarea id="pg-code" rows="18" spellcheck="false"
+        aria-describedby="pg-code-note"></textarea>
+      <p class="note" id="pg-code-note">Tabキーで字下げできます。サンプルを選ぶとコード・コマンド名・メッセージが置き換わります。</p>
+      <div class="pg-actions">
+        <button class="button primary" id="pg-check" type="button">検査する</button>
+        <button class="button" id="pg-run" type="button">dry-run相当を実行</button>
+      </div>
+      <h3 class="pg-output-title">出力</h3>
+      <pre class="wrap pg-output" id="pg-output" aria-live="polite"></pre>
+    </div>
+  </section>
+
+  <section class="section" aria-labelledby="pg-scope-title">
+    <h2 id="pg-scope-title">できること・できないこと</h2>
+    <div class="cards">
+      <article class="card">
+        <h3>ここで確かめられること</h3>
+        <p><code>bot</code>宣言と<code>intents</code>の打ち間違い（「もしかして」候補付き）、コマンド名と<code>description</code>、オプション型、イベント名と必須intent、<code>message.content</code>に必要な<code>message_content</code>などの基本検査です。dry-run相当では、<code>on ready</code>・<code>on message</code>・指定したコマンドを順に試し、<code>reply</code>の文字列を表示します。<code>{member.mention}</code>などはダミー値に置き換えます。</p>
+      </article>
+      <article class="card">
+        <h3>ここでは確かめられないこと</h3>
+        <p>ボタン・モーダル・定時実行・権限の細部など、対応範囲外の構文は「プレイグラウンド未対応。本体では <code>saba check</code> で確認」と表示し、検査できたことにはしません。型検査や実Discordでの表示もここでは分かりません。</p>
+      </article>
+      <article class="card">
+        <h3>本体で確かめる</h3>
+        <p>気に入ったら、導入して同じコードを本体で確認してください。検査・dry-run・テストではトークンは不要です。</p>
+        <pre class="wrap"><code>saba check bot.saba
+saba run --dry-run bot.saba --command ping
+saba test .</code></pre>
+        <p class="note">手順は<a href="index.html#start">はじめ方</a>と<a href="https://github.com/i-mabu/sabalang/blob/main/GETTING_STARTED.ja.md">GETTING_STARTED.ja.md</a>にあります。</p>
+      </article>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <p><svg class="foot-fish"><use href="#saba"/></svg> SabaLang v0.29.0 — 安全機構の上で動く初心者向けDiscordbot専用言語</p>
+  <p><a href="index.html">公式サイトへ戻る</a> ・ <a href="https://github.com/i-mabu/sabalang">github.com/i-mabu/sabalang</a></p>
+</footer>
+<script src="main.js"></script>
+<script src="playground.js"></script>
+</body>
+</html>

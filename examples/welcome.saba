@@ -1,0 +1,62 @@
+# 📌 ようこそカードと案内のサンプル
+# 💡 新しく参加した人へ、案内カードを1枚送るだけの小さなBotです。
+# guild_members は特権intentなので、開発者ポータル側でも
+# 有効化してください（無効だと接続時に弾かれます）。
+bot "welcomebot" {
+  intents guilds, guild_members
+}
+
+# 💡 サーバーごとの保存領域（ようこそカードを送った回数）
+store guild {
+  welcomes: number default 0
+}
+
+on ready {
+  log "ようこそBotが起動しました"
+}
+
+# 💡 メンバーが参加したら「ようこそ」チャンネルへカードを送る。
+# チャンネルが無いサーバーでは送らず、ログだけに残します。
+on member_join {
+  guild_store.welcomes += 1
+  let channel = guild.channel("ようこそ")
+  if channel exists {
+    send channel {
+      content "ようこそ、{member.mention} さん"
+      allow_mention member
+      embed {
+        title "ようこそ"
+        description "参加ありがとうございます。まずは自己紹介からどうぞ。"
+        color "#57F287"
+        field "最初に読むもの" "ルールと自己紹介の案内" inline
+        field "困ったら" "/help で使い方を確認" inline
+        footer "ようこそカード {guild_store.welcomes} 枚目"
+      }
+    }
+  } else {
+    log "「ようこそ」チャンネルが無いため案内を送れませんでした"
+  }
+}
+
+# 💡 参加を待たずにカードの見た目を確認するコマンド
+command welcome_preview {
+  description "ようこそカードの見た目を確認します"
+  guild_only
+  reply {
+    content "プレビューです（実際は参加した人へ送ります）"
+    embed {
+      title "ようこそ"
+      description "参加ありがとうございます。まずは自己紹介からどうぞ。"
+      color "#57F287"
+      field "最初に読むもの" "ルールと自己紹介の案内" inline
+      field "困ったら" "/help で使い方を確認" inline
+      footer "ようこそカードは通算 {guild_store.welcomes} 枚です"
+    }
+  }
+}
+
+# 💡 使い方の案内。自分だけに見える形で返すので場を汚しません
+command help {
+  description "このBotの使い方を表示します"
+  reply ephemeral "使い方: /welcome_preview でようこそカードの見た目を確認できます。参加した人へは「ようこそ」チャンネルへ自動でカードを送ります。"
+}

@@ -1,0 +1,82 @@
+# 📌 エラー処理と権限不足の案内のサンプル
+# 💡 失敗したときに「何が起きたか」と「次にどうすればよいか」を
+# 返す形だけを集めたBotです。エラー文に内部の詳細や秘密値を
+# 含めないのが安全側の既定です。
+bot "errorbot" {
+  intents guilds
+}
+
+on ready {
+  log "エラー処理Botが起動しました"
+}
+
+# 💡 入力の検証: 想定外の値はエラーにせず、直し方を案内する
+command divide {
+  description "割り算をします（0では割れません）"
+
+  option a: number {
+    description "割られる数"
+    required
+  }
+
+  option b: number {
+    description "割る数"
+    required
+  }
+
+  if b == 0 {
+    reply ephemeral "0では割れません。割る数に0以外の値を入れてください。"
+  } else {
+    reply ephemeral "{a} ÷ {b} = {a / b}"
+  }
+}
+
+# 💡 try / catch: 失敗するかもしれない処理は包んで受け止める。
+# 受け止めたら、利用者へは直し方だけを返し、詳細はログへ。
+command number_check {
+  description "入力が数値として読めるか確認します"
+
+  option text: string {
+    description "確認する文字列"
+    required
+  }
+
+  try {
+    let value = parse_number(text)
+    reply ephemeral "数値として読めました: {value}"
+  } catch error {
+    log warn "数値として読めない入力がありました"
+    reply ephemeral "数値として読めませんでした。半角数字で入力してください（例: 123、3.14）。"
+  }
+}
+
+# 💡 権限の宣言: permission を書くと、権限が足りない実行者は
+# 実行前に止められ「このコマンドを使う権限がありません」と
+# 案内されます。Bot側の権限不足も同じく事前に確認されます。
+command announce {
+  description "お知らせを投稿します（メッセージ管理権限が必要）"
+  permission manage_messages
+  guild_only
+
+  option text: string {
+    description "お知らせの本文"
+    required
+    max_length 500
+  }
+
+  reply "お知らせ: {text}"
+}
+
+# 💡 実行前に自分の権限を確認して案内する形。
+# has_permission は宣言の代わりにはならないので、危険な操作には
+# 上の permission 宣言も必ず併せて書いてください。
+command my_permissions {
+  description "自分のお知らせ投稿権限を確認します"
+  guild_only
+
+  if has_permission(author, "manage_messages") {
+    reply ephemeral "メッセージ管理権限があります。/announce が使えます。"
+  } else {
+    reply ephemeral "メッセージ管理権限がありません。/announce を使うには、サーバー管理者に権限の付与を依頼してください。"
+  }
+}

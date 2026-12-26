@@ -9,7 +9,7 @@ from pathlib import Path
 
 from . import __version__
 from .checker import check_program
-from .errors import SabaError
+from .errors import SabaError, suggestion_suffix
 from .commands import sync_plan
 from .fake import (
     FakeAttachment,
@@ -30,6 +30,13 @@ from .reference import format_entry, not_found_message
 from .reference import reference_kinds, search_reference
 from .migrate import import_rows, load_import_rows
 from .store import MemoryStore, SqliteStore, has_shared_store
+
+
+# 📌 CLIサブコマンド（打ち間違い候補用）
+SUBCOMMANDS = (
+    "check", "compile", "recompile", "new", "test", "doctor",
+    "sync", "import-store", "reference", "format", "lsp", "run",
+)
 
 
 def _load(path_text: str):
@@ -603,6 +610,14 @@ def _cmd_reference(args: argparse.Namespace) -> int:
             print(f"  {kind}: {count} 件")
         print("例: saba reference reply / saba reference --kind 組み込み")
         return 0
+    kinds = [kind for kind, _count in reference_kinds()]
+    if args.kind and args.kind not in kinds:
+        print(
+            f"知らない分類 {args.kind} です。"
+            + suggestion_suffix(args.kind, kinds)
+            + "使える分類は " + "、".join(kinds) + " です。",
+            file=sys.stderr)
+        return 1
     entries = search_reference(args.query or "", args.kind)
     if not entries:
         print(not_found_message(args.query or ""), file=sys.stderr)
@@ -846,6 +861,18 @@ def _ensure_utf8_stdio() -> None:
 
 def main(argv: list[str] | None = None) -> int:
     _ensure_utf8_stdio()
+    # 💡 知らないサブコマンドは、argparseの英語エラーではなく
+    # 💡 近い候補つきの日本語で案内する
+    words = list(sys.argv[1:] if argv is None else argv)
+    if (words and not words[0].startswith("-")
+            and words[0] not in SUBCOMMANDS):
+        print(
+            f"知らないコマンド {words[0]} です。"
+            + suggestion_suffix(words[0], SUBCOMMANDS)
+            + "使えるコマンドは " + "、".join(SUBCOMMANDS)
+            + " です。saba --help で使い方を見られます。",
+            file=sys.stderr)
+        return 2
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.subcommand is None:

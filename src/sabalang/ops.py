@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .checker import check_program
 from .env_config import resolve_owner_ids
-from .errors import SabaError
+from .errors import SabaError, suggestion_suffix
 from .fake import (
     FakeAttachment,
     FakeChannel,
@@ -268,7 +268,9 @@ def create_project(name: str, template: str = "minimal",
             "小文字・数字・-・_ の32文字以内にしてください。")
     if template not in _TEMPLATES:
         raise SabaError(
-            "テンプレートは " + "、".join(TEMPLATE_NAMES)
+            f"知らないテンプレート {template} です。"
+            + suggestion_suffix(template, TEMPLATE_NAMES)
+            + "テンプレートは " + "、".join(TEMPLATE_NAMES)
             + " のどれかです。")
     root = Path(parent) / name
     if root.exists() and any(root.iterdir()) and not force:

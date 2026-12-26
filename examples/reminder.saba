@@ -1,0 +1,57 @@
+# 📌 リマインダーと定時お知らせのサンプル
+# 💡 「◯分後に知らせる」と「毎朝◯時に知らせる」の2つだけのBotです。
+# どちらもトークンなしの saba test で確認できます。
+bot "reminderbot" {
+  intents guilds
+  timezone "Asia/Tokyo"
+  # 💡 停止中に期限が過ぎた予約は、起動直後に1回だけ実行する
+  reminder_restart fire
+}
+
+on ready {
+  log "リマインダーBotが起動しました"
+}
+
+# 💡 予約の実行内容。予約したサーバー・チャンネル・メンバーを
+# 復元して呼ばれるので、ここでは送る文だけを書きます。
+reminder notice(text: string) {
+  send channel "{member.mention} リマインダーです: {text}"
+}
+
+command remind {
+  description "指定した分数のあとに知らせます"
+  guild_only
+
+  option text: string {
+    description "知らせる内容"
+    required
+    max_length 200
+  }
+
+  option minutes: integer {
+    description "何分後に知らせるか（1〜1440）"
+    min 1
+    max 1440
+    required
+  }
+
+  # 💡 分数をそのまま使いたいときは schedule_reminder で予約する。
+  # 予約は保存されるので、Botを再起動しても消えません。
+  schedule_reminder("notice", minutes * 60, {text: text})
+  reply ephemeral "予約しました（{minutes} 分後: {text}／未実行 {reminder_count()} 件）"
+}
+
+command reminders {
+  description "未実行のリマインダーの件数を確認します"
+  reply ephemeral "未実行のリマインダーは {reminder_count()} 件です"
+}
+
+# 💡 毎日9時に、参加中の各サーバーの general へ送る定時お知らせ。
+# general が無いサーバーでは何もしません。
+schedule morning_announce {
+  daily at "09:00" timezone "Asia/Tokyo"
+  let channel = guild.channel("general")
+  if channel exists {
+    send channel "おはようございます。今日の予定を確認しましょう。"
+  }
+}

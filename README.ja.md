@@ -6,7 +6,8 @@
 
 Discordbot専用言語。拡張子は `.saba`、コマンドは `saba` です。
 この日本語版が詳細マニュアルの正本で、英語版
-（[README.md](README.md)）は概要です。細部で食い違う場合は
+（[README.md](README.md)）は構文・例・安全機構・CLI・サンプル案内を
+まとめた英語ガイドです。細部で食い違う場合は
 この日本語版と [ARCHITECTURE.md](ARCHITECTURE.md) を優先してください。
 
 | 項目 | 内容 |
@@ -24,10 +25,15 @@ SabaLang は、Discordbotを書くためだけの小さな言語です。
 利用者は `async` / `await`、Gateway、再接続、レート制限を
 意識しません。内部では discord.py を使います。
 構文は英語、エラーメッセージは日本語（行番号付き）です。
-intent・権限・オプション型などの打ち間違いでは、近い名前が
-あれば「もしかして ○○ ですか」と候補も出します。サンプルは
-[examples/README.md](examples/README.md) の用途別索引から
-探せます。
+intent・権限・オプション型・イベント名・宣言名などの
+打ち間違いでは、近い名前があれば「もしかして ○○ ですか」と
+候補も出します。大文字小文字やハイフン／アンダースコアの
+違い（`Guilds`、`guild-messages`）、単数形／複数形の違い、
+途中まで書いた名前も拾い、近い候補が複数あれば最大3件まで
+並べます。遠い名前では候補を出しません。サンプルは全24件で、
+[examples/README.md](examples/README.md) の目的別コース
+（まず動かす／コミュニティ運営／保存と定時実行／画面部品／
+運用と安全）と用途別索引から探せます。
 
 ## 機能
 
@@ -57,7 +63,8 @@ intent・権限・オプション型などの打ち間違いでは、近い名�
 1. [はじめに（最短手順）](GETTING_STARTED.ja.md) で導入し、
    `saba new`、`saba check`、`saba test`、`saba doctor` を通す
 2. Discord側の準備をして、テスト用サーバーで `/ping` を確認する
-3. [サンプル索引](examples/README.md) の読む順番でサンプルを読む
+3. [サンプル索引](examples/README.md) の読む順番でサンプルを読み、
+   そのあとは目的別コースから作りたいものに合わせて選ぶ
 4. このマニュアルの「構文」から、使いたい機能だけ読む
 5. 動かないときは [つまずき対処](TROUBLESHOOTING.ja.md) を見る
 
@@ -3226,6 +3233,18 @@ VSIXを作って導入します。先にSabaLang本体を導入し、
 python3 scripts/package_vscode.py
 code --install-extension dist/sabalang-vscode-0.1.0.vsix
 ```
+
+## プレイグラウンド（ブラウザ）
+
+公式サイトに、インストール前に基本形を試せるプレイグラウンドを
+用意しています（https://sabalang.vercel.app/playground ）。
+短いサンプル（ping・greeting・points）を書き換えて、簡易検査と
+dry-run相当をブラウザ内だけで実行できます。Discordへは接続せず、
+入力したコードは外部へ送信しません。トークンなどの秘密値は読みも
+表示もせず、トークンらしき文字列があると実行を止めます。
+対応範囲外の構文は「プレイグラウンド未対応。本体では `saba check`
+で確認」と表示し、検査できたことにはしません。全体の確認は
+導入後に `saba check` と `saba run --dry-run` で行ってください。
 
 ## 中間表現（IR）と各言語の実行系
 

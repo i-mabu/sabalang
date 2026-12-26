@@ -3,6 +3,7 @@
 
 import re
 from dataclasses import dataclass, field
+from zoneinfo import available_timezones
 
 from . import ast_nodes as ast
 from .commands import (
@@ -74,6 +75,23 @@ KNOWN_INTENTS = {
 OPTION_TYPES = {"string", "number", "integer", "boolean", "member",
                 "channel", "text_channel", "voice_channel", "role",
                 "user", "mentionable", "attachment"}
+# 📌 関数・reminderの引数型
+PARAM_TYPES = {
+    "unknown", "string", "number", "boolean", "list", "record",
+    "dict", "datetime", "member", "user", "channel", "guild",
+    "role", "message", "mentionable", "attachment", "thread",
+    "invite", "emoji", "sticker", "presence", "scheduled_event",
+    "automod_rule", "automod_execution", "audit_log_entry",
+    "webhook", "forum_tag", "stage_instance", "soundboard_sound",
+    "file", "recording", "transcript",
+}
+REMINDER_PARAM_TYPES = {
+    "unknown", "string", "number", "boolean", "list", "record",
+    "dict", "datetime",
+}
+# 📌 storeの型
+STORE_TYPES = {"string", "number", "boolean", "dict"}
+
 OPTION_TYPE_MAP = {
     "string": "string",
     "number": "number",
@@ -1142,7 +1160,12 @@ class Checker:
             if (handler.event not in CONTEXTS
                     or handler.event in {"command", "prefix_command"}):
                 raise self.error(
-                    f"on {handler.event} は使えません。使えるイベントは "
+                    f"on {handler.event} は使えません。"
+                    + suggestion_suffix(
+                        handler.event,
+                        [name for name in CONTEXTS
+                         if name not in {"command", "prefix_command"}])
+                    + "使えるイベントは "
                     + "、".join(
                         f"on {name}" for name in CONTEXTS
                         if name not in {"command", "prefix_command"})
@@ -1185,7 +1208,9 @@ class Checker:
                               if m.id == handler.target_id), None)
                 if modal is None:
                     raise self.error(
-                        f"モーダル {handler.target_id} が宣言されていません。",
+                        f"モーダル {handler.target_id} が宣言されていません。"
+                        + suggestion_suffix(
+                            handler.target_id or "", self.modal_ids),
                         handler.line)
                 for field_decl in modal.fields:
                     scope[field_decl.name] = _modal_value_type(field_decl)
@@ -1254,10 +1279,12 @@ class Checker:
                         f"store の項目 {field_decl.name} が重なっています。",
                         field_decl.line)
                 seen.add(field_decl.name)
-                if field_decl.type_name not in {
-                        "string", "number", "boolean", "dict"}:
+                if field_decl.type_name not in STORE_TYPES:
                     raise self.error(
-                        "store の型は string、number、boolean、dict "
+                        f"知らない store の型 {field_decl.type_name} です。"
+                        + suggestion_suffix(
+                            field_decl.type_name, STORE_TYPES)
+                        + "store の型は string、number、boolean、dict "
                         "のどれかです（例: data: dict default {}）。",
                         field_decl.line)
                 if not field_decl.has_default:
@@ -1342,19 +1369,10 @@ class Checker:
                     raise self.error(
                         f"引数 {param_name} が重なっています。", decl.line)
                 seen.add(param_name)
-                if type_name not in {
-                        "unknown", "string", "number", "boolean",
-                        "list", "record", "dict", "datetime",
-                        "member", "user", "channel",
-                        "guild", "role", "message", "mentionable",
-                        "attachment", "thread", "invite", "emoji",
-                        "sticker", "presence", "scheduled_event",
-                        "automod_rule", "automod_execution",
-                        "audit_log_entry", "webhook", "forum_tag",
-                        "stage_instance", "soundboard_sound",
-                        "file", "recording", "transcript"}:
+                if type_name not in PARAM_TYPES:
                     raise self.error(
-                        f"知らない引数の型 {type_name} です。",
+                        f"知らない引数の型 {type_name} です。"
+                        + suggestion_suffix(type_name, PARAM_TYPES),
                         decl.line)
                 scope[param_name] = (
                     "record" if type_name in {"dict", "datetime"}
@@ -1399,7 +1417,9 @@ class Checker:
                 if load_timezone(decl.timezone_name) is None:
                     raise self.error(
                         f"知らない timezone {decl.timezone_name} です。"
-                        '例: "Asia/Tokyo"', decl.line)
+                        + suggestion_suffix(
+                            decl.timezone_name, available_timezones())
+                        + '例: "Asia/Tokyo"', decl.line)
             else:
                 if not 60 <= decl.interval_seconds <= 7 * 86400:
                     raise self.error(
@@ -1454,11 +1474,12 @@ class Checker:
                         f"reminder の引数 {param_name} が"
                         "重なっています。", decl.line)
                 seen.add(param_name)
-                if type_name not in {
-                        "unknown", "string", "number", "boolean",
-                        "list", "record", "dict", "datetime"}:
+                if type_name not in REMINDER_PARAM_TYPES:
                     raise self.error(
-                        "reminder の引数には文字列・数値・真偽値・"
+                        f"知らない reminder の引数の型 {type_name} です。"
+                        + suggestion_suffix(
+                            type_name, REMINDER_PARAM_TYPES)
+                        + "reminder の引数には文字列・数値・真偽値・"
                         "リスト・辞書だけ使えます"
                         "（保存して再起動後も使うため）。",
                         decl.line)
@@ -1717,7 +1738,9 @@ class Checker:
         if load_timezone(bot.timezone_name) is None:
             raise self.error(
                 f"知らない timezone {bot.timezone_name} です。"
-                '例: timezone "Asia/Tokyo"', bot.line)
+                + suggestion_suffix(
+                    bot.timezone_name, available_timezones())
+                + '例: timezone "Asia/Tokyo"', bot.line)
         if bot.shard_mode not in {"", "auto", "manual"}:
             raise self.error(
                 "sharding は auto、manual、off のどれかです。",
@@ -2131,7 +2154,8 @@ class Checker:
             if locale not in LOCALES:
                 raise self.error(
                     f"知らないロケール {locale} です。"
-                    "例: ja、en-US、zh-CN", line)
+                    + suggestion_suffix(locale, LOCALES)
+                    + "例: ja、en-US、zh-CN", line)
             if not text.strip() or len(text) > 32:
                 raise self.error(
                     "name_localization は1〜32文字にしてください。", line)
@@ -2148,7 +2172,8 @@ class Checker:
             if locale not in LOCALES:
                 raise self.error(
                     f"知らないロケール {locale} です。"
-                    "例: ja、en-US、zh-CN", line)
+                    + suggestion_suffix(locale, LOCALES)
+                    + "例: ja、en-US、zh-CN", line)
             if not text.strip() or len(text) > 100:
                 raise self.error(
                     "description_localization は1〜100文字に"
@@ -2417,7 +2442,8 @@ class Checker:
                 for locale, text in choice.name_localizations.items():
                     if locale not in LOCALES:
                         raise self.error(
-                            f"知らないロケール {locale} です。",
+                            f"知らないロケール {locale} です。"
+                            + suggestion_suffix(locale, LOCALES),
                             choice.line)
                     if not text.strip() or len(text) > 100:
                         raise self.error(
@@ -2440,7 +2466,10 @@ class Checker:
             if decl is None:
                 raise self.error(
                     f"autocomplete の関数 {option.autocomplete} が"
-                    "ありません。fn で宣言してください。", option.line)
+                    "ありません。"
+                    + suggestion_suffix(
+                        option.autocomplete, self.function_decls)
+                    + "fn で宣言してください。", option.line)
             if len(decl.params) != 1:
                 raise self.error(
                     "autocomplete の関数は引数を1つだけ受け取ります"
@@ -2777,7 +2806,8 @@ class Checker:
                     "使えます。", stmt.line)
             if stmt.modal_id not in self.modal_ids:
                 raise self.error(
-                    f"モーダル {stmt.modal_id} が宣言されていません。",
+                    f"モーダル {stmt.modal_id} が宣言されていません。"
+                    + suggestion_suffix(stmt.modal_id, self.modal_ids),
                     stmt.line)
             if not any(h.event == "modal" and h.target_id == stmt.modal_id
                        for h in self.program.handlers):
@@ -2801,7 +2831,9 @@ class Checker:
                         if key not in known:
                             raise self.error(
                                 f"モーダル {stmt.modal_id} にフィールド "
-                                f"{key} がありません。使えるのは "
+                                f"{key} がありません。"
+                                + suggestion_suffix(key, known)
+                                + "使えるのは "
                                 + "、".join(sorted(known)) + " です。",
                                 stmt.line)
         elif isinstance(stmt, ast.DisableComponents):
@@ -2917,7 +2949,10 @@ class Checker:
             if decl is None:
                 raise self.error(
                     f"reminder {stmt.name} が宣言されていません。"
-                    f"reminder {stmt.name} {{ ... }} のように"
+                    + suggestion_suffix(
+                        stmt.name,
+                        [d.name for d in self.program.reminders])
+                    + f"reminder {stmt.name} {{ ... }} のように"
                     "宣言してください。", stmt.line)
             if len(stmt.args) != len(decl.params):
                 raise self.error(
@@ -4832,13 +4867,16 @@ class Checker:
                     return "number"
                 raise self.error(
                     f"リストにはプロパティ {expr.name} がありません。"
-                    "count(リスト) を使ってください。", expr.line)
+                    + suggestion_suffix(expr.name, {"count", "length"})
+                    + "count(リスト) を使ってください。", expr.line)
             if target_type == "string":
                 if expr.name in {"count", "length"}:
                     return "number"
                 raise self.error(
                     f"文字列にはプロパティ {expr.name} が"
-                    "ありません。count(文字列) を使ってください。",
+                    "ありません。"
+                    + suggestion_suffix(expr.name, {"count", "length"})
+                    + "count(文字列) を使ってください。",
                     expr.line)
             props = PROPERTIES.get(target_type)
             if props is None:
@@ -5041,7 +5079,8 @@ class Checker:
                         "string": "文字列", "record": "辞書",
                         "list": "リスト"}[target_type]
                     raise self.error(
-                        f"{label}にメソッド {method} はありません。",
+                        f"{label}にメソッド {method} はありません。"
+                        + suggestion_suffix(method, table),
                         expr.line)
                 arg_types()
                 return table[method]
@@ -6106,7 +6145,11 @@ class Checker:
                     if field_decl is None:
                         raise self.error(
                             f"member_store に項目 {field_name} が"
-                            "ありません。使えるのは "
+                            "ありません。"
+                            + suggestion_suffix(
+                                field_name,
+                                [f.name for f in decl.fields])
+                            + "使えるのは "
                             + "、".join(f.name for f in decl.fields)
                             + " です。", expr.line)
                     if field_decl.type_name != "number":
@@ -6137,7 +6180,11 @@ class Checker:
                     if field_decl is None:
                         raise self.error(
                             f"{scope_name}_store に項目 {field_name} "
-                            "がありません。使えるのは "
+                            "がありません。"
+                            + suggestion_suffix(
+                                field_name,
+                                [f.name for f in decl.fields])
+                            + "使えるのは "
                             + "、".join(f.name for f in decl.fields)
                             + " です。", expr.line)
                     if (name == "store_sum"
@@ -6160,7 +6207,9 @@ class Checker:
                     history_name not in self.history_decls):
                 raise self.error(
                     f"履歴 {history_name} が宣言されていません。"
-                    f"history {history_name} {{ limit 1000 }} のように"
+                    + suggestion_suffix(
+                        history_name, self.history_decls)
+                    + f"history {history_name} {{ limit 1000 }} のように"
                     "宣言してください。", expr.line)
             if name == "append_record":
                 if found[1] not in {"member", "user", "none",
@@ -6354,7 +6403,9 @@ class Checker:
                         load_timezone(tz_value) is None):
                     raise self.error(
                         f"知らない timezone {tz_value} です。"
-                        '例: "Asia/Tokyo"', expr.line)
+                        + suggestion_suffix(
+                            tz_value, available_timezones())
+                        + '例: "Asia/Tokyo"', expr.line)
             if name in {"now", "date_parts", "parse_datetime"}:
                 return "record"
             if name in {"now_text", "today", "current_time",
@@ -6394,7 +6445,10 @@ class Checker:
                     if decl is None:
                         raise self.error(
                             f"reminder {reminder_name} が宣言されて"
-                            "いません。", expr.line)
+                            "いません。"
+                            + suggestion_suffix(
+                                reminder_name, self.reminder_decls),
+                            expr.line)
                     if len(expr.args) > 2 and isinstance(
                             expr.args[2], ast.RecordLiteral):
                         known = {p for p, _t in decl.params}
@@ -6402,7 +6456,8 @@ class Checker:
                             if known and key not in known:
                                 raise self.error(
                                     f"reminder {reminder_name} に"
-                                    f"引数 {key} はありません。",
+                                    f"引数 {key} はありません。"
+                                    + suggestion_suffix(key, known),
                                     expr.line)
                 delay = literal(1)
                 if isinstance(delay, (int, float)) and not (
