@@ -1,0 +1,151 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "SabaLang",
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "include": "#strings"
+    },
+    {
+      "include": "#declarations"
+    },
+    {
+      "include": "#keywords"
+    },
+    {
+      "include": "#constants"
+    },
+    {
+      "include": "#numbers"
+    },
+    {
+      "include": "#functions"
+    },
+    {
+      "include": "#properties"
+    },
+    {
+      "include": "#operators"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "match": "#.*$",
+          "name": "comment.line.number-sign.sabalang"
+        }
+      ]
+    },
+    "constants": {
+      "patterns": [
+        {
+          "match": "\\b(true|false|none)\\b",
+          "name": "constant.language.sabalang"
+        }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "match": "\\b(bot|command|command_group|context_menu|prefix_command|on|store|schedule|reminder|history|modal|fn|import|extension)\\b",
+          "name": "keyword.declaration.sabalang"
+        },
+        {
+          "match": "(?<=\\b(?:command|command_group|prefix_command|schedule|reminder|history|modal|fn)\\s)[A-Za-z_][A-Za-z0-9_-]*",
+          "name": "entity.name.type.sabalang"
+        },
+        {
+          "match": "(?<=\\bon\\s)[A-Za-z_][A-Za-z0-9_]*",
+          "name": "entity.name.function.event.sabalang"
+        }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        {
+          "match": "\\b(random_int|random_number|chance|choice|random_choice|shuffle|count|append|push|join|first|last|sum|keys|trim|strip|lower|upper|split|replace|now|today|timestamp|http_get|http_post|env|has_permission|has_role|is_owner)\\b(?=\\s*\\()",
+          "name": "support.function.builtin.sabalang"
+        },
+        {
+          "match": "[A-Za-z_][A-Za-z0-9_]*(?=\\s*\\()",
+          "name": "entity.name.function.call.sabalang"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "match": "\\b(if|else|for|in|while|break|continue|return|try|catch|finally|throw|stop)\\b",
+          "name": "keyword.control.sabalang"
+        },
+        {
+          "match": "\\b(let|reply|send|log|defer|followup|edit_message|show_modal|remind|description|option|required|default|min|max|permission|bot_permission|owner_only|bot_owner_only|guild_only|ephemeral|intents|embed|buttons|button|select|field|content|title|update|disable|pages|page|persistent|style|url|emoji|disabled|placeholder|label|paragraph|short|min_length|max_length|footer|color|thumbnail|image|inline|min_values|max_values|components|limit|reset)\\b",
+          "name": "keyword.other.sabalang"
+        },
+        {
+          "match": "\\b(and|or|not|contains|exists)\\b",
+          "name": "keyword.operator.logical.sabalang"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "match": "\\b[0-9]+(\\.[0-9]+)?\\b",
+          "name": "constant.numeric.sabalang"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "match": "==|!=|<=|>=|<|>",
+          "name": "keyword.operator.comparison.sabalang"
+        },
+        {
+          "match": "\\+=|-=|=",
+          "name": "keyword.operator.assignment.sabalang"
+        },
+        {
+          "match": "\\+|-|\\*|/|%",
+          "name": "keyword.operator.arithmetic.sabalang"
+        }
+      ]
+    },
+    "properties": {
+      "patterns": [
+        {
+          "match": "(?<=\\.)[A-Za-z_][A-Za-z0-9_]*",
+          "name": "variable.other.property.sabalang"
+        },
+        {
+          "match": "\\b(bot|guild|member|author|channel|message|interaction|voice|thread|invite|webhook|event|emoji|sticker)\\b",
+          "name": "variable.language.sabalang"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "begin": "\"",
+          "end": "\"",
+          "name": "string.quoted.double.sabalang",
+          "patterns": [
+            {
+              "match": "\\\\[nt\"\\\\{}]",
+              "name": "constant.character.escape.sabalang"
+            },
+            {
+              "match": "\\{[A-Za-z_][A-Za-z0-9_.]*\\}",
+              "name": "variable.interpolation.sabalang"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "scopeName": "source.sabalang"
+}

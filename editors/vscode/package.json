@@ -1,0 +1,102 @@
+{
+  "activationEvents": [
+    "onLanguage:sabalang"
+  ],
+  "bugs": {
+    "url": "https://github.com/i-mabu/sabalang/issues"
+  },
+  "categories": [
+    "Programming Languages",
+    "Snippets",
+    "Formatters",
+    "Linters"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "sabalang.restartLanguageServer",
+        "title": "SabaLang: 言語サーバーを再起動"
+      },
+      {
+        "command": "sabalang.checkCurrentFile",
+        "title": "SabaLang: 現在のファイルを検査（saba check）"
+      }
+    ],
+    "configuration": {
+      "properties": {
+        "sabalang.enableLanguageServer": {
+          "default": true,
+          "description": "補完・ホバー・診断・整形のための言語サーバーを有効にします。無効でもハイライトとスニペットは使えます。",
+          "type": "boolean"
+        },
+        "sabalang.serverArgs": {
+          "default": [
+            "lsp"
+          ],
+          "description": "言語サーバーへ渡す引数です。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "sabalang.serverCommand": {
+          "default": "saba",
+          "description": "言語サーバーを起動するコマンド。既定は PATH 上の saba です。",
+          "type": "string"
+        }
+      },
+      "title": "SabaLang"
+    },
+    "grammars": [
+      {
+        "language": "sabalang",
+        "path": "./syntaxes/sabalang.tmLanguage.json",
+        "scopeName": "source.sabalang"
+      }
+    ],
+    "languages": [
+      {
+        "aliases": [
+          "SabaLang",
+          "sabalang"
+        ],
+        "configuration": "./language-configuration.json",
+        "extensions": [
+          ".saba"
+        ],
+        "id": "sabalang"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "sabalang",
+        "path": "./snippets/sabalang.json"
+      }
+    ]
+  },
+  "description": "Discordbot専用言語 SabaLang（.saba）のハイライト・スニペット・補完・診断・整形",
+  "displayName": "SabaLang",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "homepage": "https://sabalang.vercel.app",
+  "icon": "images/icon.png",
+  "keywords": [
+    "sabalang",
+    "discord",
+    "bot",
+    "saba"
+  ],
+  "license": "MIT",
+  "main": "./src/extension.js",
+  "name": "sabalang",
+  "publisher": "i-mabu",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/i-mabu/sabalang.git"
+  },
+  "scripts": {
+    "test": "node --check src/extension.js && node test/extension.test.js"
+  },
+  "version": "0.1.0"
+}
