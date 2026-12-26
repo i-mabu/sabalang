@@ -65,6 +65,10 @@ added unless there is a strong reason.
 - Offline verification without connecting to Discord:
   `saba check`, `saba run --dry-run`, and `saba test` against a fake
   Discord environment
+- A browser playground on the official site
+  (https://sabalang.vercel.app/playground) to try the basic syntax
+  before installing: it never connects to Discord and never sends
+  your input anywhere
 
 Of the 140 items in the coverage table, 133 are supported; the
 remaining 7 are intentionally out of scope (for example arbitrary
@@ -1113,6 +1117,18 @@ environment, dry-run, and unit tests.
 
 Plans are in [ROADMAP.md](ROADMAP.md) and the design in
 [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## Playground (browser)
+
+The official site has a playground at
+https://sabalang.vercel.app/playground where you can edit short
+samples (ping, greeting, points) and run a simplified check and a
+dry-run equivalent entirely in the browser. It never connects to
+Discord, never sends your input to a server, and never reads or
+shows secrets; token-looking text stops execution. Syntax outside
+its scope is reported as unsupported instead of being silently
+accepted, so confirm the full program with `saba check` and
+`saba run --dry-run` after installing.
 
 ## Development and tests
 
