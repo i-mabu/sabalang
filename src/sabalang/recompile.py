@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .errors import SabaError
+from .errors import SabaError, suggestion_suffix
 from .ir import compile_program
 
 # 💡 対象言語と別名
@@ -98,7 +98,8 @@ def normalize_target(text: str) -> str:
     if target not in TARGETS:
         raise SabaError(
             f"再コンパイル先 {text} は対応していません。"
-            f"対応言語は {'、'.join(TARGETS)} です。"
+            + suggestion_suffix(text.lower(), TARGETS)
+            + f"対応言語は {'、'.join(TARGETS)} です。"
             f"--to にこのどれかを指定してください。")
     return target
 

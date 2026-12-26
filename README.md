@@ -27,7 +27,12 @@ events, slash commands, replies, and safe defaults around
 permissions. You never deal with `async` / `await`, the Gateway,
 reconnection, or rate limits directly. Internally it uses discord.py.
 The syntax is English; error messages are in Japanese with line
-numbers.
+numbers. When a name looks like a typo of a known intent,
+permission, option type, event, or declaration, the error also
+suggests close candidates (up to three), covering case and
+hyphen/underscore differences (`Guilds`, `guild-messages`),
+singular/plural forms, and prefixes. Distant names get no
+suggestion.
 
 ## Features
 
