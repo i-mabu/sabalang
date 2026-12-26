@@ -4,8 +4,10 @@
 // 使い方:
 //   node saba-vm.mjs bot.ir.json --dry-run
 //   DISCORD_TOKEN=... node saba-vm.mjs bot.ir.json
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { pathToFileURL } from "node:url";
+import {
+  existsSync, readFileSync, realpathSync, writeFileSync,
+} from "node:fs";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const IR_FORMAT = "sabalang-ir";
 const SUPPORTED_IR_VERSIONS = [1, 2, 3, 4];
@@ -57,9 +59,21 @@ function toText(value) {
 
 // 💡 純粋な組み込み（文字列・数値・レコード・リスト）
 const PURE_MISSING = Symbol("pure-missing");
-function pureBuiltin(name, args) {
+function pureBuiltin(name, args, state) {
   const t = (v) => toText(v);
   const n = (v) => Number(v);
+  // 💡 dry-runでは乱数の種と現在時刻を固定し、実行系や
+  // 実行時刻でアクション列がぶれないようにする
+  const nextRandom = () => {
+    state.rngState = (state.rngState + 0x6D2B79F5) >>> 0;
+    let value = state.rngState;
+    value = Math.imul(value ^ (value >>> 15), value | 1);
+    value ^= value + Math.imul(value ^ (value >>> 7), value | 61);
+    return ((value ^ (value >>> 14)) >>> 0) / 4294967296;
+  };
+  const currentMoment = () => state.dryRun
+    ? new Date(Date.UTC(2026, 0, 1)) : new Date();
+  const defaultZone = state.ir?.bot?.timezone || "Asia/Tokyo";
   const roundHalf = (v, d) => {
     const f = 10 ** d;
     const r = Math.floor(Math.abs(v) * f + 0.5) / f;
@@ -287,29 +301,88 @@ function pureBuiltin(name, args) {
       return Number.isInteger(total) ? Math.trunc(total) : total;
     }
 
+    case "random_int": {
+      if (args.length !== 2) return PURE_MISSING;
+      const low = n(args[0]);
+      const high = n(args[1]);
+      if (!Number.isInteger(low) || !Number.isInteger(high)) {
+        throw new Error("random_int の引数は整数にしてください。");
+      }
+      if (low > high) {
+        throw new Error(
+          "random_int は小さい順に書いてください" +
+          "（例: random_int(1, 6)）。");
+      }
+      return Math.floor(low + nextRandom() * (high - low + 1));
+    }
+    case "random_number": {
+      if (args.length !== 0 && args.length !== 2) {
+        return PURE_MISSING;
+      }
+      if (!args.length) return nextRandom();
+      const low = n(args[0]);
+      const high = n(args[1]);
+      if (low > high) {
+        throw new Error(
+          "random_number は小さい順に書いてください。");
+      }
+      return low + nextRandom() * (high - low);
+    }
+    case "chance": {
+      if (args.length !== 1) return PURE_MISSING;
+      const probability = n(args[0]);
+      if (!(probability >= 0 && probability <= 1)) {
+        throw new Error(
+          "chance は0〜1の割合で書いてください" +
+          "（例: chance(0.05)）。");
+      }
+      return nextRandom() < probability;
+    }
+    case "choice": case "random_choice": {
+      if (args.length !== 1) return PURE_MISSING;
+      if (!Array.isArray(args[0])) {
+        throw new Error(`${name} の引数はリストにしてください。`);
+      }
+      if (!args[0].length) {
+        throw new Error(`${name} のリストが空です。`);
+      }
+      return args[0][Math.floor(nextRandom() * args[0].length)];
+    }
+    case "shuffle": {
+      if (args.length !== 1) return PURE_MISSING;
+      if (!Array.isArray(args[0])) {
+        throw new Error("shuffle の引数はリストにしてください。");
+      }
+      const items = [...args[0]];
+      for (let index = items.length - 1; index > 0; index -= 1) {
+        const other = Math.floor(nextRandom() * (index + 1));
+        [items[index], items[other]] = [items[other], items[index]];
+      }
+      return items;
+    }
     case "now": case "now_text": case "today": case "current_time": {
       if (args.length > 1) return PURE_MISSING;
-      const record = datetimeRecord(new Date(),
-        args.length ? t(args[0]) : "Asia/Tokyo");
+      const record = datetimeRecord(currentMoment(),
+        args.length ? t(args[0]) : defaultZone);
       if (name === "now") return record;
       if (name === "now_text") return record.iso;
       return name === "today" ? record.date : record.time;
     }
     case "timestamp":
       return args.length === 0
-        ? Math.floor(Date.now() / 1000)
+        ? Math.floor(currentMoment().getTime() / 1000)
         : args.length === 1
           ? Math.floor(parseMoment(args[0]).getTime() / 1000)
           : PURE_MISSING;
     case "date_parts": case "parse_datetime":
       return args.length >= 1 && args.length <= 2
         ? datetimeRecord(parseMoment(args[0],
-            args.length > 1 ? t(args[1]) : "Asia/Tokyo"),
-            args.length > 1 ? t(args[1]) : "Asia/Tokyo")
+            args.length > 1 ? t(args[1]) : defaultZone),
+            args.length > 1 ? t(args[1]) : defaultZone)
         : PURE_MISSING;
     case "format_datetime": {
       if (args.length < 2 || args.length > 3) return PURE_MISSING;
-      const zone = args.length > 2 ? t(args[2]) : "Asia/Tokyo";
+      const zone = args.length > 2 ? t(args[2]) : defaultZone;
       const record = datetimeRecord(parseMoment(args[0], zone), zone);
       const pad = (v, w = 2) => String(v).padStart(w, "0");
       return t(args[1])
@@ -327,7 +400,7 @@ function pureBuiltin(name, args) {
       if (args.length < 2 || args.length > 3) return PURE_MISSING;
       const factor = {add_seconds: 1, add_minutes: 60,
         add_hours: 3600, add_days: 86400}[name];
-      const zone = args.length > 2 ? t(args[2]) : "Asia/Tokyo";
+      const zone = args.length > 2 ? t(args[2]) : defaultZone;
       const shifted = new Date(parseMoment(args[0], zone).getTime() +
         n(args[1]) * factor * 1000);
       return datetimeRecord(shifted, zone).iso;
@@ -347,15 +420,15 @@ function pureBuiltin(name, args) {
     }
     case "weekday": case "weekday_name": case "is_today": {
       if (args.length < 1 || args.length > 2) return PURE_MISSING;
-      const zone = args.length > 1 ? t(args[1]) : "Asia/Tokyo";
+      const zone = args.length > 1 ? t(args[1]) : defaultZone;
       const record = datetimeRecord(parseMoment(args[0], zone), zone);
       if (name === "weekday") return record.weekday;
       if (name === "weekday_name") return record.weekday_name;
-      return record.date === datetimeRecord(new Date(), zone).date;
+      return record.date === datetimeRecord(currentMoment(), zone).date;
     }
     case "time_until":
       return args.length === 1
-        ? Math.trunc((parseMoment(args[0]) - Date.now()) / 1000)
+        ? Math.trunc((parseMoment(args[0]) - currentMoment().getTime()) / 1000)
         : PURE_MISSING;
     case "duration_text": {
       if (args.length !== 1) return PURE_MISSING;
@@ -423,8 +496,26 @@ function parseMoment(value, zone = "Asia/Tokyo") {
   }
   if (typeof value === "number") return new Date(value * 1000);
   const text = toText(value).trim();
-  if (/^\d{4}-\d{2}-\d{2}$/.test(text)) {
-    return new Date(`${text}T00:00:00+09:00`);
+  // 💡 日付だけ・オフセットなし日時は、実行環境のタイムゾーン
+  // ではなく指定タイムゾーンで解釈してPython実行系とそろえる
+  const local = text.match(
+    /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?)?$/);
+  if (local) {
+    const wanted = Date.UTC(
+      Number(local[1]), Number(local[2]) - 1, Number(local[3]),
+      Number(local[4] ?? 0), Number(local[5] ?? 0),
+      Number(local[6] ?? 0));
+    let moment = wanted;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const record = datetimeRecord(new Date(moment), zone);
+      const shown = Date.UTC(
+        record.year, record.month - 1, record.day,
+        record.hour, record.minute, record.second);
+      const adjusted = wanted - (shown - moment);
+      if (adjusted === moment) break;
+      moment = adjusted;
+    }
+    return new Date(moment);
   }
   const parsed = new Date(text);
   if (Number.isNaN(parsed.getTime())) {
@@ -447,6 +538,8 @@ export class IrVm {
     this.ir = ir;
     this.actions = [];
     this.steps = 0;
+    this.dryRun = false;
+    this.rngState = Math.floor(Math.random() * 4294967296) >>> 0;
     this.functions = new Map(
       (ir.functions ?? []).map((f) => [f.name, f]));
     // 💡 storeは実行系が保持する。保存先はホスト指定時のみ
@@ -1120,7 +1213,7 @@ export class IrVm {
     if (expr.name === "list_reminders" && args.length === 0) {
       return structuredClone(this.pendingReminders);
     }
-    const pure = pureBuiltin(expr.name, args);
+    const pure = pureBuiltin(expr.name, args, this);
     if (pure !== PURE_MISSING) return pure;
     const fn = this.functions.get(expr.name);
     if (fn) {
@@ -1141,6 +1234,8 @@ export class IrVm {
         "guild_store_for", "append_record", "recent_records",
         "count_records", "reminder_count", "schedule_reminder",
         "cancel_reminder", "list_reminders", "trim", "strip", "lower", "upper", "title_case", "capitalize", "reverse_text", "lines", "words", "is_blank", "starts_with", "ends_with", "index_of", "find_text", "last_index_of", "remove_prefix", "remove_suffix", "count_text", "replace", "split", "substring", "slice_text", "repeat_text", "pad_left", "pad_right", "truncate_text", "parse_number", "to_number", "to_text", "to_string", "format_number", "round_number", "floor_number", "ceil_number", "abs_number", "percent", "format_percent", "clamp_number", "min_number", "max_number", "keys", "values", "dict_values", "entries", "dict_entries", "dict_get", "get_value", "dict_set", "set_value", "dict_remove", "remove_key", "delete_key", "dict_has", "has_key", "dict_merge", "merge_records", "merge", "dict_from_entries", "range", "enumerate", "sort_list", "sorted_list", "reverse_list", "reversed_list", "unique_list", "unique", "join", "first", "last", "sum",
+        "random_int", "random_number", "chance", "choice",
+        "random_choice", "shuffle",
         ...this.functions.keys()]) +
       "Python版ではそのまま実行できます。");
   }
@@ -1595,6 +1690,8 @@ export async function runDiscord(ir) {
 // 📌 dry-run入口（再コンパイル生成物からも使う）
 export function runDryRun(ir, storePath = null) {
     const vm = new IrVm(ir, storePath);
+    vm.dryRun = true;
+    vm.rngState = 42;
     const ctx = {
       bot: { ping: 0, uptime: 0 },
       guild: { id: "dry-run-guild" },
@@ -1643,9 +1740,22 @@ export function runDryRun(ir, storePath = null) {
 
 // 📌 入口
 // 💡 パス文字列の単純比較はWindowsのドライブ文字・区切り文字や
-// 空白のURL符号化で一致しないため、URLへ変換して比べる
-if (process.argv[1] &&
-    import.meta.url === pathToFileURL(process.argv[1]).href) {
+// 空白のURL符号化で一致しないため、URLへ変換して比べる。
+// macOSの一時フォルダ（/var → /private/var）のように
+// シンボリックリンク経由でも一致するよう実パスでも比べる
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  if (import.meta.url === pathToFileURL(process.argv[1]).href) {
+    return true;
+  }
+  try {
+    return realpathSync(process.argv[1]) ===
+      realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+if (isMainModule()) {
   const ir = JSON.parse(readFileSync(process.argv[2], "utf-8"));
   if (process.argv.includes("--dry-run")) {
     const actions = runDryRun(ir,

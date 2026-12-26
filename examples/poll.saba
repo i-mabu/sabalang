@@ -1,0 +1,63 @@
+# 📌 投票と集計のサンプル
+# 💡 Discord標準の投票を出すだけの小さなBotです。票の集計は
+# Discord側が行うので、Botは投票の開始と締め切りだけを担います。
+bot "pollbot" {
+  intents guilds
+}
+
+on ready {
+  log "投票Botが起動しました"
+}
+
+command poll {
+  description "はい・いいえ・どちらでも、の投票を始めます"
+  # 💡 投票には send_polls 権限の宣言が必要です。宣言すると
+  # 実行者とBot双方の権限が実行前に確認されます。
+  permission send_polls
+  guild_only
+
+  option question: string {
+    description "投票の質問（100文字まで）"
+    required
+    max_length 100
+  }
+
+  reply {
+    content "投票を始めます。締め切りは1日後です。"
+    poll {
+      question "{question}"
+      answer "はい" emoji "⭕"
+      answer "いいえ" emoji "❌"
+      answer "どちらでも"
+      duration 1 days
+      # 💡 複数選択を許したいときは multiple を足してください
+    }
+  }
+}
+
+# 💡 直近のメッセージから投票を探して締め切り、票数を知らせる。
+# 締め切りは管理操作なので manage_messages の宣言が必須です。
+command poll_close {
+  description "直近の投票を締め切って票数を知らせます"
+  permission manage_messages
+  permission read_message_history
+  guild_only
+
+  let closed = 0
+  let votes = 0
+  for entry in fetch_messages(channel, 5) {
+    if entry.poll exists {
+      if entry.poll.finalized == false {
+        votes = entry.poll.total_votes
+        end_poll entry
+        closed += 1
+      }
+    }
+  }
+
+  if closed > 0 {
+    reply ephemeral "投票を {closed} 件締め切りました（票数 {votes}）"
+  } else {
+    reply ephemeral "締め切れる投票が直近に見つかりませんでした。/poll で投票を始めてから使ってください。"
+  }
+}

@@ -4,6 +4,33 @@ Discordbot専用言語 [SabaLang](https://sabalang.vercel.app)
 （`.saba`）向けのVS Code拡張です。安全機構の上で動く初心者向け
 言語という前提はそのままに、エディタで書くときの支援を足します。
 
+## English summary
+
+VS Code extension for SabaLang (`.saba`), a beginner-friendly
+language for Discord bots that runs on top of safety mechanisms.
+It provides syntax highlighting, snippets, completion, hover,
+diagnostics, formatting, and document symbols, plus commands to
+check the current file (`saba check`) and restart the language
+server. Completion, hover, diagnostics, and formatting use the
+language server built into SabaLang (`saba lsp`); it never connects
+to Discord and never reads or shows secrets such as the token.
+Install SabaLang first so that `saba --version` works (see
+[Getting started](https://github.com/i-mabu/sabalang/blob/main/GETTING_STARTED.md)).
+The extension is not on the VS Code Marketplace yet; build a VSIX
+from the repository and install it:
+
+```bash
+python3 scripts/package_vscode.py
+code --install-extension dist/sabalang-vscode-0.1.0.vsix
+```
+
+Settings: `sabalang.enableLanguageServer` (default `true`;
+highlighting and snippets work even when disabled),
+`sabalang.serverCommand` (default `saba`), and
+`sabalang.serverArgs` (default `["lsp"]`). If `saba` is not on your
+`PATH`, point `sabalang.serverCommand` at the executable. The
+Japanese text below is the reference.
+
 ## できること
 
 - シンタックスハイライト（宣言・文・文字列・補間・コメント・数値）

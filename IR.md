@@ -189,9 +189,10 @@ dry-runのアクションでは、評価済みpayloadを `payload`、`embeds`、
 `append_record`、`recent_records`、`count_records`、
 `reminder_count`、`schedule_reminder`、`cancel_reminder`、
 `list_reminders` に加え、純粋な文字列・数値・レコード・
-リスト・日時組み込み（`trim`、`upper`、`join`、`sort_list`、
-`round_number`、`percent`、`keys`、`range`、`now`、
-`format_datetime`、`duration_text` など）です。正確な一覧と
+リスト・日時・乱数組み込み（`trim`、`upper`、`join`、
+`sort_list`、`round_number`、`percent`、`keys`、`range`、`now`、
+`format_datetime`、`duration_text`、`random_int`、`choice` など）
+です。正確な一覧と
 意味論はPython参照実装 `src/sabalang/ir_vm.py` とNode.js実行系
 `runtimes/node/saba-vm.mjs` の純粋組み込み実装を正本とします。
 知らない名前のエラーには、近い名前が1件だけある場合に
@@ -200,7 +201,9 @@ dry-runのアクションでは、評価済みpayloadを `payload`、`embeds`、
 ### dry-runの実行順とアクション
 
 各実行系のdry-runは、同じ入力で同じアクション列を出すため、
-次の順で実行します。
+次の順で実行します。乱数の種と現在時刻はdry-runでは固定し、
+実行環境や実行時刻でアクション列がぶれないようにします
+（実接続時は従来どおり乱数と現在時刻を使います）。
 
 1. `ready` ハンドラ
 2. `message` ハンドラ（本文は「おはよう」）
