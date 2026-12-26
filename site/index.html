@@ -51,7 +51,7 @@
 <main id="top">
   <section class="hero">
     <svg class="hero-saba" aria-hidden="true"><use href="#saba"/></svg>
-    <p class="eyebrow">鯖（サーバー）で泳ぐDiscordbot専用言語 ・ v0.29.0 ・ MIT License</p>
+    <p class="eyebrow">鯖（サーバー）で泳ぐDiscordbot専用言語 ・ v0.30.0 ・ MIT License</p>
     <h1>安全機構の上で、<br>Discordbotを書く。</h1>
     <p class="lead">SabaLangは、汎用プログラミング言語ではなく、Discordbotを書くためだけの初心者向け言語です。構文は英語、エラーは行番号付きの日本語。トークンは環境変数だけ、メンションは既定で無効、危険な操作は明示宣言が必要です。任意のコード実行や無制限のファイル・ネットワーク操作はできません。</p>
     <div class="hero-actions">
@@ -116,7 +116,7 @@ python3 --version</code></pre></div>
       <li>
         <h3>2. 1コマンドで導入する</h3>
         <p>おすすめは <code>pipx</code> です。<code>uv</code> でも同じ形で入れられます。</p>
-        <div class="code-block"><button class="copy" data-copy="code-install" type="button">コピー</button><pre id="code-install"><code>pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.29.0"
+        <div class="code-block"><button class="copy" data-copy="code-install" type="button">コピー</button><pre id="code-install"><code>pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.30.0"
 saba --version</code></pre></div>
         <p class="note"><code>pip</code> が使えない場合は <code>python -m pip</code>（Windowsは <code>py -m pip</code>）。<code>externally-managed-environment</code> と出たら、OS全体へ無理に入れず pipx / uv tool / 仮想環境を使ってください。</p>
       </li>
@@ -280,6 +280,7 @@ saba test examples</code></pre></div>
   <section id="changelog" class="section">
     <h2>更新履歴</h2>
     <div class="cards">
+      <article class="card"><h3>v0.30.0（2026-12-26）</h3><p>ブラウザで試せる<a href="playground.html">プレイグラウンド</a>、サンプル24件と目的別コース、「もしかして」候補の拡充、英語ドキュメントの拡充、PyPIとVS Codeマーケットプレイス公開準備を追加しました。</p></article>
       <article class="card"><h3>v0.29.0（2026-12-26）</h3><p>VS Code拡張、言語サーバー（<code>saba lsp</code>）、リファレンス検索（<code>saba reference</code>）、フォーマッタ（<code>saba format</code>）を追加し、外部提供と開発環境の入口を整えました。</p></article>
       <article class="card"><h3>v0.28.0（2026-12-25）</h3><p>主要言語（Python・Node.js・TypeScript・Go・C#・Java・Rust）へ再コンパイルする <code>saba recompile</code> を追加しました。生成物でも安全機構は維持されます。</p></article>
       <article class="card"><h3>v0.27.0（2026-12-25）</h3><p>対応言語と対応範囲を拡張し、Go・C#・Java・Rustにも実Discord接続を追加しました。全体デバッグも行いました。</p></article>
@@ -327,7 +328,7 @@ saba test examples</code></pre></div>
 </main>
 
 <footer>
-  <p><svg class="foot-fish"><use href="#saba"/></svg> SabaLang v0.29.0 — 安全機構の上で動く初心者向けDiscordbot専用言語</p>
+  <p><svg class="foot-fish"><use href="#saba"/></svg> SabaLang v0.30.0 — 安全機構の上で動く初心者向けDiscordbot専用言語</p>
   <p><a href="https://github.com/i-mabu/sabalang">github.com/i-mabu/sabalang</a></p>
 </footer>
 <script src="main.js"></script>

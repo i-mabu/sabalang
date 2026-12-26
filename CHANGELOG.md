@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.30.0 - 2026-12-26
+
 - PyPIとVS Codeマーケットプレイスへ公開できる形に整えた
   （#73）。PyPIはOIDCのTrusted Publishingワークフロー
   （`publish-pypi.yml`）、拡張は手動実行の公開ワークフロー
@@ -32,7 +34,7 @@
   しない。トップページのnav・hero・サンプル節・リンク集から
   辿れるようにし、静的整合テスト（`tests/test_playground.py`）で
   外部送信手段がないことと、サンプルが本体の検査を通ることを
-  確かめる形にした。バージョンは上げていない
+  確かめる形にした
 - サンプルを4件追加し、全24件にした（#75）。
   `examples/welcome.saba`（ようこそカードと使い方の案内）、
   `examples/reminder.saba`（リマインダーと定時お知らせ）、
