@@ -45,7 +45,7 @@ Windows:
 ```powershell
 py -m pip install --user pipx
 py -m pipx ensurepath
-pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.28.0"
+pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.29.0"
 ```
 
 macOS／Linux:
@@ -53,13 +53,13 @@ macOS／Linux:
 ```bash
 python3 -m pip install --user pipx
 python3 -m pipx ensurepath
-pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.28.0"
+pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.29.0"
 ```
 
 `uv` を使っている場合は次でも同じです。
 
 ```bash
-uv tool install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.28.0"
+uv tool install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.29.0"
 ```
 
 `pipx` や `uv` を使わない場合は、仮想環境へ入れる形が安全です。
@@ -69,7 +69,7 @@ Windows:
 ```powershell
 py -m venv .venv
 .venv\Scripts\Activate.ps1
-python -m pip install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.28.0"
+python -m pip install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.29.0"
 ```
 
 macOS／Linux:
@@ -77,14 +77,14 @@ macOS／Linux:
 ```bash
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.28.0"
+python -m pip install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.29.0"
 ```
 
 GitHub Releaseからwheel（`.whl`）をダウンロードした場合は、
 ダウンロードしたフォルダで次を実行しても導入できます。
 
 ```bash
-python -m pip install "./sabalang-0.28.0-py3-none-any.whl[discord]"
+python -m pip install "./sabalang-0.29.0-py3-none-any.whl[discord]"
 ```
 
 導入できたか確認します。
@@ -101,7 +101,7 @@ saba --version
 `pipx` の場合は次の形です。
 
 ```bash
-pipx install --force "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.28.0"
+pipx install --force "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.29.0"
 ```
 
 GitHub Releaseからwheelと `SHA256SUMS` をダウンロードした場合は、
@@ -115,7 +115,7 @@ Windows（PowerShell）では、表示されたハッシュと `SHA256SUMS` の
 wheelの行を見比べてください。
 
 ```powershell
-Get-FileHash .\sabalang-0.28.0-py3-none-any.whl -Algorithm SHA256
+Get-FileHash .\sabalang-0.29.0-py3-none-any.whl -Algorithm SHA256
 ```
 
 削除は、導入に使った道具で行います。`pipx uninstall sabalang`、
@@ -159,6 +159,13 @@ saba run --dry-run bot.saba --command ping
 - `saba doctor bot.saba` は環境と設定を診断します。トークンの
   値は表示しません
 - `saba run --dry-run ...` は接続せずにコマンドの返信を確認します
+- `saba reference reply` は宣言・文・組み込みの名前を検索します
+- `saba format bot.saba --check` は書き換えずに整形を確認します
+
+VS Codeを使う場合は、ハイライト・スニペット・補完・ホバー・診断・
+フォーマッタ付きの拡張が [`editors/vscode/`](editors/vscode/README.md)
+にあります。マーケットプレイスへは未公開のため、リポジトリから
+VSIXを作って `code --install-extension` で導入してください。
 
 ここまで通れば、Botのコード自体は動く形になっています。
 

@@ -1,4 +1,4 @@
-# 📌 タグpushでテスト→wheel/sdist→SHA256SUMS→GitHub Releaseを作成する
+# 📌 タグpushでテスト→wheel/sdist/VSIX→SHA256SUMS→GitHub Releaseを作成する
 name: Release
 
 on:
@@ -54,12 +54,13 @@ jobs:
           python -m unittest discover -s tests
           saba test examples
 
-      # 📦 wheelとsdistを作り、チェックサムを添える
+      # 📦 wheelとsdistとVSIXを作り、チェックサムを添える
       # 💡 編集可能インストールが作るbuild/がモジュールを隠すため-Iで実行する
-      - name: Build wheel and sdist
+      - name: Build wheel, sdist, and VSIX
         run: |
           python -I -m build --wheel --sdist --outdir dist .
-          cd dist && sha256sum *.whl *.tar.gz > SHA256SUMS && cat SHA256SUMS
+          python scripts/package_vscode.py
+          cd dist && sha256sum *.whl *.tar.gz *.vsix > SHA256SUMS && cat SHA256SUMS
 
       # 💡 成果物の中身が欠けていたら公開前に止める
       - name: Verify artifacts
@@ -68,9 +69,18 @@ jobs:
           import glob, tarfile, zipfile
           wheels = glob.glob("dist/*.whl")
           sdists = glob.glob("dist/*.tar.gz")
+          vsixes = glob.glob("dist/*.vsix")
           assert len(wheels) == 1 and len(sdists) == 1, (wheels, sdists)
+          assert len(vsixes) == 1, vsixes
+          vsix_names = zipfile.ZipFile(vsixes[0]).namelist()
+          for needed in ("extension.vsixmanifest",
+                         "extension/package.json",
+                         "extension/src/extension.js"):
+              assert needed in vsix_names, needed
           wheel_names = zipfile.ZipFile(wheels[0]).namelist()
-          for needed in ("sabalang/__init__.py", "sabalang/cli.py"):
+          for needed in ("sabalang/__init__.py", "sabalang/cli.py",
+                         "sabalang/lsp.py", "sabalang/reference.py",
+                         "sabalang/formatter.py"):
               assert needed in wheel_names, needed
           assert any(n.endswith("entry_points.txt")
                      for n in wheel_names), wheel_names
@@ -78,10 +88,10 @@ jobs:
           for suffix in ("/pyproject.toml", "/README.md", "/LICENSE",
                          "/src/sabalang/cli.py", "/CHANGELOG.md"):
               assert any(n.endswith(suffix) for n in sdist_names), suffix
-          print("artifacts ok:", wheels[0], sdists[0])
+          print("artifacts ok:", wheels[0], sdists[0], vsixes[0])
           PY
 
-      # 📝 本文は確認状況の明記＋CHANGELOG該当節の転記
+      # 📝 本文はMisskey形式（Note / General / Verification / Assets）
       - name: Generate release notes
         env:
           TAG: ${{ github.ref_name }}
@@ -96,18 +106,30 @@ jobs:
           )
           section = match.group(0).strip() if match else ""
           assert section, f"CHANGELOG.md に {tag} の節がありません"
-          header = (
-              "> **本番反映／実機確認**: 言語本体のリリースです。"
-              "試作Bot（水無瀬組試作）は実Discordで主要コマンドの動作確認済みです。"
-              "nightcalm試作の実Discord接続と、ボイスチャンネル再生・録音の"
-              "実接続は未確認です。\n\n"
-              "添付物は wheel / sdist / SHA256SUMS です。"
-              "PyPIには公開していないため、wheelをダウンロードして"
-              "`pip install <wheelファイル>` で導入してください。"
+          # 💡 節の見出しは本文側の見出しへ置き換える
+          body = re.sub(r"^## .*\n", "", section, count=1).strip()
+          notes = (
+              "### Note\n\n"
+              "- Enhance: 言語本体のリリースです。実Botトークンと"
+              "実サーバーでの目視確認は未実施で、本番nightcalm-sabalangと"
+              "minasebot試作へは未反映です\n"
+              "- Enhance: PyPIとVS Codeマーケットプレイスへは"
+              "公開していません。wheelとVSIXをダウンロードして"
+              "導入してください\n\n"
+              "### General\n\n" + body + "\n\n"
+              "### Verification\n\n"
+              "- Enhance: リリース作成時に全テストとサンプル検査を"
+              "実行しています\n"
+              "- Enhance: wheel・sdist・VSIXの中身とSHA256SUMSを"
+              "検証しています\n\n"
+              "### Assets\n\n"
+              "- wheel（`sabalang-" + version + "-py3-none-any.whl`）\n"
+              "- sdist（`sabalang-" + version + ".tar.gz`）\n"
+              "- VS Code拡張VSIX（`sabalang-vscode-*.vsix`）\n"
+              "- `SHA256SUMS`\n"
           )
           pathlib.Path("release-notes.md").write_text(
-              header + "\n\n" + section + "\n", encoding="utf-8"
-          )
+              notes, encoding="utf-8")
           PY
           cat release-notes.md
 
@@ -119,11 +141,11 @@ jobs:
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/*.whl dist/*.tar.gz \
-              dist/SHA256SUMS --clobber
-            gh release edit "$TAG" --title "SabaLang $TAG" \
+              dist/*.vsix dist/SHA256SUMS --clobber
+            gh release edit "$TAG" --title "$TAG" \
               --notes-file release-notes.md
           else
             gh release create "$TAG" dist/*.whl dist/*.tar.gz \
-              dist/SHA256SUMS --title "SabaLang $TAG" \
+              dist/*.vsix dist/SHA256SUMS --title "$TAG" \
               --notes-file release-notes.md
           fi

@@ -5,11 +5,29 @@
 ## Development
 
 ```bash
+python3 scripts/dev.py setup
+python3 scripts/dev.py check
+```
+
+`scripts/dev.py` is the shared entry point on Windows, macOS, and
+Linux (`setup`, `test`, `examples`, `vscode`, `check`). On Windows,
+use `py scripts/dev.py check` instead of `python3`. The manual
+equivalent is:
+
+```bash
 python -m venv .venv
 .venv/bin/pip install -e ".[discord,image]" -c requirements.lock.txt
 .venv/bin/python -m unittest discover -s tests
 .venv/bin/saba test examples
 ```
+
+On Windows, use `.venv/Scripts/python.exe` and
+`.venv/Scripts/saba.exe` in place of the `.venv/bin/` paths.
+
+The VS Code extension lives in `editors/vscode/` with no npm
+dependencies. Run `npm test` there, and build a VSIX with
+`python3 scripts/package_vscode.py`. Marketplace publication is a
+separate decision; do not publish from a change.
 
 - Install and check inside a virtualenv. In a bare environment the
   dependency check would also see tools bundled with the OS or CI

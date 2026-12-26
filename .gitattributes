@@ -1,0 +1,4 @@
+# 📌 改行コードをLFへそろえる
+* text=auto eol=lf
+*.png binary
+*.vsix binary

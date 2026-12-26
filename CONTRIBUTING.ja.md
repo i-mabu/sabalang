@@ -5,11 +5,29 @@
 ## 開発
 
 ```bash
+python3 scripts/dev.py setup
+python3 scripts/dev.py check
+```
+
+`scripts/dev.py` がWindows・macOS・Linux共通の入口です
+（`setup`、`test`、`examples`、`vscode`、`check`）。Windowsでは
+`python3` の代わりに `py scripts/dev.py check` を使ってください。
+手作業での等価手順は次のとおりです。
+
+```bash
 python -m venv .venv
 .venv/bin/pip install -e ".[discord,image]" -c requirements.lock.txt
 .venv/bin/python -m unittest discover -s tests
 .venv/bin/saba test examples
 ```
+
+Windowsでは `.venv/bin/` の代わりに `.venv/Scripts/python.exe` と
+`.venv/Scripts/saba.exe` を使ってください。
+
+VS Code拡張は `editors/vscode/` にあり、npm依存はありません。
+そのフォルダで `npm test` を回し、VSIXは
+`python3 scripts/package_vscode.py` で作ります。マーケット
+プレイス公開は別の判断とし、変更のついでに公開しないでください。
 
 - 導入と検査は仮想環境で行います。素の環境ではOSやCIランナーに
   最初から入っている道具類まで依存検査の対象になるためです

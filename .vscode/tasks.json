@@ -1,0 +1,36 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "SabaLang: 全部確認",
+      "type": "shell",
+      "command": "python3 scripts/dev.py check",
+      "windows": {
+        "command": "py scripts/dev.py check"
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "SabaLang: テスト",
+      "type": "shell",
+      "command": "python3 scripts/dev.py test",
+      "windows": {
+        "command": "py scripts/dev.py test"
+      },
+      "group": {
+        "kind": "test",
+        "isDefault": true
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "SabaLang: VSIX作成",
+      "type": "shell",
+      "command": "python3 scripts/package_vscode.py",
+      "windows": {
+        "command": "py scripts/package_vscode.py"
+      },
+      "problemMatcher": []
+    }
+  ]
+}

@@ -45,7 +45,7 @@ Windows:
 ```powershell
 py -m pip install --user pipx
 py -m pipx ensurepath
-pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.28.0"
+pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.29.0"
 ```
 
 macOS / Linux:
@@ -53,13 +53,13 @@ macOS / Linux:
 ```bash
 python3 -m pip install --user pipx
 python3 -m pipx ensurepath
-pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.28.0"
+pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.29.0"
 ```
 
 With `uv`, the equivalent is:
 
 ```bash
-uv tool install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.28.0"
+uv tool install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.29.0"
 ```
 
 Without `pipx` or `uv`, use a virtual environment.
@@ -69,7 +69,7 @@ Windows:
 ```powershell
 py -m venv .venv
 .venv\Scripts\Activate.ps1
-python -m pip install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.28.0"
+python -m pip install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.29.0"
 ```
 
 macOS / Linux:
@@ -77,14 +77,14 @@ macOS / Linux:
 ```bash
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.28.0"
+python -m pip install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.29.0"
 ```
 
 If you downloaded the wheel (`.whl`) from a GitHub Release, you can
 also install it from the download folder:
 
 ```bash
-python -m pip install "./sabalang-0.28.0-py3-none-any.whl[discord]"
+python -m pip install "./sabalang-0.29.0-py3-none-any.whl[discord]"
 ```
 
 Check the installation:
@@ -101,7 +101,7 @@ run `saba check bot.saba` and `saba test .` before reconnecting.
 With `pipx`, the equivalent of the install command above is:
 
 ```bash
-pipx install --force "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.28.0"
+pipx install --force "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.29.0"
 ```
 
 When you download a wheel and `SHA256SUMS` from a GitHub Release,
@@ -115,7 +115,7 @@ On Windows (PowerShell), compare the printed hash with the line
 for the wheel in `SHA256SUMS`:
 
 ```powershell
-Get-FileHash .\sabalang-0.28.0-py3-none-any.whl -Algorithm SHA256
+Get-FileHash .\sabalang-0.29.0-py3-none-any.whl -Algorithm SHA256
 ```
 
 To uninstall, use the tool you installed with:
@@ -155,6 +155,16 @@ saba run --dry-run bot.saba --command ping
 - `saba doctor bot.saba` diagnoses the environment and settings
   without printing the token value
 - `saba run --dry-run ...` shows the command reply offline
+- `saba reference reply` looks up a declaration, statement, or
+  built-in by name
+- `saba format bot.saba --check` checks formatting without
+  rewriting the file
+
+If you use VS Code, an extension with highlighting, snippets,
+completion, hover, diagnostics, and formatting is in
+[`editors/vscode/`](editors/vscode/README.md). It is not on the
+Marketplace yet; build a VSIX from the repository and install it
+with `code --install-extension`.
 
 ## 4. Prepare Discord
 

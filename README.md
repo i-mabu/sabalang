@@ -9,7 +9,7 @@ the `.saba` extension and the command is `saba`.
 
 | Item | Detail |
 |---|---|
-| Version | v0.28.0 |
+| Version | v0.29.0 |
 | Status | Phase 21 (real-connection hardening) |
 | Implementation | Python 3.11+ |
 | License | MIT |
@@ -94,14 +94,14 @@ python3 -m pip --version
 For a real Discord connection, `pipx` is recommended:
 
 ```bash
-pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.28.0"
+pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.29.0"
 saba --version
 ```
 
 With `uv`, the equivalent is:
 
 ```bash
-uv tool install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.28.0"
+uv tool install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.29.0"
 ```
 
 When developing from a local checkout, install inside a virtual
@@ -209,7 +209,9 @@ project), `test` (fake-Discord tests), `doctor` (environment and
 configuration diagnosis), `sync` (sync command registration only),
 `import-store` (import JSON / CSV / SQLite into the store),
 `compile` (emit IR JSON), `recompile` (generate a project in a
-major language), and `run` (run the bot, with `--dry-run` for
+major language), `reference` (look up names), `format` (format a
+`.saba` file), `lsp` (editor language server), and `run` (run the
+bot, with `--dry-run` for
 offline simulation). See `saba --help` and the `examples/`
 directory for runnable samples.
 
@@ -247,18 +249,40 @@ Recompiling and the intermediate representation:
   `voice_recording enabled`, and leaving a guild needs
   `guild_leave enabled`.
 
+## Editor support
+
+A VS Code extension lives in
+[`editors/vscode/`](editors/vscode/README.md): syntax highlighting,
+snippets, completion, hover, diagnostics, formatting, and document
+symbols. Completion, diagnostics, and formatting use the language
+server built into SabaLang (`saba lsp`); it never connects to
+Discord and never reads or shows secrets. The extension is not on
+the VS Code Marketplace yet, so build a VSIX from this repository:
+
+```bash
+python3 scripts/package_vscode.py
+code --install-extension dist/sabalang-vscode-0.1.0.vsix
+```
+
+Look up a name from the terminal with `saba reference reply`, and
+format a file with `saba format bot.saba --check` (or `--write`).
+
 ## Development and tests
 
 ```bash
-pip install -e ".[discord,image]"
-python -m unittest discover -s tests
-saba test examples
+python3 scripts/dev.py setup
+python3 scripts/dev.py check
 ```
+
+`scripts/dev.py` provides the same entry points on Windows, macOS,
+and Linux (`setup`, `test`, `examples`, `vscode`, `check`). On
+Windows, use `py scripts/dev.py check` instead of `python3`.
 
 - Tests run against the fake Discord environment and never connect
   to real Discord.
 - CI (`.github/workflows/ci.yml`) runs the tests and checks every
-  example on Python 3.11–3.14 (Ubuntu) and Windows (3.12).
+  example on Python 3.11–3.14 (Ubuntu), Windows (3.12), and macOS
+  (3.12), plus the VS Code extension and VSIX build.
 - See [CONTRIBUTING.md](CONTRIBUTING.md) for how changes are made
   (issues, pull requests, commit conventions, versioning).
 - The changelog is [CHANGELOG.md](CHANGELOG.md); plans are in

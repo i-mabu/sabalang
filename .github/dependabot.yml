@@ -11,6 +11,26 @@ updates:
         update-types:
           - minor
           - patch
+  # 💡 TypeScript実行系のnpm依存も同じ形で提案させる
+  - package-ecosystem: npm
+    directory: /runtimes/typescript
+    schedule:
+      interval: weekly
+    groups:
+      minor-and-patch:
+        update-types:
+          - minor
+          - patch
+  # 💡 Rust実行系のCargo依存も同じ形で提案させる
+  - package-ecosystem: cargo
+    directory: /runtimes/rust/discord
+    schedule:
+      interval: weekly
+    groups:
+      minor-and-patch:
+        update-types:
+          - minor
+          - patch
   # 💡 Actionsも同じくminor/patchをまとめ、majorは分ける
   - package-ecosystem: github-actions
     directory: /
