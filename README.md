@@ -68,7 +68,9 @@ New users should read in this order:
    run `saba new`, `saba check`, `saba test`, and `saba doctor`
 2. Prepare Discord and confirm `/ping` in a test server
 3. Read samples in the order shown in the
-   [sample index](examples/README.md)
+   [sample index](examples/README.md) (24 samples, grouped into
+   purpose-based courses: first steps, community, storage and
+   scheduling, UI parts, and operations and safety)
 4. Read only the feature sections you need in the Japanese manual
 5. Check [Troubleshooting](TROUBLESHOOTING.md) when something
    does not work, and [Support](SUPPORT.md) before asking for help

@@ -237,17 +237,19 @@ code --install-extension dist/sabalang-vscode-0.1.0.vsix</code></pre>
 
   <section id="samples" class="section">
     <h2>サンプルと読む順番</h2>
-    <p>検査・dry-run・テストではトークンは不要です。まずはこの順番で読むのがおすすめです。</p>
+    <p>検査・dry-run・テストではトークンは不要です。全24件のサンプルを、まずはこの順番で読むのがおすすめです。そのあとは目的別コース（まず動かす／コミュニティ運営／保存と定時実行／画面部品／運用と安全）から、作りたいものに合わせて読めます。</p>
     <div class="table-wrap"><table class="table-samples">
       <thead><tr><th>順番</th><th>ファイル</th><th>難易度</th><th>内容</th></tr></thead>
       <tbody>
         <tr><td>1</td><td><a href="https://github.com/i-mabu/sabalang/blob/main/examples/ping.saba"><code>ping.saba</code></a></td><td>入門</td><td>コマンドと返信の形</td></tr>
         <tr><td>2</td><td><a href="https://github.com/i-mabu/sabalang/blob/main/examples/greeting.saba"><code>greeting.saba</code></a></td><td>入門</td><td>メッセージイベントと特権intent</td></tr>
-        <tr><td>3</td><td><a href="https://github.com/i-mabu/sabalang/blob/main/examples/panel.saba"><code>panel.saba</code></a></td><td>基本</td><td>ボタン・選択メニュー・モーダル</td></tr>
-        <tr><td>4</td><td><a href="https://github.com/i-mabu/sabalang/blob/main/examples/points.saba"><code>points.saba</code></a></td><td>基本</td><td>storeへの保存と定時実行</td></tr>
-        <tr><td>5</td><td><a href="https://github.com/i-mabu/sabalang/blob/main/examples/README.md">サンプル索引</a></td><td>—</td><td>用途別20件（必要なintent・権限付き）</td></tr>
+        <tr><td>3</td><td><a href="https://github.com/i-mabu/sabalang/blob/main/examples/welcome.saba"><code>welcome.saba</code></a></td><td>基本</td><td>ようこそカードと使い方の案内</td></tr>
+        <tr><td>4</td><td><a href="https://github.com/i-mabu/sabalang/blob/main/examples/panel.saba"><code>panel.saba</code></a></td><td>基本</td><td>ボタン・選択メニュー・モーダル</td></tr>
+        <tr><td>5</td><td><a href="https://github.com/i-mabu/sabalang/blob/main/examples/points.saba"><code>points.saba</code></a></td><td>基本</td><td>storeへの保存と定時実行</td></tr>
+        <tr><td>6</td><td><a href="https://github.com/i-mabu/sabalang/blob/main/examples/README.md">サンプル索引</a></td><td>—</td><td>目的別コースと用途別24件（必要なintent・権限付き）</td></tr>
       </tbody>
     </table></div>
+    <p>目的から作るサンプルも増えました。<a href="https://github.com/i-mabu/sabalang/blob/main/examples/reminder.saba"><code>reminder.saba</code></a>（リマインダーと定時お知らせ）、<a href="https://github.com/i-mabu/sabalang/blob/main/examples/poll.saba"><code>poll.saba</code></a>（投票と集計）、<a href="https://github.com/i-mabu/sabalang/blob/main/examples/error-handling.saba"><code>error-handling.saba</code></a>（エラー処理と権限不足の案内）は、いずれも基本の難易度で、各コースの入口になっています。</p>
     <div class="code-block"><button class="copy" data-copy="code-sample" type="button">コピー</button><pre id="code-sample"><code>saba check examples/ping.saba
 saba run --dry-run examples/ping.saba --command ping
 saba test examples</code></pre></div>
