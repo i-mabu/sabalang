@@ -67,6 +67,11 @@ saba test examples
 | 19 | `phase20.saba` | Advanced | Dictionary store values, session state, invite tracking, number formatting | `guilds`, `guild_messages`, `message_content` (privileged), `guild_members` (privileged) | Manage Guild (only for the relevant operations) |
 | 20 | `ir-bot.saba` | Advanced | Intermediate representation (IR) support: store, schedule, modal, command groups, context menus, prefix commands, reminders, history, and embed/button payloads shared by every language runtime | `guilds`, `guild_messages`, `message_content` (privileged) | View Channel, Send Messages |
 
+| 21 | `welcome.saba` | Basic | Welcome card (join event, embed, saved count) and `/help` guidance | `guilds`, `guild_members` (privileged) | View Channel, Send Messages, Embed Links |
+| 22 | `reminder.saba` | Basic | Reminders after N minutes and a daily 9:00 announcement | `guilds` | View Channel, Send Messages |
+| 23 | `poll.saba` | Basic | Starting, closing, and checking native Discord polls | `guilds` | Send Polls, Manage Messages |
+| 24 | `error-handling.saba` | Basic | Input validation, try/catch, and permission-shortage guidance | `guilds` | View Channel, Send Messages |
+
 ## Reading paths by goal
 
 - **First bot**: `ping.saba` → `greeting.saba` → `panel.saba` →

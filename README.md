@@ -80,7 +80,9 @@ New users should read in this order:
    run `saba new`, `saba check`, `saba test`, and `saba doctor`
 2. Prepare Discord and confirm `/ping` in a test server
 3. Read samples in the order shown in the
-   [sample index](examples/README.en.md)
+   [sample index](examples/README.en.md) (24 samples, grouped into
+   purpose-based courses: first steps, community, storage and
+   scheduling, UI parts, and operations and safety)
 4. Use the syntax outline and worked examples below, then read only
    the feature sections you need in the Japanese manual
 5. Check [Troubleshooting](TROUBLESHOOTING.md) when something
@@ -936,6 +938,10 @@ sample, is [examples/README.en.md](examples/README.en.md)
 | `local-ai.saba` | Advanced | Same-machine AI and transcription integration |
 | `phase20.saba` | Advanced | Dictionary store values, session state, invite tracking, number formatting |
 | `ir-bot.saba` | Advanced | The IR subset shared by all language runtimes |
+| `welcome.saba` | Basic | Welcome card and `/help` guidance |
+| `reminder.saba` | Basic | Reminders and a daily announcement |
+| `poll.saba` | Basic | Native Discord polls |
+| `error-handling.saba` | Basic | Input validation, try/catch, permission guidance |
 
 Every sample passes `saba check`, and samples with a
 `<name>.test.json` expectation file are verified by

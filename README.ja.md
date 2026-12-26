@@ -27,8 +27,9 @@ SabaLang は、Discordbotを書くためだけの小さな言語です。
 構文は英語、エラーメッセージは日本語（行番号付き）です。
 intent・権限・オプション型などの打ち間違いでは、近い名前が
 あれば「もしかして ○○ ですか」と候補も出します。サンプルは
-[examples/README.md](examples/README.md) の用途別索引から
-探せます。
+全24件で、[examples/README.md](examples/README.md) の目的別コース
+（まず動かす／コミュニティ運営／保存と定時実行／画面部品／
+運用と安全）と用途別索引から探せます。
 
 ## 機能
 
@@ -58,7 +59,8 @@ intent・権限・オプション型などの打ち間違いでは、近い名�
 1. [はじめに（最短手順）](GETTING_STARTED.ja.md) で導入し、
    `saba new`、`saba check`、`saba test`、`saba doctor` を通す
 2. Discord側の準備をして、テスト用サーバーで `/ping` を確認する
-3. [サンプル索引](examples/README.md) の読む順番でサンプルを読む
+3. [サンプル索引](examples/README.md) の読む順番でサンプルを読み、
+   そのあとは目的別コースから作りたいものに合わせて選ぶ
 4. このマニュアルの「構文」から、使いたい機能だけ読む
 5. 動かないときは [つまずき対処](TROUBLESHOOTING.ja.md) を見る
 
