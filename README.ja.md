@@ -6,7 +6,8 @@
 
 Discordbot専用言語。拡張子は `.saba`、コマンドは `saba` です。
 この日本語版が詳細マニュアルの正本で、英語版
-（[README.md](README.md)）は概要です。細部で食い違う場合は
+（[README.md](README.md)）は構文・例・安全機構・CLI・サンプル案内を
+まとめた英語ガイドです。細部で食い違う場合は
 この日本語版と [ARCHITECTURE.md](ARCHITECTURE.md) を優先してください。
 
 | 項目 | 内容 |

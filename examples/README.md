@@ -1,5 +1,7 @@
 # 📌 サンプル索引
 
+[English](README.en.md) | [日本語](README.md)
+
 用途からサンプルを探すための索引です（全24件）。各ファイルはそのまま
 `saba check` と `saba test` で確認できます。期待値ファイル
 （`<名前>.test.json`）があるものは `saba test examples` で
