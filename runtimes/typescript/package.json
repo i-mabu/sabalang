@@ -8,7 +8,7 @@
   "description": "SabaLangの中間表現（IR）を実行するTypeScript実行系",
   "devDependencies": {
     "@types/node": "24.19.5",
-    "typescript": "5.9.3"
+    "typescript": "7.1.2"
   },
   "engines": {
     "node": ">=18"
