@@ -9,10 +9,11 @@ Start with these pages, in order:
 1. [Getting started](GETTING_STARTED.md) — install SabaLang, create
    a first bot, and connect it to a test server.
 2. [Troubleshooting](TROUBLESHOOTING.md) — common symptoms and fixes.
-3. [Sample index](examples/README.md) — runnable samples in reading
-   order (Japanese).
+3. [Sample index](examples/README.en.md) — runnable samples in
+   reading order, with difficulty, intents, and permissions.
 4. The [Japanese manual](README.ja.md) is the full reference and
-   takes precedence where details differ from the English overview.
+   takes precedence where details differ from the English guide
+   ([README.md](README.md)).
 
 Before asking for help, run these offline checks. `saba doctor`
 never prints the token value.

@@ -1,0 +1,1 @@
+{"expect":{"command:poll":["投票を始めます","テスト","はい","いいえ"],"command:poll_close":["締め切りました","票数 0"]}}

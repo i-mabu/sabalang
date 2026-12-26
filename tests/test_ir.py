@@ -163,6 +163,43 @@ class IrTest(unittest.TestCase):
             self.assertEqual(actions[0]["text"], "ログインしました")
             self.assertIn("pong", actions[1]["text"])
 
+    def test_node_vm_random_and_time_match_python(self):
+        # 💡 dry-runの乱数と現在時刻は固定し、実行環境や
+        # 実行時刻でNode.jsとPythonの出力がぶれないこと
+        vm_path = ROOT / "runtimes/node/saba-vm.mjs"
+        if shutil.which("node") is None:
+            return
+        source = (
+            'bot "x" {\n'
+            '  intents guilds\n'
+            '  timezone "UTC"\n'
+            '}\n'
+            'command demo {\n'
+            '  description "乱数と時刻"\n'
+            '  let current = now()\n'
+            '  reply "{random_int(1, 6)} {choice([\\"a\\", \\"b\\"])} '
+            '{chance(0.5)} {join(shuffle([1, 2, 3]), \\"-\\")} '
+            '{today()} {current_time()} {current.hour} '
+            '{timestamp()} {is_today(today())}"\n'
+            '}\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            src_path = Path(tmp) / "random-and-time.saba"
+            src_path.write_text(source, encoding="utf-8")
+            ir = compile_program(load_program(str(src_path)))
+            ir_path = Path(tmp) / "random-and-time.ir.json"
+            ir_path.write_text(
+                json.dumps(ir, ensure_ascii=False),
+                encoding="utf-8")
+            out = subprocess.run(
+                ["node", str(vm_path), str(ir_path), "--dry-run"],
+                capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(
+                out.returncode, 0,
+                f"stdout={out.stdout!r} stderr={out.stderr!r}")
+            self.assertEqual(
+                json.loads(out.stdout),
+                IrVm(ir).run_dry_run())
+
     def test_safety_mention_neutralized_and_step_limit(self):
         ir = _ir("ping.saba")
         vm = IrVm(ir)
