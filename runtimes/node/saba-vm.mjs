@@ -4,8 +4,10 @@
 // 使い方:
 //   node saba-vm.mjs bot.ir.json --dry-run
 //   DISCORD_TOKEN=... node saba-vm.mjs bot.ir.json
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { pathToFileURL } from "node:url";
+import {
+  existsSync, readFileSync, realpathSync, writeFileSync,
+} from "node:fs";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const IR_FORMAT = "sabalang-ir";
 const SUPPORTED_IR_VERSIONS = [1, 2, 3, 4];
@@ -1738,9 +1740,22 @@ export function runDryRun(ir, storePath = null) {
 
 // 📌 入口
 // 💡 パス文字列の単純比較はWindowsのドライブ文字・区切り文字や
-// 空白のURL符号化で一致しないため、URLへ変換して比べる
-if (process.argv[1] &&
-    import.meta.url === pathToFileURL(process.argv[1]).href) {
+// 空白のURL符号化で一致しないため、URLへ変換して比べる。
+// macOSの一時フォルダ（/var → /private/var）のように
+// シンボリックリンク経由でも一致するよう実パスでも比べる
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  if (import.meta.url === pathToFileURL(process.argv[1]).href) {
+    return true;
+  }
+  try {
+    return realpathSync(process.argv[1]) ===
+      realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+if (isMainModule()) {
   const ir = JSON.parse(readFileSync(process.argv[2], "utf-8"));
   if (process.argv.includes("--dry-run")) {
     const actions = runDryRun(ir,
