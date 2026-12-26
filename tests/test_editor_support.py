@@ -1,5 +1,6 @@
 # 📌 エディタ支援の回帰テスト
 import io
+import os
 import json
 import subprocess
 import sys
@@ -33,7 +34,7 @@ class ReferenceTest(unittest.TestCase):
         result = subprocess.run(
             [sys.executable, "-m", "sabalang.cli", "reference", "reply"],
             cwd=ROOT, capture_output=True, text=True,
-            env={"PYTHONPATH": str(ROOT / "src"), "PATH": "/usr/bin:/bin"})
+            env={**os.environ, "PYTHONPATH": str(ROOT / "src")})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("reply（文）", result.stdout)
 
