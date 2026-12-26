@@ -65,7 +65,7 @@ separate decision; do not publish from a change.
   Updating only one side fails the CI consistency check.
 - Audit ignores are allowed one at a time, only when no fix exists,
   with the reason and check date (currently Pillow 13.0.0
-  CVE-2026-137940, checked 2026-12-25). Remove the ignore and bump
+  CVE-2026-137940, checked 2026-12-27). Remove the ignore and bump
   as soon as a fix is released.
 - To roll back, revert the update commit so the declaration and the
   lock return together. Never revert only one side.

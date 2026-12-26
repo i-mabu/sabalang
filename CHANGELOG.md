@@ -5,9 +5,18 @@
 - DependabotのGitHub Actions更新を取り込んだ
   （setup-python 6→7、setup-node 4/6→7、setup-go 6→7、
   setup-java 4→6、setup-dotnet 4→6）。入力は従来どおりで、
-  CIで全ジョブの通過を確認する。TypeScript 5.9→7.1、
-  @types/node 24→26、tungstenite 0.28→0.30は破壊的変更の
-  疑いがあるため残置した
+  CIで全ジョブの通過を確認する
+- Dependabotの残置分を検証して取り込んだ。TypeScript
+  5.9.3→7.1.2（TypeScript実行系のビルドとテスト通過）、
+  tungstenite 0.28→0.30.0（Rust実接続実行系の
+  `cargo build --locked` 通過）。@types/node 24.19.5→26.6.12は
+  discord.js経由の@sapphire/shapeshiftが参照する
+  `InspectOptionsStylized` が@types/node 26で無くなり
+  型検査が落ちるため残置した（discord.js側の追随待ち）
+- Pillow 13.0.0のCVE-2026-137940は、2026-12-27にPyPI索引で
+  修正版13.1.0が未公開（最新は13.0.0）であることと、
+  本体・nightcalm-sabalangともImageMathを使っていないことを
+  再確認した。公開後に版を上げて監査除外を外す
 
 ## v0.31.0 - 2026-12-27
 

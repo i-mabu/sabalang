@@ -8,7 +8,7 @@ Node.js実行系（`runtimes/node/saba-vm.mjs`）とそろえています。
 
 前提は Node.js 18 以上です。依存は `package.json` と
 `package-lock.json` で固定しています
-（discord.js 14.29.0、TypeScript 5.9.3、@types/node 24.19.5）。
+（discord.js 14.29.0、TypeScript 7.1.2、@types/node 24.19.5）。
 
 ```bash
 # 📌 IRを作る（リポジトリのルートで）
