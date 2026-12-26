@@ -8,7 +8,7 @@ execution or unrestricted file and network access. Start offline,
 then invite one bot to your own test server.
 
 If something does not work, see
-[Troubleshooting](TROUBLESHOOTING.ja.md) (Japanese). The full
+[Troubleshooting](TROUBLESHOOTING.md). The full
 manual is [README.ja.md](README.ja.md), which takes precedence
 where details differ.
 
@@ -92,6 +92,37 @@ Check the installation:
 ```bash
 saba --version
 ```
+
+### Updating, verifying, and uninstalling
+
+To update, install the newer tagged version the same way you
+installed the current one, then check `saba --version` again and
+run `saba check bot.saba` and `saba test .` before reconnecting.
+With `pipx`, the equivalent of the install command above is:
+
+```bash
+pipx install --force "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.28.0"
+```
+
+When you download a wheel and `SHA256SUMS` from a GitHub Release,
+verify the download before installing it. On macOS / Linux:
+
+```bash
+sha256sum -c SHA256SUMS
+```
+
+On Windows (PowerShell), compare the printed hash with the line
+for the wheel in `SHA256SUMS`:
+
+```powershell
+Get-FileHash .\sabalang-0.28.0-py3-none-any.whl -Algorithm SHA256
+```
+
+To uninstall, use the tool you installed with:
+`pipx uninstall sabalang`, `uv tool uninstall sabalang`, or
+`python -m pip uninstall sabalang` inside the virtual environment.
+Uninstalling does not delete your bot project, its store database,
+or the `DISCORD_TOKEN` environment variable.
 
 ### If pip is unavailable or installation is refused
 
@@ -204,7 +235,7 @@ saba sync bot.saba
 2. Read only the feature sections you need in
    [README.ja.md](README.ja.md)
 3. When something fails, check
-   [Troubleshooting](TROUBLESHOOTING.ja.md) and the output of
+   [Troubleshooting](TROUBLESHOOTING.md) and the output of
    `saba doctor bot.saba`
 
 Before inviting the bot to a public server, check that intents and
