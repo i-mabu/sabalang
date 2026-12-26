@@ -137,6 +137,100 @@ def to_text(value: Any) -> str:
     return str(value)
 
 
+# 💡 受信した埋め込みを、送信時の書き方と同じ名前のレコードにする
+def embed_record(data: Any) -> dict[str, Any]:
+    """埋め込み1件を初心者向けの平らなレコードへそろえる。
+
+    色は送信時と同じ ``#RRGGBB``、無い項目は空文字・0・空リストで
+    返し、読む側で存在確認をしなくてよい形にする。入れ子形式
+    （footer.text 等）と平らな形式（footer 等）のどちらも受ける。
+    """
+    source = data if isinstance(data, dict) else {}
+
+    # 💡 文字列項目はNoneを空文字へそろえる
+    def text(key: str, nested: str = "", sub: str = "") -> str:
+        value = source.get(key)
+        if (value is None or isinstance(value, dict)) and nested:
+            holder = source.get(nested)
+            if isinstance(holder, dict):
+                value = holder.get(sub or key)
+        if value is None or isinstance(value, (dict, list)):
+            return ""
+        return str(value)
+
+    # 💡 色は数値でも #RRGGBB でも同じ表記へそろえる
+    raw_color = source.get("color", source.get("colour"))
+    if isinstance(raw_color, bool) or raw_color is None:
+        color = ""
+    elif isinstance(raw_color, (int, float)):
+        color = f"#{int(raw_color) & 0xFFFFFF:06X}"
+    else:
+        color_text = str(raw_color).strip()
+        if re.fullmatch(r"#?[0-9A-Fa-f]{6}", color_text):
+            color = "#" + color_text.lstrip("#").upper()
+        else:
+            # 💡 discord.pyのColour等はvalue属性から読む
+            value = getattr(raw_color, "value", None)
+            color = (f"#{int(value) & 0xFFFFFF:06X}"
+                     if isinstance(value, int) else "")
+
+    # 💡 画像・サムネイルの大きさは数値で返す（無ければ0）
+    def number(key: str, nested: str, sub: str) -> int:
+        value = source.get(key)
+        if value is None:
+            holder = source.get(nested)
+            if isinstance(holder, dict):
+                value = holder.get(sub)
+        try:
+            return int(value) if value is not None else 0
+        except (TypeError, ValueError):
+            return 0
+
+    fields = []
+    raw_fields = source.get("fields")
+    if isinstance(raw_fields, list):
+        for item in raw_fields:
+            if isinstance(item, dict):
+                fields.append({
+                    "name": str(item.get("name") or ""),
+                    "value": str(item.get("value") or ""),
+                    "inline": bool(item.get("inline")),
+                })
+    timestamp = source.get("timestamp")
+    if timestamp is None:
+        timestamp_text = ""
+    elif hasattr(timestamp, "isoformat"):
+        timestamp_text = str(timestamp.isoformat())
+    else:
+        timestamp_text = str(timestamp)
+    return {
+        "title": text("title"),
+        "description": text("description"),
+        "url": text("url"),
+        "type": text("type"),
+        "color": color,
+        "timestamp": timestamp_text,
+        "footer": text("footer", "footer", "text"),
+        "footer_icon": text("footer_icon", "footer", "icon_url"),
+        "author": text("author", "author", "name"),
+        "author_url": text("author_url", "author", "url"),
+        "author_icon": text("author_icon", "author", "icon_url"),
+        "thumbnail": text("thumbnail", "thumbnail", "url"),
+        "thumbnail_width": number(
+            "thumbnail_width", "thumbnail", "width"),
+        "thumbnail_height": number(
+            "thumbnail_height", "thumbnail", "height"),
+        "image": text("image", "image", "url"),
+        "image_width": number("image_width", "image", "width"),
+        "image_height": number("image_height", "image", "height"),
+        "video": text("video", "video", "url"),
+        "provider": text("provider", "provider", "name"),
+        "provider_url": text("provider_url", "provider", "url"),
+        "fields": fields,
+        "field_count": len(fields),
+    }
+
+
 @dataclass
 class Action:
     """送信・返信・ログの記録。"""

@@ -111,8 +111,8 @@ jobs:
           notes = (
               "### Note\n\n"
               "- Enhance: 言語本体のリリースです。実Botトークンと"
-              "実サーバーでの目視確認は未実施で、本番nightcalm-sabalangと"
-              "minasebot試作へは未反映です\n"
+              "実サーバーでの目視確認は未実施で、各Botへの反映は"
+              "Bot側で別途行います\n"
               "- Enhance: PyPIとVS Codeマーケットプレイスへは"
               "公開していません。wheelとVSIXをダウンロードして"
               "導入してください\n\n"

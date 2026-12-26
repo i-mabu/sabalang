@@ -714,6 +714,49 @@ func (c *discordClient) guildObject(
 	return out
 }
 
+// 💡 受信した埋め込みを送信時と同じ名前の平らなレコードにする
+func embedRecord(embed map[string]interface{},
+) map[string]interface{} {
+	color := ""
+	if raw, ok := embed["color"].(float64); ok {
+		color = fmt.Sprintf("#%06X", int(raw)&0xffffff)
+	}
+	fields := []interface{}{}
+	for _, fv := range list(embed, "fields") {
+		f := obj(fv)
+		fields = append(fields, map[string]interface{}{
+			"name": str(f, "name"), "value": str(f, "value"),
+			"inline": f["inline"] == true})
+	}
+	footer := obj(embed["footer"])
+	author := obj(embed["author"])
+	thumbnail := obj(embed["thumbnail"])
+	image := obj(embed["image"])
+	video := obj(embed["video"])
+	provider := obj(embed["provider"])
+	return map[string]interface{}{
+		"title": str(embed, "title"),
+		"description": str(embed, "description"),
+		"url": str(embed, "url"), "type": str(embed, "type"),
+		"color": color, "timestamp": str(embed, "timestamp"),
+		"footer": str(footer, "text"),
+		"footer_icon": str(footer, "icon_url"),
+		"author": str(author, "name"),
+		"author_url": str(author, "url"),
+		"author_icon": str(author, "icon_url"),
+		"thumbnail": str(thumbnail, "url"),
+		"thumbnail_width": asFloat(thumbnail["width"]),
+		"thumbnail_height": asFloat(thumbnail["height"]),
+		"image": str(image, "url"),
+		"image_width": asFloat(image["width"]),
+		"image_height": asFloat(image["height"]),
+		"video": str(video, "url"),
+		"provider": str(provider, "name"),
+		"provider_url": str(provider, "url"),
+		"fields": fields, "field_count": float64(len(fields)),
+	}
+}
+
 // 💡 メッセージオブジェクトをSabaLangから読める形にする
 func messageObject(msg map[string]interface{},
 ) map[string]interface{} {
@@ -725,11 +768,16 @@ func messageObject(msg map[string]interface{},
 	if guildPart == "" {
 		guildPart = "@me"
 	}
+	embeds := []interface{}{}
+	for _, ev := range list(msg, "embeds") {
+		embeds = append(embeds, embedRecord(obj(ev)))
+	}
 	return map[string]interface{}{
 		"id": str(msg, "id"), "content": str(msg, "content"),
 		"author":     userObject(obj(msg["author"])),
 		"channel_id": str(msg, "channel_id"),
 		"guild_id":   guildID,
+		"embeds": embeds, "embed_count": float64(len(embeds)),
 		"url": "https://discord.com/channels/" + guildPart +
 			"/" + str(msg, "channel_id") + "/" + str(msg, "id"),
 	}

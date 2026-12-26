@@ -9,7 +9,7 @@ the `.saba` extension and the command is `saba`.
 
 | Item | Detail |
 |---|---|
-| Version | v0.30.0 |
+| Version | v0.31.0 |
 | Status | Phase 21 (real-connection hardening) |
 | Implementation | Python 3.11+ |
 | License | MIT |
@@ -118,7 +118,7 @@ python3 -m pip --version
 For a real Discord connection, `pipx` is recommended:
 
 ```bash
-pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.30.0"
+pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.31.0"
 
 > PyPI and VS Code Marketplace publishing is prepared but not done yet; see [PUBLISHING.md](PUBLISHING.md). After publishing, install becomes `pipx install "sabalang[discord]"` and `code --install-extension i-mabu.sabalang`.
 saba --version
@@ -127,7 +127,7 @@ saba --version
 With `uv`, the equivalent is:
 
 ```bash
-uv tool install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.30.0"
+uv tool install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.31.0"
 ```
 
 When developing from a local checkout, install inside a virtual
@@ -316,6 +316,20 @@ Useful properties include `message.content`, `member.name`,
 milliseconds, `-1` while disconnected), and `bot.uptime` (seconds
 since start). A property that does not exist is an error before
 execution, reported in Japanese with a line number.
+
+Each entry of `message.embeds` is a record you read with the same
+names used when sending an `embed`, via
+`dict_get(emb, "title", "")`: `title`, `description`, `url`,
+`type`, `color` (`#RRGGBB`), `timestamp`, `footer` /
+`footer_icon`, `author` / `author_url` / `author_icon`,
+`thumbnail` / `image` (sizes as `thumbnail_width` and friends),
+`video`, `provider` / `provider_url`, and `fields` /
+`field_count`. Each field is a `name` / `value` / `inline` record.
+Missing items come back as empty text, `0`, or an empty list, so no
+existence checks are needed. All seven language runtimes use the
+same names and shape (outside Python, embeds are currently read on
+message receipt and context-menu targets; delete/edit event
+coverage itself differs by runtime).
 
 ### Slash commands and options
 

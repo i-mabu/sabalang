@@ -58,7 +58,7 @@ from .media import (
 )
 from .loader import ProgramReloader
 from .logbook import configure_logging, log_message
-from .runtime import VOICE_QUEUE_LIMIT, Runtime
+from .runtime import VOICE_QUEUE_LIMIT, Runtime, embed_record
 from .stt import Recording, SpeechToText, Transcript
 from .scheduling import next_run
 from .tts import TextToSpeech
@@ -1053,10 +1053,62 @@ class _MessageView:
             _AttachmentView(item)
             for item in getattr(raw, "attachments", []) or []]
         self.attachment_count = len(self.attachments)
+        # 💡 埋め込みは題名だけでなくフィールド・フッター・色・
+        # 💡 画像・著者・時刻まで、送信時と同じ名前で読める形にする
         self.embeds = [
-            {"title": str(getattr(e, "title", "") or ""),
-             "description": str(getattr(e, "description", "") or ""),
-             "url": str(getattr(e, "url", "") or "")}
+            embed_record({
+                "title": getattr(e, "title", ""),
+                "description": getattr(e, "description", ""),
+                "url": getattr(e, "url", ""),
+                "type": getattr(e, "type", ""),
+                "color": getattr(e, "color", None),
+                "timestamp": getattr(e, "timestamp", None),
+                "footer": {
+                    "text": getattr(
+                        getattr(e, "footer", None), "text", ""),
+                    "icon_url": getattr(
+                        getattr(e, "footer", None), "icon_url", ""),
+                },
+                "author": {
+                    "name": getattr(
+                        getattr(e, "author", None), "name", ""),
+                    "url": getattr(
+                        getattr(e, "author", None), "url", ""),
+                    "icon_url": getattr(
+                        getattr(e, "author", None), "icon_url", ""),
+                },
+                "thumbnail": {
+                    "url": getattr(
+                        getattr(e, "thumbnail", None), "url", ""),
+                    "width": getattr(
+                        getattr(e, "thumbnail", None), "width", 0),
+                    "height": getattr(
+                        getattr(e, "thumbnail", None), "height", 0),
+                },
+                "image": {
+                    "url": getattr(
+                        getattr(e, "image", None), "url", ""),
+                    "width": getattr(
+                        getattr(e, "image", None), "width", 0),
+                    "height": getattr(
+                        getattr(e, "image", None), "height", 0),
+                },
+                "video": {
+                    "url": getattr(
+                        getattr(e, "video", None), "url", ""),
+                },
+                "provider": {
+                    "name": getattr(
+                        getattr(e, "provider", None), "name", ""),
+                    "url": getattr(
+                        getattr(e, "provider", None), "url", ""),
+                },
+                "fields": [
+                    {"name": getattr(f, "name", ""),
+                     "value": getattr(f, "value", ""),
+                     "inline": getattr(f, "inline", False)}
+                    for f in getattr(e, "fields", []) or []],
+            })
             for e in getattr(raw, "embeds", []) or []]
         self.embed_count = len(self.embeds)
         self.reactions = []

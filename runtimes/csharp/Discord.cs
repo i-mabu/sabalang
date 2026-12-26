@@ -894,6 +894,10 @@ internal sealed class DiscordBot
                         GetText(message, "content")));
                     target.Set("channel_id", Value.FromText(
                         GetText(message, "channel_id")));
+                    Value embeds = EmbedList(message);
+                    target.Set("embeds", embeds);
+                    target.Set("embed_count",
+                        Value.FromNumber(embeds.Items.Count));
                 }
             }
         }
@@ -1182,6 +1186,10 @@ internal sealed class DiscordBot
                 message.Set("author", UserRecord(authorElement));
                 message.Set("channel_id", Value.FromText(
                     GetText(data, "channel_id")));
+                Value embeds = EmbedList(data);
+                message.Set("embeds", embeds);
+                message.Set("embed_count",
+                    Value.FromNumber(embeds.Items.Count));
                 context.Vars["message"] = message;
             }
         }
@@ -3036,6 +3044,98 @@ internal sealed class DiscordBot
             }
         }
         return "";
+    }
+
+    // 💡 受信した埋め込みを送信時と同じ名前の平らなレコードにする
+    private static Value EmbedRecord(JsonElement embed)
+    {
+        Value record = Value.NewRecord();
+        int? color = GetInt(embed, "color");
+        JsonElement footer;
+        JsonElement author;
+        JsonElement thumbnail;
+        JsonElement image;
+        JsonElement video;
+        JsonElement provider;
+        embed.TryGetProperty("footer", out footer);
+        embed.TryGetProperty("author", out author);
+        embed.TryGetProperty("thumbnail", out thumbnail);
+        embed.TryGetProperty("image", out image);
+        embed.TryGetProperty("video", out video);
+        embed.TryGetProperty("provider", out provider);
+        Value fields = Value.NewList();
+        JsonElement rawFields;
+        if (embed.TryGetProperty("fields", out rawFields) &&
+            rawFields.ValueKind == JsonValueKind.Array)
+        {
+            foreach (JsonElement item in rawFields.EnumerateArray())
+            {
+                Value field = Value.NewRecord();
+                field.Set("name",
+                    Value.FromText(GetText(item, "name")));
+                field.Set("value",
+                    Value.FromText(GetText(item, "value")));
+                field.Set("inline",
+                    Value.FromBool(GetBool(item, "inline")));
+                fields.Items.Add(field);
+            }
+        }
+        record.Set("title", Value.FromText(GetText(embed, "title")));
+        record.Set("description",
+            Value.FromText(GetText(embed, "description")));
+        record.Set("url", Value.FromText(GetText(embed, "url")));
+        record.Set("type", Value.FromText(GetText(embed, "type")));
+        record.Set("color", Value.FromText(color == null
+            ? "" : "#" + (color.Value & 0xffffff).ToString("X6")));
+        record.Set("timestamp",
+            Value.FromText(GetText(embed, "timestamp")));
+        record.Set("footer",
+            Value.FromText(GetText(footer, "text")));
+        record.Set("footer_icon",
+            Value.FromText(GetText(footer, "icon_url")));
+        record.Set("author",
+            Value.FromText(GetText(author, "name")));
+        record.Set("author_url",
+            Value.FromText(GetText(author, "url")));
+        record.Set("author_icon",
+            Value.FromText(GetText(author, "icon_url")));
+        record.Set("thumbnail",
+            Value.FromText(GetText(thumbnail, "url")));
+        record.Set("thumbnail_width", Value.FromNumber(
+            GetInt(thumbnail, "width") ?? 0));
+        record.Set("thumbnail_height", Value.FromNumber(
+            GetInt(thumbnail, "height") ?? 0));
+        record.Set("image", Value.FromText(GetText(image, "url")));
+        record.Set("image_width",
+            Value.FromNumber(GetInt(image, "width") ?? 0));
+        record.Set("image_height",
+            Value.FromNumber(GetInt(image, "height") ?? 0));
+        record.Set("video", Value.FromText(GetText(video, "url")));
+        record.Set("provider",
+            Value.FromText(GetText(provider, "name")));
+        record.Set("provider_url",
+            Value.FromText(GetText(provider, "url")));
+        record.Set("fields", fields);
+        record.Set("field_count",
+            Value.FromNumber(fields.Items.Count));
+        return record;
+    }
+
+    // 💡 メッセージの埋め込み一覧をレコードのリストにする
+    private static Value EmbedList(JsonElement message)
+    {
+        Value embeds = Value.NewList();
+        JsonElement raw;
+        if (message.ValueKind == JsonValueKind.Object &&
+            message.TryGetProperty("embeds", out raw) &&
+            raw.ValueKind == JsonValueKind.Array)
+        {
+            foreach (JsonElement embed in raw.EnumerateArray())
+            {
+                embeds.Items.Add(EmbedRecord(embed));
+            }
+        }
+        return embeds;
     }
 
     // 💡 JSON要素の文字列項目を読む

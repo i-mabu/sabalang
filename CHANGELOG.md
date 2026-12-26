@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+## v0.31.0 - 2026-12-27
+
+- 受信した埋め込みの詳細を取得できるようにした。
+  `message.embeds` の各件が、送信時の `embed` と同じ名前で
+  読める平らなレコードになり、`title` / `description` / `url` /
+  `type` / `color`（`#RRGGBB`）/ `timestamp` / `footer` /
+  `footer_icon` / `author` / `author_url` / `author_icon` /
+  `thumbnail` / `image`（大きさ付き）/ `video` / `provider` /
+  `provider_url` / `fields` / `field_count` を
+  `dict_get(emb, "footer", "")` の形で読める。`fields` の各件は
+  `name` / `value` / `inline` で、無い項目は空文字・0・
+  空リストで返るため存在確認は要らない。従来の
+  `title` / `description` / `url` の読み方はそのまま使える
+- 全7言語の実行系（Python・Node.js・TypeScript・Go・C#・
+  Java・Rust）で同じ名前・同じ形にそろえた。Pythonは
+  削除・編集・一括削除・履歴取得を含む全経路、他言語は
+  メッセージ受信とコンテキストメニュー対象で取得できる
+  （削除・編集イベント自体の対応範囲は実行系ごとに異なる）。
+  偽Discord（dry-run / `saba test`）でも同じ形で読め、
+  `dispatch_message_delete` / `dispatch_message_edit` へ
+  埋め込みを渡してテストできるようにした
+- 安全機構は変えていない。命令数上限10000、メンション
+  無効化、任意コード実行・無制限ファイル／ネットワーク／
+  プロセス起動・環境変数・トークン読み取りの禁止は維持した
+
 ## v0.30.0 - 2026-12-26
 
 - PyPIとVS Codeマーケットプレイスへ公開できる形に整えた
