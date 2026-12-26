@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- DependabotのGitHub Actions更新を取り込んだ
+  （setup-python 6→7、setup-node 4/6→7、setup-go 6→7、
+  setup-java 4→6、setup-dotnet 4→6）。入力は従来どおりで、
+  CIで全ジョブの通過を確認する。TypeScript 5.9→7.1、
+  @types/node 24→26、tungstenite 0.28→0.30は破壊的変更の
+  疑いがあるため残置した
+
 ## v0.31.0 - 2026-12-27
 
 - 受信した埋め込みの詳細を取得できるようにした。
