@@ -9,6 +9,7 @@ reply / log をアクションとして記録する。
 import copy
 import json
 import math
+import os
 import re
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -91,6 +92,10 @@ class IrVm:
         self.ir = ir
         self.actions: list[dict[str, Any]] = []
         self.steps = 0
+        # 💡 dry-runでは乱数の種と現在時刻を固定し、実行系や
+        # 実行時刻でアクション列がぶれないようにする
+        self._dry_run = False
+        self._rng_state = int.from_bytes(os.urandom(4), "little")
         self.functions = {
             f["name"]: f for f in ir.get("functions", [])}
         # 💡 storeは実行系が保持する。保存先はホストが指定した場合
@@ -284,6 +289,8 @@ class IrVm:
 
     # 💡 dry-run: 他実行系と同じ順序・文脈で一通り実行する
     def run_dry_run(self) -> list[dict]:
+        self._dry_run = True
+        self._rng_state = 42
         ctx: dict[str, Any] = {
             "bot": {"ping": 0, "uptime": 0},
             "guild": {"id": "dry-run-guild"},
@@ -879,12 +886,31 @@ class IrVm:
                  "reminder_count", "schedule_reminder",
                  "cancel_reminder", "list_reminders",
                  "trim", "strip", "lower", "upper", "title_case", "capitalize", "reverse_text", "lines", "words", "is_blank", "starts_with", "ends_with", "index_of", "find_text", "last_index_of", "remove_prefix", "remove_suffix", "count_text", "replace", "split", "substring", "slice_text", "repeat_text", "pad_left", "pad_right", "truncate_text", "parse_number", "to_number", "to_text", "to_string", "format_number", "round_number", "floor_number", "ceil_number", "abs_number", "percent", "format_percent", "clamp_number", "min_number", "max_number", "keys", "values", "dict_values", "entries", "dict_entries", "dict_get", "get_value", "dict_set", "set_value", "dict_remove", "remove_key", "delete_key", "dict_has", "has_key", "dict_merge", "merge_records", "merge", "dict_from_entries", "range", "enumerate", "sort_list", "sorted_list", "reverse_list", "reversed_list", "unique_list", "unique", "join", "first", "last", "sum",
+                 "random_int", "random_number", "chance", "choice",
+                 "random_choice", "shuffle",
                  *self.functions]
         raise SabaError(
             f"中間表現の組み込みに対応していません: {name}。"
             + suggestion_suffix(name, known)
             + "Python版ではそのまま実行できます。",
             expr.get("line", 1))
+
+    # 💡 現在時刻。dry-runでは固定し、実行系同士でそろえる
+    def _now(self) -> datetime:
+        if self._dry_run:
+            return datetime(2026, 1, 1, tzinfo=timezone.utc)
+        return datetime.now(timezone.utc)
+
+    # 💡 乱数。Node.js実行系と同じ手順で0以上1未満を返す
+    def _random(self) -> float:
+        mask = 0xFFFFFFFF
+        self._rng_state = (self._rng_state + 0x6D2B79F5) & mask
+        value = self._rng_state
+        value = ((value ^ (value >> 15)) * (value | 1)) & mask
+        value ^= (value + (((value ^ (value >> 7))
+                             * (value | 61)) & mask)) & mask
+        value &= mask
+        return ((value ^ (value >> 14)) & mask) / 4294967296
 
     # 💡 純粋な組み込み。対応しない名前は _PURE_MISSING を返す
     def _pure_builtin(self, name: str, args: list[Any],
@@ -1104,13 +1130,60 @@ class IrVm:
                 total = sum(num(v) for v in args[0])
                 return int(total) if float(total).is_integer() else total
 
+            # 💡 乱数。dry-runでは種を固定して実行系同士でそろえる
+            if name == "random_int" and len(args) == 2:
+                low, high = num(args[0]), num(args[1])
+                if not low.is_integer() or not high.is_integer():
+                    raise SabaError(
+                        "random_int の引数は整数にしてください。", line)
+                if low > high:
+                    raise SabaError(
+                        "random_int は小さい順に書いてください"
+                        "（例: random_int(1, 6)）。", line)
+                return int(low + self._random() * (high - low + 1))
+            if name == "random_number" and len(args) in (0, 2):
+                if not args:
+                    return self._random()
+                low, high = num(args[0]), num(args[1])
+                if low > high:
+                    raise SabaError(
+                        "random_number は小さい順に書いてください。",
+                        line)
+                return low + self._random() * (high - low)
+            if name == "chance" and len(args) == 1:
+                probability = num(args[0])
+                if not 0 <= probability <= 1:
+                    raise SabaError(
+                        "chance は0〜1の割合で書いてください"
+                        "（例: chance(0.05)）。", line)
+                return self._random() < probability
+            if name in ("choice", "random_choice") \
+                    and len(args) == 1:
+                if not isinstance(args[0], list):
+                    raise SabaError(
+                        f"{name} の引数はリストにしてください。", line)
+                if not args[0]:
+                    raise SabaError(
+                        f"{name} のリストが空です。", line)
+                return args[0][int(self._random() * len(args[0]))]
+            if name == "shuffle" and len(args) == 1:
+                if not isinstance(args[0], list):
+                    raise SabaError(
+                        "shuffle の引数はリストにしてください。", line)
+                items = list(args[0])
+                for index in range(len(items) - 1, 0, -1):
+                    other = int(self._random() * (index + 1))
+                    items[index], items[other] = \
+                        items[other], items[index]
+                return items
+
             # 💡 日付・時刻
             if name in ("now", "now_text", "today", "current_time") \
                     and len(args) in (0, 1):
                 zone = ZoneInfo(text(args[0])) if args else ZoneInfo(
                     self.ir.get("bot", {}).get("timezone")
                     or "Asia/Tokyo")
-                moment = datetime.now(timezone.utc)
+                moment = self._now()
                 record = self._datetime_record(moment, zone)
                 if name == "now":
                     return record
@@ -1120,7 +1193,7 @@ class IrVm:
                     else record["time"]
             if name == "timestamp" and len(args) in (0, 1):
                 if not args:
-                    return int(datetime.now(timezone.utc).timestamp())
+                    return int(self._now().timestamp())
                 return int(self._parse_moment(args[0]).timestamp())
             if name in ("date_parts", "parse_datetime") \
                     and len(args) in (1, 2):
@@ -1183,11 +1256,11 @@ class IrVm:
                 if name == "weekday_name":
                     return record["weekday_name"]
                 today = self._datetime_record(
-                    datetime.now(timezone.utc), zone)["date"]
+                    self._now(), zone)["date"]
                 return record["date"] == today
             if name == "time_until" and len(args) == 1:
                 return int((self._parse_moment(args[0])
-                            - datetime.now(timezone.utc))
+                            - self._now())
                            .total_seconds())
             if name == "duration_text" and len(args) == 1:
                 seconds = int(num(args[0]))
@@ -1231,7 +1304,7 @@ class IrVm:
             parsed = datetime.strptime(text_value, "%Y-%m-%d")
             parsed = parsed.replace(tzinfo=zone)
         elif re.fullmatch(r"\d{2}:\d{2}(:\d{2})?", text_value):
-            today = datetime.now(timezone.utc).astimezone(zone).date()
+            today = self._now().astimezone(zone).date()
             clock = datetime.strptime(
                 text_value,
                 "%H:%M:%S" if len(text_value) == 8 else "%H:%M")
