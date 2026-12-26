@@ -23,6 +23,46 @@ function neutralizeMentions(text, allow = []) {
   return text;
 }
 
+// 💡 受信した埋め込みを送信時と同じ名前の平らなレコードにする
+function embedRecord(embed) {
+  const text = (value) => value == null ? "" : String(value);
+  const color = typeof embed?.color === "number"
+    ? "#" + (embed.color & 0xffffff).toString(16)
+      .padStart(6, "0").toUpperCase() : "";
+  const fields = (embed?.fields ?? []).map((field) => ({
+    name: text(field.name), value: text(field.value),
+    inline: Boolean(field.inline),
+  }));
+  const stamp = embed?.timestamp;
+  return {
+    title: text(embed?.title),
+    description: text(embed?.description),
+    url: text(embed?.url),
+    type: text(embed?.data?.type ?? embed?.type),
+    color,
+    timestamp: stamp instanceof Date ? stamp.toISOString()
+      : text(stamp),
+    footer: text(embed?.footer?.text),
+    footer_icon: text(embed?.footer?.iconURL ??
+      embed?.footer?.icon_url),
+    author: text(embed?.author?.name),
+    author_url: text(embed?.author?.url),
+    author_icon: text(embed?.author?.iconURL ??
+      embed?.author?.icon_url),
+    thumbnail: text(embed?.thumbnail?.url),
+    thumbnail_width: Number(embed?.thumbnail?.width ?? 0),
+    thumbnail_height: Number(embed?.thumbnail?.height ?? 0),
+    image: text(embed?.image?.url),
+    image_width: Number(embed?.image?.width ?? 0),
+    image_height: Number(embed?.image?.height ?? 0),
+    video: text(embed?.video?.url),
+    provider: text(embed?.provider?.name),
+    provider_url: text(embed?.provider?.url),
+    fields,
+    field_count: fields.length,
+  };
+}
+
 class Stop extends Error {}
 class Break extends Error {}
 class Continue extends Error {}
@@ -1577,8 +1617,11 @@ export async function runDiscord(ir) {
     if (message.author.bot) return;
     const base = context({
       message: {
+        id: message.id,
         content: message.content,
         author: { bot: message.author.bot },
+        embeds: (message.embeds ?? []).map(embedRecord),
+        embed_count: (message.embeds ?? []).length,
       },
       channel: { id: message.channelId },
       channelObject: message.channel,
@@ -1660,7 +1703,11 @@ export async function runDiscord(ir) {
             display_name: interaction.targetMember?.displayName ??
               interaction.targetUser.username }
         : { id: interaction.targetMessage.id,
-            content: interaction.targetMessage.content };
+            content: interaction.targetMessage.content,
+            embeds: (interaction.targetMessage.embeds ?? [])
+              .map(embedRecord),
+            embed_count:
+              (interaction.targetMessage.embeds ?? []).length };
       vm.runContextMenu(interaction.commandName,
         { ...base, target },
         interaction.isUserContextMenuCommand()

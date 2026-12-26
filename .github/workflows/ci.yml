@@ -68,7 +68,7 @@ jobs:
           suite = unittest.TestLoader().discover("tests")
           count = suite.countTestCases()
           print(f"discovered tests: {count}")
-          assert count >= 639, f"テスト件数が減っています: {count}"
+          assert count >= 674, f"テスト件数が減っています: {count}"
           PY
       # 💡 黙ってskipされたテストがあれば失敗として出す
       - name: Test

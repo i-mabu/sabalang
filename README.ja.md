@@ -12,7 +12,7 @@ Discordbot専用言語。拡張子は `.saba`、コマンドは `saba` です。
 
 | 項目 | 内容 |
 |---|---|
-| バージョン | v0.30.0 |
+| バージョン | v0.31.0 |
 | 状態 | 第21段階（実接続の堅牢化） |
 | 実装 | Python 3.11+ |
 | ライセンス | MIT |
@@ -89,7 +89,7 @@ python3 -m pip --version
 実Discordへ接続できる形で入れるおすすめは `pipx` です。
 
 ```bash
-pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.30.0"
+pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.31.0"
 
 > PyPIとVS Codeマーケットプレイスへの公開準備は整えたが、公開そのものはまだ行っていない。手順は [PUBLISHING.md](PUBLISHING.md)。公開後は `pipx install "sabalang[discord]"` と `code --install-extension i-mabu.sabalang` で導入できる。
 saba --version
@@ -98,7 +98,7 @@ saba --version
 `uv` を使っている場合は次でも同じです。
 
 ```bash
-uv tool install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.30.0"
+uv tool install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.31.0"
 ```
 
 リポジトリを手元に置いて開発する場合は、仮想環境の中で次を使います。
@@ -1450,6 +1450,20 @@ let deleted = purge_messages(channel, 10, {contains: "spam"})
 `mention_everyone`、`type`、`system`、`tts`、`webhook_id`、
 `poll`。`content` と `clean_content` には `message_content`
 intent が必要です。
+
+`message.embeds` の各件は、送信時の `embed` と同じ名前で読める
+レコードです。`dict_get(emb, "title", "")` の形で、`title`、
+`description`、`url`、`type`、`color`（`#RRGGBB`）、`timestamp`、
+`footer` / `footer_icon`、`author` / `author_url` / `author_icon`、
+`thumbnail` / `image`（大きさは `thumbnail_width` 等）、`video`、
+`provider` / `provider_url`、`fields` / `field_count` が読めます。
+`fields` の各件は `name` / `value` / `inline` のレコードです。
+無い項目は空文字・0・空リストで返るため、存在確認は要りません。
+削除・編集・一括削除のログや、埋め込みの中身を確かめる用途に
+使えます。全7言語の実行系で同じ名前・同じ形です（ただし
+Python以外は現時点でメッセージ受信とコンテキストメニュー対象
+での取得が中心で、削除・編集イベント自体の対応範囲は
+実行系ごとに異なります）。
 
 ### メンション個別許可と返信参照
 

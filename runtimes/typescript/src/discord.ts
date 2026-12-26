@@ -31,6 +31,7 @@ import type {
   ChatInputApplicationCommandData,
   ColorResolvable,
   CommandInteractionOption,
+  Embed,
   Interaction,
   InteractionReplyOptions,
   Message,
@@ -49,6 +50,48 @@ import type {
   ShowModalAction,
   Value,
 } from './types.js';
+
+// 💡 受信した埋め込みを送信時と同じ名前の平らなレコードにする
+function embedRecord(embed: Embed): Record<string, Value> {
+  const text = (value: unknown): string =>
+    value == null ? '' : String(value);
+  const fields = (embed.fields ?? []).map((field) => ({
+    name: text(field.name),
+    value: text(field.value),
+    inline: Boolean(field.inline),
+  }));
+  return {
+    title: text(embed.title),
+    description: text(embed.description),
+    url: text(embed.url),
+    type: text(embed.data.type),
+    color:
+      typeof embed.color === 'number'
+        ? '#' +
+          (embed.color & 0xffffff)
+            .toString(16)
+            .padStart(6, '0')
+            .toUpperCase()
+        : '',
+    timestamp: text(embed.timestamp),
+    footer: text(embed.footer?.text),
+    footer_icon: text(embed.footer?.iconURL),
+    author: text(embed.author?.name),
+    author_url: text(embed.author?.url),
+    author_icon: text(embed.author?.iconURL),
+    thumbnail: text(embed.thumbnail?.url),
+    thumbnail_width: Number(embed.thumbnail?.width ?? 0),
+    thumbnail_height: Number(embed.thumbnail?.height ?? 0),
+    image: text(embed.image?.url),
+    image_width: Number(embed.image?.width ?? 0),
+    image_height: Number(embed.image?.height ?? 0),
+    video: text(embed.video?.url),
+    provider: text(embed.provider?.name),
+    provider_url: text(embed.provider?.url),
+    fields,
+    field_count: fields.length,
+  };
+}
 
 /** runDiscordのホスト向け設定。トークンは環境変数からのみ読む。 */
 export interface RunDiscordOptions extends IrVmOptions {}
@@ -547,8 +590,11 @@ export async function runDiscord(
       if (message.author.bot) return;
       const base = context({
         message: {
+          id: message.id,
           content: message.content,
           author: {bot: message.author.bot},
+          embeds: message.embeds.map(embedRecord),
+          embed_count: message.embeds.length,
         },
         channel: {id: message.channelId},
         channelObject: message.channel,
@@ -659,6 +705,9 @@ export async function runDiscord(
           : {
               id: interaction.targetMessage.id,
               content: interaction.targetMessage.content,
+              embeds:
+                interaction.targetMessage.embeds.map(embedRecord),
+              embed_count: interaction.targetMessage.embeds.length,
             };
         vm.runContextMenu(
           interaction.commandName,

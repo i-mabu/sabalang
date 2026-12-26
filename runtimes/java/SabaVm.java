@@ -3377,6 +3377,80 @@ public class SabaVm {
         }
 
         // 📌 文脈の組み立て
+        // 💡 受信した埋め込みを送信時と同じ名前の平らなレコードにする
+        private Map<String, Object> embedRecord(
+                Map<String, Object> embed) {
+            Map<String, Object> out =
+                new LinkedHashMap<String, Object>();
+            Object rawColor = embed == null ? null
+                : embed.get("color");
+            String color = rawColor instanceof Number
+                ? String.format("#%06X",
+                    ((Number) rawColor).intValue() & 0xffffff) : "";
+            Map<String, Object> footer = embed == null ? null
+                : obj(embed.get("footer"));
+            Map<String, Object> author = embed == null ? null
+                : obj(embed.get("author"));
+            Map<String, Object> thumbnail = embed == null ? null
+                : obj(embed.get("thumbnail"));
+            Map<String, Object> image = embed == null ? null
+                : obj(embed.get("image"));
+            Map<String, Object> video = embed == null ? null
+                : obj(embed.get("video"));
+            Map<String, Object> provider = embed == null ? null
+                : obj(embed.get("provider"));
+            List<Object> fields = new ArrayList<Object>();
+            for (Object item : list(embed, "fields")) {
+                Map<String, Object> field = obj(item);
+                Map<String, Object> entry =
+                    new LinkedHashMap<String, Object>();
+                entry.put("name", str(field, "name"));
+                entry.put("value", str(field, "value"));
+                entry.put("inline", Boolean.valueOf(field != null
+                    && Boolean.TRUE.equals(field.get("inline"))));
+                fields.add(entry);
+            }
+            out.put("title", str(embed, "title"));
+            out.put("description", str(embed, "description"));
+            out.put("url", str(embed, "url"));
+            out.put("type", str(embed, "type"));
+            out.put("color", color);
+            out.put("timestamp", str(embed, "timestamp"));
+            out.put("footer", str(footer, "text"));
+            out.put("footer_icon", str(footer, "icon_url"));
+            out.put("author", str(author, "name"));
+            out.put("author_url", str(author, "url"));
+            out.put("author_icon", str(author, "icon_url"));
+            out.put("thumbnail", str(thumbnail, "url"));
+            out.put("thumbnail_width", Double.valueOf(
+                asFloat(thumbnail == null ? null
+                    : thumbnail.get("width"))));
+            out.put("thumbnail_height", Double.valueOf(
+                asFloat(thumbnail == null ? null
+                    : thumbnail.get("height"))));
+            out.put("image", str(image, "url"));
+            out.put("image_width", Double.valueOf(
+                asFloat(image == null ? null : image.get("width"))));
+            out.put("image_height", Double.valueOf(
+                asFloat(image == null ? null : image.get("height"))));
+            out.put("video", str(video, "url"));
+            out.put("provider", str(provider, "name"));
+            out.put("provider_url", str(provider, "url"));
+            out.put("fields", fields);
+            out.put("field_count",
+                Double.valueOf(fields.size()));
+            return out;
+        }
+
+        // 💡 メッセージの埋め込み一覧をレコードのリストにする
+        private List<Object> embedList(Map<String, Object> message) {
+            List<Object> embeds = new ArrayList<Object>();
+            for (Object item : list(message, "embeds")) {
+                embeds.add(embedRecord(obj(item)));
+            }
+            return embeds;
+        }
+
         private Map<String, Object> userMap(Map<String, Object> user,
                 Map<String, Object> member) {
             Map<String, Object> out = new LinkedHashMap<String, Object>();
@@ -4793,6 +4867,10 @@ public class SabaVm {
             message.put("author", userMap(author, null));
             message.put("channel", holder.context.get("channel"));
             message.put("guild", holder.context.get("guild"));
+            List<Object> embeds = embedList(data);
+            message.put("embeds", embeds);
+            message.put("embed_count",
+                Double.valueOf(embeds.size()));
             holder.context.put("message", message);
             String content = toText(data.get("content"));
             List<Object> actions;
@@ -5079,6 +5157,10 @@ public class SabaVm {
                         ? null : obj(messages.get(targetId));
                     target.put("content", message == null
                         ? "" : toText(message.get("content")));
+                    List<Object> embeds = embedList(message);
+                    target.put("embeds", embeds);
+                    target.put("embed_count",
+                        Double.valueOf(embeds.size()));
                     target.put("kind", "message");
                 }
                 holder.context.put("target", target);

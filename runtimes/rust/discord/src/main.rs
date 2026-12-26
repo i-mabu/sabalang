@@ -281,6 +281,96 @@ fn text_value(value: &str) -> Value {
     Value::Str(value.to_string())
 }
 
+// 💡 受信した埋め込みを送信時と同じ名前の平らなレコードにする
+fn embed_record(embed: &Value) -> Value {
+    let color = match field(embed, "color") {
+        Value::Num(number) => {
+            format!("#{:06X}", (number as i64) & 0xffffff)
+        }
+        _ => String::new(),
+    };
+    let fields: Vec<Value> = list_field(embed, "fields")
+        .iter()
+        .map(|item| {
+            obj(vec![
+                ("name", text_value(&field_text(item, "name"))),
+                ("value", text_value(&field_text(item, "value"))),
+                (
+                    "inline",
+                    Value::Bool(bool_field(item, "inline")),
+                ),
+            ])
+        })
+        .collect();
+    let field_count = fields.len() as f64;
+    let footer = field(embed, "footer");
+    let author = field(embed, "author");
+    let thumbnail = field(embed, "thumbnail");
+    let image = field(embed, "image");
+    let video = field(embed, "video");
+    let provider = field(embed, "provider");
+    let number = |value: &Value, key: &str| match field(value, key) {
+        Value::Num(number) => number,
+        _ => 0.0,
+    };
+    obj(vec![
+        ("title", text_value(&field_text(embed, "title"))),
+        (
+            "description",
+            text_value(&field_text(embed, "description")),
+        ),
+        ("url", text_value(&field_text(embed, "url"))),
+        ("type", text_value(&field_text(embed, "type"))),
+        ("color", text_value(&color)),
+        (
+            "timestamp",
+            text_value(&field_text(embed, "timestamp")),
+        ),
+        ("footer", text_value(&field_text(&footer, "text"))),
+        (
+            "footer_icon",
+            text_value(&field_text(&footer, "icon_url")),
+        ),
+        ("author", text_value(&field_text(&author, "name"))),
+        ("author_url", text_value(&field_text(&author, "url"))),
+        (
+            "author_icon",
+            text_value(&field_text(&author, "icon_url")),
+        ),
+        (
+            "thumbnail",
+            text_value(&field_text(&thumbnail, "url")),
+        ),
+        (
+            "thumbnail_width",
+            Value::Num(number(&thumbnail, "width")),
+        ),
+        (
+            "thumbnail_height",
+            Value::Num(number(&thumbnail, "height")),
+        ),
+        ("image", text_value(&field_text(&image, "url"))),
+        ("image_width", Value::Num(number(&image, "width"))),
+        ("image_height", Value::Num(number(&image, "height"))),
+        ("video", text_value(&field_text(&video, "url"))),
+        ("provider", text_value(&field_text(&provider, "name"))),
+        (
+            "provider_url",
+            text_value(&field_text(&provider, "url")),
+        ),
+        ("fields", Value::list(fields)),
+        ("field_count", Value::Num(field_count)),
+    ])
+}
+
+// 💡 メッセージの埋め込み一覧をレコードのリストにする
+fn embed_list(message: &Value) -> Vec<Value> {
+    list_field(message, "embeds")
+        .iter()
+        .map(embed_record)
+        .collect()
+}
+
 // 💡 Embed1件をDiscord形式へ
 fn embed_json(embed: &Value) -> Value {
     let out = Value::empty_object();
@@ -1671,6 +1761,8 @@ impl Bot {
         let channel_id = field_text(data, "channel_id");
         let guild_id = field_text(data, "guild_id");
         let user = Self::user_context(&author);
+        let embeds = embed_list(data);
+        let embed_count = embeds.len() as f64;
         let context = self.base_context(vec![
             (
                 "message",
@@ -1680,6 +1772,8 @@ impl Bot {
                         "content",
                         text_value(&field_text(data, "content")),
                     ),
+                    ("embeds", Value::list(embeds)),
+                    ("embed_count", Value::Num(embed_count)),
                     (
                         "author",
                         obj(vec![

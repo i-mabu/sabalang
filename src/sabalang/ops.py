@@ -117,7 +117,7 @@ def _project_files(name: str, template: str) -> dict[str, str]:
         from importlib.metadata import version as _pkg_version
         saba_version = _pkg_version("sabalang")
     except Exception:
-        saba_version = "0.30.0"
+        saba_version = "0.31.0"
     return {
         "bot.saba": _TEMPLATES[template].format(name=name),
         "bot.test.json": json.dumps(

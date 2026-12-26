@@ -47,7 +47,13 @@ from .loader import ProgramReloader, load_program
 from .logbook import redact
 from .stt import Recording, Transcript
 from .parser import parse_source
-from .runtime import Action, ExecutionResult, Runtime, sanitize_mentions
+from .runtime import (
+    Action,
+    ExecutionResult,
+    Runtime,
+    embed_record,
+    sanitize_mentions,
+)
 from .scheduling import advance_due, next_run
 from .store import MemoryStore, SqliteStore, has_shared_store
 
@@ -739,6 +745,10 @@ class FakeMessage:
     # 💡 絵文字ごとのリアクションしたユーザー
     reaction_users: dict[str, list[Any]] = field(default_factory=dict)
 
+    # 💡 埋め込みは実接続と同じ平らなレコードへそろえる
+    def __post_init__(self) -> None:
+        self.embeds = [embed_record(e) for e in self.embeds or []]
+
     @property
     def jump_url(self) -> str:
         return (f"https://discord.com/channels/{self.guild.id}/"
@@ -1089,7 +1099,8 @@ class _RecordingAdapter:
     def edit_message(self, message: Any, payload: Any) -> None:
         payload = self._payload_action("edit_message", payload)
         message.content = payload.get("content", "")
-        message.embeds = list(payload.get("embeds", []))
+        message.embeds = [
+            embed_record(e) for e in payload.get("embeds", [])]
         message.layout = payload.get("layout")
         message.components = list(payload.get("components", []))
         if payload.get("clear_attachments"):
@@ -3383,7 +3394,8 @@ class FakeDiscord:
     def dispatch_message_edit(self, before: str, after: str, *,
                               author: FakeMember | None = None,
                               channel: FakeChannel | None = None,
-                              guild: FakeGuild | None = None
+                              guild: FakeGuild | None = None,
+                              embeds: list[dict[str, Any]] | None = None
                               ) -> ExecutionResult:
         author = author or FakeMember()
         channel = channel or FakeChannel()
@@ -3391,7 +3403,8 @@ class FakeDiscord:
         before_msg = FakeMessage(content=before, author=author,
                                  channel=channel, guild=guild)
         after_msg = FakeMessage(content=after, author=author,
-                                channel=channel, guild=guild)
+                                channel=channel, guild=guild,
+                                embeds=list(embeds or []))
         return self.dispatch_event(
             "message_edit",
             {"message": after_msg, "before": before_msg,
@@ -3402,14 +3415,16 @@ class FakeDiscord:
     def dispatch_message_delete(self, content: str = "", *,
                                 author: FakeMember | None = None,
                                 channel: FakeChannel | None = None,
-                                guild: FakeGuild | None = None
+                                guild: FakeGuild | None = None,
+                                embeds: list[dict[str, Any]] | None = None
                                 ) -> ExecutionResult:
         author = author or FakeMember()
         channel = channel or FakeChannel()
         guild = guild or FakeGuild()
         self._register_guild(guild)
         message = FakeMessage(content=content, author=author,
-                              channel=channel, guild=guild, deleted=True)
+                              channel=channel, guild=guild, deleted=True,
+                              embeds=list(embeds or []))
         return self.dispatch_event(
             "message_delete",
             {"message": message, "author": author, "member": author,
