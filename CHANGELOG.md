@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- 英語ドキュメントの厚みを日本語版に近づけた（#77）。
+  `README.md` へ構文の見取り図、ping／greeting／panel／points
+  相当の短い例、安全機構の既定値、CLI一覧表、サンプル索引と
+  読み順、対応言語とIR、エディタ支援、よくあるつまずき、
+  未実装範囲、リンク集を足し、サンプル索引の英語版
+  `examples/README.en.md` を追加して相互リンクした。
+  `editors/vscode/README.md` へ英語要約を足し、日本語版が正本で
+  ある旨は維持した。言語の仕様と安全な既定値は変えていない
 - Python／Node.js実行系のdry-runで、乱数の種と現在時刻を
   固定し、実行環境や実行時刻でアクション列がぶれない形にした
   （#71）。乱数組み込み（`random_int`、`random_number`、
