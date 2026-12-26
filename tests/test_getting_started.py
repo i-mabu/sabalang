@@ -1,4 +1,5 @@
 # 📌 導入案内の回帰テスト
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -70,6 +71,40 @@ class GettingStartedTest(unittest.TestCase):
             self.assertIn(needle, text)
         for sample in sorted((ROOT / "examples").glob("*.saba")):
             self.assertIn(sample.name, text)
+
+    # 💡 外部提供の入口（安全・相談・更新手順）が欠けないこと
+    def test_external_entry_points_exist(self) -> None:
+        for name in ("SECURITY.md", "SUPPORT.md", "TROUBLESHOOTING.md"):
+            self.assertTrue((ROOT / name).is_file(), name)
+        security = (ROOT / "SECURITY.md").read_text(encoding="utf-8")
+        self.assertIn("Report a vulnerability", security)
+        self.assertIn("DISCORD_TOKEN", security)
+        support = (ROOT / "SUPPORT.md").read_text(encoding="utf-8")
+        self.assertIn("saba doctor bot.saba", support)
+        for name in ("GETTING_STARTED.ja.md", "GETTING_STARTED.md"):
+            text = (ROOT / name).read_text(encoding="utf-8")
+            for needle in ("SHA256SUMS", "pipx uninstall sabalang"):
+                self.assertIn(needle, text, f"{name}: {needle}")
+        readme_en = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("SECURITY.md", readme_en)
+        self.assertIn("SUPPORT.md", readme_en)
+        # 💡 ライセンス節の後ろへ説明がはみ出していないこと
+        self.assertTrue(
+            readme_en.rstrip().endswith("MIT License ([LICENSE](LICENSE))."))
+
+    # 💡 パッケージメタデータから公式サイト等へ辿れること
+    def test_package_metadata_has_urls(self) -> None:
+        with (ROOT / "pyproject.toml").open("rb") as stream:
+            project = tomllib.load(stream)["project"]
+        self.assertEqual(
+            project["urls"]["Homepage"], "https://sabalang.vercel.app")
+        self.assertIn("Issues", project["urls"])
+        self.assertIn(
+            "Programming Language :: Python :: 3.14",
+            project["classifiers"])
+        manifest = (ROOT / "MANIFEST.in").read_text(encoding="utf-8")
+        for name in ("SECURITY.md", "SUPPORT.md", "TROUBLESHOOTING.md"):
+            self.assertIn(name, manifest)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,8 @@
 # 📌 つまずき対処
 
-[はじめに](GETTING_STARTED.ja.md) | [日本語マニュアル](README.ja.md)
+[English](TROUBLESHOOTING.md) | [日本語](TROUBLESHOOTING.ja.md)
+
+[はじめに](GETTING_STARTED.ja.md) | [日本語マニュアル](README.ja.md) | [サポート](SUPPORT.md)
 
 まず、接続せずに次を確認してください。`saba doctor` はトークンの
 値を表示しません。

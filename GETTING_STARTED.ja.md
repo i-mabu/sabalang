@@ -93,6 +93,37 @@ python -m pip install "./sabalang-0.28.0-py3-none-any.whl[discord]"
 saba --version
 ```
 
+### 更新・確認・削除
+
+更新は、導入したときと同じ方法で新しいタグの版を入れ直します。
+そのあと `saba --version` を確認し、再接続の前に
+`saba check bot.saba` と `saba test .` を通してください。
+`pipx` の場合は次の形です。
+
+```bash
+pipx install --force "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.28.0"
+```
+
+GitHub Releaseからwheelと `SHA256SUMS` をダウンロードした場合は、
+導入の前にダウンロード内容を確認してください。macOS／Linux:
+
+```bash
+sha256sum -c SHA256SUMS
+```
+
+Windows（PowerShell）では、表示されたハッシュと `SHA256SUMS` の
+wheelの行を見比べてください。
+
+```powershell
+Get-FileHash .\sabalang-0.28.0-py3-none-any.whl -Algorithm SHA256
+```
+
+削除は、導入に使った道具で行います。`pipx uninstall sabalang`、
+`uv tool uninstall sabalang`、または仮想環境の中で
+`python -m pip uninstall sabalang` です。削除しても、Botの
+プロジェクト、storeのデータベース、環境変数 `DISCORD_TOKEN` は
+消えません。
+
 ### pipが使えない・入らない場合
 
 - `pip` だけが見つからない場合は、`pip` の代わりに

@@ -70,8 +70,8 @@ New users should read in this order:
 3. Read samples in the order shown in the
    [sample index](examples/README.md)
 4. Read only the feature sections you need in the Japanese manual
-5. Check [Troubleshooting](TROUBLESHOOTING.ja.md) (Japanese) when
-   something does not work
+5. Check [Troubleshooting](TROUBLESHOOTING.md) when something
+   does not work, and [Support](SUPPORT.md) before asking for help
 
 ## Usage
 
@@ -207,9 +207,28 @@ the Discord client, and check the invite scopes. Use
 Main CLI commands: `check` (static checks), `new` (scaffold a bot
 project), `test` (fake-Discord tests), `doctor` (environment and
 configuration diagnosis), `sync` (sync command registration only),
-`import-store` (import JSON / CSV / SQLite into the store), and
-`run` (run the bot, with `--dry-run` for offline simulation). See
-`saba --help` and the `examples/` directory for runnable samples.
+`import-store` (import JSON / CSV / SQLite into the store),
+`compile` (emit IR JSON), `recompile` (generate a project in a
+major language), and `run` (run the bot, with `--dry-run` for
+offline simulation). See `saba --help` and the `examples/`
+directory for runnable samples.
+
+Recompiling and the intermediate representation:
+
+- Recompile: `saba recompile bot.saba --to go --out mybot-go`
+  generates a runnable project in Python / Node.js / TypeScript /
+  Go / C# / Java / Rust, with the program embedded in the
+  target-language source and the runtime bundled, keeping the same
+  safety mechanisms (token only from the environment, mentions
+  disabled by default, instruction limit)
+- Intermediate representation: `saba compile` emits IR JSON
+  (version 4, including store / schedule / modal / command_group /
+  context_menu / prefix_command / reminder / history,
+  Embed/button/select-menu/poll/page payloads, edit_message/typing,
+  index assignment, and pure string/number/record/list/datetime
+  builtins) read by Python / Node.js / TypeScript / Go / C# / Java /
+  Rust runtimes, all with real Discord connection support (see
+  [IR.md](IR.md))
 
 ## Configuration
 
@@ -245,9 +264,13 @@ saba test examples
 - The changelog is [CHANGELOG.md](CHANGELOG.md); plans are in
   [ROADMAP.md](ROADMAP.md).
 
+## Support and security
+
+- [Support](SUPPORT.md) — where to look first and what to include
+  when asking for help
+- [Security policy](SECURITY.md) — how to report a vulnerability
+  without exposing a token
+
 ## License
 
 MIT License ([LICENSE](LICENSE)).
-
-- Recompile: `saba recompile bot.saba --to go --out mybot-go` generates a runnable project in Python / Node.js / TypeScript / Go / C# / Java / Rust, with the program embedded in the target-language source and the runtime bundled, keeping the same safety mechanisms (token only from the environment, mentions disabled by default, instruction limit)
-- Intermediate representation: `saba compile` emits IR JSON (version 4, including store / schedule / modal / command_group / context_menu / prefix_command / reminder / history, Embed/button/select-menu/poll/page payloads, edit_message/typing, index assignment, and pure string/number/record/list/datetime builtins) read by Python / Node.js / TypeScript / Go / C# / Java / Rust runtimes, all with real Discord connection support (see [IR.md](IR.md))
