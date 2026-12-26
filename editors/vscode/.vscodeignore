@@ -1,0 +1,4 @@
+# 📌 VSIXへ入れないもの
+.vscode/**
+test/**
+**/*.map

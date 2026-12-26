@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- PyPIとVS Codeマーケットプレイスへ公開できる形に整えた
+  （#73）。PyPIはOIDCのTrusted Publishingワークフロー
+  （`publish-pypi.yml`）、拡張は手動実行の公開ワークフロー
+  （`publish-vscode.yml`、PATはGitHub Secrets参照のみ）と
+  手順書 `PUBLISHING.md` を追加した。アカウント作成と認証は
+  管理者の手作業として残し、公開そのものはまだ行っていない
+
 - エラーメッセージの「もしかして」候補を拡充した（#76）。
   大文字小文字・ハイフン／アンダースコアの違い、単数形／
   複数形の近さ、接頭辞の一致、編集距離が小さいものを拾い、

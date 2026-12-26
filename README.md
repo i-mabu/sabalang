@@ -119,6 +119,8 @@ For a real Discord connection, `pipx` is recommended:
 
 ```bash
 pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.29.0"
+
+> PyPI and VS Code Marketplace publishing is prepared but not done yet; see [PUBLISHING.md](PUBLISHING.md). After publishing, install becomes `pipx install "sabalang[discord]"` and `code --install-extension i-mabu.sabalang`.
 saba --version
 ```
 
