@@ -1,0 +1,80 @@
+# 📌 公開手順（PyPI / VS Codeマーケットプレイス）
+
+SabaLang本体とVS Code拡張を公開するための手順です。
+公開そのものにはアカウントと認証が要るため、その部分は
+リポジトリ管理者の手作業です。秘密値はコード・イシュー・
+チャットへ書かず、GitHub Secretsと各サービスの画面だけで
+扱います。
+
+## PyPI（本体）
+
+公開後は導入が1コマンドになります。
+
+```bash
+pipx install "sabalang[discord]"
+saba --version
+```
+
+### 初回だけの手作業
+
+1. [PyPI](https://pypi.org/) のアカウントを作り、2要素認証を
+   有効にする
+2. PyPIの「Publishing」から Trusted Publisher を登録する
+   - PyPI Project Name: `sabalang`
+   - Owner: `i-mabu`
+   - Repository name: `sabalang`
+   - Workflow name: `publish-pypi.yml`
+   - Environment name: `pypi`
+3. GitHubリポジトリの Settings → Environments に `pypi` を作る
+   （必要なら Required reviewers を付けて承認制にする）
+
+### 公開のしかた
+
+- 版タグ `vX.Y.Z` をpushすると
+  `.github/workflows/publish-pypi.yml` がテスト→wheel/sdist
+  作成→OIDC（Trusted Publishing）で公開まで行います。
+  APIトークンは不要です
+- 手動でも Actions →「Publish to PyPI」→ Run workflow で
+  実行できます
+- 公開済みの版は上書きできません。直す場合は版を上げます
+
+## VS Codeマーケットプレイス（拡張）
+
+公開後はVS Codeの拡張検索、または次で導入できます。
+先に本体（`saba`）の導入が必要です。
+
+```bash
+code --install-extension i-mabu.sabalang
+```
+
+### 初回だけの手作業
+
+1. [Visual Studio Marketplace](https://marketplace.visualstudio.com/manage)
+   で publisher `i-mabu` を作る
+   （`editors/vscode/package.json` の `publisher` と同じ名前）
+2. Azure DevOpsで Marketplace への公開権限を持つ
+   Personal Access Token（PAT）を発行する
+3. GitHubリポジトリの Settings → Secrets and variables →
+   Actions に `VSCE_PAT` として登録する（値はここだけ）
+
+### 公開のしかた
+
+- Actions →「Publish VS Code extension」→ Run workflow で
+  実行します。拡張テスト→VSIX作成→`vsce publish` の順です
+- 手元から公開する場合は次でも同じです
+
+```bash
+python3 scripts/package_vscode.py
+npx --yes @vscode/vsce publish --packagePath dist/sabalang-vscode-0.1.0.vsix
+```
+
+- 拡張の版を上げる場合は `editors/vscode/package.json` の
+  `version` と `editors/vscode/CHANGELOG.md` を更新します
+
+## 公開後の確認
+
+- PyPI: `pipx install "sabalang[discord]"` で入り、
+  `saba --version` と `saba check` が動くこと
+- 拡張: VS Codeで `.saba` を開き、ハイライト・補完・診断が
+  出ること（本体未導入時は案内が出ること）
+- 公式サイトとREADMEの導入案内を、公開済みの形へ更新すること

@@ -79,6 +79,10 @@
   "engines": {
     "vscode": "^1.85.0"
   },
+  "galleryBanner": {
+    "color": "#0d3f57",
+    "theme": "dark"
+  },
   "homepage": "https://sabalang.vercel.app",
   "icon": "images/icon.png",
   "keywords": [
@@ -90,6 +94,7 @@
   "license": "MIT",
   "main": "./src/extension.js",
   "name": "sabalang",
+  "preview": false,
   "publisher": "i-mabu",
   "repository": {
     "type": "git",

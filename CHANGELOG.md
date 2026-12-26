@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- PyPIとVS Codeマーケットプレイスへ公開できる形に整えた
+  （#73）。PyPIはOIDCのTrusted Publishingワークフロー
+  （`publish-pypi.yml`）、拡張は手動実行の公開ワークフロー
+  （`publish-vscode.yml`、PATはGitHub Secrets参照のみ）と
+  手順書 `PUBLISHING.md` を追加した。アカウント作成と認証は
+  管理者の手作業として残し、公開そのものはまだ行っていない
+
 - Python／Node.js実行系のdry-runで、乱数の種と現在時刻を
   固定し、実行環境や実行時刻でアクション列がぶれない形にした
   （#71）。乱数組み込み（`random_int`、`random_number`、

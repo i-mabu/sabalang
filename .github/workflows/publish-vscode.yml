@@ -1,0 +1,41 @@
+# 📌 VS Codeマーケットプレイスへ公開する（手動実行のみ）
+name: Publish VS Code extension
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 💡 同時に二重公開しない
+concurrency:
+  group: publish-vscode
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+
+      # 💡 拡張のテストとVSIX作成を通してから公開する
+      - name: Test extension and build VSIX
+        run: |
+          cd editors/vscode && npm test
+          cd ../.. && python scripts/package_vscode.py
+          ls -l dist/*.vsix
+
+      # 🔐 PATはGitHub SecretsのVSCE_PATだけを参照し、値は書かない
+      - name: Publish to Marketplace
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: |
+          test -n "$VSCE_PAT" || { echo "VSCE_PAT secret is not set"; exit 1; }
+          npx --yes @vscode/vsce publish --packagePath dist/*.vsix

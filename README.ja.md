@@ -83,6 +83,8 @@ python3 -m pip --version
 
 ```bash
 pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.29.0"
+
+> PyPIとVS Codeマーケットプレイスへの公開準備は整えたが、公開そのものはまだ行っていない。手順は [PUBLISHING.md](PUBLISHING.md)。公開後は `pipx install "sabalang[discord]"` と `code --install-extension i-mabu.sabalang` で導入できる。
 saba --version
 ```
 
