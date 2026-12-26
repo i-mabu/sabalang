@@ -31,6 +31,9 @@ jobs:
           # 💡 OS差（パス・改行・タイムゾーン）を見るためWindowsも1件回す
           - os: windows-latest
             python-version: "3.12"
+          # 💡 macOSでも導入と検査が通ることを見る
+          - os: macos-latest
+            python-version: "3.12"
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v6
@@ -65,7 +68,7 @@ jobs:
           suite = unittest.TestLoader().discover("tests")
           count = suite.countTestCases()
           print(f"discovered tests: {count}")
-          assert count >= 614, f"テスト件数が減っています: {count}"
+          assert count >= 639, f"テスト件数が減っています: {count}"
           PY
       # 💡 黙ってskipされたテストがあれば失敗として出す
       - name: Test
@@ -390,3 +393,36 @@ jobs:
           echo "$output"
           test "$status" -ne 0
           echo "$output" | grep -q "DISCORD_TOKEN"
+
+  # 📌 VS Code拡張とVSIX作成を確認する
+  vscode-extension:
+    name: vscode extension
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      # 💡 依存パッケージなしで構文と素性を確認する
+      - name: Test VS Code extension
+        working-directory: editors/vscode
+        run: npm test
+      # 💡 VSIXが作れて中身がそろうこと
+      - name: Build VSIX
+        run: |
+          python scripts/package_vscode.py
+          python - <<'PY'
+          import glob, zipfile
+          files = glob.glob("dist/*.vsix")
+          assert len(files) == 1, files
+          names = zipfile.ZipFile(files[0]).namelist()
+          for needed in ("extension.vsixmanifest",
+                         "extension/package.json",
+                         "extension/src/extension.js"):
+              assert needed in names, needed
+          print("vsix ok:", files[0])
+          PY

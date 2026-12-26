@@ -11,7 +11,7 @@ Discordbot専用言語。拡張子は `.saba`、コマンドは `saba` です。
 
 | 項目 | 内容 |
 |---|---|
-| バージョン | v0.28.0 |
+| バージョン | v0.29.0 |
 | 状態 | 第21段階（実接続の堅牢化） |
 | 実装 | Python 3.11+ |
 | ライセンス | MIT |
@@ -82,14 +82,14 @@ python3 -m pip --version
 実Discordへ接続できる形で入れるおすすめは `pipx` です。
 
 ```bash
-pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.28.0"
+pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.29.0"
 saba --version
 ```
 
 `uv` を使っている場合は次でも同じです。
 
 ```bash
-uv tool install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.28.0"
+uv tool install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.29.0"
 ```
 
 リポジトリを手元に置いて開発する場合は、仮想環境の中で次を使います。
@@ -3196,6 +3196,33 @@ saba run --shared-store /var/lib/sabalang/shared.db bot.saba
 saba new mybot --template points
 saba test .
 saba doctor bot.saba
+saba reference reply
+saba format bot.saba --check
+saba lsp
+```
+
+名前を調べたいときは `saba reference` で、宣言・文・組み込み・
+イベント・intent・オプション型・権限・予約語・CLIを検索できます。
+引数なしでは分類の一覧が出ます。`saba format` は意味を変えない
+範囲でインデント・行末空白・空行・末尾改行を整え、`--check` は
+整形が必要な場合に終了コード1で知らせ、`--write` は書き戻します。
+`saba lsp` はエディタ向け言語サーバー（stdio）です。
+
+## エディタ支援（VS Code）
+
+VS Code拡張を [`editors/vscode/`](editors/vscode/README.md) に
+用意しています。シンタックスハイライト、スニペット、補完、ホバー、
+診断、フォーマッタ、ドキュメントシンボルが使えます。補完・診断・
+整形は本体の言語サーバー（`saba lsp`）を使い、Discordへは
+接続せず、トークンなどの秘密値は読みも表示もしません。
+
+現時点ではマーケットプレイスへ公開していないため、リポジトリから
+VSIXを作って導入します。先にSabaLang本体を導入し、
+`saba --version` が実行できる状態にしてください。
+
+```bash
+python3 scripts/package_vscode.py
+code --install-extension dist/sabalang-vscode-0.1.0.vsix
 ```
 
 ## 中間表現（IR）と各言語の実行系

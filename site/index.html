@@ -40,7 +40,7 @@
   <nav aria-label="ページ内">
     <a href="#about">概要</a><a href="#start">はじめ方</a><a href="#syntax">構文</a>
     <a href="#safety">安全機構</a><a href="#samples">サンプル</a>
-    <a href="#languages">対応言語</a><a href="#changelog">更新履歴</a><a href="#trouble">つまずき</a>
+    <a href="#editor">エディタ</a><a href="#languages">対応言語</a><a href="#changelog">更新履歴</a><a href="#trouble">つまずき</a>
   </nav>
   <div class="header-actions">
     <button id="theme-toggle" type="button" aria-label="テーマを切り替える">🌊 浅瀬</button>
@@ -51,7 +51,7 @@
 <main id="top">
   <section class="hero">
     <svg class="hero-saba" aria-hidden="true"><use href="#saba"/></svg>
-    <p class="eyebrow">鯖（サーバー）で泳ぐDiscordbot専用言語 ・ v0.28.0 ・ MIT License</p>
+    <p class="eyebrow">鯖（サーバー）で泳ぐDiscordbot専用言語 ・ v0.29.0 ・ MIT License</p>
     <h1>安全機構の上で、<br>Discordbotを書く。</h1>
     <p class="lead">SabaLangは、汎用プログラミング言語ではなく、Discordbotを書くためだけの初心者向け言語です。構文は英語、エラーは行番号付きの日本語。トークンは環境変数だけ、メンションは既定で無効、危険な操作は明示宣言が必要です。任意のコード実行や無制限のファイル・ネットワーク操作はできません。</p>
     <div class="hero-actions">
@@ -115,7 +115,7 @@ python3 --version</code></pre></div>
       <li>
         <h3>2. 1コマンドで導入する</h3>
         <p>おすすめは <code>pipx</code> です。<code>uv</code> でも同じ形で入れられます。</p>
-        <div class="code-block"><button class="copy" data-copy="code-install" type="button">コピー</button><pre id="code-install"><code>pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.28.0"
+        <div class="code-block"><button class="copy" data-copy="code-install" type="button">コピー</button><pre id="code-install"><code>pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.29.0"
 saba --version</code></pre></div>
         <p class="note"><code>pip</code> が使えない場合は <code>python -m pip</code>（Windowsは <code>py -m pip</code>）。<code>externally-managed-environment</code> と出たら、OS全体へ無理に入れず pipx / uv tool / 仮想環境を使ってください。</p>
       </li>
@@ -203,10 +203,22 @@ on message {
         <tr><td><code>saba run --dry-run</code></td><td>送信せずに実行結果を見る</td><td>不要</td></tr>
         <tr><td><code>saba compile</code></td><td>中間表現（IR）へコンパイルする</td><td>不要</td></tr>
         <tr><td><code>saba recompile</code></td><td>主要言語（Python・Node.js・TypeScript・Go・C#・Java・Rust）のプロジェクトへ再コンパイルする</td><td>不要</td></tr>
+        <tr><td><code>saba reference</code></td><td>組み込み・宣言・文の名前を検索する</td><td>不要</td></tr>
+        <tr><td><code>saba format</code></td><td>.saba ファイルを整形する</td><td>不要</td></tr>
+        <tr><td><code>saba lsp</code></td><td>エディタ向け言語サーバー（VS Code拡張が使う）</td><td>不要</td></tr>
         <tr><td><code>saba sync</code></td><td>コマンド登録だけを同期する</td><td>必要</td></tr>
         <tr><td><code>saba run</code></td><td>Botを実行する</td><td>必要</td></tr>
       </tbody>
     </table></div>
+  </section>
+
+  <section id="editor" class="section">
+    <h2>エディタ支援（VS Code）</h2>
+    <p>VS Code拡張を用意しています。シンタックスハイライト、スニペット、補完、ホバー、診断、フォーマッタ、ドキュメントシンボルが使えます。補完・診断・整形は本体の言語サーバー（<code>saba lsp</code>）を使い、Discordへは接続しません。トークンなどの秘密値は読みも表示もしません。</p>
+    <p>現時点ではマーケットプレイスへ公開していないため、リポジトリからVSIXを作って導入します。先にSabaLang本体を導入し、<code>saba --version</code> が実行できる状態にしてください。</p>
+    <pre class="wrap"><code>python3 scripts/package_vscode.py
+code --install-extension dist/sabalang-vscode-0.1.0.vsix</code></pre>
+    <p>詳しくは <a href="https://github.com/i-mabu/sabalang/blob/main/editors/vscode/README.md">VS Code拡張のREADME</a> を見てください。名前を調べたいときは <code>saba reference reply</code> のようにCLIでも検索できます。</p>
   </section>
 
   <section id="safety" class="section">
@@ -264,6 +276,7 @@ saba test examples</code></pre></div>
   <section id="changelog" class="section">
     <h2>更新履歴</h2>
     <div class="cards">
+      <article class="card"><h3>v0.29.0（2026-12-26）</h3><p>VS Code拡張、言語サーバー（<code>saba lsp</code>）、リファレンス検索（<code>saba reference</code>）、フォーマッタ（<code>saba format</code>）を追加し、外部提供と開発環境の入口を整えました。</p></article>
       <article class="card"><h3>v0.28.0（2026-12-25）</h3><p>主要言語（Python・Node.js・TypeScript・Go・C#・Java・Rust）へ再コンパイルする <code>saba recompile</code> を追加しました。生成物でも安全機構は維持されます。</p></article>
       <article class="card"><h3>v0.27.0（2026-12-25）</h3><p>対応言語と対応範囲を拡張し、Go・C#・Java・Rustにも実Discord接続を追加しました。全体デバッグも行いました。</p></article>
       <article class="card"><h3>v0.26.0（2026-12-25）</h3><p>導入から最初の1体までの案内を整え、IRを版3へ上げ、TypeScript・C#・Java・Rustのdry-run実行系を追加しました。</p></article>
@@ -299,6 +312,9 @@ saba test examples</code></pre></div>
       <li><a href="https://github.com/i-mabu/sabalang/blob/main/README.md">English README</a></li>
       <li><a href="https://github.com/i-mabu/sabalang/blob/main/GETTING_STARTED.md">Getting Started (English)</a></li>
       <li><a href="https://github.com/i-mabu/sabalang/issues">イシュー（不具合・要望）</a></li>
+      <li><a href="https://github.com/i-mabu/sabalang/blob/main/editors/vscode/README.md">VS Code拡張</a></li>
+      <li><a href="https://github.com/i-mabu/sabalang/blob/main/SUPPORT.md">サポート</a></li>
+      <li><a href="https://github.com/i-mabu/sabalang/blob/main/SECURITY.md">セキュリティポリシー</a></li>
       <li><a href="https://github.com/i-mabu/sabalang/blob/main/CONTRIBUTING.ja.md">貢献の手引き</a></li>
     </ul>
     <p>SabaLangは <a href="https://github.com/i-mabu/sabalang/blob/main/LICENSE">MIT License</a> です。Copyright (c) 2026 i-mabu。</p>
@@ -306,7 +322,7 @@ saba test examples</code></pre></div>
 </main>
 
 <footer>
-  <p><svg class="foot-fish"><use href="#saba"/></svg> SabaLang v0.28.0 — 安全機構の上で動く初心者向けDiscordbot専用言語</p>
+  <p><svg class="foot-fish"><use href="#saba"/></svg> SabaLang v0.29.0 — 安全機構の上で動く初心者向けDiscordbot専用言語</p>
   <p><a href="https://github.com/i-mabu/sabalang">github.com/i-mabu/sabalang</a></p>
 </footer>
 <script src="main.js"></script>

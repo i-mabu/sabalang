@@ -23,7 +23,11 @@ from .fake import (
 from .ir import compile_program
 from .loader import load_program
 from .ops import TEMPLATE_NAMES, create_project, run_doctor, run_tests
+from .formatter import format_source
+from .lsp import run_lsp
 from .recompile import TARGETS, recompile
+from .reference import format_entry, not_found_message
+from .reference import reference_kinds, search_reference
 from .migrate import import_rows, load_import_rows
 from .store import MemoryStore, SqliteStore, has_shared_store
 
@@ -590,6 +594,48 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     return 1 if errors else 0
 
 
+
+def _cmd_reference(args: argparse.Namespace) -> int:
+    # 💡 名前から使い方を引く。引数なしでは分類の一覧を出す
+    if not args.query and not args.kind:
+        print("分類（--kind で絞れます）:")
+        for kind, count in reference_kinds():
+            print(f"  {kind}: {count} 件")
+        print("例: saba reference reply / saba reference --kind 組み込み")
+        return 0
+    entries = search_reference(args.query or "", args.kind)
+    if not entries:
+        print(not_found_message(args.query or ""), file=sys.stderr)
+        return 1
+    for index, entry in enumerate(entries):
+        if index:
+            print()
+        print(format_entry(entry))
+    return 0
+
+
+def _cmd_format(args: argparse.Namespace) -> int:
+    # 💡 整形結果を表示、確認、または書き戻す
+    path = Path(args.file)
+    if not path.is_file():
+        raise SabaError(f"ファイル {args.file} が見つかりません。")
+    source = path.read_text(encoding="utf-8-sig")
+    formatted = format_source(source, args.indent)
+    if args.check:
+        if formatted == source:
+            print(f"整形済みです: {args.file}")
+            return 0
+        print(f"整形が必要です: {args.file}", file=sys.stderr)
+        return 1
+    if args.write:
+        if formatted != source:
+            path.write_text(formatted, encoding="utf-8")
+        print(f"整形しました: {args.file}")
+        return 0
+    sys.stdout.write(formatted)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="saba",
@@ -684,6 +730,32 @@ def build_parser() -> argparse.ArgumentParser:
     import_store.add_argument(
         "--dry-run", action="store_true",
         help="検査と件数だけ表示し、書き込まない")
+
+    reference = sub.add_parser(
+        "reference", help="組み込み・宣言・文の名前を検索する")
+    reference.add_argument(
+        "query", nargs="?", default="",
+        help="探す名前や語（省略すると分類の一覧）")
+    reference.add_argument(
+        "--kind", default=None,
+        help="分類で絞る（宣言 / 文 / 組み込み / イベント / intent / "
+             "オプション型 / 権限 / 予約語 / CLI）")
+
+    format_cmd = sub.add_parser(
+        "format", help=".saba ファイルを整形する")
+    format_cmd.add_argument("file", help=".saba ファイル")
+    format_cmd.add_argument(
+        "--check", action="store_true",
+        help="整形が必要なら終了コード1で知らせる（書き換えない）")
+    format_cmd.add_argument(
+        "--write", action="store_true",
+        help="整形結果をファイルへ書き戻す")
+    format_cmd.add_argument(
+        "--indent", type=int, default=2,
+        help="インデント幅（既定: 2）")
+
+    sub.add_parser(
+        "lsp", help="エディタ向け言語サーバーを起動する（stdio）")
 
     run = sub.add_parser("run", help="Botを実行する")
     run.add_argument("file", help=".saba ファイル")
@@ -796,6 +868,12 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_sync(args)
         if args.subcommand == "import-store":
             return _cmd_import_store(args)
+        if args.subcommand == "reference":
+            return _cmd_reference(args)
+        if args.subcommand == "format":
+            return _cmd_format(args)
+        if args.subcommand == "lsp":
+            return run_lsp()
         if args.subcommand == "run":
             return _cmd_run(args)
     except SabaError as exc:

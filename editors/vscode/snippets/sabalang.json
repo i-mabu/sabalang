@@ -1,0 +1,132 @@
+{
+  "Bot宣言": {
+    "body": [
+      "bot \"$1\" {",
+      "  intents guilds",
+      "}",
+      "",
+      "$0"
+    ],
+    "description": "Bot宣言の雛形",
+    "prefix": "bot"
+  },
+  "schedule": {
+    "body": [
+      "schedule $1 daily at \"$2\" {",
+      "  log \"$3\"",
+      "}",
+      "$0"
+    ],
+    "description": "定時実行の宣言",
+    "prefix": "schedule"
+  },
+  "store": {
+    "body": [
+      "store ${1|member,guild,global|} {",
+      "  $2: ${3|number,string,boolean,dict|} default $4",
+      "}",
+      "$0"
+    ],
+    "description": "保存項目の宣言",
+    "prefix": "store"
+  },
+  "try-catch": {
+    "body": [
+      "try {",
+      "  $1",
+      "} catch error {",
+      "  log error",
+      "}",
+      "$0"
+    ],
+    "description": "エラーを受け止める",
+    "prefix": "try"
+  },
+  "スラッシュコマンド": {
+    "body": [
+      "command $1 {",
+      "  description \"$2\"",
+      "  reply \"$3\"",
+      "}",
+      "$0"
+    ],
+    "description": "スラッシュコマンドの雛形",
+    "prefix": "command"
+  },
+  "ボタン付き返信": {
+    "body": [
+      "reply {",
+      "  content \"$1\"",
+      "  buttons {",
+      "    button yes \"はい\" style success",
+      "    button no \"いいえ\" style danger",
+      "  }",
+      "}",
+      "",
+      "on button yes {",
+      "  reply \"$2\"",
+      "}",
+      "",
+      "on button no {",
+      "  reply \"$3\"",
+      "}",
+      "$0"
+    ],
+    "description": "ボタン付き返信の雛形",
+    "prefix": "buttons"
+  },
+  "メッセージイベント": {
+    "body": [
+      "on message {",
+      "  if message.author.bot {",
+      "    stop",
+      "  }",
+      "  if message.content contains \"$1\" {",
+      "    reply \"$2\"",
+      "  }",
+      "}",
+      "$0"
+    ],
+    "description": "メッセージへの応答",
+    "prefix": "on-message"
+  },
+  "モーダル": {
+    "body": [
+      "modal $1 {",
+      "  title \"$2\"",
+      "  field $3 {",
+      "    label \"$4\"",
+      "    style short",
+      "    required",
+      "  }",
+      "}",
+      "",
+      "on modal $1 {",
+      "  reply ephemeral \"受け付けました\"",
+      "}",
+      "$0"
+    ],
+    "description": "モーダルの雛形",
+    "prefix": "modal"
+  },
+  "起動イベント": {
+    "body": [
+      "on ready {",
+      "  log \"ログインしました\"",
+      "}",
+      "$0"
+    ],
+    "description": "起動時のログ",
+    "prefix": "on-ready"
+  },
+  "関数": {
+    "body": [
+      "fn $1($2) {",
+      "  return $3",
+      "}",
+      "$0"
+    ],
+    "description": "関数の宣言",
+    "prefix": "fn"
+  }
+}
