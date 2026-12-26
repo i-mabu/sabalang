@@ -5,7 +5,7 @@ import re
 
 from . import ast_nodes as ast
 from .commands import resolve_commands
-from .errors import SabaError
+from .errors import SabaError, suggestion_suffix
 from .lexer import Token, tokenize
 
 # 📌 予約語
@@ -59,6 +59,32 @@ OPERATOR_WORDS = {
     "true", "false", "none", "and", "or", "not", "contains",
     "exists", "in", "else",
 }
+
+# 📌 トップレベル宣言の名前（打ち間違い候補用）
+DECLARATION_NAMES = (
+    "bot", "import", "extension", "on", "command", "command_group",
+    "context_menu", "prefix_command", "modal", "store", "schedule",
+    "reminder", "fn", "history",
+)
+
+# 📌 bot宣言の中に書ける名前（打ち間違い候補用）
+BOT_SETTING_NAMES = (
+    "intents", "prefix", "presence", "voice_recording",
+    "command_sync", "timezone", "sharding", "logging", "http",
+    "reminder_restart", "env", "owner_id", "owner_env",
+    "guild_leave", "speech", "execution_log", "external_commands",
+)
+
+# 📌 文の先頭に書ける主な名前（打ち間違い候補用）
+# 💡 管理操作・音声操作は数が多いため、ここでは主な文だけを出す。
+# 💡 候補に無い操作名の打ち間違いでは、従来どおり候補なしになる
+STATEMENT_NAMES = (
+    "let", "if", "else", "reply", "followup", "defer", "send",
+    "update", "edit_message", "typing", "purge_messages",
+    "show_modal", "disable", "log", "stop", "reset", "return",
+    "break", "continue", "for", "while", "try", "catch",
+    "finally", "throw", "remind",
+)
 
 
 class Parser:
@@ -192,11 +218,15 @@ class Parser:
             program.histories.append(decl)  # type: ignore[arg-type]
         else:
             token = self.peek()
+            suggestion = ""
+            if token.kind == "IDENT":
+                suggestion = suggestion_suffix(
+                    str(token.value), DECLARATION_NAMES)
             raise self.error(
                 "ここには bot、import、extension、on、command、"
                 "command_group、context_menu、prefix_command、"
                 "modal、store、schedule、reminder、fn、history の"
-                "どれかが必要です。", token)
+                "どれかが必要です。" + suggestion, token)
         if decl is not None and extension_name:
             decl.extension_name = extension_name  # type: ignore[attr-defined]
 
@@ -239,8 +269,7 @@ class Parser:
             if self._is_ident("intents"):
                 self.advance()
                 while True:
-                    intent = self.expect_ident("intent")
-                    decl.intents.append(str(intent.value))
+                    decl.intents.append(self._expect_enum_name("intent"))
                     if self._is_symbol(","):
                         self.advance()
                         continue
@@ -343,13 +372,18 @@ class Parser:
                 decl.owner_env = self._plain_string(
                     self._expect_string("owner_env"))
             else:
+                token = self.peek()
+                suggestion = ""
+                if token.kind == "IDENT":
+                    suggestion = suggestion_suffix(
+                        str(token.value), BOT_SETTING_NAMES)
                 raise self.error(
                     "bot 宣言の中には intents、prefix、presence、"
                     "voice_recording、command_sync、timezone、"
                     "sharding、logging、http、reminder_restart、"
                     "env、owner_id、owner_env、guild_leave、"
                     "speech、execution_log、external_commands "
-                    "だけ書けます。")
+                    "だけ書けます。" + suggestion, token)
             self.skip_separators()
         self.advance()  # 💡 }
         return decl
@@ -603,11 +637,20 @@ class Parser:
             values.append(self._plain_string(self._expect_string(what)))
         return values
 
+    def _expect_enum_name(self, what: str) -> str:
+        # 💡 guild-messages のようなハイフン違いも1つの名前として
+        # 💡 読み、検査側で「もしかして guild_messages」と案内する
+        name = str(self.expect_ident(what).value)
+        while self._is_symbol("-") and self._peek_at(1).kind == "IDENT":
+            self.advance()
+            name += "-" + str(self.advance().value)
+        return name
+
     def _parse_ident_list(self, what: str) -> list[str]:
-        values = [str(self.expect_ident(what).value)]
+        values = [self._expect_enum_name(what)]
         while self._is_symbol(","):
             self.advance()
-            values.append(str(self.expect_ident(what).value))
+            values.append(self._expect_enum_name(what))
         return values
 
     def _parse_presence_tail(
@@ -631,14 +674,14 @@ class Parser:
 
     def parse_handler(self) -> ast.Handler:
         start = self.advance()  # 💡 on
-        event = self.expect_ident("イベント名")
+        event_name = self._expect_enum_name("イベント名")
         target_id = None
-        if str(event.value) in {"button", "select", "modal"}:
+        if event_name in {"button", "select", "modal"}:
             target = self.expect_new_name("部品ID")
             target_id = str(target.value)
         declared = self.parse_declared_block()
         return ast.Handler(
-            event=str(event.value), body=declared[4], line=start.line,
+            event=event_name, body=declared[4], line=start.line,
             target_id=target_id, permissions=declared[0],
             bot_permissions=declared[1], guild_only=declared[2],
             bot_owner_only=declared[3],
@@ -696,7 +739,14 @@ class Parser:
             elif self._is_ident("field"):
                 modal.fields.append(self.parse_modal_field())
             else:
-                raise self.error("modal の中には title と field だけ書けます。")
+                token = self.peek()
+                suggestion = ""
+                if token.kind == "IDENT":
+                    suggestion = suggestion_suffix(
+                        str(token.value), ("title", "field"))
+                raise self.error(
+                    "modal の中には title と field だけ書けます。"
+                    + suggestion, token)
             self.skip_separators()
         self.advance()
         return modal
@@ -929,7 +979,7 @@ class Parser:
                 type_name = "unknown"
                 if self._is_symbol(":"):
                     self.advance()
-                    type_name = str(self.expect_ident("引数の型").value)
+                    type_name = self._expect_enum_name("引数の型")
                 params.append((str(param.value), type_name))
                 self.skip_separators()
                 if self._is_symbol(","):
@@ -998,8 +1048,14 @@ class Parser:
                 self.skip_separators()
                 continue
             if not self._is_ident("limit"):
+                token = self.peek()
+                suggestion = ""
+                if token.kind == "IDENT":
+                    suggestion = suggestion_suffix(
+                        str(token.value), ("limit", "shared"))
                 raise self.error(
-                    "history の中には limit と shared だけ書けます。")
+                    "history の中には limit と shared だけ書けます。"
+                    + suggestion, token)
             if seen_limit:
                 raise self.error("limit が重なっています。", start)
             seen_limit = True
@@ -1341,8 +1397,14 @@ class Parser:
                 "オプション名に使えません。", token)
         self.expect_symbol(":", "option 宣言")
         type_token = self.expect_ident("オプションの型")
+        # 💡 text-channel のようなハイフン違いも型名として読み、
+        # 💡 検査側で候補を案内する
+        type_name = str(type_token.value)
+        while self._is_symbol("-") and self._peek_at(1).kind == "IDENT":
+            self.advance()
+            type_name += "-" + str(self.advance().value)
         option = ast.Option(
-            name=option_name, type_name=str(type_token.value),
+            name=option_name, type_name=type_name,
             line=start.line)
         self.skip_separators()
         self.expect_symbol("{", "option 宣言")
@@ -2297,13 +2359,20 @@ class Parser:
                 return ast.ExprStmt(value=expr, line=token.line)
             raise self.error(
                 "文として書けるのは呼び出しだけです"
-                "（例: do_thing()）。", token)
+                "（例: do_thing()）。"
+                + suggestion_suffix(
+                    str(token.value), STATEMENT_NAMES),
+                token)
+        suggestion = ""
+        if token.kind == "IDENT":
+            suggestion = suggestion_suffix(
+                str(token.value), STATEMENT_NAMES)
         raise self.error(
             "文の先頭では let、if、reply、followup、defer、send、"
             "update、edit_message、typing、purge_messages、show_modal、"
             "disable、log、stop、reset、return、for、while、try、"
             "throw、remind、管理操作、音声操作、呼び出し、または"
-            "代入が必要です。",
+            "代入が必要です。" + suggestion,
             token,
         )
 
@@ -2341,7 +2410,9 @@ class Parser:
             if str(unit.value) not in factors:
                 raise self.error(
                     "remind の単位は seconds、minutes、hours、days の"
-                    "どれかです。", unit)
+                    "どれかです。"
+                    + suggestion_suffix(str(unit.value), factors),
+                    unit)
             delay = ast.Binary(
                 op="*", left=amount,
                 right=ast.Literal(value=factors[str(unit.value)],
