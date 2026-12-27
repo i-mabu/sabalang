@@ -159,12 +159,16 @@ jobs:
         run: python scripts/check_dependencies.py
       - name: Install pip-audit
         run: python -m pip install "pip-audit==2.10.1"
-      # 💡 Pillow 13.0.0のCVE-2026-137940は修正版が無いため1件だけ除外する
-      # 💡 修正版が出たらこの除外を外す（2026-12-25確認）
+      # 💡 Pillow 13.0.0のCVE-2026-137940は修正版が無いため除外する
+      # 💡 PyNaCl 1.5.0の2件は、discord.py[voice]がPyNaCl<1.6を
+      # 💡 要求し修正版1.6.2と両立しないため除外する（2026-12-27確認。
+      # 💡 対象はed25519点検証の特殊用途で、音声のsecretboxでは使わない）
       - name: Audit dependencies
         run: >-
           pip-audit -r requirements.lock.txt --no-deps --disable-pip
           --ignore-vuln CVE-2026-137940
+          --ignore-vuln PYSEC-2026-1448
+          --ignore-vuln PYSEC-2026-3002
 
   # 📌 Go実行系を実実行してIRの意味論がそろうことを確かめる
   go-runtime:

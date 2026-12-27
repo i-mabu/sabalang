@@ -12,7 +12,10 @@
   （復号できないパケットは無音へ置き換えて受信を続ける）。
   接続失敗の案内も、不足している依存（davey / PyNaCl /
   discord-ext-voice-recv）を正しく名指しするよう直し、
-  `saba doctor` でも確認できるようにした
+  `saba doctor` でも確認できるようにした。PyNaCl 1.5.0 の
+  PYSEC-2026-1448 / PYSEC-2026-3002 は、discord.py[voice] の
+  PyNaCl<1.6 上限で修正版1.6.2と両立しないため、理由付きで
+  監査除外した（対象はed25519点検証の特殊用途）
 
 - DependabotのGitHub Actions更新を取り込んだ
   （setup-python 6→7、setup-node 4/6→7、setup-go 6→7、

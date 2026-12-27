@@ -63,10 +63,13 @@ separate decision; do not publish from a change.
   virtualenv python and
   `pip-audit -r requirements.lock.txt --no-deps --disable-pip`.
   Updating only one side fails the CI consistency check.
-- Audit ignores are allowed one at a time, only when no fix exists,
-  with the reason and check date (currently Pillow 13.0.0
-  CVE-2026-137940, checked 2026-12-27). Remove the ignore and bump
-  as soon as a fix is released.
+- Audit ignores are allowed one at a time, only when no fix exists
+  (or a dependency cap makes the fix unusable), with the reason
+  and check date (currently Pillow 13.0.0 CVE-2026-137940 and
+  PyNaCl 1.5.0 PYSEC-2026-1448 / PYSEC-2026-3002, whose fix
+  1.6.2 conflicts with discord.py[voice]'s PyNaCl<1.6 cap,
+  checked 2026-12-27). Remove the ignore and bump as soon as a
+  usable fix is released.
 - To roll back, revert the update commit so the declaration and the
   lock return together. Never revert only one side.
 
