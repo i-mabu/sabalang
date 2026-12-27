@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- v0.31.1: discord.py 2.7.1でVCへ参加できない問題を直した。
+  `sabalang[discord]` へ davey 0.1.7 を追加し（0.2系は
+  2.7.1の鍵遷移が完了しない報告があるため固定）、
+  PyNaClは discord.py[voice] の要求に合わせて 1.5.0 へ
+  そろえた。音声受信は discord-ext-voice-recv 0.5.2a179
+  へ固定し、DAVEで暗号化された受信音声を discord.py の
+  DAVEセッションで話者ごとに復号する互換処理を追加した
+  （復号できないパケットは無音へ置き換えて受信を続ける）。
+  接続失敗の案内も、不足している依存（davey / PyNaCl /
+  discord-ext-voice-recv）を正しく名指しするよう直し、
+  `saba doctor` でも確認できるようにした
+
 - DependabotのGitHub Actions更新を取り込んだ
   （setup-python 6→7、setup-node 4/6→7、setup-go 6→7、
   setup-java 4→6、setup-dotnet 4→6）。入力は従来どおりで、

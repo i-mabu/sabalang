@@ -50,7 +50,8 @@ VS Code拡張は `editors/vscode/` にあり、npm依存はありません。
 
 - 直接依存は `pyproject.toml` で版を固定し、推移的依存は
   `requirements.lock.txt` で固定します。範囲指定へ戻さないで
-  ください。例外は PyPI に無い `discord-ext-voice-recv` のみです。
+  ください。`discord-ext-voice-recv` は alpha 版のため、
+  実証済みの版へ固定します。
 - 更新は Dependabot の PR（minor/patch はグループ化、major は
   個別）で提案されます。CI（テスト・ロック一致・依存監査）が
   緑のものだけ取り込んでください。major 更新は変更内容を確認し、

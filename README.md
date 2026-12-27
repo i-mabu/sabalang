@@ -9,7 +9,7 @@ the `.saba` extension and the command is `saba`.
 
 | Item | Detail |
 |---|---|
-| Version | v0.31.0 |
+| Version | v0.31.1 |
 | Status | Phase 21 (real-connection hardening) |
 | Implementation | Python 3.11+ |
 | License | MIT |
@@ -118,7 +118,7 @@ python3 -m pip --version
 For a real Discord connection, `pipx` is recommended:
 
 ```bash
-pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.31.0"
+pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.31.1"
 
 > PyPI and VS Code Marketplace publishing is prepared but not done yet; see [PUBLISHING.md](PUBLISHING.md). After publishing, install becomes `pipx install "sabalang[discord]"` and `code --install-extension i-mabu.sabalang`.
 saba --version
@@ -127,7 +127,7 @@ saba --version
 With `uv`, the equivalent is:
 
 ```bash
-uv tool install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.31.0"
+uv tool install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.31.1"
 ```
 
 When developing from a local checkout, install inside a virtual
@@ -1122,9 +1122,10 @@ along with raw Gateway events and hybrid commands. These are the
 are supported.
 
 Real-connection voice receiving can start only with the optional
-`sabalang[voice-recv]` dependency; with discord.py alone, starting
-a recording explains this in Japanese instead. Receiving over a
-real connection is unverified. Components V2 and modal file
+`sabalang[voice-recv]` dependency; with discord.py alone, joining
+to listen explains this in Japanese instead. DAVE-encrypted
+received audio is decrypted per speaker through discord.py's
+DAVE session before processing. Components V2 and modal file
 uploads are implemented as far as discord.py 2.7+ allows.
 
 Verified on a real connection so far: a prototype bot running

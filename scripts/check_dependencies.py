@@ -19,8 +19,8 @@ import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 LOCK = ROOT / "requirements.lock.txt"
-# 💡 PyPIに無く固定できない例外はここへ明記し、増えたら気づけるようにする
-UNPINNED_ALLOWED = {"discord-ext-voice-recv"}
+# 💡 固定できない例外は現在ありません。増やす場合は理由を明記してください
+UNPINNED_ALLOWED: set[str] = set()
 # 💡 ロックが空・極端に少ない場合は空回りとして失敗させる
 MIN_LOCK_ENTRIES = 10
 # 💡 導入済み検査で対象外にする土台パッケージ

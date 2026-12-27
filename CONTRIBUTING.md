@@ -51,8 +51,8 @@ separate decision; do not publish from a change.
 
 - Direct dependencies are pinned in `pyproject.toml` and transitive
   dependencies in `requirements.lock.txt`. Do not loosen them back
-  to ranges. The only exception is `discord-ext-voice-recv`, which
-  is not on PyPI.
+  to ranges. `discord-ext-voice-recv` is alpha-only, so it is
+  pinned to the verified version.
 - Updates are proposed by Dependabot pull requests (minor/patch
   grouped, major separate). Merge only when CI (tests, lock
   consistency, dependency audit) is green. For major updates, check

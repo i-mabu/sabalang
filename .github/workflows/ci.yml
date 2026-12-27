@@ -49,11 +49,11 @@ jobs:
       # 💡 導入先を仮想環境にし、ランナー同梱の道具類と切り分ける
       - name: Create virtualenv
         run: python -m venv .venv
-      # 💡 テストはdiscord/image拡張に依存するためextras込みで入れ、版はロックで固定する
+      # 💡 テストはdiscord/voice-recv/image拡張に依存するためextras込みで入れ、版はロックで固定する
       - name: Install
         shell: bash
         run: >-
-          "$VENV_PYTHON" -m pip install -e ".[discord,image]"
+          "$VENV_PYTHON" -m pip install -e ".[discord,voice-recv,image]"
           -c requirements.lock.txt
       # 💡 導入された実体がロックどおりか確かめる（対象は仮想環境内だけ）
       - name: Check installed dependencies
