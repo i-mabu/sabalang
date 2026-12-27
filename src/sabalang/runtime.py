@@ -242,6 +242,8 @@ class Action:
     kind: str  # 💡 reply / send / log / update / modal / notice / disable
     text: str = ""
     ephemeral: bool = False
+    # 💡 通知なし送信（silent修飾）かどうか。既定は通知あり
+    silent: bool = False
     channel: Any = None
     embeds: list[dict[str, Any]] = field(default_factory=list)
     components: list[dict[str, Any]] = field(default_factory=list)
@@ -1006,6 +1008,8 @@ class Runtime:
 
     # 📌 画面部品の評価
     def _action(self, kind: str, payload: dict[str, Any], **kwargs: Any) -> Action:
+        # 💡 silent はpayloadからアクション記録へも写す
+        kwargs.setdefault("silent", bool(payload.get("silent", False)))
         return Action(kind=kind, text=payload.get("content", ""),
                       embeds=payload.get("embeds", []),
                       components=payload.get("components", []),
@@ -1182,7 +1186,7 @@ class Runtime:
                 self._check_length(text, 2000, "本文", line)
                 return {"content": text, "embeds": [], "components": [],
                         "timeout": None, "owner_only": False, "pages": [],
-                        "layout": None, "poll": None,
+                        "layout": None, "poll": None, "silent": False,
                         "attachments": [], "stickers": [],
                         "media_urls": [], "clear_attachments": False,
                         "allowed_mentions": {
@@ -1212,6 +1216,8 @@ class Runtime:
             return {"content": text, "embeds": [], "components": [],
                     "timeout": None, "owner_only": False, "pages": [],
                     "layout": None, "poll": None,
+                    # 💡 silent は通知なし送信の明示だけを保持する
+                    "silent": bool(options.get("silent", False)),
                     "attachments": attachments, "stickers": stickers,
                     "media_urls": urls, "clear_attachments": False,
                     "allowed_mentions": allowed, "reference": reference}
@@ -1266,6 +1272,8 @@ class Runtime:
         return {"content": content, "embeds": embeds,
                 "components": components, "timeout": decl.timeout,
                 "owner_only": decl.owner_only, "pages": pages,
+                # 💡 silent は通知なし送信の明示だけを保持する
+                "silent": bool(getattr(decl, "silent", False)),
                 "page_index": 0, "layout": layout, "poll": poll,
                 "attachments": attachments, "stickers": stickers,
                 "media_urls": urls,
@@ -2102,6 +2110,13 @@ class Runtime:
         args = [await self.eval_expr(arg) for arg in stmt.args]
         options: dict[str, Any] = {}
         for key, expr in stmt.options.items():
+            if stmt.kind in {"send_dm", "send_webhook"} and key in {
+                    "allow_mentions", "allow_targets", "reference",
+                    "attachments", "stickers", "media_urls", "silent"}:
+                # 💡 送信修飾は式ではないので評価せず、後段の
+                # _payload が stmt.options からそのまま読む
+                options[key] = expr
+                continue
             value = await self.eval_expr(expr)
             if key == "reason":
                 value = sanitize_mentions(to_text(value))
@@ -2207,7 +2222,7 @@ class Runtime:
                     key: stmt.options[key]
                     for key in ("allow_mentions", "allow_targets",
                                 "reference", "attachments",
-                                "stickers", "media_urls")
+                                "stickers", "media_urls", "silent")
                     if key in stmt.options}
                 payload = await self._payload(
                     None, stmt.args[1], stmt.line, send_options)
@@ -2662,7 +2677,8 @@ class Runtime:
                 notice_payload = {
                     "content": notice, "embeds": [], "components": [],
                     "timeout": None, "owner_only": False, "pages": [],
-                    "layout": None, "poll": None, "attachments": [],
+                    "layout": None, "poll": None, "silent": False,
+                    "attachments": [],
                     "stickers": [], "media_urls": [],
                     "clear_attachments": False,
                     "allowed_mentions": {

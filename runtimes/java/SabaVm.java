@@ -671,6 +671,8 @@ public class SabaVm {
         out.put("pages", pages);
         out.put("timeout", payload.get("timeout"));
         out.put("owner_only", Boolean.TRUE.equals(payload.get("owner_only")));
+        // 🔕 silentは通知抑制の指定（欠落・falseは通常送信）
+        out.put("silent", Boolean.TRUE.equals(payload.get("silent")));
         out.put("allow_mentions", allow);
         out.put("allow_targets", targets);
         return out;
@@ -3884,6 +3886,14 @@ public class SabaVm {
             return rows;
         }
 
+        // 💡 flagsへビットを足す（ephemeral等と合成する）
+        private void addFlags(Map<String, Object> data, int flags) {
+            Object current = data.get("flags");
+            int value = current instanceof Number
+                ? ((Number) current).intValue() : 0;
+            data.put("flags", Double.valueOf(value | flags));
+        }
+
         private Map<String, Object> discordPayload(
                 Map<String, Object> action) {
             Map<String, Object> payload = obj(action.get("payload"));
@@ -4057,6 +4067,11 @@ public class SabaVm {
                 }
             }
             data.put("allowed_mentions", allowed);
+            // 🔕 silent送信は通知抑制フラグを立てる（編集時は外す）
+            if (payload != null
+                    && Boolean.TRUE.equals(payload.get("silent"))) {
+                addFlags(data, 4096);
+            }
             if (!data.containsKey("content")
                     && !data.containsKey("embeds")
                     && !data.containsKey("components")
@@ -4443,13 +4458,15 @@ public class SabaVm {
             return data;
         }
 
-        // 💡 編集・更新では投票・返信参照・ステッカーを送れない
+        // 💡 編集・更新では投票・返信参照・ステッカー・通知抑制を送れない
         private Map<String, Object> editPayload(
                 Map<String, Object> action) {
             Map<String, Object> data = discordPayload(action);
             data.remove("poll");
             data.remove("message_reference");
             data.remove("sticker_ids");
+            // 🔕 編集では通知抑制フラグは付けない
+            data.remove("flags");
             return data;
         }
 
@@ -4659,7 +4676,8 @@ public class SabaVm {
                             || "followup".equals(kind)) {
                         Map<String, Object> data = discordPayload(action);
                         if (Boolean.TRUE.equals(action.get("ephemeral"))) {
-                            data.put("flags", Double.valueOf(64));
+                            // 💡 ephemeralはsilentの通知抑制と合成する
+                            addFlags(data, 64);
                         }
                         if (!state.responded) {
                             interactionCallback(state, 4, data);
@@ -4667,6 +4685,7 @@ public class SabaVm {
                         } else if (state.deferred
                                 && !state.deferredUpdate
                                 && !state.originalEdited) {
+                            // 🔕 元メッセージの編集ではflagsを付けない
                             data.remove("flags");
                             restQuiet("PATCH", "/webhooks/"
                                 + segment(appId) + "/"

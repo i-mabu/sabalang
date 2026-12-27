@@ -137,7 +137,7 @@ func TestPayloadV4(t *testing.T) {
 	keys := []string{`"content"`, `"embeds"`, `"buttons"`,
 		`"selects"`, `"poll"`, `"reference"`, `"stickers"`,
 		`"media_urls"`, `"pages"`, `"timeout"`, `"owner_only"`,
-		`"allow_mentions"`, `"allow_targets"`}
+		`"silent"`, `"allow_mentions"`, `"allow_targets"`}
 	last := -1
 	for _, key := range keys {
 		at := strings.Index(out, key)

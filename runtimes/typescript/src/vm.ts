@@ -854,6 +854,7 @@ export class IrVm {
       })),
       timeout: payload.timeout ?? null,
       owner_only: Boolean(payload.owner_only),
+      silent: Boolean(payload.silent),
       allow_mentions: allow,
       allow_targets: (payload.allow_targets ?? []).map((t) =>
         this.expr(t, scope),

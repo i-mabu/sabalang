@@ -1244,6 +1244,15 @@ func truncateRunes(s string, limit int) string {
 	return string(runes[:limit])
 }
 
+// 🔕 flagsへビットを足す（silentとephemeralはビットORで合成する）
+func addMessageFlag(data map[string]interface{}, flag int) {
+	current := 0
+	if value, ok := data["flags"].(int); ok {
+		current = value
+	}
+	data["flags"] = current | flag
+}
+
 // 📌 評価済みpayloadをDiscordのメッセージJSONにする
 // 🔐 メンションは許可宣言が無い限りallowed_mentionsで無効化する
 func discordMessagePayload(action *ordered,
@@ -1356,6 +1365,10 @@ func discordMessagePayload(action *ordered,
 		}
 	}
 	out["allowed_mentions"] = allowedMentions(payload)
+	// 🔕 silent送信だけ通知抑制flags（4096）を付ける。編集では付けない
+	if !forEdit && payload != nil && payload["silent"] == true {
+		addMessageFlag(out, 4096)
+	}
 	if content == "" && len(embeds) == 0 && len(components) == 0 &&
 		out["poll"] == nil && out["sticker_ids"] == nil && !forEdit {
 		return nil, fmt.Errorf(
@@ -1953,7 +1966,8 @@ func (c *discordClient) executeMessageAction(action *ordered,
 	case exec.interaction != nil &&
 		!exec.interaction.responded && !exec.interaction.deferred:
 		if ephemeral {
-			data["flags"] = 64
+			// 🔕 silentの4096を消さずephemeral（64）を合成する
+			addMessageFlag(data, 64)
 		}
 		channelID, messageID, err =
 			c.interactionCallback(exec, 4, data)
@@ -1962,7 +1976,8 @@ func (c *discordClient) executeMessageAction(action *ordered,
 		}
 	case exec.interaction != nil:
 		if ephemeral {
-			data["flags"] = 64
+			// 🔕 silentの4096を消さずephemeral（64）を合成する
+			addMessageFlag(data, 64)
 		}
 		channelID, messageID, err =
 			c.interactionFollowup(exec, data)

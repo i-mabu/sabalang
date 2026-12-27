@@ -1603,7 +1603,8 @@ internal sealed class DiscordBot
         JsonObject payload = DiscordMessageJson(action, context);
         if (Util.BoolField(action, "ephemeral"))
         {
-            payload["flags"] = 64;
+            // 💡 ephemeralはsilentの通知抑制とビットORで合成する
+            AddFlags(payload, 64);
         }
         InteractionInfo? interaction = context.Interaction;
         if (interaction != null)
@@ -1634,7 +1635,8 @@ internal sealed class DiscordBot
                     ["fail_if_not_exists"] = false,
                 };
             }
-            payload.Remove("flags");
+            // 💡 チャンネル送信ではephemeralだけ外しsilentは残す
+            RemoveFlags(payload, 64);
             await RestAsync(HttpMethod.Post,
                 "/channels/" + context.ChannelId + "/messages",
                 payload, "返信の送信");
@@ -1652,6 +1654,8 @@ internal sealed class DiscordBot
         EventContext context)
     {
         JsonObject payload = DiscordMessageJson(action, context);
+        // 🔕 更新は編集なので通知抑制フラグは付けない
+        RemoveFlags(payload, 4096);
         InteractionInfo? interaction = context.Interaction;
         if (interaction == null)
         {
@@ -1729,6 +1733,8 @@ internal sealed class DiscordBot
             return;
         }
         JsonObject payload = DiscordMessageJson(action, context);
+        // 🔕 編集では通知抑制フラグは付けない
+        RemoveFlags(payload, 4096);
         await RestAsync(new HttpMethod("PATCH"),
             "/channels/" + context.ChannelId + "/messages/" +
             target, payload, "メッセージの編集");
@@ -1976,7 +1982,34 @@ internal sealed class DiscordBot
         }
         message["allowed_mentions"] =
             AllowedMentionsJson(payload);
+        // 🔕 silent送信は通知抑制フラグを立てる（編集時は外す）
+        if (Util.BoolField(payload, "silent"))
+        {
+            AddFlags(message, 4096);
+        }
         return message;
+    }
+
+    // 💡 flagsへビットを足す（ephemeral等と合成する）
+    private static void AddFlags(JsonObject payload, int flags)
+    {
+        int current = payload["flags"]?.GetValue<int>() ?? 0;
+        payload["flags"] = current | flags;
+    }
+
+    // 💡 flagsからビットを外す（0になれば項目自体を消す）
+    private static void RemoveFlags(JsonObject payload, int flags)
+    {
+        int current = payload["flags"]?.GetValue<int>() ?? 0;
+        int next = current & ~flags;
+        if (next == 0)
+        {
+            payload.Remove("flags");
+        }
+        else
+        {
+            payload["flags"] = next;
+        }
     }
 
     // 💡 メンション許可を組み立てる（既定は全て無効）

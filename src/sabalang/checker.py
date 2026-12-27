@@ -2734,7 +2734,8 @@ class Checker:
                     stmt.line)
             self._check_send_options(
                 stmt.options, scope, context, permissions, guild_only,
-                stmt.line, allow_reference=False, allow_sticker=False)
+                stmt.line, allow_reference=False, allow_sticker=False,
+                allow_silent=False)
             if stmt.payload is not None:
                 if stmt.options:
                     raise self.error(
@@ -2743,7 +2744,8 @@ class Checker:
                 self._check_payload(
                     stmt.payload, scope, context, permissions, guild_only,
                     allow_poll=False, allow_reference=False,
-                    allow_sticker=False, allow_clear=True)
+                    allow_sticker=False, allow_clear=True,
+                    allow_silent=False)
             else:
                 self._check_expr(stmt.value, scope, context, permissions, guild_only)
         elif isinstance(stmt, ast.Typing):
@@ -2786,7 +2788,8 @@ class Checker:
                     stmt.line)
             self._check_send_options(
                 stmt.options, scope, context, permissions, guild_only,
-                stmt.line, allow_reference=False, allow_sticker=False)
+                stmt.line, allow_reference=False, allow_sticker=False,
+                allow_silent=False)
             if stmt.payload is not None:
                 if stmt.options:
                     raise self.error(
@@ -2795,7 +2798,8 @@ class Checker:
                 self._check_payload(
                     stmt.payload, scope, context, permissions, guild_only,
                     allow_poll=False, allow_reference=False,
-                    allow_sticker=False, allow_clear=True)
+                    allow_sticker=False, allow_clear=True,
+                    allow_silent=False)
             else:
                 self._check_expr(stmt.value, scope, context, permissions, guild_only)
         elif isinstance(stmt, ast.ShowModal):
@@ -3410,7 +3414,8 @@ class Checker:
             self._check_send_options(
                 {k: v for k, v in stmt.options.items()
                  if k in {"allow_mentions", "allow_targets", "reference",
-                          "attachments", "stickers", "media_urls"}},
+                          "attachments", "stickers", "media_urls",
+                          "silent"}},
                 scope, context, permissions, guild_only, stmt.line,
                 allow_reference=True,
                 allow_sticker=stmt.kind != "send_webhook")
@@ -3427,7 +3432,7 @@ class Checker:
                             if k not in {"allow_mentions",
                                          "allow_targets", "reference",
                                          "attachments", "stickers",
-                                         "media_urls"}}
+                                         "media_urls", "silent"}}
         else:
             stmt_options = stmt.options
         allowed_options = {
@@ -4039,7 +4044,19 @@ class Checker:
                             context: str, permissions: frozenset,
                             guild_only: bool, line: int, *,
                             allow_reference: bool,
-                            allow_sticker: bool = True) -> None:
+                            allow_sticker: bool = True,
+                            allow_silent: bool = True) -> None:
+        # 💡 silent は新規送信だけの修飾で、編集では使えない
+        if "silent" in options:
+            if not isinstance(options["silent"], bool):
+                raise self.error(
+                    "silent は引数を取らない修飾です。"
+                    "そのまま silent と書いてください。", line)
+            if options["silent"] and not allow_silent:
+                raise self.error(
+                    "silent は新規送信でだけ使えます。"
+                    "edit_message と update の編集では"
+                    "通知を抑えられません。", line)
         for kind in options.get("allow_mentions", []):
             if kind not in MENTION_KINDS:
                 raise self.error(
@@ -4142,7 +4159,8 @@ class Checker:
                        allow_poll: bool = True,
                        allow_reference: bool = True,
                        allow_sticker: bool = True,
-                       allow_clear: bool = False) -> None:
+                       allow_clear: bool = False,
+                       allow_silent: bool = True) -> None:
         if payload.content is not None:
             self._check_text_expr(payload.content, scope, context, "content", permissions, guild_only)
         if len(payload.embeds) > 10:
@@ -4219,9 +4237,11 @@ class Checker:
         self._check_send_options(
             {"allow_mentions": payload.allow_mentions,
              "allow_targets": payload.allow_targets,
-             "reference": payload.reference},
+             "reference": payload.reference,
+             "silent": bool(payload.silent)},
             scope, context, permissions, guild_only, payload.line,
-            allow_reference=allow_reference)
+            allow_reference=allow_reference,
+            allow_silent=allow_silent)
         if payload.timeout is not None and not 1 <= payload.timeout <= 86400:
             raise self.error("timeout は1〜86400秒にしてください。", payload.line)
         # 💡 buttonとselectでIDを共有し、行数容量も検査する

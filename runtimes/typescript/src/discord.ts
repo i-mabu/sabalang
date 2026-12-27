@@ -96,6 +96,21 @@ function embedRecord(embed: Embed): Record<string, Value> {
 /** runDiscordのホスト向け設定。トークンは環境変数からのみ読む。 */
 export interface RunDiscordOptions extends IrVmOptions {}
 
+// 🔕 送信flagsを合成する（silentは通知抑制4096、編集では付けない）
+// 💡 ephemeral（64）等の既存flagsとはビットORで合わせる
+/** silent・ephemeralから送信flagsを合成する。無ければundefined。 */
+export function messageSendFlags(
+  action: MessageAction,
+  options: {forEdit?: boolean; ephemeral?: boolean} = {},
+): number | undefined {
+  let flags = 0;
+  if (!options.forEdit && action.payload?.silent) {
+    flags |= MessageFlags.SuppressNotifications;
+  }
+  if (options.ephemeral) flags |= MessageFlags.Ephemeral;
+  return flags || undefined;
+}
+
 /**
  * IRをdiscord.jsで実接続する。
  * トークンは環境変数DISCORD_TOKENからランタイムだけが読む。
@@ -263,7 +278,9 @@ export async function runDiscord(
   };
   const discordPayload = (
     action: MessageAction,
+    forEdit = false,
   ): BaseMessageOptions & {
+    flags?: number;
     poll?: {
       question: {text: string};
       answers: Array<{text: string; emoji?: string}>;
@@ -285,6 +302,9 @@ export async function runDiscord(
         repliedUser: allow.includes('replied_user'),
       },
     };
+    // 🔕 silent送信だけ通知抑制flagsを付ける（編集では付けない）
+    const flags = messageSendFlags(action, {forEdit});
+    if (flags) payload.flags = flags;
     if (action.embeds?.length) {
       payload.embeds = action.embeds.map((embed) => {
         const builder = new EmbedBuilder();
@@ -448,9 +468,10 @@ export async function runDiscord(
     }
     return payload;
   };
+  // 🔕 ephemeralとsilentはflagsへビットORで合成する
   const replyPayload = (action: MessageAction): InteractionReplyOptions => ({
     ...discordPayload(action),
-    flags: action.ephemeral ? MessageFlags.Ephemeral : undefined,
+    flags: messageSendFlags(action, {ephemeral: action.ephemeral}),
   });
   const scheduledReminders = new Set<string>();
   const armReminders = (base: IrContext): void => {
@@ -511,7 +532,7 @@ export async function runDiscord(
         }
       } else if (a.kind === 'update') {
         if (interaction.isMessageComponent()) {
-          await interaction.update(discordPayload(a));
+          await interaction.update(discordPayload(a, true));
         }
       } else if (
         a.kind === 'typing' &&
@@ -528,7 +549,7 @@ export async function runDiscord(
         const message = await interaction.channel.messages.fetch(
           String(a.target),
         );
-        await message.edit(discordPayload(a));
+        await message.edit(discordPayload(a, true));
       } else if (
         a.kind === 'send' &&
         interaction.channel &&

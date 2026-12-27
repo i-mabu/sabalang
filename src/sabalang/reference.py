@@ -103,6 +103,9 @@ _STATEMENTS = (
     ("owner_only", "Botオーナーだけが使えるようにします。", "owner_only"),
     ("ephemeral", "本人だけに見える返信にします。",
      'reply ephemeral "本人だけに見えます"'),
+    ("silent", "通知なしで送信します（メンションしても通知されません）。"
+     "単文送信の後ろか、返信ブロックの中に書きます。",
+     'send channel "お知らせ" silent'),
     ("embed", "Embed（埋め込みメッセージ）を作ります。", ""),
     ("buttons", "ボタンの並びを作ります。", ""),
     ("button", "ボタンを1つ作ります。", ""),

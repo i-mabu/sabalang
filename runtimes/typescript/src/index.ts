@@ -4,7 +4,7 @@
 export {IrVm, parseIr} from './vm.js';
 export type {IrVmOptions} from './vm.js';
 export {dryRunContext, runDryRun} from './dry-run.js';
-export {runDiscord} from './discord.js';
+export {messageSendFlags, runDiscord} from './discord.js';
 export type {RunDiscordOptions} from './discord.js';
 export {IR_FORMAT, MAX_STEPS, SUPPORTED_IR_VERSIONS} from './types.js';
 export type {

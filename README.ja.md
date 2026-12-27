@@ -12,7 +12,7 @@ Discordbot専用言語。拡張子は `.saba`、コマンドは `saba` です。
 
 | 項目 | 内容 |
 |---|---|
-| バージョン | v0.32.0 |
+| バージョン | v0.33.0 |
 | 状態 | 第21段階（実接続の堅牢化） |
 | 実装 | Python 3.11+ |
 | ライセンス | MIT |
@@ -89,7 +89,7 @@ python3 -m pip --version
 実Discordへ接続できる形で入れるおすすめは `pipx` です。
 
 ```bash
-pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.32.0"
+pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.33.0"
 
 > PyPIとVS Codeマーケットプレイスへの公開準備は整えたが、公開そのものはまだ行っていない。手順は [PUBLISHING.md](PUBLISHING.md)。公開後は `pipx install "sabalang[discord]"` と `code --install-extension i-mabu.sabalang` で導入できる。
 saba --version
@@ -98,7 +98,7 @@ saba --version
 `uv` を使っている場合は次でも同じです。
 
 ```bash
-uv tool install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.32.0"
+uv tool install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.33.0"
 ```
 
 リポジトリを手元に置いて開発する場合は、仮想環境の中で次を使います。
@@ -1483,7 +1483,21 @@ reply "返しました" reply_to message allow_mentions replied_user
   種別は `users` / `roles` / `everyone` / `replied_user` です。
 - `allow_mention 対象` は、そのメンバー／ロールだけを許可します。
 - ブロック形式の中にも `allow_mentions`、`allow_mention`、
-  `reply_to` を書けます。
+  `reply_to`、`silent` を書けます。
+- `silent` を付けると通知なしで送れます（Discordの
+  サイレント送信）。メンションは表示されますが、通知音や
+  プッシュ通知は届きません。単文の後ろにもブロック形式の
+  中にも書けます。既定は従来どおり通知ありです。
+  `edit_message` / `update` には書けません。
+
+```saba
+send channel "{role.mention} 担当のみなさんへ" allow_mention role silent
+reply {
+  content "静かなお知らせです"
+  silent
+}
+```
+
 - `reply_to メッセージ` は返信参照を付けます。`send` と、
   メッセージ文脈の `reply` / `send_dm` でだけ使えます。
   コマンドや部品の `reply`、`followup`、`update`、

@@ -1650,6 +1650,11 @@ impl Vm {
                 "owner_only".to_string(),
                 Value::Bool(bool_field(raw, "owner_only")),
             ),
+            // 🔕 silentは通知抑制の指定（欠落・falseは通常送信）
+            (
+                "silent".to_string(),
+                Value::Bool(bool_field(raw, "silent")),
+            ),
             ("allow_mentions".to_string(), Value::list(allow)),
             ("allow_targets".to_string(), Value::list(targets)),
         ])))

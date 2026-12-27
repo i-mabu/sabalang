@@ -795,7 +795,28 @@ fn message_body(action: &Value) -> Value {
         mentions.set("replied_user", Value::Bool(true));
     }
     body.set("allowed_mentions", mentions);
+    // 🔕 silent送信は通知抑制フラグを立てる（編集時は外す）
+    if bool_field(&payload, "silent") {
+        add_flags(&body, 4096);
+    }
     body
+}
+
+// 💡 flagsへビットを足す（ephemeral等と合成する）
+fn add_flags(body: &Value, flags: i64) {
+    let current = field(body, "flags").as_num().unwrap_or(0.0) as i64;
+    body.set("flags", Value::Num((current | flags) as f64));
+}
+
+// 💡 flagsからビットを外す（0になれば項目自体を消す）
+fn remove_flags(body: &Value, flags: i64) {
+    let current = field(body, "flags").as_num().unwrap_or(0.0) as i64;
+    let next = current & !flags;
+    if next == 0 {
+        body.remove("flags");
+    } else {
+        body.set("flags", Value::Num(next as f64));
+    }
 }
 
 // 💡 モーダル表示のボディ
@@ -1195,6 +1216,8 @@ impl Bot {
         update: bool,
     ) -> Result<(), String> {
         if update && !interaction.responded {
+            // 🔕 更新は編集なので通知抑制フラグは付けない
+            remove_flags(&body, 4096);
             let callback = obj(vec![
                 ("type", Value::Num(7.0)),
                 ("data", body),
@@ -1213,7 +1236,8 @@ impl Bot {
         if !interaction.responded && !interaction.deferred {
             let data = body;
             if ephemeral {
-                data.set("flags", Value::Num(64.0));
+                // 💡 ephemeralはsilentの通知抑制と合成する
+                add_flags(&data, 64);
             }
             let callback = obj(vec![
                 ("type", Value::Num(4.0)),
@@ -1231,6 +1255,8 @@ impl Bot {
             return Ok(());
         }
         if update {
+            // 🔕 更新は編集なので通知抑制フラグは付けない
+            remove_flags(&body, 4096);
             self.rest.request(
                 "PATCH",
                 &format!(
@@ -1243,7 +1269,8 @@ impl Bot {
         }
         let data = body;
         if ephemeral {
-            data.set("flags", Value::Num(64.0));
+            // 💡 ephemeralはsilentの通知抑制と合成する
+            add_flags(&data, 64);
         }
         self.rest.request(
             "POST",
@@ -1314,6 +1341,8 @@ impl Bot {
                             if let Some(message_id) =
                                 &target.message_id
                             {
+                                // 🔕 更新は編集なので通知抑制は外す
+                                remove_flags(&body, 4096);
                                 self.rest.request(
                                     "PATCH",
                                     &format!(
@@ -1372,13 +1401,16 @@ impl Bot {
                                 message_id
                             ));
                         }
+                        let body = message_body(&action);
+                        // 🔕 編集では通知抑制フラグは付けない
+                        remove_flags(&body, 4096);
                         self.rest.request(
                             "PATCH",
                             &format!(
                                 "/channels/{}/messages/{}",
                                 channel, message_id
                             ),
-                            Some(&message_body(&action)),
+                            Some(&body),
                         )?;
                         Ok(())
                     }
@@ -2790,5 +2822,53 @@ fn main() {
             Ok(false) => return,
             Err(message) => exit_with_error(&message),
         }
+    }
+}
+
+// 🧪 silent送信のflags確認
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // 💡 silent指定の有無でアクションを作る
+    fn action(silent: Option<bool>) -> Value {
+        let mut payload = vec![(
+            "allow_mentions",
+            Value::list(Vec::new()),
+        )];
+        if let Some(value) = silent {
+            payload.push(("silent", Value::Bool(value)));
+        }
+        obj(vec![
+            ("kind", text_value("send")),
+            ("text", text_value("やあ")),
+            ("payload", obj(payload)),
+        ])
+    }
+
+    #[test]
+    fn silent_true_sets_suppress_notifications() {
+        let body = message_body(&action(Some(true)));
+        assert_eq!(field(&body, "flags").as_num(), Some(4096.0));
+    }
+
+    #[test]
+    fn silent_default_has_no_flags() {
+        for silent in [None, Some(false)] {
+            let body = message_body(&action(silent));
+            assert!(body.get("flags").is_none());
+        }
+    }
+
+    #[test]
+    fn ephemeral_and_silent_flags_combine() {
+        let body = message_body(&action(Some(true)));
+        add_flags(&body, 64);
+        assert_eq!(field(&body, "flags").as_num(), Some(4160.0));
+        // 💡 編集時は通知抑制だけ外れてephemeralが残る
+        remove_flags(&body, 4096);
+        assert_eq!(field(&body, "flags").as_num(), Some(64.0));
+        remove_flags(&body, 64);
+        assert!(body.get("flags").is_none());
     }
 }

@@ -307,6 +307,54 @@ func TestDiscordMessagePayload(t *testing.T) {
 	}
 }
 
+// 🧪 silent送信は通知抑制flags（4096）になり、既定と編集では立たない
+func TestSilentSendFlags(t *testing.T) {
+	makeAction := func(silent interface{}) *ordered {
+		payload := newOrdered(
+			"allow_mentions", []interface{}{},
+			"allow_targets", []interface{}{})
+		if silent != nil {
+			payload.set("silent", silent)
+		}
+		return newOrdered("kind", "send", "text", "静かに送る",
+			"embeds", []interface{}{}, "buttons", []interface{}{},
+			"selects", []interface{}{}, "poll", nil,
+			"pages", []interface{}{}, "payload", payload)
+	}
+	// 🔕 silent=trueだけflags 4096が立つ
+	data, err := discordMessagePayload(makeAction(true), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data["flags"] != 4096 {
+		t.Errorf("silentのflagsが違います: %v", data["flags"])
+	}
+	// 💡 ephemeral（64）とはビットORで合成する
+	addMessageFlag(data, 64)
+	if data["flags"] != 4096|64 {
+		t.Errorf("flagsの合成が違います: %v", data["flags"])
+	}
+	// 💡 既定（欠落・false）と編集ではflagsを付けない
+	for _, action := range []*ordered{
+		makeAction(nil), makeAction(false),
+	} {
+		plain, err := discordMessagePayload(action, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, exists := plain["flags"]; exists {
+			t.Errorf("既定でflagsが付いています: %v", plain)
+		}
+	}
+	edited, err := discordMessagePayload(makeAction(true), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := edited["flags"]; exists {
+		t.Errorf("編集でflagsが付いています: %v", edited)
+	}
+}
+
 // 🧪 モーダルJSON（テキスト・選択・ファイル）
 func TestModalJSON(t *testing.T) {
 	action := newOrdered("kind", "show_modal", "modal", "form",

@@ -881,6 +881,7 @@ func (vm *VM) payload(raw interface{},
 		"media_urls", mediaURLs, "pages", pages,
 		"timeout", payload["timeout"],
 		"owner_only", payload["owner_only"] == true,
+		"silent", payload["silent"] == true,
 		"allow_mentions", allow, "allow_targets", targets), nil
 }
 

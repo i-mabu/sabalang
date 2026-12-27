@@ -1380,6 +1380,13 @@ def _view_kwargs(view: Any) -> dict[str, Any]:
     return {} if view is None else {"view": view}
 
 
+# 💡 silent はSUPPRESS_NOTIFICATIONS（4096）で通知なし送信。
+# 明示したときだけ discord.py の silent=True を渡し、
+# 既定（通知あり）では引数自体を渡さない。編集では使わない
+def _silent_kwargs(payload: dict[str, Any]) -> dict[str, Any]:
+    return {"silent": True} if payload.get("silent") else {}
+
+
 # 💡 応答が3秒を超えるとインタラクションが期限切れになる判定
 def _is_unknown_interaction(exc: BaseException) -> bool:
     return (type(exc).__name__ == "NotFound"
@@ -1690,6 +1697,9 @@ def run_bot(program: ast.Program, token: str,
                              ) -> dict[str, Any]:
         kwargs: dict[str, Any] = {
             "allowed_mentions": build_allowed_mentions(payload)}
+        # 💡 layoutの早期returnより前に付けて全送信経路で効かせる。
+        # 編集(edit_kwargs)には付けない
+        kwargs.update(_silent_kwargs(payload))
         files = await build_files(payload)
         if files:
             kwargs["files"] = files

@@ -9,7 +9,7 @@ the `.saba` extension and the command is `saba`.
 
 | Item | Detail |
 |---|---|
-| Version | v0.32.0 |
+| Version | v0.33.0 |
 | Status | Phase 21 (real-connection hardening) |
 | Implementation | Python 3.11+ |
 | License | MIT |
@@ -118,7 +118,7 @@ python3 -m pip --version
 For a real Discord connection, `pipx` is recommended:
 
 ```bash
-pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.32.0"
+pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.33.0"
 
 > PyPI and VS Code Marketplace publishing is prepared but not done yet; see [PUBLISHING.md](PUBLISHING.md). After publishing, install becomes `pipx install "sabalang[discord]"` and `code --install-extension i-mabu.sabalang`.
 saba --version
@@ -127,7 +127,7 @@ saba --version
 With `uv`, the equivalent is:
 
 ```bash
-uv tool install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.32.0"
+uv tool install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.33.0"
 ```
 
 When developing from a local checkout, install inside a virtual
@@ -839,7 +839,11 @@ Safety is the default, not an add-on. The main defaults are:
   (a zero-width space is inserted). On a real connection mentions
   stay disabled by default; only a send that declares
   `allow_mention` / `allow_mentions` may mention, and only the
-  declared targets and kinds.
+  declared targets and kinds. Adding `silent` to a send
+  (`send channel "..." silent`, or a `silent` line in a payload
+  block) delivers it without a notification sound or push
+  notification, while mentions still display. The default is
+  unchanged: notifications on.
 - Dangerous operations require a `permission` or `bot_permission`
   declaration (see the table above); a shortage returns a Japanese
   notice or error instead of acting. Member search and listing
