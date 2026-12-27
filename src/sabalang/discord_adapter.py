@@ -95,6 +95,88 @@ def _permission_names(raw: Any) -> list[str]:
         return []
 
 
+# 📌 音声受信のDAVE復号（discord.py 2.7.1＋voice-recv互換）
+# 💡 Discordの音声はDAVEで暗号化されるため、voice-recvが外側を
+# 💡 解いただけではOpus復号できません。discord.pyが保持する
+# 💡 DAVEセッションで話者ごとに復号してから元の処理へ渡します。
+# 💡 失敗したパケットは無音へ置き換え、受信スレッドを落としません
+_DAVE_SHIM_INSTALLED = False
+_DAVE_FAIL_COUNT = 0
+
+
+def _install_dave_decrypt_shim(voice_recv: Any) -> bool:
+    """voice-recvのPacketDecoderへDAVE復号を一度だけ組み込む。"""
+    global _DAVE_SHIM_INSTALLED
+    if _DAVE_SHIM_INSTALLED:
+        return True
+    try:
+        import davey
+        from discord.ext.voice_recv import opus as vr_opus
+        from discord.ext.voice_recv.rtp import OPUS_SILENCE
+    except Exception:
+        return False
+    decoder = getattr(vr_opus, "PacketDecoder", None)
+    original = getattr(decoder, "_decode_packet", None)
+    if decoder is None or not callable(original):
+        return False
+    if getattr(original, "_sabalang_dave_shim", False):
+        _DAVE_SHIM_INSTALLED = True
+        return True
+
+    def decode_packet(self: Any, packet: Any) -> Any:
+        global _DAVE_FAIL_COUNT
+        data = getattr(packet, "decrypted_data", None) if packet else None
+        if data and len(data) > 3:
+            try:
+                voice_client = self.sink.voice_client
+                state = voice_client._connection
+                session = getattr(state, "dave_session", None)
+                version = getattr(state, "dave_protocol_version", 0)
+                if session is not None and version:
+                    user_id = getattr(self, "_cached_id", None)
+                    if not user_id:
+                        user_id = voice_client._get_id_from_ssrc(
+                            self.ssrc)
+                    if not user_id:
+                        raise LookupError(
+                            f"no user mapped to ssrc {self.ssrc}")
+                    packet.decrypted_data = session.decrypt(
+                        int(user_id), davey.MediaType.audio, data)
+            except Exception as exc:
+                packet.decrypted_data = OPUS_SILENCE
+                _DAVE_FAIL_COUNT += 1
+                if _DAVE_FAIL_COUNT % 50 == 1:
+                    log_message(
+                        "warn",
+                        "DAVE復号に失敗した音声パケットを無音へ"
+                        f"置き換えました（{_DAVE_FAIL_COUNT}件目、"
+                        f"{type(exc).__name__}）")
+        return original(self, packet)
+
+    decode_packet._sabalang_dave_shim = True  # type: ignore[attr-defined]
+    decoder._decode_packet = decode_packet
+    _DAVE_SHIM_INSTALLED = True
+    return True
+
+
+def _voice_connect_error(exc: BaseException) -> SabaError:
+    """音声接続の失敗原因を、不足している依存ごとに案内する。"""
+    detail = str(exc)
+    lowered = detail.lower()
+    if "davey" in lowered:
+        return SabaError(
+            "音声接続に必要な davey が入っていません。"
+            "pip install 'sabalang[discord]' で入れてください。")
+    if "nacl" in lowered:
+        return SabaError(
+            "音声接続に必要な PyNaCl が入っていません。"
+            "pip install 'sabalang[discord]' で入れてください。")
+    return SabaError(
+        "ボイスチャンネルへ参加できませんでした。"
+        "Botの接続権限と、チャンネルの定員を確認してください。"
+        f"（{type(exc).__name__}: {detail[:200]}）")
+
+
 # 📌 部品の実行中ロック（連打対策）
 class ComponentLock:
     """同じ部品・同じメッセージ・同じ人の同時実行を1つに絞る。"""
@@ -2229,27 +2311,28 @@ def run_bot(program: ast.Program, token: str,
                 connect_kwargs: dict[str, Any] = {
                     "self_deaf": not listen, "reconnect": True}
                 if listen:
-                    # 💡 受信対応クライアントが入っていれば使う
+                    # 💡 受信対応クライアントが無いまま参加すると
+                    # 💡 聞こえない状態になるため、参加前に止める
                     try:
                         from discord.ext import voice_recv
                     except Exception:
                         voice_recv = None  # type: ignore[assignment]
                     client_cls = getattr(
                         voice_recv, "VoiceRecvClient", None)
-                    if client_cls is not None:
-                        connect_kwargs["cls"] = client_cls
+                    if client_cls is None:
+                        raise SabaError(
+                            "音声受信に必要な "
+                            "discord-ext-voice-recv が入っていません。"
+                            "pip install 'sabalang[voice-recv]' で"
+                            "入れてください。")
+                    _install_dave_decrypt_shim(voice_recv)
+                    connect_kwargs["cls"] = client_cls
                 await raw_channel.connect(**connect_kwargs)
                 state["listening"] = listen
-            except RuntimeError as exc:
-                raise SabaError(
-                    "音声接続に必要な PyNaCl が入っていません。"
-                    "pip install 'sabalang[discord]' で入れてください。"
-                    ) from exc
+            except SabaError:
+                raise
             except Exception as exc:
-                raise SabaError(
-                    "ボイスチャンネルへ参加できませんでした。"
-                    "Botの接続権限と、チャンネルの定員を確認して"
-                    "ください。") from exc
+                raise _voice_connect_error(exc) from exc
 
         async def leave_voice(self, guild: Any,
                               options: dict[str, Any]) -> None:

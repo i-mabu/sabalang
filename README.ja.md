@@ -12,7 +12,7 @@ Discordbot専用言語。拡張子は `.saba`、コマンドは `saba` です。
 
 | 項目 | 内容 |
 |---|---|
-| バージョン | v0.31.0 |
+| バージョン | v0.31.1 |
 | 状態 | 第21段階（実接続の堅牢化） |
 | 実装 | Python 3.11+ |
 | ライセンス | MIT |
@@ -89,7 +89,7 @@ python3 -m pip --version
 実Discordへ接続できる形で入れるおすすめは `pipx` です。
 
 ```bash
-pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.31.0"
+pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.31.1"
 
 > PyPIとVS Codeマーケットプレイスへの公開準備は整えたが、公開そのものはまだ行っていない。手順は [PUBLISHING.md](PUBLISHING.md)。公開後は `pipx install "sabalang[discord]"` と `code --install-extension i-mabu.sabalang` で導入できる。
 saba --version
@@ -98,7 +98,7 @@ saba --version
 `uv` を使っている場合は次でも同じです。
 
 ```bash
-uv tool install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.31.0"
+uv tool install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.31.1"
 ```
 
 リポジトリを手元に置いて開発する場合は、仮想環境の中で次を使います。
@@ -1225,7 +1225,9 @@ stop_playback
 検査・実行時にエラーになります。使える拡張子は mp3、wav、ogg、
 opus、m4a、flac、webm です。置き場所は環境変数
 `SABA_AUDIO_DIR` でも変えられます。実接続には `ffmpeg` と
-PyNaCl（`pip install 'sabalang[discord]'` に含まれます）が必要です。
+PyNaCl と davey（どちらも `pip install 'sabalang[discord]'`
+に含まれます）が必要です。discord.py 2.7.1 では davey が無いと
+VCへ参加できません。
 足りない場合は日本語で案内します。`saba doctor` でも確認できます。
 
 ### 読み上げ連携（speak）
@@ -2267,10 +2269,12 @@ on transcription {
   （discord-ext-voice-recv）が入っている場合に
   `join_voice ... listen` で受信対応クライアントへ接続し、
   `start_recording` / `stop_recording` で録音できます。
-  入っていない場合は録音開始時に日本語エラーで案内します。
+  入っていない場合は参加前に日本語エラーで案内します。
+  DAVEで暗号化された受信音声は、discord.py のDAVE
+  セッションで話者ごとに復号してから処理します。
   構文・告知・イベントの流れは偽Discord
-  （`saba test` / dry-run）で検証できます。実接続での
-  受信は未検証です。URL再生と Go Live（画面共有）は
+  （`saba test` / dry-run）で検証できます。
+  URL再生と Go Live（画面共有）は
   対象外のままです。
 
 ### チャンネル権限上書きと権限チェック
@@ -3492,8 +3496,8 @@ sendの戻り値・招待追跡・話者一覧・辞書置換・読み上げ上�
 意図的に対象外です。
 URL再生と Go Live（画面共有）は意図的に対象外です。
 実接続の音声受信は任意依存 `sabalang[voice-recv]` が
-ある場合に開始でき、discord.py 本体だけでは録音開始時に
-日本語エラーで案内します。実接続での受信は未検証です。
+ある場合に開始でき、discord.py 本体だけでは参加前に
+日本語エラーで案内します。
 Components V2 とモーダル内ファイルアップロードは
 discord.py 2.7 以上で可能な範囲を実装済みです。
 

@@ -50,7 +50,8 @@ VS Code拡張は `editors/vscode/` にあり、npm依存はありません。
 
 - 直接依存は `pyproject.toml` で版を固定し、推移的依存は
   `requirements.lock.txt` で固定します。範囲指定へ戻さないで
-  ください。例外は PyPI に無い `discord-ext-voice-recv` のみです。
+  ください。`discord-ext-voice-recv` は alpha 版のため、
+  実証済みの版へ固定します。
 - 更新は Dependabot の PR（minor/patch はグループ化、major は
   個別）で提案されます。CI（テスト・ロック一致・依存監査）が
   緑のものだけ取り込んでください。major 更新は変更内容を確認し、
@@ -60,10 +61,13 @@ VS Code拡張は `editors/vscode/` にあり、npm依存はありません。
   仮想環境のpythonで `scripts/check_dependencies.py --installed` と
   `pip-audit -r requirements.lock.txt --no-deps --disable-pip`
   を通してください。片方だけの更新は CI の一致検査で止まります。
-- 監査の除外は、修正版が無い場合だけ理由と確認日を添えて
-  1件ずつ入れてください（現在は Pillow 13.0.0 の
-  CVE-2026-137940、2026-12-27確認）。修正版が出たら除外を
-  外して版を上げてください。
+- 監査の除外は、修正版が無い（または依存の上限で使えない）
+  場合だけ理由と確認日を添えて1件ずつ入れてください
+  （現在は Pillow 13.0.0 の CVE-2026-137940 と、discord.py[voice]
+  の PyNaCl<1.6 上限のため修正版1.6.2と両立しない
+  PyNaCl 1.5.0 の PYSEC-2026-1448 / PYSEC-2026-3002、
+  2026-12-27確認）。使える修正版が出たら除外を外して
+  版を上げてください。
 - 戻す場合は、更新コミットを revert するだけで宣言とロックが
   一緒に戻ります。ロックだけ・宣言だけを戻さないでください。
 

@@ -117,7 +117,7 @@ def _project_files(name: str, template: str) -> dict[str, str]:
         from importlib.metadata import version as _pkg_version
         saba_version = _pkg_version("sabalang")
     except Exception:
-        saba_version = "0.31.0"
+        saba_version = "0.31.1"
     return {
         "bot.saba": _TEMPLATES[template].format(name=name),
         "bot.test.json": json.dumps(
@@ -943,12 +943,32 @@ def run_doctor(path_text: str = "bot.saba",
                     "PyNaCl", "warn",
                     "入っていません。VC接続には "
                     "pip install 'sabalang[discord]' が必要です"))
+            try:
+                import davey  # noqa: F401
+                checks.append(DoctorCheck(
+                    "davey", "ok",
+                    "入っています（DAVE暗号化音声に必要です）"))
+            except ImportError:
+                checks.append(DoctorCheck(
+                    "davey", "warn",
+                    "入っていません。discord.py 2.7.1のVC接続には "
+                    "pip install 'sabalang[discord]' が必要です"))
         if program.bot is not None and program.bot.voice_recording:
             checks.append(DoctorCheck(
                 "音声録音", "warn",
                 "voice_recording enabled です。録音は参加者への"
                 "告知（consent_notice）なしでは開始できません。"
                 "実接続の受信には対応クライアントが必要です"))
+            try:
+                from discord.ext import voice_recv  # noqa: F401
+                checks.append(DoctorCheck(
+                    "discord-ext-voice-recv", "ok",
+                    "入っています（音声受信に必要です）"))
+            except ImportError:
+                checks.append(DoctorCheck(
+                    "discord-ext-voice-recv", "warn",
+                    "入っていません。音声受信には "
+                    "pip install 'sabalang[voice-recv]' が必要です"))
         if voice_kinds & {"transcribe_file", "start_recording"}:
             stt_format = str(
                 environ.get("SABA_STT_FORMAT", "") or "").strip()
