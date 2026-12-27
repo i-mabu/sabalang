@@ -107,6 +107,8 @@ def sanitize_mentions(text: str,
     allowed に everyone / roles を入れた場合だけ、その種別を
     そのまま残す（個別許可は AllowedMentions 側で絞る）。
     """
+    if "@" not in text:
+        return text
     if "everyone" not in allowed:
         text = text.replace("@everyone", "@\u200beveryone")
         text = text.replace("@here", "@\u200bhere")
@@ -117,6 +119,8 @@ def sanitize_mentions(text: str,
 
 def to_text(value: Any) -> str:
     """値を表示用文字列へ変換する。"""
+    if type(value) is str:
+        return value
     if isinstance(value, list):
         return "、".join(to_text(item) for item in value)
     if isinstance(value, dict):
@@ -1171,6 +1175,21 @@ class Runtime:
                        ) -> dict[str, Any]:
         options = options or {}
         if decl is None:
+            if not options:
+                # 💡 単純な本文だけの送信は高速経路（安全側の既定値は同じ）
+                text = sanitize_mentions(
+                    to_text(await self.eval_expr(value)))
+                self._check_length(text, 2000, "本文", line)
+                return {"content": text, "embeds": [], "components": [],
+                        "timeout": None, "owner_only": False, "pages": [],
+                        "layout": None, "poll": None,
+                        "attachments": [], "stickers": [],
+                        "media_urls": [], "clear_attachments": False,
+                        "allowed_mentions": {
+                            "users": False, "roles": False,
+                            "everyone": False, "replied_user": False,
+                            "user_ids": [], "role_ids": []},
+                        "reference": None}
             categories = list(options.get("allow_mentions", []))
             allowed, sanitize_allowed = await self._allowed_mentions(
                 categories, list(options.get("allow_targets", [])), line)

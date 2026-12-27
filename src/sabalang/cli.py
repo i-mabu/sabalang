@@ -8,28 +8,14 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .checker import check_program
 from .errors import SabaError, suggestion_suffix
-from .commands import sync_plan
-from .fake import (
-    FakeAttachment,
-    FakeChannel,
-    FakeDiscord,
-    FakeGuild,
-    FakeMember,
-    FakeMentionable,
-    FakeRole,
-)
-from .ir import compile_program
-from .loader import load_program
-from .ops import TEMPLATE_NAMES, create_project, run_doctor, run_tests
-from .formatter import format_source
-from .lsp import run_lsp
-from .recompile import TARGETS, recompile
-from .reference import format_entry, not_found_message
-from .reference import reference_kinds, search_reference
-from .migrate import import_rows, load_import_rows
-from .store import MemoryStore, SqliteStore, has_shared_store
+
+# 💡 重い部品はサブコマンド実行時に読み込む（--version や
+# 💡 --help、check の起動を軽くするため）。下の2つは引数候補
+# 💡 表示用で、ops.TEMPLATE_NAMES / recompile.TARGETS と同じ並び
+TEMPLATE_NAMES = ("minimal", "greeting", "points")
+TARGETS = ("python", "node", "typescript", "go", "csharp", "java",
+           "rust")
 
 
 # 📌 CLIサブコマンド（打ち間違い候補用）
@@ -40,6 +26,9 @@ SUBCOMMANDS = (
 
 
 def _load(path_text: str):
+    from .checker import check_program
+    from .loader import load_program
+
     # 💡 import を解決して読み込む
     program = load_program(path_text)
     result = check_program(program)
@@ -80,6 +69,8 @@ def _cmd_check(args: argparse.Namespace) -> int:
 
 
 def _cmd_compile(args: argparse.Namespace) -> int:
+    from .ir import compile_program
+
     # 💡 Java方式の中間表現をJSONで出す
     program = _load(args.file)
     text = json.dumps(compile_program(program),
@@ -94,6 +85,8 @@ def _cmd_compile(args: argparse.Namespace) -> int:
 
 
 def _cmd_recompile(args: argparse.Namespace) -> int:
+    from .recompile import recompile
+
     # 💡 主要言語のプロジェクトへ再コンパイルする
     program = _load(args.file)
     written = recompile(program, Path(args.file).name, args.to,
@@ -144,6 +137,18 @@ def _print_actions(label: str, result) -> None:
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
+    from .commands import sync_plan
+    from .fake import (
+        FakeAttachment,
+        FakeChannel,
+        FakeDiscord,
+        FakeGuild,
+        FakeMember,
+        FakeMentionable,
+        FakeRole,
+    )
+    from .store import has_shared_store
+
     if args.watch and args.dry_run:
         raise SabaError(
             "--watch は実接続のときだけ使えます。"
@@ -508,6 +513,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 
 def _cmd_sync(args: argparse.Namespace) -> int:
+    from .commands import sync_plan
+
     program = _load(args.file)
     plan = sync_plan(program)
     print(f"command_sync: {plan['mode']}")
@@ -533,6 +540,9 @@ def _cmd_sync(args: argparse.Namespace) -> int:
 
 
 def _cmd_import_store(args: argparse.Namespace) -> int:
+    from .migrate import import_rows, load_import_rows
+    from .store import MemoryStore, SqliteStore
+
     program = _load(args.file)
     rows = load_import_rows(
         args.source, table=args.table or "", scope=args.scope or "",
@@ -566,6 +576,8 @@ def _cmd_import_store(args: argparse.Namespace) -> int:
 
 
 def _cmd_new(args: argparse.Namespace) -> int:
+    from .ops import create_project
+
     created = create_project(args.name, args.template, force=args.force)
     print(f"{args.name} を作りました（テンプレート: {args.template}）。")
     for path in created:
@@ -579,6 +591,8 @@ def _cmd_new(args: argparse.Namespace) -> int:
 
 
 def _cmd_test(args: argparse.Namespace) -> int:
+    from .ops import run_tests
+
     report = run_tests(args.path)
     for case in report.cases:
         if case.ok:
@@ -591,6 +605,8 @@ def _cmd_test(args: argparse.Namespace) -> int:
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
+    from .ops import run_doctor
+
     checks = run_doctor(args.file)
     marks = {"ok": "OK  ", "warn": "警告", "error": "失敗"}
     for check in checks:
@@ -603,6 +619,13 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
 
 
 def _cmd_reference(args: argparse.Namespace) -> int:
+    from .reference import (
+        format_entry,
+        not_found_message,
+        reference_kinds,
+        search_reference,
+    )
+
     # 💡 名前から使い方を引く。引数なしでは分類の一覧を出す
     if not args.query and not args.kind:
         print("分類（--kind で絞れます）:")
@@ -630,6 +653,8 @@ def _cmd_reference(args: argparse.Namespace) -> int:
 
 
 def _cmd_format(args: argparse.Namespace) -> int:
+    from .formatter import format_source
+
     # 💡 整形結果を表示、確認、または書き戻す
     path = Path(args.file)
     if not path.is_file():
@@ -900,6 +925,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.subcommand == "format":
             return _cmd_format(args)
         if args.subcommand == "lsp":
+            from .lsp import run_lsp
+
             return run_lsp()
         if args.subcommand == "run":
             return _cmd_run(args)

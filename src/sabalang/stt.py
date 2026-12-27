@@ -24,14 +24,11 @@
 - 設定値・APIキーはログやエラーへ出さない
 """
 
-import http.client
 import ipaddress
 import json
 import os
 import re
 import socket
-import ssl
-import subprocess
 import time
 import urllib.parse
 import uuid
@@ -188,6 +185,8 @@ class SpeechToText:
 
     # 📌 外部コマンド
     def _transcribe_command(self, path: Path, language: str) -> str:
+        import subprocess
+
         try:
             argv = split_command(self.command)
         except ValueError as exc:
@@ -376,6 +375,10 @@ class SpeechToText:
     def _send(self, scheme: str, host: str, port: int, target: str,
               body: bytes, content_type: str) -> tuple[int, bytes]:
         """解決済みIPへ直接つないで送る。リダイレクトは追わない。"""
+        # 💡 重い標準部品は実通信のときだけ読み込む
+        import http.client
+        import ssl
+
         deadline = time.monotonic() + float(self.timeout)
         last_error: Exception | None = None
         for family, address in self._resolve(host, port):
@@ -414,7 +417,7 @@ class SpeechToText:
                     "Content-Type": content_type,
                     "Content-Length": str(len(body)),
                     "Accept": "application/json",
-                    "User-Agent": "SabaLang/0.31.1",
+                    "User-Agent": "SabaLang/0.32.0",
                 }
                 if self._api_key:
                     headers["Authorization"] = (
