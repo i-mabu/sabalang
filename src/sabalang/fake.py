@@ -743,6 +743,8 @@ class FakeMessage:
     layout: dict[str, Any] | None = None
     components: list[dict[str, Any]] = field(default_factory=list)
     crossposted: bool = False
+    # 💡 silent修飾で通知なし送信されたかどうか
+    silent: bool = False
     stickers: list[Any] = field(default_factory=list)
     # 💡 絵文字ごとのリアクションしたユーザー
     reaction_users: dict[str, list[Any]] = field(default_factory=dict)
@@ -1021,6 +1023,7 @@ class _RecordingAdapter:
             components=list(payload.get("components", [])),
             attachments=self._fake_attachments(payload),
             stickers=list(payload.get("stickers", [])),
+            silent=bool(payload.get("silent", False)),
         )
         payload["message"] = message
         if register:
@@ -1060,7 +1063,9 @@ class _RecordingAdapter:
             payload = {"content": payload, "embeds": [], "components": []}
         self.actions.append(Action(
             kind=kind, text=payload.get("content", ""),
-            ephemeral=ephemeral, channel=channel,
+            ephemeral=ephemeral,
+            silent=bool(payload.get("silent", False)),
+            channel=channel,
             embeds=payload.get("embeds", []),
             components=payload.get("components", []), payload=payload))
         return payload
@@ -1466,6 +1471,7 @@ class _RecordingAdapter:
             payload = {"content": payload, "embeds": [], "components": []}
         self.actions.append(Action(
             kind="send_dm", text=payload.get("content", ""),
+            silent=bool(payload.get("silent", False)),
             channel=member, target=member,
             embeds=payload.get("embeds", []),
             components=payload.get("components", []), payload=payload))
@@ -2041,6 +2047,7 @@ class _RecordingAdapter:
         username = str(payload.get("username", "") or webhook.name)
         self.actions.append(Action(
             kind="send_webhook", text=payload.get("content", ""),
+            silent=bool(payload.get("silent", False)),
             channel=webhook.channel, target=webhook,
             embeds=payload.get("embeds", []),
             components=payload.get("components", []), payload=payload,
@@ -2058,6 +2065,7 @@ class _RecordingAdapter:
             webhook_id=str(getattr(webhook, "id", "") or ""),
             embeds=list(payload.get("embeds", [])),
             attachments=self._fake_attachments(payload),
+            silent=bool(payload.get("silent", False)),
             stickers=list(payload.get("stickers", [])))
         payload["message"] = message
         self.register_message(message)

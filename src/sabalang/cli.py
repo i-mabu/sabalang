@@ -100,7 +100,10 @@ def _cmd_recompile(args: argparse.Namespace) -> int:
 
 def _print_actions(label: str, result) -> None:
     for action in result.actions:
+        # 💡 silent送信は表示でも分かるようにする
         suffix = " (ephemeral)" if action.ephemeral else ""
+        if getattr(action, "silent", False):
+            suffix += " (silent)"
         target = getattr(action.target, "name", "") if action.target else ""
         reason = f" reason={action.reason}" if action.reason else ""
         print(f"[{label}:{action.kind}] {target} {action.text}{suffix}"

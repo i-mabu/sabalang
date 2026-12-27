@@ -65,7 +65,8 @@ READMEとリリース文に明記します。
 - Embed・ボタン・選択メニュー（string／user／role／channel／
   mentionable）・投票・ページ送りpayload（content、Embed項目・
   field、ボタン、選択肢、投票の質問と回答、timeout、owner_only、
-  allow_mentions、allow_targets、返信参照、ステッカー、
+  allow_mentions、allow_targets、silent（通知なし送信）、
+  返信参照、ステッカー、
   メディアURL）
 - store（guild / member / global、項目の代入・reset・
   member_store_for / guild_store_for）。保存先ファイルは
@@ -149,7 +150,8 @@ IRはUTF-8のJSONオブジェクトです。
 `payload` は `null` か、`content`（式またはnull）、`embeds`、
 `buttons`、`selects`、`poll`、`reference`、`stickers`、
 `media_urls`、`pages`、`timeout`、`owner_only`、
-`allow_mentions`、`allow_targets` を持つオブジェクトです。
+`allow_mentions`、`allow_targets`、`silent`（真のときだけ
+通知なしで送る）を持つオブジェクトです。
 Embedは `items`（`[キー, 式, 行]` の並び）と `fields`
 （`name` / `value` の式、`inline`）を持ちます。ボタンは `id`、
 `label`（式）、`style`、`url`（式またはnull）、`emoji`

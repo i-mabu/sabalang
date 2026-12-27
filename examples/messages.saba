@@ -14,6 +14,9 @@ on message {
   if message.content contains "返信して" {
     reply "返信しました" reply_to message allow_mentions replied_user
   }
+  if message.content contains "静かに" {
+    send channel "通知なしのお知らせです" silent
+  }
 }
 
 command slow {

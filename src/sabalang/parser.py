@@ -1546,9 +1546,13 @@ class Parser:
         options: dict[str, object] = {}
         while self.peek().kind == "IDENT" and self.peek().value in {
                 "allow_mentions", "allow_mention", "reply_to",
-                "attach", "sticker", "video", "gif"}:
+                "attach", "sticker", "video", "gif", "silent"}:
             key = str(self.peek().value)
-            if key == "allow_mentions":
+            if key == "silent":
+                # 💡 silent は通知なし送信の後置修飾（引数は取らない）
+                self.advance()
+                options["silent"] = True
+            elif key == "allow_mentions":
                 options.setdefault("allow_mentions", []).extend(  # type: ignore[attr-defined]
                     self._parse_allow_mentions())
             elif key == "allow_mention":
@@ -1633,12 +1637,17 @@ class Parser:
             elif self._is_ident("owner_only"):
                 self.advance()
                 payload.owner_only = True
+            elif self._is_ident("silent"):
+                # 💡 silent 行は通知なし送信（引数は取らない）
+                self.advance()
+                payload.silent = True
             else:
                 raise self.error(
                     "返信ブロックには content、embed、buttons、select、"
                     "pages、layout、poll、attach、sticker、video、gif、"
                     "clear_attachments、allow_mentions、allow_mention、"
-                    "reply_to、timeout、owner_only だけ書けます。")
+                    "reply_to、timeout、owner_only、silent だけ"
+                    "書けます。")
             self.skip_separators()
         self.advance()
         return payload
@@ -2567,13 +2576,18 @@ class Parser:
             "listen", "consent_notice", "notice_channel",
             "max_seconds", "language", "transcribe",
             "keep_recording", "neutral",
+            # 💡 send_webhook の username 等の後ろでも silent を書ける
+            "silent",
         }
         while self.peek().kind == "IDENT" and self.peek().value in modifiers:
             key_token = self.advance()
             key = str(key_token.value)
             if key in options:
                 raise self.error(f"{key} が重なっています。", start)
-            if key in {"loop", "clear_icon", "clear_banner",
+            if key == "silent":
+                # 💡 silent は式ではなく真偽値の旗として保持する
+                options[key] = True
+            elif key in {"loop", "clear_icon", "clear_banner",
                        "clear_image", "clear_splash",
                        "clear_discovery_splash",
                        "listen", "transcribe", "keep_recording"}:

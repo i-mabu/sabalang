@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## v0.33.0 - 2026-12-27
+
+- サイレント送信 `silent` を追加した。単文送信の後ろ
+  （`send channel "本文" silent`）にもブロック形式の中
+  （`silent` の行）にも書け、`allow_mention` /
+  `allow_mentions` と併用できる。明示したときだけ
+  Discordの通知なし送信（SUPPRESS_NOTIFICATIONS）になり、
+  メンションは表示されるが通知音やプッシュ通知は届かない。
+  既定は従来どおり通知ありで、`edit_message` / `update`
+  では使えない。Python・Node.js・TypeScript・Go・C#・
+  Java・Rustの全7言語の実行系とIRでそろえた
+
 ## v0.32.0 - 2026-12-27
 
 - 起動とコマンド処理を軽くした。`import sabalang` と

@@ -180,6 +180,8 @@ def _payload(stmt: Any) -> dict[str, Any] | None:
             "media_urls": [[kind, _expr(url)] for kind, url in
                            options.get("media_urls", [])],
             "pages": [],
+            # 💡 silent は通知なし送信の明示だけを保持する
+            "silent": bool(options.get("silent", False)),
         }
     # 💡 添付ファイルはファイルアクセスになるためIRへ入れない
     if (payload.layout is not None
@@ -208,6 +210,8 @@ def _payload(stmt: Any) -> dict[str, Any] | None:
             "embeds": [_embed(e) for e in page.embeds],
             "line": page.line,
         } for page in payload.pages],
+        # 💡 silent は通知なし送信の明示だけを保持する
+        "silent": bool(payload.silent),
     }
 
 def _stmt(stmt: Any) -> dict[str, Any]:

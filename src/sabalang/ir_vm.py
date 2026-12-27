@@ -437,6 +437,8 @@ class IrVm:
             } for page in payload.get("pages", [])],
             "timeout": payload.get("timeout"),
             "owner_only": bool(payload.get("owner_only")),
+            # 💡 silent は通知なし送信の明示だけを保持する
+            "silent": bool(payload.get("silent", False)),
             "allow_mentions": allow,
             "allow_targets": [
                 self._expr(t, scope)

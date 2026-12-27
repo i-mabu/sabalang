@@ -824,6 +824,7 @@ export class IrVm {
       })),
       timeout: payload.timeout ?? null,
       owner_only: Boolean(payload.owner_only),
+      silent: Boolean(payload.silent),
       allow_mentions: allow,
       allow_targets: (payload.allow_targets ?? [])
         .map((t) => this.expr(t, scope)),
@@ -1281,6 +1282,16 @@ export class IrVm {
   }
 }
 
+// 🔕 送信flagsを合成する（silentは通知抑制4096、編集では付けない）
+// 💡 ephemeral（64）等の既存flagsとはビットORで合わせる
+export function messageSendFlags(action,
+  {forEdit = false, ephemeral = false} = {}) {
+  let flags = 0;
+  if (!forEdit && action?.payload?.silent) flags |= 4096;
+  if (ephemeral) flags |= 64;
+  return flags || undefined;
+}
+
 // 📌 discord.js接続（実接続時のみ読み込む）
 export async function runDiscord(ir) {
   const { Client, GatewayIntentBits, ModalBuilder,
@@ -1395,9 +1406,12 @@ export async function runDiscord(ir) {
     }
     await interaction.showModal(modal);
   };
-  const discordPayload = (action) => {
+  const discordPayload = (action, forEdit = false) => {
     const payload = { content: action.text || undefined,
       allowedMentions: { parse: [] } };
+    // 🔕 silent送信だけ通知抑制flagsを付ける（編集では付けない）
+    const flags = messageSendFlags(action, {forEdit});
+    if (flags) payload.flags = flags;
     const allow = action.payload?.allow_mentions ?? [];
     if (allow.includes("everyone")) {
       payload.allowedMentions.parse.push("everyone");
@@ -1559,20 +1573,21 @@ export async function runDiscord(ir) {
     for (const a of actions) {
       if (a.kind === "show_modal") await showModal(interaction, a);
       else if (a.kind === "reply" || a.kind === "followup") {
+        // 🔕 ephemeralとsilentはflagsへビットORで合成する
         const payload = { ...discordPayload(a),
-          ephemeral: a.ephemeral };
+          flags: messageSendFlags(a, {ephemeral: a.ephemeral}) };
         if (interaction.replied || interaction.deferred) {
           await interaction.followUp(payload);
         } else await interaction.reply(payload);
       } else if (a.kind === "update") {
-        await interaction.update(discordPayload(a));
+        await interaction.update(discordPayload(a, true));
       } else if (a.kind === "typing" && interaction.channel) {
         await interaction.channel.sendTyping();
       } else if (a.kind === "edit_message" && interaction.channel &&
           a.target) {
         const message = await interaction.channel.messages
           .fetch(String(a.target));
-        await message.edit(discordPayload(a));
+        await message.edit(discordPayload(a, true));
       } else if (a.kind === "send" && interaction.channel) {
         await interaction.channel.send(discordPayload(a));
       } else if (a.kind === "defer") {

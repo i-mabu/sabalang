@@ -214,6 +214,9 @@ class PayloadDecl:
     media_urls: list[tuple[str, Any]] = field(default_factory=list)
     # 💡 編集時に既存の添付を消す
     clear_attachments: bool = False
+    # 💡 通知なしで送る（DiscordのSUPPRESS_NOTIFICATIONS）。
+    # 既定は通知ありで、明示したときだけTrueになる
+    silent: bool = False
 
 
 @dataclass

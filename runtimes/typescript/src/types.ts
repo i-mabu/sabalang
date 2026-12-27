@@ -174,6 +174,7 @@ export interface IrPayload {
   pages?: Array<{content?: IrExpr | null; embeds?: IrEmbed[]; line?: number}>;
   timeout?: number | null;
   owner_only?: boolean;
+  silent?: boolean;
   allow_mentions?: string[];
   allow_targets?: IrExpr[];
 }
@@ -602,6 +603,7 @@ export interface MessagePayload {
   pages: Array<{content: string | null; embeds: EmbedPayload[]}>;
   timeout: number | null;
   owner_only: boolean;
+  silent: boolean;
   allow_mentions: string[];
   allow_targets: Value[];
 }

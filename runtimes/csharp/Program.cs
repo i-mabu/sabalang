@@ -1448,6 +1448,9 @@ internal sealed class Vm
             : timeout.DeepClone());
         payload.Set("owner_only", Value.FromBool(
             Util.BoolField(raw, "owner_only")));
+        // 🔕 silentは通知抑制の指定（欠落・falseは通常送信）
+        payload.Set("silent", Value.FromBool(
+            Util.BoolField(raw, "silent")));
         payload.Set("allow_mentions", allowValues);
         payload.Set("allow_targets", targets);
         return payload;
