@@ -12,7 +12,6 @@ import os
 import re
 import sys
 from datetime import datetime, timezone
-from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -114,6 +113,8 @@ def configure_logging(
         # 💡 ファイル出力は大きさで回す（5MB × 3世代）
         path = Path(log_file).expanduser()
         try:
+            from logging.handlers import RotatingFileHandler
+
             path.parent.mkdir(parents=True, exist_ok=True)
             file_handler = RotatingFileHandler(
                 path, maxBytes=5_000_000, backupCount=3,

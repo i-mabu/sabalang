@@ -15,13 +15,11 @@
 - URLへの認証情報埋め込みと、危険なヘッダーは受け付けない
 """
 
-import http.client
 import ipaddress
 import json
 import os
 import re
 import socket
-import ssl
 import time
 from typing import Any, Callable
 from urllib.parse import urlsplit
@@ -409,7 +407,7 @@ def prepare_request(method: str, url: str,
             "してください。", line, filename)
     headers = _clean_headers(opts.get("headers"), line, filename)
     headers.update(_env_headers(opts, line, filename))
-    headers.setdefault("User-Agent", "SabaLang/0.31.1")
+    headers.setdefault("User-Agent", "SabaLang/0.32.0")
     headers.setdefault("Accept", "application/json, text/plain, */*")
     body: bytes | None = None
     if "json" in opts and "body" in opts:
@@ -499,6 +497,10 @@ def _send_once(request: dict[str, Any], deadline: float,
                line: int | None,
                filename: str | None) -> tuple[int, dict[str, str], bytes]:
     """解決済みIPへ直接つないで1回送る（公開／許可済みローカル）。"""
+    # 💡 重い標準部品は実通信のときだけ読み込む（起動を軽くする）
+    import http.client
+    import ssl
+
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise SabaError(

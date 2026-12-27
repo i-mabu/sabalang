@@ -3,6 +3,8 @@
 
 import asyncio
 import random
+import threading
+import weakref
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -619,7 +621,7 @@ class FakeGuild:
             for role in member.roles:
                 if role.guild is None:
                     role.guild = self
-                if member not in role.members:
+                if not _has_member(role.members, member):
                     role.members.append(member)
         for thread in self.threads:
             if thread.guild is None:
@@ -847,6 +849,23 @@ class FakeComponent:
 _PREFIX_INVALID = object()
 
 
+# 📌 イベントループを閉じる（後始末用）
+def _close_loop(loop: Any) -> None:
+    if loop is not None and not loop.is_closed():
+        try:
+            loop.close()
+        except Exception:
+            pass
+
+
+# 📌 メンバー所属の確認
+def _has_member(members: list[Any], member: Any) -> bool:
+    # 💡 dataclass の全体比較は重いため、同一物かID一致で見る
+    member_id = getattr(member, "id", None)
+    return any(known is member or getattr(known, "id", None) == member_id
+               for known in members)
+
+
 @dataclass
 class FakeBotInfo:
     name: str = ""
@@ -889,6 +908,9 @@ class _RecordingAdapter:
         self.voice_states: dict[str, dict[str, Any]] = {}
         # 💡 チャンネルごとのメッセージ履歴（古い順）
         self.histories: dict[str, list[FakeMessage]] = {}
+        # 💡 履歴の重複確認用索引（全件走査を避ける）
+        self._history_ids: dict[str, set[str]] = {}
+        self._channel_message_ids: dict[int, tuple[int, set[str]]] = {}
         self.current_channel: Any = None
         self.current_guild: Any = None
         self.current_author: Any = None
@@ -946,12 +968,26 @@ class _RecordingAdapter:
     def register_message(self, message: FakeMessage) -> FakeMessage:
         channel_id = str(getattr(message.channel, "id", "") or "")
         history = self.histories.setdefault(channel_id, [])
-        if all(known.id != message.id for known in history):
+        known_ids = self._history_ids.get(channel_id)
+        if known_ids is None or len(known_ids) != len(history):
+            # 💡 外から履歴を差し替えられた場合に備えて作り直す
+            known_ids = {known.id for known in history}
+            self._history_ids[channel_id] = known_ids
+        if message.id not in known_ids:
             history.append(message)
+            known_ids.add(message.id)
         channel_messages = getattr(message.channel, "messages", None)
-        if isinstance(channel_messages, list) and all(
-                known.id != message.id for known in channel_messages):
-            channel_messages.append(message)
+        if isinstance(channel_messages, list):
+            cached = self._channel_message_ids.get(id(channel_messages))
+            if cached is None or cached[0] != len(channel_messages):
+                channel_ids = {known.id for known in channel_messages}
+            else:
+                channel_ids = cached[1]
+            if message.id not in channel_ids:
+                channel_messages.append(message)
+                channel_ids.add(message.id)
+            self._channel_message_ids[id(channel_messages)] = (
+                len(channel_messages), channel_ids)
         return message
 
     def _sent_message(self, payload: dict[str, Any], channel: Any,
@@ -1186,6 +1222,8 @@ class _RecordingAdapter:
         if history is None:
             history = list(getattr(channel, "messages", []) or [])
             self.histories[channel_id] = history
+            self._history_ids[channel_id] = {
+                known.id for known in history}
         return history
 
     def fetch_message(self, channel: Any,
@@ -1290,7 +1328,7 @@ class _RecordingAdapter:
                  options: dict[str, Any]) -> None:
         if role not in member.roles:
             member.roles.append(role)
-        if member not in role.members:
+        if not _has_member(role.members, member):
             role.members.append(member)
         self._record("add_role", member, options, text=role.name)
 
@@ -1298,7 +1336,7 @@ class _RecordingAdapter:
                     options: dict[str, Any]) -> None:
         if role in member.roles:
             member.roles.remove(role)
-        if member in role.members:
+        if _has_member(role.members, member):
             role.members.remove(member)
         self._record("remove_role", member, options, text=role.name)
 
@@ -2352,7 +2390,7 @@ class _RecordingAdapter:
 
     def join_thread(self, thread: Any,
                     options: dict[str, Any]) -> None:
-        if self.bot_member not in thread.members:
+        if not _has_member(thread.members, self.bot_member):
             thread.members.append(self.bot_member)
         thread.archived = False
         self._record("join_thread", thread, options,
@@ -2360,21 +2398,21 @@ class _RecordingAdapter:
 
     def leave_thread(self, thread: Any,
                      options: dict[str, Any]) -> None:
-        if self.bot_member in thread.members:
+        if _has_member(thread.members, self.bot_member):
             thread.members.remove(self.bot_member)
         self._record("leave_thread", thread, options,
                      text=thread.name)
 
     def add_thread_member(self, thread: Any, member: Any,
                           options: dict[str, Any]) -> None:
-        if member not in thread.members:
+        if not _has_member(thread.members, member):
             thread.members.append(member)
         self._record("add_thread_member", thread, options,
                      text=str(getattr(member, "name", "") or ""))
 
     def remove_thread_member(self, thread: Any, member: Any,
                              options: dict[str, Any]) -> None:
-        if member in thread.members:
+        if _has_member(thread.members, member):
             thread.members.remove(member)
         self._record("remove_thread_member", thread, options,
                      text=str(getattr(member, "name", "") or ""))
@@ -2965,6 +3003,10 @@ class FakeDiscord:
                 "場所が必要です）。", None, program.filename)
         self.warnings = check_program(program).warnings
         self.program = program
+        # 💡 同期API用のイベントループとコマンド索引（使い回す）
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._loop_thread: int | None = None
+        self._command_index: dict[str, ast.Command] | None = None
         self.adapter = _RecordingAdapter()
         # 💡 env() / owner_env の読み取り元。既定は空で実環境は
         # 読まない（テストの再現性と秘密情報の混入防止のため）
@@ -3036,6 +3078,7 @@ class FakeDiscord:
         self.clock = (clock or datetime.now(timezone.utc)).astimezone(
             timezone.utc)
         self.guilds: list[FakeGuild] = []
+        self._guild_ids: set[str] = set()
         self._default_guild: FakeGuild | None = None
         self._next_due: dict[str, datetime] = {
             decl.name: next_run(self.clock, decl)
@@ -3093,17 +3136,64 @@ class FakeDiscord:
         """仮想ファイルの中身を返す。無ければ None。"""
         return self.adapter.files.get(path)
 
+    def __del__(self) -> None:
+        # 💡 close 忘れでもイベントループの警告を出さない
+        loop = getattr(self, "_loop", None)
+        if loop is not None and not loop.is_closed():
+            try:
+                loop.close()
+            except Exception:
+                pass
+
     def close(self) -> None:
+        if self._loop is not None and not self._loop.is_closed():
+            pending = [task for task in asyncio.all_tasks(self._loop)
+                       if not task.done()]
+            for task in pending:
+                task.cancel()
+            if pending:
+                self._loop.run_until_complete(
+                    asyncio.gather(*pending, return_exceptions=True))
+            self._loop.close()
+        self._loop = None
+        self._loop_thread = None
         self.store.close()
         if self._owns_shared_store and self.shared_store is not None:
             self.shared_store.close()
 
+    # 📌 同期APIの実行（イベントループを使い回す）
+    def _run_sync(self, coroutine: Any) -> Any:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            coroutine.close()
+            raise RuntimeError(
+                "asyncio.run() cannot be called from a running "
+                "event loop")
+        thread_id = threading.get_ident()
+        if (self._loop is None or self._loop.is_closed()
+                or self._loop_thread != thread_id):
+            self._loop = asyncio.new_event_loop()
+            self._loop_thread = thread_id
+            weakref.finalize(self, _close_loop, self._loop)
+        asyncio.set_event_loop(self._loop)
+        try:
+            return self._loop.run_until_complete(coroutine)
+        finally:
+            asyncio.set_event_loop(None)
+
     def _register_guild(self, guild: FakeGuild | None) -> None:
         if guild is not None:
             guild.sync()
-            if guild.id and all(
-                    known.id != guild.id for known in self.guilds):
-                self.guilds.append(guild)
+            if guild.id and guild.id not in self._guild_ids:
+                # 💡 外から guilds を差し替えられた場合に備える
+                if len(self._guild_ids) != len(self.guilds):
+                    self._guild_ids = {known.id for known in self.guilds}
+                if guild.id not in self._guild_ids:
+                    self.guilds.append(guild)
+                    self._guild_ids.add(guild.id)
 
     # 📌 読み込み
     @classmethod
@@ -3182,6 +3272,7 @@ class FakeDiscord:
                 program.stores, program.filename,
                 histories=program.histories)
         self.program = program
+        self._command_index = None
         if program.bot is not None:
             self.bot_info.name = program.bot.name
             self.bot_info.timezone = program.bot.timezone_name
@@ -3250,7 +3341,7 @@ class FakeDiscord:
 
     # 📌 イベント投入
     def dispatch_ready(self) -> ExecutionResult:
-        return asyncio.run(self._dispatch_ready())
+        return self._run_sync(self._dispatch_ready())
 
     async def _dispatch_ready(self) -> ExecutionResult:
         if (self.program.bot is not None
@@ -3318,7 +3409,7 @@ class FakeDiscord:
     def dispatch_event(self, event: str, context: dict[str, Any] | None = None,
                        *, member: FakeMember | None = None,
                        guild: FakeGuild | None = None) -> ExecutionResult:
-        return asyncio.run(self._dispatch_event(
+        return self._run_sync(self._dispatch_event(
             event, context or {}, member=member, guild=guild))
 
     async def _dispatch_event(self, event: str, context: dict[str, Any],
@@ -3364,7 +3455,7 @@ class FakeDiscord:
                              ) -> ExecutionResult:
         member = member or FakeMember()
         guild = guild or FakeGuild()
-        if member not in guild.members:
+        if not _has_member(guild.members, member):
             guild.members.append(member)
         return self.dispatch_event(
             "member_join", {"member": member, "guild": guild},
@@ -3375,7 +3466,7 @@ class FakeDiscord:
                               ) -> ExecutionResult:
         member = member or FakeMember()
         guild = guild or FakeGuild()
-        if member in guild.members:
+        if _has_member(guild.members, member):
             guild.members.remove(member)
         return self.dispatch_event(
             "member_leave", {"member": member, "guild": guild},
@@ -3713,7 +3804,7 @@ class FakeDiscord:
         guild = guild or FakeGuild()
         member = member or FakeMember(guild=guild)
         thread = thread or FakeThread(name="thread", guild=guild)
-        if member not in thread.members:
+        if not _has_member(thread.members, member):
             thread.members.append(member)
         return self.dispatch_event(
             "thread_member_join",
@@ -3727,7 +3818,7 @@ class FakeDiscord:
         guild = guild or FakeGuild()
         member = member or FakeMember(guild=guild)
         thread = thread or FakeThread(name="thread", guild=guild)
-        if member in thread.members:
+        if _has_member(thread.members, member):
             thread.members.remove(member)
         return self.dispatch_event(
             "thread_member_leave",
@@ -3973,14 +4064,14 @@ class FakeDiscord:
 
     def dispatch_disconnect(self) -> ExecutionResult:
         self.disconnect_count += 1
-        return asyncio.run(self._dispatch_connection(
+        return self._run_sync(self._dispatch_connection(
             "disconnect",
             {"bot": self.bot_info,
              "disconnect_count": self.disconnect_count}))
 
     def dispatch_reconnect(self) -> ExecutionResult:
         self.reconnect_count += 1
-        return asyncio.run(self._dispatch_connection(
+        return self._run_sync(self._dispatch_connection(
             "reconnect",
             {"bot": self.bot_info,
              "reconnect_count": self.reconnect_count}))
@@ -4011,7 +4102,7 @@ class FakeDiscord:
         dm: bool = False,
         attachments: list[FakeAttachment] | None = None,
     ) -> ExecutionResult:
-        return asyncio.run(
+        return self._run_sync(
             self._dispatch_message(
                 content,
                 author=author,
@@ -4262,8 +4353,11 @@ class FakeDiscord:
     def find_command(self, name: str) -> ast.Command | None:
         """名前（"config set" 形式）でスラッシュコマンドを探す。"""
         normalized = " ".join(name.replace("/", " ").split())
-        return next((c for c in self.program.slash_commands()
-                     if c.qualified_name == normalized), None)
+        if self._command_index is None:
+            self._command_index = {
+                command.qualified_name: command
+                for command in self.program.slash_commands()}
+        return self._command_index.get(normalized)
 
     def run_command(
         self,
@@ -4277,7 +4371,7 @@ class FakeDiscord:
         context: str | None = None,
         install: str = "guild",
     ) -> ExecutionResult:
-        return asyncio.run(
+        return self._run_sync(
             self._run_command(
                 name, options, member=member, channel=channel,
                 guild=guild, dm=dm, context=context, install=install,
@@ -4329,7 +4423,7 @@ class FakeDiscord:
         context: str | None = None,
         install: str = "guild",
     ) -> ExecutionResult:
-        return asyncio.run(self._run_context_menu(
+        return self._run_sync(self._run_context_menu(
             kind, name, target, member=member, channel=channel,
             guild=guild, dm=dm, context=context, install=install))
 
@@ -4386,7 +4480,7 @@ class FakeDiscord:
         channel: FakeChannel | None = None,
         guild: FakeGuild | None = None,
     ) -> list[dict[str, Any]]:
-        return asyncio.run(self._autocomplete(
+        return self._run_sync(self._autocomplete(
             command_name, option_name, current, member=member,
             channel=channel, guild=guild))
 
@@ -4573,7 +4667,7 @@ class FakeDiscord:
                           guild: FakeGuild | None = None
                           ) -> ExecutionResult:
         """定時実行を手動で1回流す（次回時刻は変えない）。"""
-        return asyncio.run(self._dispatch_schedule(name, guild=guild))
+        return self._run_sync(self._dispatch_schedule(name, guild=guild))
 
     async def _dispatch_schedule(self, name: str,
                                  guild: FakeGuild | None = None
@@ -4625,7 +4719,7 @@ class FakeDiscord:
     # 📌 部品操作
     def advance_time(self, seconds: float) -> ExecutionResult:
         """偽の時計を進める。期限切れと定時実行の両方に効く。"""
-        return asyncio.run(self._advance_time(seconds))
+        return self._run_sync(self._advance_time(seconds))
 
     async def _advance_time(self, seconds: float) -> ExecutionResult:
         self.now += seconds
@@ -4683,7 +4777,7 @@ class FakeDiscord:
 
     def dispatch_due_reminders(self) -> ExecutionResult:
         """期限を過ぎたリマインダーを実行する。"""
-        return asyncio.run(self._dispatch_due_reminders())
+        return self._run_sync(self._dispatch_due_reminders())
 
     async def _dispatch_due_reminders(self) -> ExecutionResult:
         merged = ExecutionResult()
@@ -4882,7 +4976,7 @@ class FakeDiscord:
                         member: FakeMember | None = None,
                         channel: FakeChannel | None = None,
                         guild: FakeGuild | None = None) -> ExecutionResult:
-        return asyncio.run(self._dispatch_button(
+        return self._run_sync(self._dispatch_button(
             component_id, member=member, channel=channel, guild=guild))
 
     async def _dispatch_button(self, component_id: str, *,
@@ -4933,7 +5027,7 @@ class FakeDiscord:
                         member: FakeMember | None = None,
                         channel: FakeChannel | None = None,
                         guild: FakeGuild | None = None) -> ExecutionResult:
-        return asyncio.run(self._dispatch_select(
+        return self._run_sync(self._dispatch_select(
             component_id, values, member=member, channel=channel,
             guild=guild))
 
@@ -5049,7 +5143,7 @@ class FakeDiscord:
                      member: FakeMember | None = None,
                      channel: FakeChannel | None = None,
                      guild: FakeGuild | None = None) -> ExecutionResult:
-        return asyncio.run(self._submit_modal(
+        return self._run_sync(self._submit_modal(
             modal_id, fields, member=member, channel=channel, guild=guild))
 
     async def _submit_modal(self, modal_id: str,
