@@ -38,9 +38,9 @@ Changelog = "https://github.com/i-mabu/sabalang/blob/main/CHANGELOG.md"
 [project.optional-dependencies]
 # 💡 discord.py 2.7.1のvoice extraはPyNaCl<1.6とdaveyを要求します。
 # 💡 daveyは0.2系で2.7.1の鍵遷移が完了しない報告があるため0.1.7へ固定します
-discord = ["discord.py==2.7.1", "PyNaCl==1.5.0", "davey==0.1.7"]
+discord = ["discord.py==2.7.1", "PyNaCl==1.6.2", "davey==0.1.7"]
 # 💡 discord-ext-voice-recvはalpha版のみのため、実証済みの版へ固定します
-voice-recv = ["discord.py==2.7.1", "PyNaCl==1.5.0", "davey==0.1.7", "discord-ext-voice-recv==0.5.2a179"]
+voice-recv = ["discord.py==2.7.1", "PyNaCl==1.6.2", "davey==0.1.7", "discord-ext-voice-recv==0.5.2a179"]
 image = ["Pillow==13.0.0"]
 
 [project.scripts]
