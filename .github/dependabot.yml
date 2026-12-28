@@ -11,6 +11,13 @@ updates:
         update-types:
           - minor
           - patch
+    # 💡 PyNaClは1.5.0へ意図的に固定している。修正版1.6.2は
+    # 💡 discord-ext-voice-recv経由のdiscord.py[voice]が要求する
+    # 💡 PyNaCl<1.6と衝突し解決できない（2026-12-28実測）。
+    # 💡 discord.py側の上限が外れるまで更新提案自体を止める
+    ignore:
+      - dependency-name: "pynacl"
+        versions: [">=1.6"]
   # 💡 TypeScript実行系のnpm依存も同じ形で提案させる
   - package-ecosystem: npm
     directory: /runtimes/typescript

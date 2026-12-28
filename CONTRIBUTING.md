@@ -67,8 +67,10 @@ separate decision; do not publish from a change.
   (or a dependency cap makes the fix unusable), with the reason
   and check date (currently Pillow 13.0.0 CVE-2026-137940 and
   PyNaCl 1.5.0 PYSEC-2026-1448 / PYSEC-2026-3002, whose fix
-  1.6.2 conflicts with discord.py[voice]'s PyNaCl<1.6 cap,
-  checked 2026-12-27). Remove the ignore and bump as soon as a
+  1.6.2 cannot resolve against discord.py[voice]'s PyNaCl<1.6
+  cap pulled in via discord-ext-voice-recv, rechecked
+  2026-12-28; Dependabot also ignores pynacl >=1.6).
+  Remove the ignore and bump as soon as a
   usable fix is released.
 - To roll back, revert the update commit so the declaration and the
   lock return together. Never revert only one side.
