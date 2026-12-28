@@ -4,6 +4,18 @@
 
 - CHANGELOGの未リリース節を Keep a Changelog 形式の `## [Unreleased]` へそろえた（全リポジトリCI・設定再確認、2026-12-28）
 
+- PyNaCl 1.6.2（CVE-2025-69277修正）への更新を検証し、
+  現時点では取り込めないことを記録した。discord.py 2.7.1と
+  PyNaCl 1.6.2の組み合わせ自体はSecretBoxの暗号化・復号と
+  `pip check` で動作するが、`voice-recv` extraの
+  discord-ext-voice-recv 0.5.2a179が `discord.py[voice]>=2.5`
+  を要求し、そのvoice extraのPyNaCl<1.6上限と衝突して
+  pipの解決が失敗する（ResolutionImpossible、2026-12-28実測）。
+  discord.py側の上限が外れるまでPyNaClは1.5.0へ固定し、
+  監査除外PYSEC-2026-1448 / PYSEC-2026-3002を維持する。
+  Dependabotにはpynacl 1.6以上のignoreを追加した
+  （Dependabot PR #90はこの記録をもって閉じる）
+
 ## v0.33.0 - 2026-12-27
 
 - サイレント送信 `silent` を追加した。単文送信の後ろ
