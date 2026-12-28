@@ -2964,26 +2964,39 @@ class Parser:
                     self._fix_lines(part, line)
 
 
+# 💡 原始値は走査対象外（型で即判定して再帰を避ける）
+_PRIMITIVES = (str, int, float, bool, type(None))
+
+
 def _tag_filename(node: object, filename: str | None,
                   seen: set[int] | None = None) -> None:
-    """構文木の各ノードへ由来ファイルを持たせる（エラー表示用）。"""
-    from dataclasses import fields, is_dataclass
+    """構文木の各ノードへ由来ファイルを持たせる（エラー表示用）。
 
+    dataclasses.fields()/is_dataclass() の再帰走査は構築時間の
+    大半を占めるため、__dict__ を反復走査する高速経路にする。
+    """
     visited = seen if seen is not None else set()
-    if id(node) in visited:
-        return
-    visited.add(id(node))
-    if is_dataclass(node):
-        node.filename = filename  # type: ignore[attr-defined]
-        for field_decl in fields(node):  # type: ignore[arg-type]
-            _tag_filename(getattr(node, field_decl.name), filename,
-                          visited)
-    elif isinstance(node, (list, tuple)):
-        for item in node:
-            _tag_filename(item, filename, visited)
-    elif isinstance(node, dict):
-        for item in node.values():
-            _tag_filename(item, filename, visited)
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, _PRIMITIVES):
+            continue
+        marker = id(current)
+        if marker in visited:
+            continue
+        visited.add(marker)
+        if isinstance(current, (list, tuple)):
+            stack.extend(current)
+        elif isinstance(current, dict):
+            stack.extend(current.values())
+        elif isinstance(current, ast.Node):
+            current.filename = filename
+            stack.extend(
+                getattr(current, name) for name in type(current)._fields)
+        else:
+            values = getattr(current, "__dict__", None)
+            if values is not None:
+                stack.extend(values.values())
 
 
 def parse_source(source: str, filename: str | None = None) -> ast.Program:

@@ -112,3 +112,49 @@ class TextFastPathTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# 📌 軽量ノードと高速経路の回帰
+class FastPathRegressionTest(unittest.TestCase):
+    def test_ast_nodes_are_slotted_and_tagged(self):
+        from sabalang import parse_source
+
+        program = parse_source(SOURCE, "bench.saba")
+        command = program.commands[0]
+        self.assertFalse(hasattr(command, "__dict__"))
+        self.assertEqual(command.filename, "bench.saba")
+        self.assertEqual(command.body[0].filename, "bench.saba")
+        self.assertEqual(command.body[0].value.filename, "bench.saba")
+
+    def test_restricted_command_still_blocked(self):
+        source = """
+bot "bench" { intents guilds }
+command secret {
+  description "d"
+  only_in_channels "111111111111111111"
+  reply "pong"
+}
+"""
+        fake = FakeDiscord.from_source(source, "bench.saba")
+        try:
+            result = fake.run_command(
+                "secret", channel=FakeChannel(id="222"))
+            self.assertNotIn("pong", result.replies)
+            ok = fake.run_command(
+                "secret", channel=FakeChannel(id="111111111111111111"))
+            self.assertEqual(ok.replies, ["pong"])
+        finally:
+            fake.close()
+
+    def test_literal_mention_still_sanitized(self):
+        source = """
+bot "bench" { intents guilds }
+command ping { description "d" reply "@everyone pong" }
+"""
+        fake = FakeDiscord.from_source(source, "bench.saba")
+        try:
+            self.assertEqual(
+                fake.run_command("ping").replies,
+                ["@\u200beveryone pong"])
+        finally:
+            fake.close()

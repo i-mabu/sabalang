@@ -33,7 +33,7 @@ BLOCKED_EXTENSIONS = {
     ".scr", ".jar", ".app", ".dmg", ".vbs", ".js", ".html", ".htm"}
 
 
-@dataclass
+@dataclass(slots=True)
 class LocalFile:
     """Botフォルダ内のファイルを指す値。"""
 

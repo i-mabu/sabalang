@@ -3,7 +3,6 @@
 
 import re
 from dataclasses import dataclass, field
-from zoneinfo import available_timezones
 
 from . import ast_nodes as ast
 from .commands import (
@@ -42,6 +41,18 @@ from .http_client import (
 from .logbook import LOG_FORMATS, normalize_level
 from .media import SEND_EXTENSIONS, validate_relative_path
 from .scheduling import load_timezone, parse_daily_time
+
+# 💡 タイムゾーン一覧は走査が重いため1回だけ作って使い回す
+_TIMEZONES: frozenset | None = None
+
+
+def _available_timezones() -> frozenset:
+    global _TIMEZONES
+    if _TIMEZONES is None:
+        from zoneinfo import available_timezones
+
+        _TIMEZONES = frozenset(available_timezones())
+    return _TIMEZONES
 
 # 📌 既知の intent
 KNOWN_INTENTS = {
@@ -1087,7 +1098,7 @@ BUILTIN_NAMES = frozenset({
 })
 
 
-@dataclass
+@dataclass(slots=True)
 class CheckResult:
     warnings: list[str] = field(default_factory=list)
 
@@ -1418,7 +1429,7 @@ class Checker:
                     raise self.error(
                         f"知らない timezone {decl.timezone_name} です。"
                         + suggestion_suffix(
-                            decl.timezone_name, available_timezones())
+                            decl.timezone_name, _available_timezones())
                         + '例: "Asia/Tokyo"', decl.line)
             else:
                 if not 60 <= decl.interval_seconds <= 7 * 86400:
@@ -1739,7 +1750,7 @@ class Checker:
             raise self.error(
                 f"知らない timezone {bot.timezone_name} です。"
                 + suggestion_suffix(
-                    bot.timezone_name, available_timezones())
+                    bot.timezone_name, _available_timezones())
                 + '例: timezone "Asia/Tokyo"', bot.line)
         if bot.shard_mode not in {"", "auto", "manual"}:
             raise self.error(
@@ -6424,7 +6435,7 @@ class Checker:
                     raise self.error(
                         f"知らない timezone {tz_value} です。"
                         + suggestion_suffix(
-                            tz_value, available_timezones())
+                            tz_value, _available_timezones())
                         + '例: "Asia/Tokyo"', expr.line)
             if name in {"now", "date_parts", "parse_datetime"}:
                 return "record"

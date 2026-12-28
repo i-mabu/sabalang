@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from .errors import SabaError
 
 
-@dataclass
+@dataclass(slots=True)
 class Token:
     kind: str
     value: object

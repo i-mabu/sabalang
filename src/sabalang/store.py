@@ -1110,6 +1110,7 @@ class SqliteStore:
 # 📌 範囲ビュー
 class StoreScopeView:
     """guild_store / member_store / global_store の実体。"""
+    __slots__ = ('_backend', '_shared_backend', '_decl', '_scope_id', '_unavailable', '_fields')
 
     def __init__(self, backend: Any, decl: ast.StoreDecl, scope_id: str,
                  unavailable: str = "",
