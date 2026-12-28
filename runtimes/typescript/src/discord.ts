@@ -3,43 +3,35 @@
 // プログラムからは見えない。依存はpackage.jsonで固定する。
 // 実Discordでの接続確認は未実施のため、dry-runと型検査で
 // 確かめた範囲をREADMEに明記する。
-import {
-  ActionRowBuilder,
+import type {
+  ActionRowBuilder as ActionRowBuilderType,
   ApplicationCommandOptionType,
   ApplicationCommandType,
-  ButtonBuilder,
+  BaseMessageOptions,
+  ButtonBuilder as ButtonBuilderType,
   ButtonStyle,
-  ChannelSelectMenuBuilder,
+  ChannelSelectMenuBuilder as ChannelSelectMenuBuilderType,
   ChannelType,
   Client,
-  EmbedBuilder,
-  Events,
-  GatewayIntentBits,
-  MentionableSelectMenuBuilder,
-  MessageFlags,
-  ModalBuilder,
-  RoleSelectMenuBuilder,
-  StringSelectMenuBuilder,
-  TextInputBuilder,
-  TextInputStyle,
-  UserSelectMenuBuilder,
-} from 'discord.js';
-import type {
-  ApplicationCommandDataResolvable,
-  ApplicationCommandOptionData,
-  BaseMessageOptions,
-  ChatInputApplicationCommandData,
   ColorResolvable,
   CommandInteractionOption,
   Embed,
+  GatewayIntentBits,
   Interaction,
   InteractionReplyOptions,
+  MentionableSelectMenuBuilder as MentionableSelectMenuBuilderType,
   Message,
   MessageMentionTypes,
   ModalSubmitInteraction,
   RepliableInteraction,
+  RoleSelectMenuBuilder as RoleSelectMenuBuilderType,
+  StringSelectMenuBuilder as StringSelectMenuBuilderType,
+  TextInputBuilder as TextInputBuilderType,
+  UserSelectMenuBuilder as UserSelectMenuBuilderType,
 } from 'discord.js';
 import {IrVm} from './vm.js';
+import {commandNotice, registrationPlan} from './restrictions.js';
+import type {ActorContext} from './restrictions.js';
 import type {IrVmOptions} from './vm.js';
 import type {
   Action,
@@ -104,10 +96,11 @@ export function messageSendFlags(
   options: {forEdit?: boolean; ephemeral?: boolean} = {},
 ): number | undefined {
   let flags = 0;
+  // 🔕 SuppressNotifications=4096、Ephemeral=64
   if (!options.forEdit && action.payload?.silent) {
-    flags |= MessageFlags.SuppressNotifications;
+    flags |= 4096;
   }
-  if (options.ephemeral) flags |= MessageFlags.Ephemeral;
+  if (options.ephemeral) flags |= 64;
   return flags || undefined;
 }
 
@@ -119,6 +112,28 @@ export async function runDiscord(
   ir: IrProgram,
   options: RunDiscordOptions = {},
 ): Promise<Client> {
+  // 💡 discord.jsは実接続時だけ読み込む（dry-runを軽くする）
+  const {
+    ActionRowBuilder,
+    ApplicationCommandOptionType,
+    ApplicationCommandType,
+    ButtonBuilder,
+    ButtonStyle,
+    ChannelSelectMenuBuilder,
+    ChannelType,
+    Client,
+    EmbedBuilder,
+    Events,
+    GatewayIntentBits,
+    MentionableSelectMenuBuilder,
+    ModalBuilder,
+    RoleSelectMenuBuilder,
+    StringSelectMenuBuilder,
+    TextInputBuilder,
+    TextInputStyle,
+    UserSelectMenuBuilder,
+  } = await import('discord.js');
+  const cooldowns = new Map<string, number[]>();
   const intentMap: Record<string, GatewayIntentBits> = {
     guilds: GatewayIntentBits.Guilds,
     guild_messages: GatewayIntentBits.GuildMessages,
@@ -148,102 +163,6 @@ export async function runDiscord(
     bot: {ping: Math.round(client.ws.ping), uptime: 0},
     ...extra,
   });
-  const optionTypes: Record<string, ApplicationCommandOptionType> = {
-    string: ApplicationCommandOptionType.String,
-    integer: ApplicationCommandOptionType.Integer,
-    boolean: ApplicationCommandOptionType.Boolean,
-    number: ApplicationCommandOptionType.Number,
-    user: ApplicationCommandOptionType.User,
-    channel: ApplicationCommandOptionType.Channel,
-    role: ApplicationCommandOptionType.Role,
-    mentionable: ApplicationCommandOptionType.Mentionable,
-    attachment: ApplicationCommandOptionType.Attachment,
-  };
-  const optionJson = (o: IrOption): ApplicationCommandOptionData =>
-    ({
-      name: o.name,
-      description: o.description || o.name,
-      type:
-        optionTypes[o.type ?? 'string'] ?? ApplicationCommandOptionType.String,
-      required: Boolean(o.required),
-      choices: (o.choices ?? []).map((c) => ({
-        name: c.name,
-        value: c.value,
-      })),
-    }) as ApplicationCommandOptionData;
-  // 💡 command_groupは入れ子のオプションとして登録する
-  const commandJson = (): ApplicationCommandDataResolvable[] => {
-    const top: ApplicationCommandDataResolvable[] = [];
-    const byPath = new Map<
-      string,
-      ChatInputApplicationCommandData & {
-        options: ApplicationCommandOptionData[];
-      }
-    >();
-    for (const cmd of ir.commands ?? []) {
-      const path = cmd.path ?? [cmd.name];
-      if (path.length === 1) {
-        top.push({
-          name: cmd.name,
-          description: cmd.description || cmd.name,
-          options: (cmd.options ?? []).map(optionJson),
-        });
-        continue;
-      }
-      let parent = byPath.get(path[0]!);
-      if (!parent) {
-        const group = (ir.command_groups ?? []).find((g) => g.name === path[0]);
-        parent = {
-          name: path[0]!,
-          description: group?.description || path[0]!,
-          options: [],
-        };
-        byPath.set(path[0]!, parent);
-        top.push(parent);
-      }
-      const leaf = {
-        name: path[path.length - 1]!,
-        type: ApplicationCommandOptionType.Subcommand,
-        description: cmd.description || cmd.name,
-        options: (cmd.options ?? []).map(optionJson),
-      } as ApplicationCommandOptionData;
-      if (path.length === 2) {
-        parent.options.push(leaf);
-      } else {
-        let sub = parent.options.find(
-          (o) =>
-            o.type === ApplicationCommandOptionType.SubcommandGroup &&
-            o.name === path[1],
-        ) as
-          | (ApplicationCommandOptionData & {
-              options: ApplicationCommandOptionData[];
-            })
-          | undefined;
-        if (!sub) {
-          sub = {
-            name: path[1]!,
-            type: ApplicationCommandOptionType.SubcommandGroup,
-            description: path[1]!,
-            options: [],
-          } as ApplicationCommandOptionData & {
-            options: ApplicationCommandOptionData[];
-          };
-          parent.options.push(sub);
-        }
-        sub.options.push(leaf);
-      }
-    }
-    for (const cmd of ir.context_menus ?? []) {
-      top.push({
-        name: cmd.name,
-        type:
-          cmd.kind === 'context_message'
-            ? ApplicationCommandType.Message
-            : ApplicationCommandType.User,
-      });
-    }
-    return top;
-  };
   const showModal = async (
     interaction: Exclude<RepliableInteraction, ModalSubmitInteraction>,
     action: ShowModalAction,
@@ -271,7 +190,7 @@ export async function runDiscord(
       if (f.min_length) input.setMinLength(f.min_length);
       if (f.max_length) input.setMaxLength(f.max_length);
       modal.addComponents(
-        new ActionRowBuilder<TextInputBuilder>().addComponents(input),
+        new ActionRowBuilder<TextInputBuilderType>().addComponents(input),
       );
     }
     await interaction.showModal(modal);
@@ -352,9 +271,9 @@ export async function runDiscord(
         danger: ButtonStyle.Danger,
         link: ButtonStyle.Link,
       };
-      const components: Array<ActionRowBuilder<ButtonBuilder>> = [];
+      const components: Array<ActionRowBuilderType<ButtonBuilderType>> = [];
       for (let i = 0; i < action.buttons.length; i += 5) {
-        const row = new ActionRowBuilder<ButtonBuilder>();
+        const row = new ActionRowBuilder<ButtonBuilderType>();
         for (const button of action.buttons.slice(i, i + 5)) {
           const builder = new ButtonBuilder()
             .setLabel(button.label)
@@ -373,12 +292,12 @@ export async function runDiscord(
       payload.components = components;
     }
     if (action.selects?.length) {
-      const rows: Array<ActionRowBuilder<
-        | StringSelectMenuBuilder
-        | UserSelectMenuBuilder
-        | RoleSelectMenuBuilder
-        | ChannelSelectMenuBuilder
-        | MentionableSelectMenuBuilder
+      const rows: Array<ActionRowBuilderType<
+        | StringSelectMenuBuilderType
+        | UserSelectMenuBuilderType
+        | RoleSelectMenuBuilderType
+        | ChannelSelectMenuBuilderType
+        | MentionableSelectMenuBuilderType
       >> = [];
       const channelTypes: Record<string, ChannelType> = {
         text: ChannelType.GuildText,
@@ -558,7 +477,7 @@ export async function runDiscord(
         await interaction.channel.send(discordPayload(a));
       } else if (a.kind === 'defer') {
         await interaction.deferReply({
-          flags: a.ephemeral ? MessageFlags.Ephemeral : undefined,
+          flags: a.ephemeral ? 64 : undefined,
         });
       } else if ('text' in a && a.text) {
         console.log(a.text);
@@ -573,7 +492,26 @@ export async function runDiscord(
       for (const a of vm.actions) {
         if ('text' in a && a.text) console.log(a.text);
       }
-      await client.application?.commands.set(commandJson());
+      const plan = registrationPlan(ir);
+      try {
+        await client.application?.commands.set(plan.global);
+      } catch (e) {
+        console.error(
+          'コマンド登録に失敗しました: ' +
+            (e instanceof Error ? e.message : String(e)),
+        );
+      }
+      // 💡 サーバー限定コマンドは指定サーバーへだけ登録する
+      for (const [guildId, commands] of Object.entries(plan.guilds)) {
+        try {
+          await client.application?.commands.set(commands, guildId);
+        } catch (e) {
+          console.error(
+            `サーバー ${guildId} へのコマンド登録に失敗しました: ` +
+              (e instanceof Error ? e.message : String(e)),
+          );
+        }
+      }
       // 💡 定時実行: intervalは周期、dailyは次の時刻まで待って周期化
       for (const sc of ir.schedules ?? []) {
         const fire = (): void => {
@@ -647,6 +585,32 @@ export async function runDiscord(
               ? parts.slice(i).join(' ')
               : parts[i];
         });
+        // 🔐 制限・クールダウンに当たれば案内だけ返して終わる
+        const notice = commandNotice(
+          ir,
+          cmd,
+          {
+            userId: message.author.id,
+            guildId: message.guildId ?? '',
+            channelId: message.channelId,
+            context: message.guildId ? 'guild' : 'bot_dm',
+            installUser: false,
+            permissions:
+              message.member?.permissions.bitfield ?? null,
+            // 💡 prefixはサーバー単位のBot権限で判定する
+            botPermissions:
+              message.guild?.members.me?.permissions.bitfield ??
+              null,
+          },
+          cooldowns,
+        );
+        if (notice) {
+          await message.reply({
+            content: notice,
+            allowedMentions: {parse: []},
+          });
+          break;
+        }
         vm.runPrefixCommand(name ?? '', optionsForCommand, base);
         break;
       }
@@ -679,6 +643,31 @@ export async function runDiscord(
         },
       });
       vm.actions = [];
+      // 💡 制限判定の材料（文脈・インストール・権限ビット列）
+      const actor: ActorContext = {
+        userId: interaction.user.id,
+        guildId: interaction.guildId ?? '',
+        channelId: interaction.channelId ?? '',
+        context:
+          interaction.context === 0
+            ? 'guild'
+            : interaction.context === 2
+              ? 'private_channel'
+              : interaction.context === 1
+                ? 'bot_dm'
+                : interaction.guildId
+                  ? 'guild'
+                  : interaction.channel?.type === 3
+                    ? 'private_channel'
+                    : 'bot_dm',
+        installUser: Boolean(
+          interaction.authorizingIntegrationOwners?.userId &&
+            !interaction.authorizingIntegrationOwners?.guildId,
+        ),
+        permissions: interaction.memberPermissions?.bitfield ?? null,
+        // 💡 appPermissionsはチャンネルでのBotの実効権限
+        botPermissions: interaction.appPermissions?.bitfield ?? null,
+      };
       if (interaction.isModalSubmit()) {
         const modal = (ir.modals ?? []).find(
           (m) => m.id === interaction.customId,
@@ -730,12 +719,26 @@ export async function runDiscord(
                 interaction.targetMessage.embeds.map(embedRecord),
               embed_count: interaction.targetMessage.embeds.length,
             };
+        const kind = interaction.isUserContextMenuCommand()
+          ? 'context_user'
+          : 'context_message';
+        const menuCmd = (ir.context_menus ?? []).find(
+          (cmd) =>
+            cmd.name === interaction.commandName && cmd.kind === kind,
+        );
+        const menuNotice = commandNotice(ir, menuCmd, actor, cooldowns);
+        if (menuNotice) {
+          await interaction.reply({
+            content: menuNotice,
+            flags: 64,
+            allowedMentions: {parse: []},
+          });
+          return;
+        }
         vm.runContextMenu(
           interaction.commandName,
           {...base, target},
-          interaction.isUserContextMenuCommand()
-            ? 'context_user'
-            : 'context_message',
+          kind,
         );
         await runActions(interaction, vm.actions, base);
         return;
@@ -756,6 +759,18 @@ export async function runDiscord(
       ]
         .filter(Boolean)
         .join(' ');
+      const slashCmd = (ir.commands ?? []).find(
+        (cmd) => (cmd.path ?? [cmd.name]).join(' ') === path,
+      );
+      const slashNotice = commandNotice(ir, slashCmd, actor, cooldowns);
+      if (slashNotice) {
+        await interaction.reply({
+          content: slashNotice,
+          flags: 64,
+          allowedMentions: {parse: []},
+        });
+        return;
+      }
       vm.runCommand(path, optionsForCommand, base);
       await runActions(interaction, vm.actions, base);
     })();

@@ -54,18 +54,26 @@ const PERMISSION_BITS = {
 
 // 💡 環境変数のカンマ区切りリスト（値は表示しない）
 function envList(name) {
-  return (process.env[name] ?? "").split(",")
-    .map((part) => part.trim()).filter(Boolean);
+  return (process.env[name] ?? "").split(/[,\s]+/)
+    .filter(Boolean);
+}
+
+// 🔐 秘密らしい環境変数名か（Python版env_configと同じ部品）
+function isSecretEnvName(name) {
+  const parts = new Set([
+    "TOKEN", "SECRET", "PASSWORD", "PASSWD", "PRIVATE",
+    "CREDENTIAL", "CREDENTIALS", "KEY", "AUTH", "SESSION",
+    "COOKIE", "BEARER", "DSN", "OAUTH", "JWT"]);
+  return name.toUpperCase().split("_")
+    .some((part) => parts.has(part));
 }
 
 // 🔐 Botオーナーかどうか（未設定時は常にfalse、安全側）
 export function isBotOwner(ir, userId) {
-  if (!userId) return false;
+  if (!/^[0-9]{17,20}$/.test(String(userId ?? ""))) return false;
   if ((ir.bot.owner_ids ?? []).includes(String(userId))) return true;
   const envName = ir.bot.owner_env ?? "";
-  if (!envName ||
-      /TOKEN|SECRET|PASSWORD|API_KEY|PRIVATE|CREDENTIAL/i
-        .test(envName)) return false;
+  if (!envName || isSecretEnvName(envName)) return false;
   return envList(envName).includes(String(userId));
 }
 
@@ -79,42 +87,62 @@ function cooldownNotice(remaining) {
 }
 
 // 📌 実行制限の判定（実行できる場合は空文字）
-// 💡 actor: {userId, guildId, channelId, permissions(BigInt|null)}
+// 💡 actor: {userId, guildId, channelId,
+// 💡 permissions(BigInt|null), botPermissions(BigInt|null)}
 // 💡 cooldowns: Map（呼び出し側が保持する）
 export function commandNotice(ir, cmd, actor, cooldowns) {
   if (!cmd) return "";
-  const restricted = (cmd.guild_ids ?? []).length > 0 ||
+  const restricted = actor.installUser ||
+    (cmd.guild_ids ?? []).length > 0 ||
     (cmd.channel_ids ?? []).length > 0 || cmd.channel_env ||
-    (cmd.permissions ?? []).length > 0 || cmd.bot_owner_only ||
+    (cmd.permissions ?? []).length > 0 ||
+    (cmd.bot_permissions ?? []).length > 0 || cmd.bot_owner_only ||
     cmd.guild_only || cmd.contexts != null ||
+    cmd.installs != null ||
     (cmd.cooldown_seconds ?? 0) > 0;
   if (!restricted) return "";
+  // 💡 文脈・インストール・サーバー指定
+  const installs = cmd.installs ?? ["guild"];
+  const install = actor.installUser ? "user" : "guild";
+  if (!installs.includes(install)) {
+    return actor.installUser
+      ? "このコマンドはユーザーインストールでは使えません。"
+      : "このコマンドはサーバーへのインストールでは使えません。";
+  }
+  const context = actor.context ??
+    (actor.guildId ? "guild" : "bot_dm");
   if ((cmd.guild_ids ?? []).length > 0) {
-    if (!actor.guildId ||
+    if (context !== "guild" ||
         !cmd.guild_ids.includes(String(actor.guildId))) {
       return "このコマンドはこのサーバーでは使えません。";
     }
   } else if (cmd.contexts != null) {
-    const context = actor.guildId ? "guild" : "bot_dm";
     if (!cmd.contexts.includes(context)) {
       return context === "guild"
         ? "このコマンドはサーバー内では使えません。"
         : "このコマンドはサーバー内だけで使えます。";
     }
-  } else if (cmd.guild_only && !actor.guildId) {
+  } else if (cmd.guild_only && context !== "guild") {
     return "このコマンドはサーバー内だけで使えます。";
   }
   if ((cmd.channel_ids ?? []).length > 0 || cmd.channel_env) {
-    // 💡 env指定時は環境変数で上書き、未設定は空＝どこでも不可
-    const allowed = cmd.channel_env
-      ? envList(cmd.channel_env)
-      : cmd.channel_ids.map(String);
+    // 💡 env設定時は上書き、未設定で宣言側IDがあればそちら、
+    // 💡 無ければ空＝どこでも不可（Python版と同じ）
+    let allowed = (cmd.channel_ids ?? []).map(String);
+    if (cmd.channel_env && !isSecretEnvName(cmd.channel_env)) {
+      const envIds = envList(cmd.channel_env)
+        .filter((id) => /^[0-9]+$/.test(id));
+      if (envIds.length > 0) allowed = envIds;
+      else if ((process.env[cmd.channel_env] ?? "").trim()) {
+        allowed = [];
+      }
+    }
     if (!allowed.includes(String(actor.channelId ?? ""))) {
       return "このコマンドは決められたチャンネルでだけ使えます。";
     }
   }
   if ((cmd.permissions ?? []).length > 0) {
-    if (!actor.guildId || actor.permissions == null) {
+    if (context !== "guild" || actor.permissions == null) {
       return "このコマンドを使う権限がありません。";
     }
     const bits = BigInt(actor.permissions);
@@ -129,6 +157,30 @@ export function commandNotice(ir, cmd, actor, cooldowns) {
   }
   if (cmd.bot_owner_only && !isBotOwner(ir, actor.userId)) {
     return "この操作はBotのオーナーだけが使えます。";
+  }
+  // 🔐 Bot側権限（Python版と同じくpermissionsと
+  // 🔐 bot_permissionsの両方をBotが持つこと。
+  // 🔐 DM・判定材料なしは通す。administratorは全許可）
+  const botRequired = [...(cmd.permissions ?? []),
+    ...(cmd.bot_permissions ?? [])];
+  if (actor.guildId && botRequired.length > 0 &&
+      actor.botPermissions != null) {
+    let bits;
+    try {
+      bits = BigInt(actor.botPermissions);
+    } catch {
+      return "Botに必要な権限がありません。" +
+        "Botの権限とロール順位を確認してください。";
+    }
+    if ((bits & (1n << 3n)) === 0n) {
+      for (const name of botRequired) {
+        const bit = PERMISSION_BITS[name];
+        if (bit === undefined || (bits & (1n << bit)) === 0n) {
+          return "Botに必要な権限がありません。" +
+            "Botの権限とロール順位を確認してください。";
+        }
+      }
+    }
   }
   const seconds = cmd.cooldown_seconds ?? 0;
   if (seconds > 0 && cooldowns) {
@@ -151,6 +203,144 @@ export function commandNotice(ir, cmd, actor, cooldowns) {
     cooldowns.set(key, uses);
   }
   return "";
+}
+
+// 📌 コマンド登録計画（全体用とサーバー限定用）
+// 💡 guild_ids指定はそのサーバーへだけ登録し全体には出さない。
+// 🔐 default_member_permissionsはpermissionsだけで、
+// 🔐 bot_permissionsは登録へ出さない（Python版と同じ）
+export function registrationPlan(ir) {
+  const optionJson = (o) => ({
+    name: o.name, description: o.description || o.name,
+    type: { string: 3, integer: 4, boolean: 5, number: 10,
+            user: 6, channel: 7, role: 8, mentionable: 9,
+            attachment: 11 }[o.type] ?? 3,
+    required: Boolean(o.required),
+    choices: (o.choices ?? []).map((c) => ({
+      name: c.name, value: c.value })),
+  });
+  // 💡 contexts・installs・guild_only・権限を表示制御へ反映する
+  const applyRestrictions = (entry, decl) => {
+    const contextNumbers = {
+      guild: 0, bot_dm: 1, private_channel: 2};
+    if (decl.contexts != null) {
+      entry.contexts = decl.contexts
+        .map((name) => contextNumbers[name])
+        .filter((num) => num !== undefined);
+    } else if (decl.guild_only) {
+      entry.contexts = [0];
+    }
+    const installNumbers = {guild: 0, user: 1};
+    if (decl.installs != null) {
+      entry.integration_types = decl.installs
+        .map((name) => installNumbers[name])
+        .filter((num) => num !== undefined);
+    }
+    if ((decl.permissions ?? []).length > 0) {
+      let bits = 0n;
+      for (const name of decl.permissions) {
+        const bit = PERMISSION_BITS[name];
+        if (bit !== undefined) bits |= 1n << bit;
+      }
+      entry.default_member_permissions = bits.toString();
+    }
+    return entry;
+  };
+  // 💡 グループ宣言を探す（入れ子は経路で辿る）
+  const findGroup = (path) => {
+    let groups = ir.command_groups ?? [];
+    let found = null;
+    for (const name of path) {
+      found = groups.find((g) => g.name === name) ?? null;
+      if (!found) return null;
+      groups = found.groups ?? [];
+    }
+    return found;
+  };
+  // 💡 旧IR（グループに制限情報なし）向けに配下の共通制限を導く
+  const derivedGroup = (name) => {
+    const cmds = (ir.commands ?? []).filter((cmd) => {
+      const path = cmd.path ?? [cmd.name];
+      return path.length > 1 && path[0] === name;
+    });
+    const out = {};
+    if (cmds.length === 0) return out;
+    for (const key of ["guild_ids", "contexts", "installs"]) {
+      const first = JSON.stringify(cmds[0][key] ?? null);
+      if (cmds.every((cmd) =>
+          JSON.stringify(cmd[key] ?? null) === first) &&
+          cmds[0][key] != null) {
+        out[key] = cmds[0][key];
+      }
+    }
+    if (cmds.every((cmd) => cmd.guild_only)) {
+      out.guild_only = true;
+    }
+    return out;
+  };
+  const plan = {global: [], guilds: {}};
+  const place = (entry, decl) => {
+    const guildIds = decl.guild_ids ?? [];
+    if (guildIds.length === 0) {
+      plan.global.push(entry);
+      return;
+    }
+    for (const guildId of guildIds) {
+      (plan.guilds[String(guildId)] ??= []).push(entry);
+    }
+  };
+  const byPath = new Map();
+  for (const cmd of ir.commands ?? []) {
+    const path = cmd.path ?? [cmd.name];
+    if (path.length === 1) {
+      place(applyRestrictions({
+        name: cmd.name,
+        description: cmd.description || cmd.name,
+        options: (cmd.options ?? []).map(optionJson)}, cmd), cmd);
+      continue;
+    }
+    let parent = byPath.get(path[0]);
+    if (!parent) {
+      const group = findGroup([path[0]]);
+      const derived = derivedGroup(path[0]);
+      const decl = group
+        ? {...derived, ...group,
+           guild_ids: group.guild_ids ?? derived.guild_ids,
+           contexts: group.contexts ?? derived.contexts,
+           installs: group.installs ?? derived.installs}
+        : derived;
+      parent = applyRestrictions({
+        name: path[0],
+        description: group?.description || path[0],
+        options: []}, decl);
+      byPath.set(path[0], parent);
+      place(parent, decl);
+    }
+    const leaf = {
+      name: path[path.length - 1], type: 1,
+      description: cmd.description || cmd.name,
+      options: (cmd.options ?? []).map(optionJson)};
+    if (path.length === 2) {
+      parent.options.push(leaf);
+    } else {
+      let sub = parent.options.find(
+        (o) => o.type === 2 && o.name === path[1]);
+      if (!sub) {
+        sub = {name: path[1], type: 2,
+          description: findGroup(path.slice(0, 2))?.description ||
+            path[1],
+          options: []};
+        parent.options.push(sub);
+      }
+      sub.options.push(leaf);
+    }
+  }
+  for (const cmd of ir.context_menus ?? []) {
+    place(applyRestrictions({
+      name: cmd.name,
+      type: cmd.kind === "context_message" ? 3 : 2}, cmd), cmd);
+  }
+  return plan;
 }
 
 // 💡 受信した埋め込みを送信時と同じ名前の平らなレコードにする
@@ -1462,60 +1652,7 @@ export async function runDiscord(ir) {
     bot: { ping: Math.round(client.ws.ping), uptime: 0 },
     ...extra,
   });
-  const optionJson = (o) => ({
-    name: o.name, description: o.description || o.name,
-    type: { string: 3, integer: 4, boolean: 5, number: 10,
-            user: 6, channel: 7, role: 8, mentionable: 9,
-            attachment: 11 }[o.type] ?? 3,
-    required: Boolean(o.required),
-    choices: (o.choices ?? []).map((c) => ({
-      name: c.name, value: c.value })),
-  });
-  // 💡 command_groupは入れ子のオプションとして登録する
-  const commandJson = () => {
-    const top = [];
-    const byPath = new Map();
-    for (const cmd of ir.commands ?? []) {
-      const path = cmd.path ?? [cmd.name];
-      if (path.length === 1) {
-        top.push({ name: cmd.name,
-          description: cmd.description || cmd.name,
-          options: cmd.options.map(optionJson) });
-        continue;
-      }
-      let parent = byPath.get(path[0]);
-      if (!parent) {
-        const group = (ir.command_groups ?? [])
-          .find((g) => g.name === path[0]);
-        parent = { name: path[0],
-          description: group?.description || path[0], options: [] };
-        byPath.set(path[0], parent);
-        top.push(parent);
-      }
-      const leaf = { name: path[path.length - 1], type: 1,
-        description: cmd.description || cmd.name,
-        options: cmd.options.map(optionJson) };
-      if (path.length === 2) {
-        parent.options.push(leaf);
-      } else {
-        let sub = parent.options.find(
-          (o) => o.type === 2 && o.name === path[1]);
-        if (!sub) {
-          sub = { name: path[1], type: 2,
-            description: path[1], options: [] };
-          parent.options.push(sub);
-        }
-        sub.options.push(leaf);
-      }
-    }
-    for (const cmd of ir.context_menus ?? []) {
-      top.push({
-        name: cmd.name,
-        type: cmd.kind === "context_message" ? 3 : 2,
-      });
-    }
-    return top;
-  };
+  // 💡 登録は全体用とサーバー限定用に分ける
   const showModal = async (interaction, action) => {
     const modal = new ModalBuilder()
       .setCustomId(action.modal)
@@ -1732,7 +1869,24 @@ export async function runDiscord(ir) {
     vm.actions = [];
     vm.runHandler("ready", context({}));
     for (const a of vm.actions) if (a.text) console.log(a.text);
-    await client.application.commands.set(commandJson());
+    const plan = registrationPlan(ir);
+    try {
+      await client.application.commands.set(plan.global);
+    } catch (e) {
+      console.error(
+        `コマンド登録に失敗しました: ${e.message}`);
+    }
+    // 💡 サーバー限定コマンドは指定サーバーへだけ登録する
+    for (const [guildId, commands] of
+        Object.entries(plan.guilds)) {
+      try {
+        await client.application.commands.set(commands, guildId);
+      } catch (e) {
+        console.error(
+          `サーバー ${guildId} へのコマンド登録に` +
+          `失敗しました: ${e.message}`);
+      }
+    }
     // 💡 定時実行: intervalは周期、dailyは次の時刻まで待って周期化
     for (const sc of ir.schedules ?? []) {
       const fire = () => {
@@ -1796,12 +1950,18 @@ export async function runDiscord(ir) {
         userId: message.author.id,
         guildId: message.guildId ?? "",
         channelId: message.channelId,
+        context: message.guildId ? "guild" : "bot_dm",
+        installUser: false,
         permissions: message.member?.permissions?.bitfield ?? null,
+        // 💡 prefixはサーバー単位のBot権限で判定する
+        botPermissions:
+          message.guild?.members?.me?.permissions?.bitfield ??
+          null,
       }, cooldowns);
       if (notice) {
         await message.reply({
           content: notice, allowedMentions: {parse: []}});
-        return;
+        break;
       }
       vm.runPrefixCommand(name, options, base);
       break;
@@ -1865,13 +2025,28 @@ export async function runDiscord(ir) {
               .map(embedRecord),
             embed_count:
               (interaction.targetMessage.embeds ?? []).length };
+      const menuKind = interaction.isUserContextMenuCommand()
+        ? "context_user" : "context_message";
       const menuCmd = (ir.context_menus ?? []).find((c) =>
-        c.name === interaction.commandName);
+        c.name === interaction.commandName &&
+        c.kind === menuKind);
       const menuNotice = commandNotice(ir, menuCmd, {
         userId: interaction.user.id,
         guildId: interaction.guildId ?? "",
         channelId: interaction.channelId,
+        context: interaction.context === 0 ? "guild"
+          : interaction.context === 2 ? "private_channel"
+          : interaction.context === 1 ? "bot_dm"
+          : interaction.guildId ? "guild"
+          : interaction.channel?.type === 3
+            ? "private_channel" : "bot_dm",
+        installUser: Boolean(
+          interaction.authorizingIntegrationOwners?.userId &&
+          !interaction.authorizingIntegrationOwners?.guildId),
         permissions: interaction.memberPermissions?.bitfield ?? null,
+        // 💡 appPermissionsはそのチャンネルでのBotの実効権限
+        botPermissions:
+          interaction.appPermissions?.bitfield ?? null,
       }, cooldowns);
       if (menuNotice) {
         await interaction.reply({
@@ -1905,7 +2080,18 @@ export async function runDiscord(ir) {
       userId: interaction.user.id,
       guildId: interaction.guildId ?? "",
       channelId: interaction.channelId,
+      context: interaction.context === 0 ? "guild"
+        : interaction.context === 2 ? "private_channel"
+        : interaction.context === 1 ? "bot_dm"
+        : interaction.guildId ? "guild"
+        : interaction.channel?.type === 3
+          ? "private_channel" : "bot_dm",
+      installUser: Boolean(
+        interaction.authorizingIntegrationOwners?.userId &&
+        !interaction.authorizingIntegrationOwners?.guildId),
       permissions: interaction.memberPermissions?.bitfield ?? null,
+      botPermissions:
+        interaction.appPermissions?.bitfield ?? null,
     }, cooldowns);
     if (slashNotice) {
       await interaction.reply({

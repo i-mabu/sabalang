@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+- IR実行系の安全機構を全ネイティブ実行系へそろえた。
+  Java・C#・TypeScript実行系でもコマンド実行制限
+  （guild_ids・contexts・guild_only・installs・
+  channel_ids/channel_env・permissions・bot_owner_only・
+  クールダウン）を判定し、Go・Rust・Node.jsを含む全実行系で
+  bot_permissions（Bot側権限）もPython版と同じ意味論・
+  同じ案内文で判定するようにした。登録時はcontexts・
+  integration_types・default_member_permissions
+  （permissionsのみ。bot_permissionsは出さない）を反映し、
+  guild_ids指定は指定サーバーへだけ登録する。IRの
+  command_groupsへ登録用制限メタデータを追加した。
+  TypeScript実行系はdiscord.jsを実接続時だけ読み込む形にし、
+  dry-run起動の中央値は約100ms（Node.js約94ms、同一IRで
+  各7回実測）。制限なしコマンドの高速経路とメンション抑制
+  （allowed_mentions parse:[]）は維持した。実Discord接続での
+  目視確認は未実施
+
 ## v0.35.0 - 2026-12-29
 
 - IR実行系の安全機構を補完した。Go・Rust・Node.js実行系の

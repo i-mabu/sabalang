@@ -340,3 +340,80 @@ test('silent送信のflags', () => {
     undefined,
   );
 });
+
+// 🧪 コマンド実行制限と登録反映
+import {commandNotice, registrationPlan} from '../dist/index.js';
+test('コマンド実行制限と登録反映', () => {
+  const ir = baseIr({
+    bot: {name: 'test', intents: [], prefix: '!',
+      owner_ids: ['111111111111111111'], owner_env: ''},
+  });
+  const cooldowns = new Map();
+  const actor = {
+    userId: '999999999999999999', guildId: '222',
+    channelId: '444', context: 'guild', installUser: false,
+    permissions: 8192n, botPermissions: 8192n,
+  };
+  assert.equal(commandNotice(ir,
+    {name: 'ping', kind: 'slash', body: []}, actor, cooldowns), '');
+  const mod = {name: 'mod', kind: 'slash', body: [],
+    permissions: ['manage_messages'],
+    bot_permissions: ['ban_members']};
+  // 🔐 Botにban_membersが無ければ案内文で拒否する
+  assert.equal(commandNotice(ir, mod, actor, cooldowns),
+    'Botに必要な権限がありません。' +
+    'Botの権限とロール順位を確認してください。');
+  assert.equal(commandNotice(ir, mod,
+    {...actor, botPermissions: 8196n}, cooldowns), '');
+  assert.equal(commandNotice(ir, mod,
+    {...actor, botPermissions: 8n}, cooldowns), '');
+  assert.equal(commandNotice(ir, mod,
+    {...actor, botPermissions: null}, cooldowns), '');
+  const only = {name: 'only', kind: 'slash', body: [],
+    bot_permissions: ['ban_members']};
+  assert.equal(commandNotice(ir, only,
+    {...actor, guildId: '', context: 'bot_dm',
+     botPermissions: 0n}, cooldowns), '');
+  assert.notEqual(commandNotice(ir, only,
+    {...actor, botPermissions: 0n}, cooldowns), '');
+  // 🔐 オーナー・チャンネル・installs・クールダウン
+  const own = {name: 'own', kind: 'slash', body: [],
+    bot_owner_only: true};
+  assert.notEqual(commandNotice(ir, own, actor, cooldowns), '');
+  assert.equal(commandNotice(ir, own,
+    {...actor, userId: '111111111111111111'}, cooldowns), '');
+  assert.notEqual(commandNotice(ir,
+    {name: 'x', kind: 'slash', body: [], channel_ids: ['555']},
+    actor, cooldowns), '');
+  assert.notEqual(commandNotice(ir,
+    {name: 'ping', kind: 'slash', body: []},
+    {...actor, installUser: true}, cooldowns), '');
+  const slow = {name: 'slow', kind: 'slash', body: [],
+    cooldown_seconds: 60, cooldown_scope: 'user',
+    cooldown_rate: 1};
+  assert.equal(commandNotice(ir, slow, actor, cooldowns), '');
+  assert.notEqual(commandNotice(ir, slow, actor, cooldowns), '');
+  // 💡 登録: 表示制御とサーバー限定登録
+  const plan = registrationPlan(baseIr({
+    commands: [
+      {...mod, path: ['mod'], description: 'mod', options: [],
+       contexts: ['guild'], installs: ['guild', 'user']},
+      {name: 'local', path: ['local'], description: 'local',
+       guild_ids: ['222'], options: [], body: []},
+      {name: 'show', path: ['point', 'show'],
+       description: 'show', options: [], body: []},
+    ],
+    command_groups: [{
+      name: 'point', description: 'point',
+      permissions: ['manage_guild'],
+      contexts: ['guild', 'bot_dm'], guild_ids: ['333'],
+      groups: []}],
+  }));
+  assert.equal(plan.global.length, 1);
+  assert.equal(plan.global[0].defaultMemberPermissions, 8192n);
+  assert.deepEqual(plan.global[0].contexts, [0]);
+  assert.deepEqual(plan.global[0].integrationTypes, [0, 1]);
+  assert.equal(plan.guilds['222'].length, 1);
+  assert.equal(plan.guilds['333'].length, 1);
+  assert.equal(plan.guilds['333'][0].defaultMemberPermissions, 32n);
+});

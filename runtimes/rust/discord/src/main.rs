@@ -109,6 +109,8 @@ struct ActorContext {
     member_permissions: Option<u64>,
     // 💡 prefix用: メッセージのmember.roles（ロール権限表で解決）
     member_roles: Vec<String>,
+    // 💡 Bot側の実効権限（app_permissions等、不明はNone）
+    bot_permissions: Option<u64>,
 }
 
 // 💡 権限名→ビット位置（Discord公式の権限フラグ）
@@ -256,6 +258,7 @@ fn needs_restriction_check(
         || !list_field(command, "channel_ids").is_empty()
         || !field_text(command, "channel_env").is_empty()
         || !list_field(command, "permissions").is_empty()
+        || !list_field(command, "bot_permissions").is_empty()
         || bool_field(command, "bot_owner_only")
 }
 
@@ -397,6 +400,27 @@ fn permission_notice(
         && !owner_ids.iter().any(|id| id == &actor.user_id)
     {
         return Some("この操作はBotのオーナーだけが使えます。");
+    }
+    // 🔐 Bot側権限（Python版と同じくpermissionsと
+    // 🔐 bot_permissionsの両方をBotが持つこと。
+    // 🔐 DM・判定材料なしは通す。administratorは全許可）
+    let mut required = list_field(command, "permissions");
+    required.extend(list_field(command, "bot_permissions"));
+    if !actor.guild_id.is_empty() && !required.is_empty() {
+        if let Some(bits) = actor.bot_permissions {
+            let allowed = bits & (1u64 << 3) != 0
+                || required.iter().all(|name| {
+                    permission_bit(&to_text(name))
+                        .map(|bit| bits & (1u64 << bit) != 0)
+                        .unwrap_or(false)
+                });
+            if !allowed {
+                return Some(
+                    "Botに必要な権限がありません。\
+                     Botの権限とロール順位を確認してください。",
+                );
+            }
+        }
     }
     None
 }
@@ -1423,9 +1447,121 @@ fn option_json(option: &Value) -> Value {
     out
 }
 
-// 💡 全コマンド（サブコマンド・context menu含む）の登録形式
-fn commands_json(ir: &Value) -> Value {
-    let mut top: Vec<Value> = Vec::new();
+// 💡 contexts・installs・guild_only・権限を登録へ反映する
+// 🔐 default_member_permissionsはpermissionsだけで、
+// 🔐 bot_permissionsは登録へ出さない（Python版と同じ）
+fn apply_registration_restrictions(entry: &Value, decl: &Value) {
+    let contexts = field(decl, "contexts");
+    if contexts.is_list() {
+        let values: Vec<Value> = contexts
+            .items()
+            .iter()
+            .filter_map(|item| match to_text(item).as_str() {
+                "guild" => Some(Value::Num(0.0)),
+                "bot_dm" => Some(Value::Num(1.0)),
+                "private_channel" => Some(Value::Num(2.0)),
+                _ => None,
+            })
+            .collect();
+        entry.set("contexts", Value::list(values));
+    } else if bool_field(decl, "guild_only") {
+        entry.set(
+            "contexts",
+            Value::list(vec![Value::Num(0.0)]),
+        );
+    }
+    let installs = field(decl, "installs");
+    if installs.is_list() {
+        let values: Vec<Value> = installs
+            .items()
+            .iter()
+            .filter_map(|item| match to_text(item).as_str() {
+                "guild" => Some(Value::Num(0.0)),
+                "user" => Some(Value::Num(1.0)),
+                _ => None,
+            })
+            .collect();
+        entry.set("integration_types", Value::list(values));
+    }
+    let permissions = list_field(decl, "permissions");
+    if !permissions.is_empty() {
+        let mut bits: u64 = 0;
+        for name in &permissions {
+            if let Some(bit) = permission_bit(&to_text(name)) {
+                bits |= 1u64 << bit;
+            }
+        }
+        entry.set(
+            "default_member_permissions",
+            text_value(&bits.to_string()),
+        );
+    }
+}
+
+// 💡 グループ宣言を経路で探す
+fn find_group(ir: &Value, path: &[String]) -> Option<Value> {
+    let mut groups = list_field(ir, "command_groups");
+    let mut found = None;
+    for name in path {
+        found = groups
+            .into_iter()
+            .find(|group| field_text(group, "name") == *name);
+        match &found {
+            Some(group) => groups = list_field(group, "groups"),
+            None => return None,
+        }
+    }
+    found
+}
+
+// 💡 旧IR向けに配下コマンドの共通制限をグループ宣言へ補う
+fn group_decl(ir: &Value, name: &str) -> Value {
+    let group = find_group(ir, &[name.to_string()]);
+    let decl = group.clone().unwrap_or_else(Value::empty_object);
+    if group.is_some()
+        && field(&decl, "guild_ids").is_list()
+    {
+        return decl;
+    }
+    let commands: Vec<Value> = list_field(ir, "commands")
+        .into_iter()
+        .filter(|command| {
+            let path = list_field(command, "path");
+            path.len() > 1 && to_text(&path[0]) == name
+        })
+        .collect();
+    if commands.is_empty() {
+        return decl;
+    }
+    for key in ["guild_ids", "contexts", "installs"] {
+        if decl.get(key).is_some() {
+            continue;
+        }
+        let first = field(&commands[0], key);
+        let same = commands.iter().all(|command| {
+            format!("{:?}", field(command, key))
+                == format!("{:?}", first)
+        });
+        if same && first.is_list() {
+            decl.set(key, first);
+        }
+    }
+    if decl.get("guild_only").is_none()
+        && commands
+            .iter()
+            .all(|command| bool_field(command, "guild_only"))
+    {
+        decl.set("guild_only", Value::Bool(true));
+    }
+    decl
+}
+
+// 💡 登録計画（全体用とサーバー限定用に分ける）
+// 💡 guild_ids指定はそのサーバーへだけ登録し全体には出さない
+fn commands_json(
+    ir: &Value,
+) -> (Value, Vec<(String, Value)>) {
+    let mut top: Vec<(Value, Vec<String>)> = Vec::new();
     let mut parents: HashMap<String, usize> = HashMap::new();
     for command in list_field(ir, "commands") {
         let mut path: Vec<String> = list_field(&command, "path")
@@ -1442,7 +1578,7 @@ fn commands_json(ir: &Value) -> Value {
         let description = field_text(&command, "description");
         if path.len() == 1 {
             let name = field_text(&command, "name");
-            top.push(obj(vec![
+            let entry = obj(vec![
                 ("name", text_value(&name)),
                 (
                     "description",
@@ -1453,22 +1589,22 @@ fn commands_json(ir: &Value) -> Value {
                     }),
                 ),
                 ("options", Value::list(options)),
-            ]));
+            ]);
+            apply_registration_restrictions(&entry, &command);
+            let guild_ids = list_field(&command, "guild_ids")
+                .iter()
+                .map(|id| to_text(id))
+                .collect();
+            top.push((entry, guild_ids));
             continue;
         }
         let parent_index = match parents.get(&path[0]) {
             Some(index) => *index,
             None => {
-                let group = list_field(ir, "command_groups")
-                    .into_iter()
-                    .find(|group| {
-                        field_text(group, "name") == path[0]
-                    });
-                let group_description = group
-                    .as_ref()
-                    .map(|group| field_text(group, "description"))
-                    .unwrap_or_default();
-                top.push(obj(vec![
+                let decl = group_decl(ir, &path[0]);
+                let group_description =
+                    field_text(&decl, "description");
+                let entry = obj(vec![
                     ("name", text_value(&path[0])),
                     (
                         "description",
@@ -1479,7 +1615,13 @@ fn commands_json(ir: &Value) -> Value {
                         }),
                     ),
                     ("options", Value::list(Vec::new())),
-                ]));
+                ]);
+                apply_registration_restrictions(&entry, &decl);
+                let guild_ids = list_field(&decl, "guild_ids")
+                    .iter()
+                    .map(|id| to_text(id))
+                    .collect();
+                top.push((entry, guild_ids));
                 parents.insert(path[0].clone(), top.len() - 1);
                 top.len() - 1
             }
@@ -1498,7 +1640,7 @@ fn commands_json(ir: &Value) -> Value {
             ),
             ("options", Value::list(options)),
         ]);
-        let parent = top[parent_index].clone();
+        let parent = top[parent_index].0.clone();
         let mut parent_options = list_field(&parent, "options");
         if path.len() == 2 {
             parent_options.push(leaf);
@@ -1510,10 +1652,22 @@ fn commands_json(ir: &Value) -> Value {
             let sub_index = match sub_index {
                 Some(index) => index,
                 None => {
+                    let sub_description = find_group(
+                        ir,
+                        &path[..2],
+                    )
+                    .map(|group| {
+                        field_text(&group, "description")
+                    })
+                    .filter(|text| !text.is_empty())
+                    .unwrap_or_else(|| path[1].clone());
                     parent_options.push(obj(vec![
                         ("name", text_value(&path[1])),
                         ("type", Value::Num(2.0)),
-                        ("description", text_value(&path[1])),
+                        (
+                            "description",
+                            text_value(&sub_description),
+                        ),
                         ("options", Value::list(Vec::new())),
                     ]));
                     parent_options.len() - 1
@@ -1527,7 +1681,7 @@ fn commands_json(ir: &Value) -> Value {
         parent.set("options", Value::list(parent_options));
     }
     for menu in list_field(ir, "context_menus") {
-        top.push(obj(vec![
+        let entry = obj(vec![
             ("name", text_value(&field_text(&menu, "name"))),
             (
                 "type",
@@ -1541,9 +1695,42 @@ fn commands_json(ir: &Value) -> Value {
                     },
                 ),
             ),
-        ]));
+        ]);
+        apply_registration_restrictions(&entry, &menu);
+        let guild_ids = list_field(&menu, "guild_ids")
+            .iter()
+            .map(|id| to_text(id))
+            .collect();
+        top.push((entry, guild_ids));
     }
-    Value::list(top)
+    let mut global: Vec<Value> = Vec::new();
+    let mut guilds: Vec<(String, Vec<Value>)> = Vec::new();
+    for (entry, guild_ids) in top {
+        if guild_ids.is_empty() {
+            global.push(entry);
+            continue;
+        }
+        for guild_id in guild_ids {
+            match guilds
+                .iter_mut()
+                .find(|(id, _)| *id == guild_id)
+            {
+                Some((_, commands)) => {
+                    commands.push(entry.clone())
+                }
+                None => {
+                    guilds.push((guild_id, vec![entry.clone()]))
+                }
+            }
+        }
+    }
+    (
+        Value::list(global),
+        guilds
+            .into_iter()
+            .map(|(id, commands)| (id, Value::list(commands)))
+            .collect(),
+    )
 }
 
 // 📌 実接続の実行主体
@@ -1606,6 +1793,8 @@ struct Bot {
     cooldowns: HashMap<String, Vec<Instant>>,
     // 💡 サーバーID→ロールID→権限ビット列（prefixの権限判定用）
     guild_roles: HashMap<String, HashMap<String, u64>>,
+    // 💡 サーバーID→BotのロールID（prefixのBot権限判定用）
+    bot_roles: HashMap<String, Vec<String>>,
     // 💡 BotオーナーのユーザーID（起動時に環境変数から解決）
     owner_ids: Vec<String>,
 }
@@ -2310,7 +2499,8 @@ impl Bot {
         let mut target = Target::none(context);
         self.execute(actions, &mut target);
         // 💡 コマンド登録（全体を置き換える）
-        let commands = commands_json(&self.vm.ir.clone());
+        let (commands, guild_commands) =
+            commands_json(&self.vm.ir.clone());
         match self.rest.request(
             "PUT",
             &format!("/applications/{}/commands", self.app_id),
@@ -2319,6 +2509,27 @@ impl Bot {
             Ok(_) => println!("コマンドを登録しました。"),
             Err(message) => {
                 eprintln!("エラー: コマンド登録に失敗しました: {}", message)
+            }
+        }
+        // 💡 サーバー限定コマンドは指定サーバーへだけ登録する
+        for (guild_id, commands) in guild_commands {
+            match self.rest.request(
+                "PUT",
+                &format!(
+                    "/applications/{}/guilds/{}/commands",
+                    self.app_id, guild_id
+                ),
+                Some(&commands),
+            ) {
+                Ok(_) => println!(
+                    "サーバー {} へコマンドを登録しました。",
+                    guild_id
+                ),
+                Err(message) => eprintln!(
+                    "エラー: サーバー {} へのコマンド登録に\
+                     失敗しました: {}",
+                    guild_id, message
+                ),
             }
         }
         self.init_schedules();
@@ -2353,7 +2564,53 @@ impl Bot {
                 }
             }
         }
-        self.guild_roles.insert(guild_id, roles);
+        self.guild_roles.insert(guild_id.clone(), roles);
+        for member in list_field(data, "members") {
+            let user = field(&member, "user");
+            if field_text(&user, "id") == self.user_id
+                && !self.user_id.is_empty()
+            {
+                self.bot_roles.insert(
+                    guild_id.clone(),
+                    list_field(&member, "roles")
+                        .iter()
+                        .map(|role| to_text(role))
+                        .collect(),
+                );
+            }
+        }
+    }
+
+    // 💡 Botメンバーの変更を権限キャッシュへ反映する
+    fn on_guild_member_update(&mut self, data: &Value) {
+        let guild_id = field_text(data, "guild_id");
+        let user = field(data, "user");
+        if guild_id.is_empty()
+            || self.user_id.is_empty()
+            || field_text(&user, "id") != self.user_id
+        {
+            return;
+        }
+        self.bot_roles.insert(
+            guild_id,
+            list_field(data, "roles")
+                .iter()
+                .map(|role| to_text(role))
+                .collect(),
+        );
+    }
+
+    // 💡 サーバー単位のBot権限（覚えていなければNoneで通す）
+    fn bot_permissions_for(&self, guild_id: &str) -> Option<u64> {
+        let roles = self.guild_roles.get(guild_id)?;
+        let bot_role_ids = self.bot_roles.get(guild_id)?;
+        let mut bits = roles.get(guild_id).copied().unwrap_or(0);
+        for role_id in bot_role_ids {
+            if let Some(role_bits) = roles.get(role_id) {
+                bits |= role_bits;
+            }
+        }
+        Some(bits)
     }
 
     // 💡 ロールの作成・更新・削除を権限表へ反映する
@@ -2500,6 +2757,8 @@ impl Bot {
                         .iter()
                         .map(|role| to_text(role))
                         .collect(),
+                    bot_permissions: self
+                        .bot_permissions_for(&guild_id),
                 };
                 // 🔐 制限・クールダウンに当たれば案内だけ返して終わる
                 if let Some(notice) =
@@ -2615,6 +2874,13 @@ impl Bot {
                     .iter()
                     .map(|role| to_text(role))
                     .collect(),
+                // 💡 app_permissionsはチャンネルでのBotの実効権限
+                bot_permissions: field_text(
+                    data,
+                    "app_permissions",
+                )
+                .parse::<u64>()
+                .ok(),
             }
         };
         let context = self.base_context(vec![
@@ -3393,6 +3659,9 @@ fn gateway_once(
                             | "GUILD_ROLE_DELETE" => {
                                 bot.on_guild_role(&event, &data);
                             }
+                            "GUILD_MEMBER_UPDATE" => {
+                                bot.on_guild_member_update(&data);
+                            }
                             "MESSAGE_CREATE" => {
                                 bot.on_message(&data);
                             }
@@ -3516,6 +3785,7 @@ fn main() {
         started: Instant::now(),
         cooldowns: HashMap::new(),
         guild_roles: HashMap::new(),
+        bot_roles: HashMap::new(),
         owner_ids,
     };
     let mut session = Session {
@@ -3596,6 +3866,7 @@ mod tests {
             user_id: "300000000000000003".to_string(),
             member_permissions: Some(0),
             member_roles: Vec::new(),
+            bot_permissions: None,
         }
     }
 
@@ -3947,5 +4218,142 @@ mod tests {
         assert_eq!(field(&body, "flags").as_num(), Some(64.0));
         remove_flags(&body, 64);
         assert!(body.get("flags").is_none());
+    }
+
+    #[test]
+    fn bot_permissions_are_enforced() {
+        let command = decl(vec![
+            ("permissions", strings(&["manage_messages"])),
+            ("bot_permissions", strings(&["ban_members"])),
+        ]);
+        let mut who = actor();
+        who.member_permissions = Some(1 << 13);
+        who.bot_permissions = Some(1 << 13);
+        // 🔐 Botにban_membersが無ければ案内文で拒否する
+        assert_eq!(
+            restriction_notice(&command, &who, &[], None, None),
+            Some(
+                "Botに必要な権限がありません。\
+                 Botの権限とロール順位を確認してください。"
+            )
+        );
+        who.bot_permissions = Some((1 << 13) | (1 << 2));
+        assert_eq!(
+            restriction_notice(&command, &who, &[], None, None),
+            None
+        );
+        who.bot_permissions = Some(1 << 3);
+        assert_eq!(
+            restriction_notice(&command, &who, &[], None, None),
+            None
+        );
+        // 💡 判定材料なし・DMは通す（Python版と同じ）
+        who.bot_permissions = None;
+        assert_eq!(
+            restriction_notice(&command, &who, &[], None, None),
+            None
+        );
+        let only = decl(vec![(
+            "bot_permissions",
+            strings(&["ban_members"]),
+        )]);
+        assert!(needs_restriction_check(&only, &who));
+        let mut dm = actor();
+        dm.context = "bot_dm";
+        dm.guild_id = String::new();
+        dm.bot_permissions = Some(0);
+        assert_eq!(
+            restriction_notice(&only, &dm, &[], None, None),
+            None
+        );
+    }
+
+    #[test]
+    fn registration_reflects_restrictions() {
+        let ir = obj(vec![
+            (
+                "commands",
+                Value::list(vec![
+                    obj(vec![
+                        ("name", text_value("mod")),
+                        ("path", strings(&["mod"])),
+                        ("description", text_value("mod")),
+                        (
+                            "permissions",
+                            strings(&["manage_messages"]),
+                        ),
+                        (
+                            "bot_permissions",
+                            strings(&["ban_members"]),
+                        ),
+                        ("contexts", strings(&["guild"])),
+                        (
+                            "installs",
+                            strings(&["guild", "user"]),
+                        ),
+                        ("options", Value::list(Vec::new())),
+                    ]),
+                    obj(vec![
+                        ("name", text_value("local")),
+                        ("path", strings(&["local"])),
+                        ("description", text_value("local")),
+                        ("guild_ids", strings(&["222"])),
+                        ("options", Value::list(Vec::new())),
+                    ]),
+                    obj(vec![
+                        ("name", text_value("show")),
+                        ("path", strings(&["point", "show"])),
+                        ("description", text_value("show")),
+                        ("options", Value::list(Vec::new())),
+                    ]),
+                ]),
+            ),
+            (
+                "command_groups",
+                Value::list(vec![obj(vec![
+                    ("name", text_value("point")),
+                    ("description", text_value("point")),
+                    (
+                        "permissions",
+                        strings(&["manage_guild"]),
+                    ),
+                    (
+                        "contexts",
+                        strings(&["guild", "bot_dm"]),
+                    ),
+                    ("guild_ids", strings(&["333"])),
+                    ("groups", Value::list(Vec::new())),
+                ])]),
+            ),
+            ("context_menus", Value::list(Vec::new())),
+        ]);
+        let (global, guilds) = commands_json(&ir);
+        assert_eq!(global.items().len(), 1);
+        let mod_entry = &global.items()[0];
+        // 🔐 default_member_permissionsはpermissionsだけ
+        assert_eq!(
+            field_text(mod_entry, "default_member_permissions"),
+            "8192"
+        );
+        assert_eq!(
+            list_field(mod_entry, "contexts").len(),
+            1
+        );
+        assert_eq!(
+            list_field(mod_entry, "integration_types").len(),
+            2
+        );
+        assert_eq!(guilds.len(), 2);
+        let point = guilds
+            .iter()
+            .find(|(id, _)| id == "333")
+            .expect("333向け登録がある");
+        assert_eq!(
+            field_text(
+                &point.1.items()[0],
+                "default_member_permissions"
+            ),
+            "32"
+        );
     }
 }

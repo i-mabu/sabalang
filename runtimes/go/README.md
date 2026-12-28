@@ -51,10 +51,11 @@ storeの保存先ファイルは、ホストが環境変数
   サブコマンド、context menu、ボタン、選択メニュー、
   モーダル送信、オートコンプリート）、member_join等の
   その他ハンドラ（同名ハンドラがある場合）。
-- コマンド登録: 起動時に `PUT applications/{id}/commands` で
-  スラッシュ・context menuを一括登録します。オプションの
-  選択肢・最小最大・文字数制限・オートコンプリート・
-  guild_only（contexts）を含みます。
+- コマンド登録: 起動時に全体用とサーバー限定用を分けて
+  登録します。オプションの選択肢・最小最大・文字数制限・
+  オートコンプリートに加え、contexts・integration_types・
+  default_member_permissions（permissionsのみ）を反映し、
+  guild_ids指定は指定サーバーへだけ出します。
 - アクション: reply / followup / update / send /
   edit_message / typing / defer / show_modal / log /
   disable_components / remind。ephemeral、Embed、ボタン、
@@ -110,6 +111,13 @@ Go実行系でもこの前提は変わりません。
   あります。
 - エラー文は日本語で、近い名前が1件だけある場合は
   「もしかして」候補を出します。
+- コマンド実行制限（guild_ids・contexts・guild_only・
+  installs・channel_ids/channel_env・permissions・
+  bot_permissions・bot_owner_only・クールダウン）は
+  Python版と同じ意味論・案内文で判定します。制限なし
+  コマンドは判定を省略します。owner_env・channel_envで
+  指定された環境変数だけを制限判定に読み、秘密らしい名前は
+  使わず、値は表示しません。
 
 ## 💡 残件
 
@@ -125,13 +133,9 @@ Go実行系でもこの前提は変わりません。
   そのまま表示します。
 - 添付ファイルのアップロード、Components V2レイアウト、
   ボイス接続はIR未対応です。
-- コマンドのdefault_member_permissions（権限宣言からの
-  登録時制限）は未対応です。実行時の制限判定
-  （guild_ids・channel_ids/channel_env・permissions・
-  bot_owner_only・guild_only/contexts・クールダウン）は
-  Python版と同じ意味論で行い、制限なしコマンドは
-  判定を省略する高速経路を通ります。prefixコマンドで
-  権限の判定材料が取れない場合は安全側に倒して拒否します。
+- prefixコマンドで実行者権限の判定材料が取れない場合は
+  安全側に倒して拒否します。Bot側権限の判定材料が不明な
+  場合はPython版と同じく通します。
 - owner_onlyとページ状態はメモリ保持のため、再起動を
   またいだ部品操作では効きません（ボタン・選択メニュー
   自体のハンドラは再起動後も動きます）。

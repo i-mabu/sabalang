@@ -85,9 +85,16 @@ SABA_IR_STORE_PATH=/tmp/saba-store.json \
 - ready／messageCreate／interactionCreate（スラッシュコマンド、
   command_groupの入れ子、context menu、ボタン、選択メニュー、
   モーダル送信）
-- スラッシュコマンドとcontext menuのグローバル登録（オプション型・
-  選択肢・最小／最大・文字数制限・channel_types・contexts・
-  integration_types・ローカライズ名を含む）
+- スラッシュコマンドとcontext menuの登録（全体用と
+  サーバー限定用を分け、オプション型・選択肢・最小／最大・
+  文字数制限・channel_types・contexts・integration_types・
+  default_member_permissions・ローカライズ名を含む。
+  guild_ids指定は指定サーバーへだけ登録）
+- コマンド実行制限（guild_ids・contexts・guild_only・
+  installs・channel_ids/channel_env・permissions・
+  bot_permissions・bot_owner_only・クールダウン）を
+  Python版と同じ意味論・案内文で判定。制限なしコマンドは
+  判定を省略
 - reply／followup／update／send／edit_message／typing／defer／
   show_modal／disable_components、Embed・ボタン・選択メニュー・
   投票・返信参照・メディアURL・ステッカーの送信
@@ -111,9 +118,11 @@ SABA_IR_STORE_PATH=/tmp/saba-store.json \
 - 任意コード実行、無制限のファイル／ネットワークアクセス、プロセス
   起動、環境変数読み取りの逃げ道は、中間表現の命令にも実行系の
   機能にも入れていません。
-- 読む環境変数は、実接続時の `DISCORD_TOKEN` と、ホストがstore
-  保存先を指定する `SABA_IR_STORE_PATH` だけです。トークンは
-  ログやエラーへ出しません。
+- 読む環境変数は、実接続時の `DISCORD_TOKEN`、ホストがstore
+  保存先を指定する `SABA_IR_STORE_PATH`、制限判定で
+  owner_env・channel_envに指定されたものだけです。
+  秘密らしい名前は制限判定に使わず、値は表示しません。
+  トークンはログやエラーへ出しません。
 - 接続先は固定です。REST APIは `discord.com` のみ、Gatewayは
   Discord APIが返した `discord.com`／`discord.gg` 系ホストの
   `wss` だけへ接続します。プログラムから接続先は変えられません。
@@ -139,19 +148,19 @@ SABA_IR_STORE_PATH=/tmp/saba-store.json \
 - ready／message／button／select／modal以外のハンドライベント
   （presence_update等）は受け付けません
 - オートコンプリートの候補返却（空の候補を返します）
-- コマンドの権限宣言（permissions）の登録への反映と、
-  ギルド限定コマンド登録（グローバル登録のみ）
 - owner_only／timeoutの記録はプロセス内のみ（再起動後は効きません）
 - botのpresence（ステータス・アクティビティ）表示
 
 ## 🧪 CIコマンド
 
-CIの `java-runtime` ジョブで次を実行します（javac、dry-run出力の
-Node.js実行系との一致、トークンなし時の日本語エラー確認）。
+CIの `java-runtime` ジョブで次を実行します（javac、制限判定
+テスト、dry-run出力のNode.js実行系との一致、トークンなし時の
+日本語エラー確認）。
 
 ```bash
 PYTHONPATH=src python3 -m sabalang.cli compile examples/ir-bot.saba --out /tmp/ir-bot.ir.json
-javac -encoding UTF-8 -d /tmp/saba-java runtimes/java/SabaVm.java
+javac -encoding UTF-8 -d /tmp/saba-java runtimes/java/SabaVm.java runtimes/java/SabaVmRestrictionsTest.java
+java -cp /tmp/saba-java SabaVmRestrictionsTest
 java -cp /tmp/saba-java SabaVm /tmp/ir-bot.ir.json --dry-run
 env -u DISCORD_TOKEN java -cp /tmp/saba-java SabaVm /tmp/ir-bot.ir.json
 ```

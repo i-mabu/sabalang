@@ -45,11 +45,18 @@ var permissionBits = map[string]uint{
 
 // 📌 実行者と文脈（制限判定の入力）
 type actorContext struct {
-	userID      string
-	guildID     string
-	channelID   string
-	permissions string
-	hasPerms    bool
+	userID         string
+	guildID        string
+	channelID      string
+	// 💡 "guild" / "bot_dm" / "private_channel"
+	context        string
+	installUser    bool
+	permissions    string
+	hasPerms       bool
+	memberRoleIDs  []string
+	// 💡 Bot側の実効権限（interactionのapp_permissions等）
+	botPermissions string
+	hasBotPerms    bool
 }
 
 // 💡 文字列リストに値があるか
@@ -68,32 +75,45 @@ func envList(name string) []string {
 	if strings.TrimSpace(raw) == "" {
 		return nil
 	}
-	var out []string
-	for _, part := range strings.Split(raw, ",") {
-		part = strings.TrimSpace(part)
-		if part != "" {
-			out = append(out, part)
-		}
-	}
-	return out
+	return strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ' ' || r == '\t' ||
+			r == '\n' || r == '\r'
+	})
 }
 
 // 🔐 秘密らしい環境変数名は所有者指定に使わない
 func isSecretEnvName(name string) bool {
-	upper := strings.ToUpper(name)
-	for _, word := range []string{
-		"TOKEN", "SECRET", "PASSWORD", "PASSWD",
-		"API_KEY", "PRIVATE", "CREDENTIAL"} {
-		if strings.Contains(upper, word) {
+	parts := map[string]bool{
+		"TOKEN": true, "SECRET": true, "PASSWORD": true,
+		"PASSWD": true, "PRIVATE": true, "CREDENTIAL": true,
+		"CREDENTIALS": true, "KEY": true, "AUTH": true,
+		"SESSION": true, "COOKIE": true, "BEARER": true,
+		"DSN": true, "OAUTH": true, "JWT": true}
+	for _, part := range strings.Split(
+		strings.ToUpper(name), "_") {
+		if parts[part] {
 			return true
 		}
 	}
 	return false
 }
 
+// 💡 ユーザーIDらしい形か（17〜20桁の数字、Python版と同じ）
+func isUserID(value string) bool {
+	if len(value) < 17 || len(value) > 20 {
+		return false
+	}
+	for _, r := range value {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // 🔐 Botオーナーかどうか（未設定時は常にfalse、安全側）
 func (c *discordClient) isBotOwner(userID string) bool {
-	if userID == "" {
+	if !isUserID(userID) {
 		return false
 	}
 	if containsText(list(c.ir.Bot, "owner_ids"), userID) {
@@ -206,43 +226,84 @@ func commandQualifiedName(cmd map[string]interface{}) string {
 // 🔐 判定順はPython版と同じ: 文脈→チャンネル→権限→所有者→クールダウン
 func (c *discordClient) commandNotice(
 	cmd map[string]interface{}, actor actorContext) string {
-	if cmd == nil || cmd["_restricted"] == false {
+	if cmd == nil {
 		return ""
 	}
-	// 💡 文脈・サーバー指定
+	if cmd["_restricted"] == false && !actor.installUser {
+		return ""
+	}
+	// 💡 文脈・インストール・サーバー指定
+	installs, installsKnown := cmd["installs"].([]interface{})
+	install := "guild"
+	if actor.installUser {
+		install = "user"
+	}
+	if installsKnown {
+		if !containsText(installs, install) {
+			if actor.installUser {
+				return "このコマンドはユーザー" +
+					"インストールでは使えません。"
+			}
+			return "このコマンドはサーバーへの" +
+				"インストールでは使えません。"
+		}
+	} else if actor.installUser {
+		return "このコマンドはユーザー" +
+			"インストールでは使えません。"
+	}
+	context := actor.context
+	if context == "" {
+		context = "bot_dm"
+		if actor.guildID != "" {
+			context = "guild"
+		}
+	}
 	guildIDs := list(cmd, "guild_ids")
 	if len(guildIDs) > 0 {
-		if actor.guildID == "" ||
+		if context != "guild" ||
 			!containsText(guildIDs, actor.guildID) {
 			return "このコマンドはこのサーバーでは使えません。"
 		}
 	} else if contexts, ok := cmd["contexts"].([]interface{}); ok {
-		context := "bot_dm"
-		if actor.guildID != "" {
-			context = "guild"
-		}
 		if !containsText(contexts, context) {
 			if context == "guild" {
 				return "このコマンドはサーバー内では使えません。"
 			}
 			return "このコマンドはサーバー内だけで使えます。"
 		}
-	} else if cmd["guild_only"] == true && actor.guildID == "" {
+	} else if cmd["guild_only"] == true && context != "guild" {
 		return "このコマンドはサーバー内だけで使えます。"
 	}
-	// 💡 チャンネル制限（env指定時は環境変数で上書き、
-	// 💡 未設定なら空リスト＝どこでも使えない安全側）
+	// 💡 チャンネル制限（env設定時は上書き、未設定で
+	// 💡 宣言側IDがあればそちら、無ければ空＝どこでも不可）
 	channelIDs := list(cmd, "channel_ids")
 	channelEnv := str(cmd, "channel_env")
 	if len(channelIDs) > 0 || channelEnv != "" {
 		allowed := map[string]bool{}
-		if channelEnv != "" {
+		for _, v := range channelIDs {
+			allowed[toText(v)] = true
+		}
+		if channelEnv != "" && !isSecretEnvName(channelEnv) {
+			envIDs := []string{}
 			for _, id := range envList(channelEnv) {
-				allowed[id] = true
+				digits := id != ""
+				for _, r := range id {
+					if r < '0' || r > '9' {
+						digits = false
+					}
+				}
+				if digits {
+					envIDs = append(envIDs, id)
+				}
 			}
-		} else {
-			for _, v := range channelIDs {
-				allowed[toText(v)] = true
+			if len(envIDs) > 0 {
+				allowed = map[string]bool{}
+				for _, id := range envIDs {
+					allowed[id] = true
+				}
+			} else if strings.TrimSpace(
+				os.Getenv(channelEnv)) != "" {
+				allowed = map[string]bool{}
 			}
 		}
 		if !allowed[actor.channelID] {
@@ -252,7 +313,7 @@ func (c *discordClient) commandNotice(
 	// 🔐 権限（administratorは全許可、判定材料が無ければ拒否）
 	permissions := list(cmd, "permissions")
 	if len(permissions) > 0 {
-		if actor.guildID == "" || !actor.hasPerms {
+		if context != "guild" || !actor.hasPerms {
 			return "このコマンドを使う権限がありません。"
 		}
 		bits, err := strconv.ParseUint(
@@ -273,6 +334,30 @@ func (c *discordClient) commandNotice(
 	if cmd["bot_owner_only"] == true &&
 		!c.isBotOwner(actor.userID) {
 		return "この操作はBotのオーナーだけが使えます。"
+	}
+	// 🔐 Bot側権限（Python版と同じくpermissionsと
+	// 🔐 bot_permissionsの両方をBotが持つこと。
+	// 🔐 DM・判定材料なしは通す。administratorは全許可）
+	required := append(list(cmd, "permissions"),
+		list(cmd, "bot_permissions")...)
+	if actor.guildID != "" && len(required) > 0 &&
+		actor.hasBotPerms {
+		bits, err := strconv.ParseUint(
+			strings.TrimSpace(actor.botPermissions), 10, 64)
+		if err != nil {
+			return "Botに必要な権限がありません。" +
+				"Botの権限とロール順位を確認してください。"
+		}
+		if bits&(1<<3) == 0 {
+			for _, pv := range required {
+				bit, known := permissionBits[toText(pv)]
+				if !known || bits&(1<<bit) == 0 {
+					return "Botに必要な権限がありません。" +
+						"Botの権限とロール順位を" +
+						"確認してください。"
+				}
+			}
+		}
 	}
 	// 💡 クールダウン（最後に数える）
 	if remaining := c.cooldowns.check(
@@ -320,9 +405,58 @@ func markRestricted(cmd map[string]interface{}) {
 		len(list(cmd, "channel_ids")) > 0 ||
 		str(cmd, "channel_env") != "" ||
 		len(list(cmd, "permissions")) > 0 ||
+		len(list(cmd, "bot_permissions")) > 0 ||
 		cmd["bot_owner_only"] == true ||
 		cmd["guild_only"] == true ||
 		cmd["contexts"] != nil ||
+		cmd["installs"] != nil ||
 		asFloat(cmd["cooldown_seconds"]) > 0
 	cmd["_restricted"] = restricted
+}
+
+// 💡 権限名リストをdefault_member_permissionsの文字列にする
+// 🔐 bot_permissionsは登録へ出さない（Python版と同じ）
+func defaultMemberPermissions(cmd map[string]interface{}) string {
+	permissions := list(cmd, "permissions")
+	if len(permissions) == 0 {
+		return ""
+	}
+	var bits uint64
+	for _, pv := range permissions {
+		if bit, known := permissionBits[toText(pv)]; known {
+			bits |= 1 << bit
+		}
+	}
+	return strconv.FormatUint(bits, 10)
+}
+
+// 💡 contexts・installs・guild_onlyを登録用フィールドへ反映する
+func applyRegistrationRestrictions(
+	entry, cmd map[string]interface{}) {
+	contextNumbers := map[string]int{
+		"guild": 0, "bot_dm": 1, "private_channel": 2}
+	if contexts, ok := cmd["contexts"].([]interface{}); ok {
+		values := []interface{}{}
+		for _, cv := range contexts {
+			if num, known := contextNumbers[toText(cv)]; known {
+				values = append(values, num)
+			}
+		}
+		entry["contexts"] = values
+	} else if cmd["guild_only"] == true {
+		entry["contexts"] = []interface{}{0}
+	}
+	installNumbers := map[string]int{"guild": 0, "user": 1}
+	if installs, ok := cmd["installs"].([]interface{}); ok {
+		values := []interface{}{}
+		for _, iv := range installs {
+			if num, known := installNumbers[toText(iv)]; known {
+				values = append(values, num)
+			}
+		}
+		entry["integration_types"] = values
+	}
+	if value := defaultMemberPermissions(cmd); value != "" {
+		entry["default_member_permissions"] = value
+	}
 }

@@ -44,6 +44,40 @@ class IrTest(unittest.TestCase):
         self.assertEqual(ir["bot"]["owner_ids"], [])
         self.assertTrue(ir["commands"][0]["bot_owner_only"])
 
+    def test_ir_command_group_restriction_fields(self):
+        # 💡 登録表示制御用にグループ制限をIRへ運ぶ
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "group.saba"
+            src.write_text(
+                'bot "x" {\n  intents guilds\n}\n'
+                'command_group admin {\n'
+                '  description "管理"\n'
+                '  permission manage_guild\n'
+                '  bot_permission ban_members\n'
+                '  bot_owner_only\n'
+                '  contexts guild\n'
+                '  installs guild\n'
+                '  guilds "300000000000000001"\n'
+                '  only_in_channels "200000000000000001"\n'
+                '  only_in_channel_env "ADMIN_CHANNEL_IDS"\n'
+                '  command clear {\n'
+                '    description "消す"\n'
+                '    reply "ok"\n  }\n}\n',
+                encoding="utf-8")
+            ir = compile_program(load_program(str(src)))
+        group = ir["command_groups"][0]
+        self.assertEqual(group["permissions"], ["manage_guild"])
+        self.assertEqual(group["bot_permissions"], ["ban_members"])
+        self.assertTrue(group["bot_owner_only"])
+        self.assertEqual(group["contexts"], ["guild"])
+        self.assertEqual(group["installs"], ["guild"])
+        self.assertEqual(group["guild_ids"],
+                         ["300000000000000001"])
+        self.assertEqual(group["channel_ids"],
+                         ["200000000000000001"])
+        self.assertEqual(group["channel_env"],
+                         "ADMIN_CHANNEL_IDS")
+
     def test_python_vm_runs_ping_and_echo(self):
         vm = IrVm(_ir("ping.saba"))
         vm.run_handler("ready", CTX)

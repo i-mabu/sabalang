@@ -46,6 +46,9 @@ type discordClient struct {
 	guildNames  map[string]string
 	knownGuilds map[string]bool
 	channels    map[string]map[string]interface{}
+	// 💡 prefix判定用: サーバー→ロールID→権限ビット列とBotのロール
+	guildRoles map[string]map[string]uint64
+	botRoles   map[string][]string
 
 	readyDone      bool
 	schedulesOn    bool
@@ -90,6 +93,8 @@ func newDiscordClient(ir *IR, vm *VM, token string) *discordClient {
 		guildNames:     map[string]string{},
 		knownGuilds:    map[string]bool{},
 		channels:       map[string]map[string]interface{}{},
+		guildRoles:     map[string]map[string]uint64{},
+		botRoles:       map[string][]string{},
 		reminderTimers: map[string]*time.Timer{},
 		ownerOnly:      map[string]string{},
 		pageStates:     map[string]*pageState{},
@@ -901,9 +906,89 @@ func (c *discordClient) groupDescription(path []string) string {
 	return path[len(path)-1]
 }
 
+// 💡 最上位グループ宣言を探す（登録時の制限反映用）
+func (c *discordClient) topGroup(
+	name string) map[string]interface{} {
+	for _, group := range c.ir.CommandGroups {
+		if str(group, "name") == name {
+			return group
+		}
+	}
+	return nil
+}
+
+// 💡 旧IR（グループに制限情報なし）向けに配下コマンドから
+// 💡 共通の制限を導く。全件で一致する場合だけ使う
+func (c *discordClient) derivedGroupRestrictions(
+	name string) map[string]interface{} {
+	var cmds []map[string]interface{}
+	for _, cmd := range c.ir.Commands {
+		path := list(cmd, "path")
+		if len(path) > 1 && toText(path[0]) == name {
+			cmds = append(cmds, cmd)
+		}
+	}
+	out := map[string]interface{}{}
+	if len(cmds) == 0 {
+		return out
+	}
+	for _, key := range []string{
+		"guild_ids", "contexts", "installs"} {
+		first := fmt.Sprintf("%v", cmds[0][key])
+		same := true
+		for _, cmd := range cmds[1:] {
+			if fmt.Sprintf("%v", cmd[key]) != first {
+				same = false
+			}
+		}
+		if same && cmds[0][key] != nil {
+			out[key] = cmds[0][key]
+		}
+	}
+	if cmds[0]["guild_only"] == true {
+		same := true
+		for _, cmd := range cmds[1:] {
+			if cmd["guild_only"] != true {
+				same = false
+			}
+		}
+		if same {
+			out["guild_only"] = true
+		}
+	}
+	return out
+}
+
+// 📌 登録計画（全体用とサーバー限定用に分ける）
+// 💡 guild_ids指定はそのサーバーへだけ登録し、全体には出さない
+type registrationPlan struct {
+	global []interface{}
+	guilds map[string][]interface{}
+}
+
 // 📌 スラッシュ・context menuコマンドの登録用JSONを組み立てる
 func (c *discordClient) commandJSON() []interface{} {
-	top := []interface{}{}
+	return c.registrationPlan().global
+}
+
+// 💡 登録計画を組み立てる
+func (c *discordClient) registrationPlan() registrationPlan {
+	plan := registrationPlan{
+		global: []interface{}{},
+		guilds: map[string][]interface{}{}}
+	// 💡 最上位エントリの登録先を決めて振り分ける
+	place := func(entry, decl map[string]interface{}) {
+		guildIDs := list(decl, "guild_ids")
+		if len(guildIDs) == 0 {
+			plan.global = append(plan.global, entry)
+			return
+		}
+		for _, gv := range guildIDs {
+			guildID := toText(gv)
+			plan.guilds[guildID] = append(
+				plan.guilds[guildID], entry)
+		}
+	}
 	byPath := map[string]map[string]interface{}{}
 	for _, cmd := range c.ir.Commands {
 		var path []string
@@ -925,10 +1010,8 @@ func (c *discordClient) commandJSON() []interface{} {
 			entry := map[string]interface{}{
 				"name":        str(cmd, "name"),
 				"description": description, "options": options}
-			if cmd["guild_only"] == true {
-				entry["contexts"] = []interface{}{0}
-			}
-			top = append(top, entry)
+			applyRegistrationRestrictions(entry, cmd)
+			place(entry, cmd)
 			continue
 		}
 		parent, exists := byPath[path[0]]
@@ -937,8 +1020,27 @@ func (c *discordClient) commandJSON() []interface{} {
 				"name":        path[0],
 				"description": c.groupDescription(path[:1]),
 				"options":     []interface{}{}}
+			decl := c.topGroup(path[0])
+			if decl == nil {
+				decl = c.derivedGroupRestrictions(path[0])
+			} else if decl["guild_ids"] == nil &&
+				decl["contexts"] == nil {
+				// 💡 旧IRのグループは配下から共通制限を補う
+				derived := c.derivedGroupRestrictions(path[0])
+				merged := map[string]interface{}{}
+				for k, v := range decl {
+					merged[k] = v
+				}
+				for k, v := range derived {
+					if merged[k] == nil {
+						merged[k] = v
+					}
+				}
+				decl = merged
+			}
+			applyRegistrationRestrictions(parent, decl)
 			byPath[path[0]] = parent
-			top = append(top, parent)
+			place(parent, decl)
 		}
 		leaf := map[string]interface{}{
 			"name": path[len(path)-1], "type": 1,
@@ -973,23 +1075,35 @@ func (c *discordClient) commandJSON() []interface{} {
 		}
 		entry := map[string]interface{}{
 			"name": str(cmd, "name"), "type": typ}
-		if cmd["guild_only"] == true {
-			entry["contexts"] = []interface{}{0}
-		}
-		top = append(top, entry)
+		applyRegistrationRestrictions(entry, cmd)
+		place(entry, cmd)
 	}
-	return top
+	return plan
 }
 
 // 💡 コマンドを一括登録する（失敗してもBot自体は止めない）
 func (c *discordClient) registerCommands() {
-	commands := c.commandJSON()
+	plan := c.registrationPlan()
 	path := "/applications/" + url.PathEscape(c.appID) + "/commands"
-	if _, _, err := c.rest("PUT", path, commands); err != nil {
+	if _, _, err := c.rest("PUT", path, plan.global); err != nil {
 		c.logf("コマンド登録に失敗しました: %v", err)
-		return
+	} else {
+		c.logf("コマンドを %d 件登録しました。", len(plan.global))
 	}
-	c.logf("コマンドを %d 件登録しました。", len(commands))
+	// 💡 サーバー限定コマンドは指定サーバーへだけ登録する
+	for guildID, commands := range plan.guilds {
+		guildPath := "/applications/" +
+			url.PathEscape(c.appID) + "/guilds/" +
+			url.PathEscape(guildID) + "/commands"
+		if _, _, err := c.rest(
+			"PUT", guildPath, commands); err != nil {
+			c.logf("サーバー %s へのコマンド登録に"+
+				"失敗しました: %v", guildID, err)
+			continue
+		}
+		c.logf("サーバー %s へコマンドを %d 件"+
+			"登録しました。", guildID, len(commands))
+	}
 }
 
 // 💡 絵文字指定をDiscordのemojiオブジェクトにする
@@ -2095,6 +2209,8 @@ func (c *discordClient) dispatchEvent(event string,
 		c.cacheMu.Lock()
 		delete(c.knownGuilds, guildID)
 		delete(c.guildNames, guildID)
+		delete(c.guildRoles, guildID)
+		delete(c.botRoles, guildID)
 		c.cacheMu.Unlock()
 		if c.hasHandler("guild_leave") {
 			ctx := c.baseContext(map[string]interface{}{
@@ -2102,6 +2218,10 @@ func (c *discordClient) dispatchEvent(event string,
 			c.runSimpleHandler("guild_leave", ctx, &execContext{
 				guildID: guildID, base: ctx})
 		}
+	case "GUILD_ROLE_CREATE", "GUILD_ROLE_UPDATE",
+		"GUILD_ROLE_DELETE", "GUILD_MEMBER_UPDATE":
+		c.cacheRoleEvent(event, data)
+		c.dispatchGeneric(event, data)
 	case "CHANNEL_CREATE", "CHANNEL_UPDATE":
 		c.cacheChannel(data)
 		c.dispatchGeneric(event, data)
@@ -2134,6 +2254,66 @@ func (c *discordClient) cacheGuild(data map[string]interface{}) {
 		c.channels[str(thread, "id")] = map[string]interface{}{
 			"name": str(thread, "name"), "guild_id": guildID,
 			"type": thread["type"]}
+	}
+	if guildID != "" {
+		roles := map[string]uint64{}
+		for _, rv := range list(data, "roles") {
+			role := obj(rv)
+			bits, err := strconv.ParseUint(
+				str(role, "permissions"), 10, 64)
+			if err == nil && str(role, "id") != "" {
+				roles[str(role, "id")] = bits
+			}
+		}
+		if len(roles) > 0 {
+			c.guildRoles[guildID] = roles
+		}
+		for _, mv := range list(data, "members") {
+			member := obj(mv)
+			user := obj(member["user"])
+			if user == nil || str(user, "id") != c.botID {
+				continue
+			}
+			roleIDs := []string{}
+			for _, rv := range list(member, "roles") {
+				roleIDs = append(roleIDs, toText(rv))
+			}
+			c.botRoles[guildID] = roleIDs
+		}
+	}
+}
+
+// 💡 ロールとBotメンバーの変更を権限キャッシュへ反映する
+func (c *discordClient) cacheRoleEvent(
+	event string, data map[string]interface{}) {
+	guildID := str(data, "guild_id")
+	if guildID == "" {
+		return
+	}
+	c.cacheMu.Lock()
+	defer c.cacheMu.Unlock()
+	switch event {
+	case "GUILD_ROLE_CREATE", "GUILD_ROLE_UPDATE":
+		role := obj(data["role"])
+		bits, err := strconv.ParseUint(
+			str(role, "permissions"), 10, 64)
+		if err == nil && str(role, "id") != "" {
+			if c.guildRoles[guildID] == nil {
+				c.guildRoles[guildID] = map[string]uint64{}
+			}
+			c.guildRoles[guildID][str(role, "id")] = bits
+		}
+	case "GUILD_ROLE_DELETE":
+		delete(c.guildRoles[guildID], str(data, "role_id"))
+	case "GUILD_MEMBER_UPDATE":
+		user := obj(data["user"])
+		if user != nil && str(user, "id") == c.botID {
+			roleIDs := []string{}
+			for _, rv := range list(data, "roles") {
+				roleIDs = append(roleIDs, toText(rv))
+			}
+			c.botRoles[guildID] = roleIDs
+		}
 	}
 }
 
@@ -2248,7 +2428,7 @@ func (c *discordClient) handleMessage(data map[string]interface{}) {
 			}
 			if notice := c.commandNotice(
 				c.vm.findPrefixCommand(name),
-				actorFromMessage(data)); notice != "" {
+				c.actorFromMessage(data)); notice != "" {
 				c.sendNotice(exec, notice)
 				return nil
 			}
@@ -2363,6 +2543,35 @@ func actorFromInteraction(data map[string]interface{}) actorContext {
 		guildID:   str(data, "guild_id"),
 		channelID: str(data, "channel_id"),
 	}
+	// 💡 app_permissionsはそのチャンネルでのBotの実効権限
+	if perms, ok := data["app_permissions"]; ok {
+		actor.botPermissions = toText(perms)
+		actor.hasBotPerms = true
+	}
+	switch int(asFloat(data["context"])) {
+	case 0:
+		if data["context"] != nil {
+			actor.context = "guild"
+		}
+	case 1:
+		actor.context = "bot_dm"
+	case 2:
+		actor.context = "private_channel"
+	}
+	if actor.context == "" {
+		actor.context = "bot_dm"
+		if actor.guildID != "" {
+			actor.context = "guild"
+		} else if channel := obj(data["channel"]); channel != nil &&
+			int(asFloat(channel["type"])) == 3 {
+			actor.context = "private_channel"
+		}
+	}
+	if owners := obj(data["authorizing_integration_owners"]); owners != nil {
+		_, hasUser := owners["1"]
+		_, hasGuild := owners["0"]
+		actor.installUser = hasUser && !hasGuild
+	}
 	member := obj(data["member"])
 	if member != nil {
 		if perms, ok := member["permissions"]; ok {
@@ -2371,6 +2580,10 @@ func actorFromInteraction(data map[string]interface{}) actorContext {
 		}
 		if user := obj(member["user"]); user != nil {
 			actor.userID = str(user, "id")
+		}
+		for _, rv := range list(member, "roles") {
+			actor.memberRoleIDs = append(
+				actor.memberRoleIDs, toText(rv))
 		}
 	}
 	if actor.userID == "" {
@@ -2382,7 +2595,8 @@ func actorFromInteraction(data map[string]interface{}) actorContext {
 }
 
 // 🔐 メッセージから実行者を取り出す（制限判定用）
-func actorFromMessage(data map[string]interface{}) actorContext {
+func (c *discordClient) actorFromMessage(
+	data map[string]interface{}) actorContext {
 	actor := actorContext{
 		guildID:   str(data, "guild_id"),
 		channelID: str(data, "channel_id"),
@@ -2395,6 +2609,44 @@ func actorFromMessage(data map[string]interface{}) actorContext {
 			actor.permissions = toText(perms)
 			actor.hasPerms = true
 		}
+		for _, rv := range list(member, "roles") {
+			actor.memberRoleIDs = append(
+				actor.memberRoleIDs, toText(rv))
+		}
+	}
+	actor.context = "bot_dm"
+	if actor.guildID != "" {
+		actor.context = "guild"
+	}
+	// 💡 実行者権限が無い場合はロール表で解決する
+	// 💡 （MESSAGE_CREATEのmemberには通常含まれない）
+	if !actor.hasPerms && actor.guildID != "" {
+		c.cacheMu.RLock()
+		if roles, known := c.guildRoles[actor.guildID]; known {
+			bits := roles[actor.guildID]
+			for _, roleID := range actor.memberRoleIDs {
+				bits |= roles[roleID]
+			}
+			actor.permissions = strconv.FormatUint(bits, 10)
+			actor.hasPerms = true
+		}
+		c.cacheMu.RUnlock()
+	}
+	// 💡 Bot側権限はGUILD_CREATEで覚えたロール表から出す。
+	// 💡 覚えていない場合は不明として通す（Python版と同じ）
+	if actor.guildID != "" {
+		c.cacheMu.RLock()
+		roles, rolesKnown := c.guildRoles[actor.guildID]
+		botRoleIDs, botKnown := c.botRoles[actor.guildID]
+		if rolesKnown && botKnown {
+			bits := roles[actor.guildID]
+			for _, roleID := range botRoleIDs {
+				bits |= roles[roleID]
+			}
+			actor.botPermissions = strconv.FormatUint(bits, 10)
+			actor.hasBotPerms = true
+		}
+		c.cacheMu.RUnlock()
 	}
 	return actor
 }

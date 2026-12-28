@@ -81,6 +81,21 @@ internal sealed class DiscordBot
     private readonly List<Timer> _timers = new List<Timer>();
     private readonly HashSet<string> _guildIds =
         new HashSet<string>();
+    // 💡 制限判定の索引と記録（起動時に事前計算する）
+    private readonly Dictionary<string, Value> _slashCommands =
+        new Dictionary<string, Value>();
+    private readonly Dictionary<string, Value> _contextMenus =
+        new Dictionary<string, Value>();
+    private readonly HashSet<Value> _restrictedCommands =
+        new HashSet<Value>();
+    private readonly CooldownTracker _cooldowns =
+        new CooldownTracker();
+    // 💡 prefix判定用: サーバー→ロールID→権限とBotのロール
+    private readonly Dictionary<string,
+        Dictionary<string, ulong>> _guildRoles =
+        new Dictionary<string, Dictionary<string, ulong>>();
+    private readonly Dictionary<string, List<string>> _botRoles =
+        new Dictionary<string, List<string>>();
     private readonly DateTimeOffset _startedAt =
         DateTimeOffset.UtcNow;
     private string? _applicationId;
@@ -102,6 +117,301 @@ internal sealed class DiscordBot
             new AuthenticationHeaderValue("Bot", token);
         _http.DefaultRequestHeaders.UserAgent.ParseAdd(
             "DiscordBot (SabaLang-CSharpRuntime, 1.0)");
+        foreach (Value command in Util.ArrField(vm.Ir,
+            "commands"))
+        {
+            List<string> path = new List<string>();
+            foreach (Value part in Util.ArrField(command,
+                "path"))
+            {
+                path.Add(Util.ToText(part));
+            }
+            string qualified = path.Count > 0
+                ? string.Join(" ", path)
+                : Util.StrField(command, "name");
+            _slashCommands[qualified] = command;
+            if (CommandRestrictions.IsRestricted(command))
+            {
+                _restrictedCommands.Add(command);
+            }
+        }
+        foreach (Value command in Util.ArrField(vm.Ir,
+            "context_menus"))
+        {
+            string key = Util.StrField(command, "kind") + ":" +
+                Util.StrField(command, "name");
+            _contextMenus[key] = command;
+            if (CommandRestrictions.IsRestricted(command))
+            {
+                _restrictedCommands.Add(command);
+            }
+        }
+        foreach (Value command in Util.ArrField(vm.Ir,
+            "prefix_commands"))
+        {
+            if (CommandRestrictions.IsRestricted(command))
+            {
+                _restrictedCommands.Add(command);
+            }
+        }
+    }
+
+    // 🔐 制限判定。拒否なら案内文、実行できる場合はnull。
+    // 🔐 制限なしは事前計算フラグで判定を省略する
+    private string? CommandNotice(Value? command,
+        ActorContext actor)
+    {
+        if (command == null)
+        {
+            return null;
+        }
+        if (!_restrictedCommands.Contains(command) &&
+            !actor.InstallUser)
+        {
+            return null;
+        }
+        return CommandRestrictions.Notice(_vm.Ir, command,
+            actor, _cooldowns, _guildRoles);
+    }
+
+    // 💡 案内文のreplyアクション（メンション抑制は送信側で付く）
+    private static Value NoticeAction(string text)
+    {
+        Value action = Value.NewRecord();
+        action.Set("kind", Value.FromText("reply"));
+        action.Set("text", Value.FromText(text));
+        action.Set("ephemeral", Value.FromBool(true));
+        return action;
+    }
+
+    // 💡 interactionから実行者を取り出す（制限判定用）
+    private ActorContext ActorFromInteraction(JsonElement data)
+    {
+        ActorContext actor = new ActorContext
+        {
+            GuildId = GetText(data, "guild_id"),
+            ChannelId = GetText(data, "channel_id"),
+        };
+        int? contextValue = GetInt(data, "context");
+        actor.Context = contextValue == 0
+            ? "guild"
+            : contextValue == 2
+                ? "private_channel"
+                : contextValue == 1
+                    ? "bot_dm"
+                    : actor.GuildId.Length > 0
+                        ? "guild"
+                        : "bot_dm";
+        JsonElement owners;
+        if (data.TryGetProperty(
+                "authorizing_integration_owners", out owners))
+        {
+            JsonElement ignored;
+            actor.InstallUser =
+                owners.TryGetProperty("1", out ignored) &&
+                !owners.TryGetProperty("0", out ignored);
+        }
+        JsonElement member;
+        if (data.TryGetProperty("member", out member))
+        {
+            ulong bits;
+            if (ulong.TryParse(GetText(member, "permissions"),
+                    out bits))
+            {
+                actor.MemberPermissions = bits;
+            }
+            JsonElement user;
+            if (member.TryGetProperty("user", out user))
+            {
+                actor.UserId = GetText(user, "id");
+            }
+            actor.MemberRoleIds = RoleIdsOf(member);
+        }
+        if (actor.UserId.Length == 0)
+        {
+            JsonElement user;
+            if (data.TryGetProperty("user", out user))
+            {
+                actor.UserId = GetText(user, "id");
+            }
+        }
+        // 💡 app_permissionsはチャンネルでのBotの実効権限
+        ulong appBits;
+        if (ulong.TryParse(GetText(data, "app_permissions"),
+                out appBits))
+        {
+            actor.BotPermissions = appBits;
+        }
+        return actor;
+    }
+
+    // 💡 メッセージから実行者を取り出す（制限判定用）
+    private ActorContext ActorFromMessage(JsonElement data)
+    {
+        ActorContext actor = new ActorContext
+        {
+            GuildId = GetText(data, "guild_id"),
+            ChannelId = GetText(data, "channel_id"),
+        };
+        actor.Context = actor.GuildId.Length > 0
+            ? "guild"
+            : "bot_dm";
+        JsonElement author;
+        if (data.TryGetProperty("author", out author))
+        {
+            actor.UserId = GetText(author, "id");
+        }
+        JsonElement member;
+        if (data.TryGetProperty("member", out member))
+        {
+            ulong bits;
+            if (ulong.TryParse(GetText(member, "permissions"),
+                    out bits))
+            {
+                actor.MemberPermissions = bits;
+            }
+            actor.MemberRoleIds = RoleIdsOf(member);
+        }
+        actor.BotPermissions = BotPermissionsFor(actor.GuildId);
+        return actor;
+    }
+
+    // 💡 memberのロールID一覧を読む
+    private static List<string> RoleIdsOf(JsonElement member)
+    {
+        List<string> roles = new List<string>();
+        JsonElement roleList;
+        if (member.TryGetProperty("roles", out roleList) &&
+            roleList.ValueKind == JsonValueKind.Array)
+        {
+            foreach (JsonElement role in roleList.EnumerateArray())
+            {
+                if (role.ValueKind == JsonValueKind.String)
+                {
+                    roles.Add(role.GetString() ?? "");
+                }
+            }
+        }
+        return roles;
+    }
+
+    // 💡 サーバー単位のBot権限（覚えていなければnullで通す）
+    private ulong? BotPermissionsFor(string guildId)
+    {
+        Dictionary<string, ulong>? roles;
+        List<string>? botRoleIds;
+        if (guildId.Length == 0 ||
+            !_guildRoles.TryGetValue(guildId, out roles) ||
+            roles == null ||
+            !_botRoles.TryGetValue(guildId, out botRoleIds) ||
+            botRoleIds == null)
+        {
+            return null;
+        }
+        ulong bits;
+        ulong total = roles.TryGetValue(guildId, out bits)
+            ? bits
+            : 0UL;
+        foreach (string roleId in botRoleIds)
+        {
+            if (roles.TryGetValue(roleId, out bits))
+            {
+                total |= bits;
+            }
+        }
+        return total;
+    }
+
+    // 💡 GUILD_CREATEのロール表とBotロールを覚える
+    private void CacheGuild(JsonElement data)
+    {
+        string guildId = GetText(data, "id");
+        if (guildId.Length == 0)
+        {
+            return;
+        }
+        _guildIds.Add(guildId);
+        JsonElement roleList;
+        if (data.TryGetProperty("roles", out roleList) &&
+            roleList.ValueKind == JsonValueKind.Array)
+        {
+            Dictionary<string, ulong> roles =
+                new Dictionary<string, ulong>();
+            foreach (JsonElement role in roleList.EnumerateArray())
+            {
+                ulong bits;
+                string roleId = GetText(role, "id");
+                if (roleId.Length > 0 && ulong.TryParse(
+                        GetText(role, "permissions"), out bits))
+                {
+                    roles[roleId] = bits;
+                }
+            }
+            if (roles.Count > 0)
+            {
+                _guildRoles[guildId] = roles;
+            }
+        }
+        JsonElement members;
+        if (_botUserId != null &&
+            data.TryGetProperty("members", out members) &&
+            members.ValueKind == JsonValueKind.Array)
+        {
+            foreach (JsonElement member in
+                members.EnumerateArray())
+            {
+                JsonElement user;
+                if (member.TryGetProperty("user", out user) &&
+                    GetText(user, "id") == _botUserId)
+                {
+                    _botRoles[guildId] = RoleIdsOf(member);
+                }
+            }
+        }
+    }
+
+    // 💡 ロールとBotメンバーの変更を権限キャッシュへ反映する
+    private void CacheRoleEvent(string type, JsonElement data)
+    {
+        string guildId = GetText(data, "guild_id");
+        if (guildId.Length == 0)
+        {
+            return;
+        }
+        if (type == "GUILD_MEMBER_UPDATE")
+        {
+            JsonElement user;
+            if (_botUserId != null &&
+                data.TryGetProperty("user", out user) &&
+                GetText(user, "id") == _botUserId)
+            {
+                _botRoles[guildId] = RoleIdsOf(data);
+            }
+            return;
+        }
+        Dictionary<string, ulong>? roles;
+        if (!_guildRoles.TryGetValue(guildId, out roles) ||
+            roles == null)
+        {
+            roles = new Dictionary<string, ulong>();
+            _guildRoles[guildId] = roles;
+        }
+        if (type == "GUILD_ROLE_DELETE")
+        {
+            roles.Remove(GetText(data, "role_id"));
+            return;
+        }
+        JsonElement role;
+        if (data.TryGetProperty("role", out role))
+        {
+            ulong bits;
+            string roleId = GetText(role, "id");
+            if (roleId.Length > 0 && ulong.TryParse(
+                    GetText(role, "permissions"), out bits))
+            {
+                roles[roleId] = bits;
+            }
+        }
     }
 
     // 💡 接続し続け、切れたら待って再接続する
@@ -581,16 +891,21 @@ internal sealed class DiscordBot
                     "Discord接続を再開しました。");
                 break;
             case "GUILD_CREATE":
+                CacheGuild(data);
+                break;
+            case "GUILD_DELETE":
             {
                 string guildId = GetText(data, "id");
-                if (guildId.Length > 0)
-                {
-                    _guildIds.Add(guildId);
-                }
+                _guildIds.Remove(guildId);
+                _guildRoles.Remove(guildId);
+                _botRoles.Remove(guildId);
                 break;
             }
-            case "GUILD_DELETE":
-                _guildIds.Remove(GetText(data, "id"));
+            case "GUILD_ROLE_CREATE":
+            case "GUILD_ROLE_UPDATE":
+            case "GUILD_ROLE_DELETE":
+            case "GUILD_MEMBER_UPDATE":
+                CacheRoleEvent(type, data);
                 break;
             case "MESSAGE_CREATE":
                 await HandleMessageAsync(data);
@@ -687,7 +1002,7 @@ internal sealed class DiscordBot
         List<Value> actions = await RunVmAsync(() =>
         {
             _vm.RunHandler("message", context.Vars);
-            RunPrefixCommand(content, context);
+            RunPrefixCommand(content, context, data);
             return _vm.Actions;
         });
         await ExecuteActionsAsync(actions, context);
@@ -696,7 +1011,7 @@ internal sealed class DiscordBot
 
     // 💡 プレフィックスコマンドを照合して実行する
     private void RunPrefixCommand(string content,
-        EventContext context)
+        EventContext context, JsonElement data)
     {
         Value? bot = Util.Field(_vm.Ir, "bot");
         foreach (Value command in
@@ -734,6 +1049,21 @@ internal sealed class DiscordBot
             if (!matched)
             {
                 continue;
+            }
+            // 🔐 制限・クールダウンに当たれば案内だけ返して終わる
+            string? notice = CommandNotice(command,
+                ActorFromMessage(data));
+            if (notice != null)
+            {
+                string prefixText = Util.StrField(command,
+                    "prefix");
+                if (prefixText.Length == 0 && bot != null)
+                {
+                    prefixText = Util.StrField(bot, "prefix");
+                }
+                _vm.Actions.Add(NoticeAction(
+                    notice + "\n使い方: " + prefixText + name));
+                break;
             }
             Dictionary<string, Value> options =
                 new Dictionary<string, Value>();
@@ -785,7 +1115,7 @@ internal sealed class DiscordBot
         {
             case 2:
                 actions = await RunApplicationCommandAsync(
-                    payload, context);
+                    payload, context, data);
                 break;
             case 3:
                 actions = await RunComponentAsync(payload, context);
@@ -813,7 +1143,8 @@ internal sealed class DiscordBot
 
     // 💡 スラッシュ・コンテキストメニューを実行する
     private async Task<List<Value>> RunApplicationCommandAsync(
-        JsonElement payload, EventContext context)
+        JsonElement payload, EventContext context,
+        JsonElement data)
     {
         int commandType = GetInt(payload, "type") ?? 1;
         string name = GetText(payload, "name");
@@ -824,6 +1155,18 @@ internal sealed class DiscordBot
             string kind = commandType == 2
                 ? "context_user"
                 : "context_message";
+            Value? menu;
+            _contextMenus.TryGetValue(kind + ":" + name,
+                out menu);
+            string? menuNotice = CommandNotice(menu,
+                ActorFromInteraction(data));
+            if (menuNotice != null)
+            {
+                return new List<Value>
+                {
+                    NoticeAction(menuNotice),
+                };
+            }
             return await RunVmAsync(() =>
                 _vm.RunContextMenu(name, context.Vars, kind));
         }
@@ -837,6 +1180,14 @@ internal sealed class DiscordBot
                 : (JsonElement?)null;
         CollectOptions(payload, path, options, resolvedOrNull);
         string qualified = string.Join(" ", path);
+        Value? command;
+        _slashCommands.TryGetValue(qualified, out command);
+        string? notice = CommandNotice(command,
+            ActorFromInteraction(data));
+        if (notice != null)
+        {
+            return new List<Value> { NoticeAction(notice) };
+        }
         return await RunVmAsync(() =>
             _vm.RunCommand(qualified, options, context.Vars));
     }
@@ -2601,7 +2952,7 @@ internal sealed class DiscordBot
             if (!parents.TryGetValue(path[0], out parent) ||
                 parent == null)
             {
-                Value? group = FindCommandGroup(path[0]);
+                Value? group = GroupDecl(path[0]);
                 parent = new JsonObject
                 {
                     ["name"] = path[0],
@@ -2610,14 +2961,36 @@ internal sealed class DiscordBot
                         : DescriptionOf(group),
                     ["options"] = new JsonArray(),
                 };
+                if (group != null)
+                {
+                    ApplyCommandMeta(parent, group);
+                }
                 parents[path[0]] = parent;
                 parentGuilds[path[0]] = new List<string>();
-            }
-            foreach (string guildId in guildIds)
-            {
-                if (!parentGuilds[path[0]].Contains(guildId))
+                if (group != null)
                 {
-                    parentGuilds[path[0]].Add(guildId);
+                    foreach (Value guildId in
+                        Util.ArrField(group, "guild_ids"))
+                    {
+                        string id = Util.ToText(guildId);
+                        if (IsSnowflake(id) &&
+                            !parentGuilds[path[0]].Contains(id))
+                        {
+                            parentGuilds[path[0]].Add(id);
+                        }
+                    }
+                }
+            }
+            // 💡 グループ宣言にguild_idsが無い旧IRでは
+            // 💡 配下コマンドの和集合へ振り分ける
+            if (parentGuilds[path[0]].Count == 0)
+            {
+                foreach (string guildId in guildIds)
+                {
+                    if (!parentGuilds[path[0]].Contains(guildId))
+                    {
+                        parentGuilds[path[0]].Add(guildId);
+                    }
                 }
             }
             JsonObject leaf = new JsonObject
@@ -2649,11 +3022,15 @@ internal sealed class DiscordBot
                 }
                 if (subGroup == null)
                 {
+                    Value? nested = FindCommandGroup(path[0],
+                        path[1]);
                     subGroup = new JsonObject
                     {
                         ["name"] = path[1],
                         ["type"] = 2,
-                        ["description"] = path[1],
+                        ["description"] = nested == null
+                            ? path[1]
+                            : DescriptionOf(nested),
                         ["options"] = new JsonArray(),
                     };
                     parentOptions.Add(subGroup);
@@ -2714,18 +3091,113 @@ internal sealed class DiscordBot
         }
     }
 
-    // 💡 command_groupの宣言を探す
-    private Value? FindCommandGroup(string name)
+    // 💡 command_groupの宣言を探す（入れ子は経路で辿る）
+    private Value? FindCommandGroup(params string[] path)
     {
-        foreach (Value group in Util.ArrField(_vm.Ir,
-            "command_groups"))
+        List<Value> groups = Util.ArrField(_vm.Ir,
+            "command_groups");
+        Value? found = null;
+        foreach (string name in path)
         {
-            if (Util.StrField(group, "name") == name)
+            found = null;
+            foreach (Value group in groups)
             {
-                return group;
+                if (Util.StrField(group, "name") == name)
+                {
+                    found = group;
+                    break;
+                }
+            }
+            if (found == null)
+            {
+                return null;
+            }
+            groups = Util.ArrField(found, "groups");
+        }
+        return found;
+    }
+
+    // 💡 旧IR向けに配下コマンドの共通制限をグループへ補う
+    private Value? GroupDecl(string name)
+    {
+        Value? group = FindCommandGroup(name);
+        Value decl = group ?? Value.NewRecord();
+        if (group != null &&
+            Util.Field(decl, "guild_ids") != null &&
+            Util.Field(decl, "guild_ids")!.Kind ==
+                ValueKind.List)
+        {
+            return decl;
+        }
+        List<Value> commands = new List<Value>();
+        foreach (Value command in Util.ArrField(_vm.Ir,
+            "commands"))
+        {
+            List<Value> path = Util.ArrField(command, "path");
+            if (path.Count > 1 && Util.ToText(path[0]) == name)
+            {
+                commands.Add(command);
             }
         }
-        return null;
+        if (commands.Count == 0)
+        {
+            return group;
+        }
+        foreach (string key in new string[]
+            { "guild_ids", "contexts", "installs" })
+        {
+            Value? existing = Util.Field(decl, key);
+            if (existing != null &&
+                existing.Kind == ValueKind.List)
+            {
+                continue;
+            }
+            Value? first = Util.Field(commands[0], key);
+            if (first == null || first.Kind != ValueKind.List)
+            {
+                continue;
+            }
+            bool same = true;
+            foreach (Value command in commands)
+            {
+                Value? other = Util.Field(command, key);
+                if (other == null ||
+                    other.Kind != ValueKind.List ||
+                    other.Items.Count != first.Items.Count)
+                {
+                    same = false;
+                    break;
+                }
+                for (int i = 0; i < first.Items.Count; i++)
+                {
+                    if (Util.ToText(other.Items[i]) !=
+                        Util.ToText(first.Items[i]))
+                    {
+                        same = false;
+                    }
+                }
+            }
+            if (same)
+            {
+                decl.Set(key, first);
+            }
+        }
+        if (Util.Field(decl, "guild_only") == null)
+        {
+            bool all = true;
+            foreach (Value command in commands)
+            {
+                if (!Util.BoolField(command, "guild_only"))
+                {
+                    all = false;
+                }
+            }
+            if (all)
+            {
+                decl.Set("guild_only", Value.FromBool(true));
+            }
+        }
+        return decl;
     }
 
     // 💡 コマンド説明文（空なら名前）
@@ -2743,13 +3215,18 @@ internal sealed class DiscordBot
     private static void ApplyCommandMeta(JsonObject entry,
         Value command)
     {
-        long permissions = 0;
+        ulong permissions = 0;
         foreach (Value permission in Util.ArrField(command,
             "permissions"))
         {
-            permissions |= PermissionBit(Util.ToText(permission));
+            ulong bit;
+            if (CommandRestrictions.PermissionBits.TryGetValue(
+                    Util.ToText(permission), out bit))
+            {
+                permissions |= bit;
+            }
         }
-        if (permissions != 0)
+        if (Util.ArrField(command, "permissions").Count > 0)
         {
             entry["default_member_permissions"] =
                 permissions.ToString(CultureInfo.InvariantCulture);
@@ -2779,7 +3256,9 @@ internal sealed class DiscordBot
         {
             contextArray.Add(0);
         }
-        if (contextArray.Count > 0)
+        if ((contexts != null &&
+                contexts.Kind == ValueKind.List) ||
+            contextArray.Count > 0)
         {
             entry["contexts"] = contextArray;
         }
@@ -2799,10 +3278,7 @@ internal sealed class DiscordBot
                     installArray.Add(1);
                 }
             }
-            if (installArray.Count > 0)
-            {
-                entry["integration_types"] = installArray;
-            }
+            entry["integration_types"] = installArray;
         }
         AddLocalizations(entry, command, "name_localizations");
         AddLocalizations(entry, command,
@@ -2827,58 +3303,6 @@ internal sealed class DiscordBot
             result[field.Key] = Util.ToText(field.Value);
         }
         entry[fieldName] = result;
-    }
-
-    // 💡 権限名をビットへ変える
-    private static long PermissionBit(string name)
-    {
-        Dictionary<string, long> map =
-            new Dictionary<string, long>
-            {
-                { "create_instant_invite", 1L << 0 },
-                { "kick_members", 1L << 1 },
-                { "ban_members", 1L << 2 },
-                { "administrator", 1L << 3 },
-                { "manage_channels", 1L << 4 },
-                { "manage_guild", 1L << 5 },
-                { "add_reactions", 1L << 6 },
-                { "view_audit_log", 1L << 7 },
-                { "priority_speaker", 1L << 8 },
-                { "stream", 1L << 9 },
-                { "view_channel", 1L << 10 },
-                { "send_messages", 1L << 11 },
-                { "send_tts_messages", 1L << 12 },
-                { "manage_messages", 1L << 13 },
-                { "embed_links", 1L << 14 },
-                { "attach_files", 1L << 15 },
-                { "read_message_history", 1L << 16 },
-                { "mention_everyone", 1L << 17 },
-                { "use_external_emojis", 1L << 18 },
-                { "connect", 1L << 20 },
-                { "speak", 1L << 21 },
-                { "mute_members", 1L << 22 },
-                { "deafen_members", 1L << 23 },
-                { "move_members", 1L << 24 },
-                { "use_voice_activation", 1L << 25 },
-                { "change_nickname", 1L << 26 },
-                { "manage_nicknames", 1L << 27 },
-                { "manage_roles", 1L << 28 },
-                { "manage_webhooks", 1L << 29 },
-                { "manage_expressions", 1L << 30 },
-                { "manage_emojis_and_stickers", 1L << 30 },
-                { "use_application_commands", 1L << 31 },
-                { "request_to_speak", 1L << 32 },
-                { "manage_events", 1L << 33 },
-                { "manage_threads", 1L << 34 },
-                { "create_public_threads", 1L << 35 },
-                { "create_private_threads", 1L << 36 },
-                { "use_external_stickers", 1L << 37 },
-                { "send_messages_in_threads", 1L << 38 },
-                { "moderate_members", 1L << 40 },
-                { "send_polls", 1L << 49 },
-            };
-        long bit;
-        return map.TryGetValue(name, out bit) ? bit : 0;
     }
 
     // 💡 オプション登録JSONを作る

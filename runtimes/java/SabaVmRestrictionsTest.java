@@ -1,0 +1,130 @@
+// 📌 Java実行系のコマンド制限テスト
+// 🧪 Discordへ接続せず、制限判定と登録計画だけを確かめる
+import java.util.List;
+import java.util.Map;
+
+public class SabaVmRestrictionsTest {
+    private static int checks;
+
+    private static void check(boolean condition, String label) {
+        checks += 1;
+        if (!condition) {
+            throw new AssertionError(label);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> map(Object value) {
+        return (Map<String, Object>) value;
+    }
+
+    private static SabaVm.DiscordRuntime.ActorContext actor() {
+        SabaVm.DiscordRuntime.ActorContext actor =
+            new SabaVm.DiscordRuntime.ActorContext();
+        actor.userId = "999999999999999999";
+        actor.guildId = "222";
+        actor.channelId = "444";
+        actor.context = "guild";
+        actor.permissions = Long.valueOf(8192L);
+        actor.botPermissions = Long.valueOf(8192L);
+        return actor;
+    }
+
+    public static void main(String[] args) {
+        String raw = "{"
+            + "\"format\":\"sabalang-ir\",\"version\":4,"
+            + "\"bot\":{\"name\":\"test\",\"intents\":[],"
+            + "\"owner_ids\":[\"111111111111111111\"]},"
+            + "\"handlers\":[],\"stores\":[],\"schedules\":[],"
+            + "\"modals\":[],\"reminders\":[],\"histories\":[],"
+            + "\"functions\":[],"
+            + "\"commands\":["
+            + "{\"name\":\"ping\",\"path\":[\"ping\"],\"options\":[],"
+            + "\"body\":[]},"
+            + "{\"name\":\"mod\",\"path\":[\"mod\"],\"options\":[],"
+            + "\"body\":[],\"permissions\":[\"manage_messages\"],"
+            + "\"bot_permissions\":[\"ban_members\"],"
+            + "\"contexts\":[\"guild\"],"
+            + "\"installs\":[\"guild\",\"user\"]},"
+            + "{\"name\":\"local\",\"path\":[\"local\"],"
+            + "\"options\":[],\"body\":[],"
+            + "\"guild_ids\":[\"222\"]},"
+            + "{\"name\":\"show\",\"path\":[\"point\",\"show\"],"
+            + "\"options\":[],\"body\":[]}],"
+            + "\"command_groups\":[{\"name\":\"point\","
+            + "\"description\":\"point\","
+            + "\"permissions\":[\"manage_guild\"],"
+            + "\"contexts\":[\"guild\",\"bot_dm\"],"
+            + "\"guild_ids\":[\"333\"],\"groups\":[]}],"
+            + "\"context_menus\":[],"
+            + "\"prefix_commands\":[{\"name\":\"own\",\"aliases\":[],"
+            + "\"options\":[],\"body\":[],"
+            + "\"bot_owner_only\":true},"
+            + "{\"name\":\"slow\",\"aliases\":[],\"options\":[],"
+            + "\"body\":[],\"cooldown_seconds\":60,"
+            + "\"cooldown_scope\":\"user\",\"cooldown_rate\":1}]}";
+        Map<String, Object> ir = map(SabaVm.Json.parse(raw));
+        SabaVm vm = new SabaVm(ir, null);
+        SabaVm.DiscordRuntime runtime =
+            new SabaVm.DiscordRuntime(vm, "test-token");
+        List<Object> commands = SabaVm.list(ir, "commands");
+        Map<String, Object> ping = map(commands.get(0));
+        Map<String, Object> mod = map(commands.get(1));
+        List<Object> prefix = SabaVm.list(ir, "prefix_commands");
+        Map<String, Object> own = map(prefix.get(0));
+        Map<String, Object> slow = map(prefix.get(1));
+
+        check(runtime.commandNotice(ping, actor()) == null,
+            "制限なしコマンドが拒否された");
+        SabaVm.DiscordRuntime.ActorContext userInstall = actor();
+        userInstall.installUser = true;
+        check(runtime.commandNotice(ping, userInstall) != null,
+            "user installが通った");
+        check(("Botに必要な権限がありません。"
+                + "Botの権限とロール順位を確認してください。")
+                .equals(runtime.commandNotice(mod, actor())),
+            "Bot権限不足の案内文が違う");
+        SabaVm.DiscordRuntime.ActorContext enough = actor();
+        enough.botPermissions = Long.valueOf(8196L);
+        check(runtime.commandNotice(mod, enough) == null,
+            "Bot権限ありで拒否された");
+        SabaVm.DiscordRuntime.ActorContext admin = actor();
+        admin.botPermissions = Long.valueOf(8L);
+        check(runtime.commandNotice(mod, admin) == null,
+            "administratorで拒否された");
+        SabaVm.DiscordRuntime.ActorContext unknown = actor();
+        unknown.botPermissions = null;
+        check(runtime.commandNotice(mod, unknown) == null,
+            "Bot権限不明で拒否された");
+        check(runtime.commandNotice(own, actor()) != null,
+            "オーナー以外が通った");
+        SabaVm.DiscordRuntime.ActorContext owner = actor();
+        owner.userId = "111111111111111111";
+        check(runtime.commandNotice(own, owner) == null,
+            "オーナーが拒否された");
+        check(runtime.commandNotice(slow, actor()) == null,
+            "クールダウン初回が拒否された");
+        check(runtime.commandNotice(slow, actor()) != null,
+            "クールダウン2回目が通った");
+
+        SabaVm.DiscordRuntime.RegistrationPlan plan =
+            runtime.registrationPlan();
+        check(plan.global.size() == 2, "全体登録件数が違う");
+        check(plan.guilds.get("222").size() == 1,
+            "guild限定登録がない");
+        check(plan.guilds.get("333").size() == 1,
+            "group guild限定登録がない");
+        Map<String, Object> modEntry = map(plan.global.get(1));
+        check("8192".equals(
+                modEntry.get("default_member_permissions")),
+            "default_member_permissionsが違う");
+        check(!modEntry.containsKey("bot_permissions"),
+            "bot_permissionsが登録へ出た");
+        Map<String, Object> groupEntry =
+            map(plan.guilds.get("333").get(0));
+        check("32".equals(
+                groupEntry.get("default_member_permissions")),
+            "group権限が登録へ反映されていない");
+        System.out.println("Java restrictions: " + checks + " checks");
+    }
+}

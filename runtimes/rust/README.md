@@ -54,7 +54,9 @@ storeの保存先ファイルは、ホストが環境変数
   ready、messageCreate、interactionCreate（スラッシュ
   コマンド・サブコマンド・context menu・ボタン・選択
   メニュー・モーダル送信）。
-- コマンド登録（全体置き換え）、reply / followup / update /
+- コマンド登録（全体用とサーバー限定用を分け、contexts・
+  integration_types・default_member_permissionsを反映）、
+  reply / followup / update /
   send / edit_message / typing / defer / show_modal /
   disable_components。
 - Embed・ボタン・選択メニュー（string / user / role /
@@ -122,9 +124,11 @@ Rust実行系でもこの前提は変わりません。
   「もしかして」候補を出します。
 - コマンド実行制限（guild_ids・contexts・guild_only・
   installs・channel_ids/channel_env・permissions・
-  bot_owner_only・クールダウン）はPython版と同じ意味論で
-  判定します。制限なしコマンドは判定を省略します。
-  bot_permissions（Bot側権限）の判定は未対応です。
+  bot_permissions・bot_owner_only・クールダウン）は
+  Python版と同じ意味論・案内文で判定します。制限なし
+  コマンドは判定を省略します。owner_env・channel_envで
+  指定された環境変数だけを制限判定に読み、秘密らしい名前は
+  使わず、値は表示しません。
 
 ## 💡 残件
 

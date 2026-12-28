@@ -389,7 +389,17 @@ def _group(group: Any) -> dict[str, Any]:
         "description": group.description,
         "line": group.line,
         "permissions": list(group.permissions),
+        "bot_permissions": list(group.bot_permissions),
+        "bot_owner_only": group.bot_owner_only,
         "guild_only": group.guild_only,
+        # 💡 登録時の表示制御（contexts・installs・guild限定）に使う
+        "contexts": list(group.contexts)
+        if group.contexts is not None else None,
+        "installs": list(group.installs)
+        if group.installs is not None else None,
+        "guild_ids": list(group.guild_ids),
+        "channel_ids": list(group.channel_ids),
+        "channel_env": group.channel_env,
         "commands": [c.name for c in group.commands],
         "groups": [_group(g) for g in group.groups],
     }

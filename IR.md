@@ -105,7 +105,7 @@ IRはUTF-8のJSONオブジェクトです。
 | `bot` | object | `name`、`intents`、プレゼンス、`prefix`、`timezone`、`reminder_restart`、`owner_ids`、`owner_env`（`bot_owner_only`判定用。環境変数の値そのものは含まない） |
 | `handlers` | array | `event`、`target_id`、`permissions`、`guild_only`、`body`、`line` |
 | `commands` | array | スラッシュコマンド。`path` はサブコマンド経路 |
-| `command_groups` | array | グループの入れ子と登録用メタデータ |
+| `command_groups` | array | グループの入れ子と登録用メタデータ（`permissions`、`bot_permissions`、`bot_owner_only`、`guild_only`、`contexts`、`installs`、`guild_ids`、`channel_ids`、`channel_env` を含む。旧IRでは欠ける場合があり、実行系は配下コマンドの共通制限から補う） |
 | `context_menus` | array | `kind` は `context_user` / `context_message` |
 | `prefix_commands` | array | `aliases`、`prefix`、オプションを含む |
 | `stores` | array | `scope`、`shared`、`fields` |

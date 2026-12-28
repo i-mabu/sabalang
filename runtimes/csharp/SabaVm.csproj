@@ -8,4 +8,7 @@
     <AssemblyName>saba-vm</AssemblyName>
     <RootNamespace>SabaLang.CSharpRuntime</RootNamespace>
   </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="SabaVm.Tests" />
+  </ItemGroup>
 </Project>
