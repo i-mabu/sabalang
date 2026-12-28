@@ -55,7 +55,7 @@ _AUDIO_TYPES = {
 }
 
 
-@dataclass
+@dataclass(slots=True)
 class Transcript:
     """文字起こしの結果。"""
 
@@ -71,7 +71,7 @@ class Transcript:
         return self.text
 
 
-@dataclass
+@dataclass(slots=True)
 class Recording:
     """録音の結果。path は Botフォルダからの相対パス。"""
 
@@ -417,7 +417,7 @@ class SpeechToText:
                     "Content-Type": content_type,
                     "Content-Length": str(len(body)),
                     "Accept": "application/json",
-                    "User-Agent": "SabaLang/0.33.0",
+                    "User-Agent": "SabaLang/0.34.0",
                 }
                 if self._api_key:
                     headers["Authorization"] = (

@@ -1,82 +1,173 @@
 # 📌 構文木
-"""SabaLang の構文木ノード。"""
+"""SabaLang の構文木ノード。
 
-from dataclasses import dataclass, field
+dataclass の生成処理は import 時間の大半を占めるため、
+__slots__ 付きの軽量ノードで同じ初期化・等価・表示を提供する。
+"""
+
 from typing import Any
+
+_MISSING = object()
+
+
+# 📌 既定値マーカー（dataclasses.field 相当の最小形）
+class _Field:
+    __slots__ = ("default", "factory")
+
+    def __init__(self, default=_MISSING, default_factory=None):
+        self.default = default
+        self.factory = default_factory
+
+
+def field(default=_MISSING, default_factory=None):
+    return _Field(default, default_factory)
+
+
+# 📌 軽量ノード生成（クラス生成時に __slots__ を決める）
+class _NodeMeta(type):
+    def __new__(mcls, name, bases, namespace):
+        # 💡 項目名は明示する（Python 3.14の注釈遅延評価に依存しない）
+        names = tuple(namespace.get("_fields", ()))
+        if names:
+            defaults = {}
+            for field_name in names:
+                value = namespace.get(field_name, _MISSING)
+                if isinstance(value, _Field):
+                    defaults[field_name] = value
+                    del namespace[field_name]
+                elif value is not _MISSING:
+                    defaults[field_name] = _Field(value)
+                    del namespace[field_name]
+            namespace["_fields"] = names
+            namespace["_defaults"] = defaults
+            # 💡 filename は基底のslot。宣言側にある場合は重ねない
+            namespace["__slots__"] = tuple(
+                n for n in names if n != "filename")
+        return super().__new__(mcls, name, bases, namespace)
+
+
+# 📌 軽量ノード基底
+class Node(metaclass=_NodeMeta):
+    """__slots__ 付き構文木ノード。filename は由来ファイル。"""
+
+    __slots__ = ("filename", "extension_name")
+    __hash__ = None  # type: ignore[assignment]
+    _fields: tuple = ()
+    _defaults: dict = {}
+
+    def __init__(self, *args, **kwargs):
+        names = type(self)._fields
+        if len(args) > len(names):
+            raise TypeError(
+                f"{type(self).__name__} takes {len(names)} arguments")
+        values = dict(zip(names, args))
+        for key, value in kwargs.items():
+            if key in values:
+                raise TypeError(f"multiple values for {key!r}")
+            if key not in names and key != "filename":
+                raise TypeError(f"unknown field {key!r}")
+            values[key] = value
+        defaults = type(self)._defaults
+        for name in names:
+            if name in values:
+                object.__setattr__(self, name, values[name])
+            elif name in defaults:
+                marker = defaults[name]
+                object.__setattr__(
+                    self, name,
+                    marker.factory() if marker.factory is not None
+                    else marker.default)
+            else:
+                raise TypeError(f"missing required field {name!r}")
+        object.__setattr__(self, "filename", values.get("filename"))
+        object.__setattr__(self, "extension_name", "")
+
+    def __eq__(self, other):
+        if type(other) is not type(self):
+            return NotImplemented
+        return all(getattr(self, name) == getattr(other, name)
+                   for name in type(self)._fields)
+
+    def __repr__(self):
+        inner = ", ".join(
+            f"{name}={getattr(self, name)!r}"
+            for name in type(self)._fields)
+        return f"{type(self).__name__}({inner})"
+
 
 
 # 📌 式
-@dataclass
-class Literal:
+class Literal(Node):
+    _fields = ('value', 'line')
     value: Any
     line: int
 
 
-@dataclass
-class StringTemplate:
+class StringTemplate(Node):
+    _fields = ('parts', 'line')
     # 💡 parts は文字列か式の並び
     parts: list[Any]
     line: int
 
 
-@dataclass
-class Var:
+class Var(Node):
+    _fields = ('name', 'line')
     name: str
     line: int
 
 
-@dataclass
-class Property:
+class Property(Node):
+    _fields = ('target', 'name', 'line')
     target: Any
     name: str
     line: int
 
 
-@dataclass
-class Unary:
+class Unary(Node):
+    _fields = ('op', 'operand', 'line')
     op: str
     operand: Any
     line: int
 
 
-@dataclass
-class Binary:
+class Binary(Node):
+    _fields = ('op', 'left', 'right', 'line')
     op: str
     left: Any
     right: Any
     line: int
 
 
-@dataclass
-class ListLiteral:
+class ListLiteral(Node):
+    _fields = ('items', 'line')
     items: list[Any]
     line: int
 
 
-@dataclass
-class RecordLiteral:
+class RecordLiteral(Node):
+    _fields = ('items', 'line')
     # 💡 items は (キー, 値) の並び
     items: list[tuple[str, Any]]
     line: int
 
 
-@dataclass
-class Index:
+class Index(Node):
+    _fields = ('target', 'index', 'line')
     target: Any
     index: Any
     line: int
 
 
 # 📌 文
-@dataclass
-class Let:
+class Let(Node):
+    _fields = ('name', 'value', 'line')
     name: str
     value: Any
     line: int
 
 
-@dataclass
-class Assign:
+class Assign(Node):
+    _fields = ('target', 'value', 'line', 'op')
     # 💡 target は Var（変数）か Property（storeの項目）
     target: Any
     value: Any
@@ -84,31 +175,31 @@ class Assign:
     op: str = "="
 
 
-@dataclass
-class If:
+class If(Node):
+    _fields = ('condition', 'then_body', 'else_body', 'line')
     condition: Any
     then_body: list[Any]
     else_body: list[Any]
     line: int
 
 
-@dataclass
-class EmbedField:
+class EmbedField(Node):
+    _fields = ('name', 'value', 'line', 'inline')
     name: Any
     value: Any
     line: int
     inline: bool = False
 
 
-@dataclass
-class EmbedDecl:
+class EmbedDecl(Node):
+    _fields = ('items', 'fields', 'line')
     items: list[tuple[str, Any, int]] = field(default_factory=list)
     fields: list[EmbedField] = field(default_factory=list)
     line: int = 1
 
 
-@dataclass
-class ButtonDecl:
+class ButtonDecl(Node):
+    _fields = ('id', 'label', 'line', 'style', 'url', 'emoji', 'disabled', 'persistent')
     id: str
     label: Any
     line: int
@@ -119,8 +210,8 @@ class ButtonDecl:
     persistent: bool = False
 
 
-@dataclass
-class SelectOptionDecl:
+class SelectOptionDecl(Node):
+    _fields = ('value', 'label', 'line', 'description', 'emoji', 'default')
     value: Any
     label: Any
     line: int
@@ -129,8 +220,8 @@ class SelectOptionDecl:
     default: bool = False
 
 
-@dataclass
-class SelectDecl:
+class SelectDecl(Node):
+    _fields = ('id', 'placeholder', 'line', 'options', 'min_values', 'max_values', 'disabled', 'persistent', 'kind', 'channel_types', 'default')
     id: str
     placeholder: Any
     line: int
@@ -148,8 +239,8 @@ class SelectDecl:
 
 
 # 📌 Components V2 レイアウト
-@dataclass
-class LayoutItem:
+class LayoutItem(Node):
+    _fields = ('kind', 'line', 'value', 'children', 'buttons', 'selects', 'accessory', 'options')
     # 💡 kind は container / text / separator / section / gallery /
     # action_row / thumbnail / image
     kind: str
@@ -163,15 +254,15 @@ class LayoutItem:
     options: dict[str, Any] = field(default_factory=dict)
 
 
-@dataclass
-class LayoutDecl:
+class LayoutDecl(Node):
+    _fields = ('line', 'items')
     line: int
     items: list[LayoutItem] = field(default_factory=list)
 
 
 # 📌 投票
-@dataclass
-class PollDecl:
+class PollDecl(Node):
+    _fields = ('line', 'question', 'answers', 'duration_hours', 'multiple')
     line: int
     question: Any = None
     # 💡 answers は (本文, emoji式かNone, 行) の並び
@@ -180,15 +271,15 @@ class PollDecl:
     multiple: bool = False
 
 
-@dataclass
-class PageDecl:
+class PageDecl(Node):
+    _fields = ('line', 'content', 'embeds')
     line: int
     content: Any = None
     embeds: list[EmbedDecl] = field(default_factory=list)
 
 
-@dataclass
-class PayloadDecl:
+class PayloadDecl(Node):
+    _fields = ('line', 'content', 'embeds', 'buttons', 'selects', 'pages', 'timeout', 'owner_only', 'layout', 'poll', 'allow_mentions', 'allow_targets', 'reference', 'attachments', 'stickers', 'media_urls', 'clear_attachments', 'silent')
     line: int
     content: Any = None
     embeds: list[EmbedDecl] = field(default_factory=list)
@@ -219,8 +310,8 @@ class PayloadDecl:
     silent: bool = False
 
 
-@dataclass
-class Reply:
+class Reply(Node):
+    _fields = ('value', 'ephemeral', 'line', 'payload', 'options')
     value: Any
     ephemeral: bool
     line: int
@@ -228,8 +319,8 @@ class Reply:
     options: dict[str, Any] = field(default_factory=dict)
 
 
-@dataclass
-class Send:
+class Send(Node):
+    _fields = ('channel', 'value', 'line', 'payload', 'options')
     channel: Any
     value: Any
     line: int
@@ -237,8 +328,8 @@ class Send:
     options: dict[str, Any] = field(default_factory=dict)
 
 
-@dataclass
-class Update:
+class Update(Node):
+    _fields = ('value', 'line', 'payload', 'options')
     value: Any
     line: int
     payload: PayloadDecl | None = None
@@ -246,15 +337,15 @@ class Update:
 
 
 # 📌 考え中表示と追加送信
-@dataclass
-class Defer:
+class Defer(Node):
+    _fields = ('line', 'ephemeral', 'thinking')
     line: int
     ephemeral: bool = False
     thinking: bool = False
 
 
-@dataclass
-class Followup:
+class Followup(Node):
+    _fields = ('value', 'ephemeral', 'line', 'payload', 'options')
     value: Any
     ephemeral: bool
     line: int
@@ -263,8 +354,8 @@ class Followup:
 
 
 # 📌 メッセージ編集・タイピング・一括削除
-@dataclass
-class EditMessage:
+class EditMessage(Node):
+    _fields = ('target', 'value', 'line', 'payload', 'options')
     target: Any
     value: Any
     line: int
@@ -272,41 +363,41 @@ class EditMessage:
     options: dict[str, Any] = field(default_factory=dict)
 
 
-@dataclass
-class Typing:
+class Typing(Node):
+    _fields = ('line', 'channel')
     line: int
     channel: Any = None
 
 
-@dataclass
-class PurgeMessages:
+class PurgeMessages(Node):
+    _fields = ('channel', 'line', 'options')
     channel: Any
     line: int
     options: dict[str, Any] = field(default_factory=dict)
 
 
-@dataclass
-class ShowModal:
+class ShowModal(Node):
+    _fields = ('modal_id', 'line', 'defaults')
     modal_id: str
     line: int
     # 💡 初期値の動的指定（レコード式）。宣言側の default より優先
     defaults: Any = None
 
 
-@dataclass
-class DisableComponents:
+class DisableComponents(Node):
+    _fields = ('line',)
     line: int
 
 
-@dataclass
-class Call:
+class Call(Node):
+    _fields = ('func', 'args', 'line')
     func: Any
     args: list[Any]
     line: int
 
 
-@dataclass
-class ActionStmt:
+class ActionStmt(Node):
+    _fields = ('kind', 'args', 'line', 'options', 'payload')
     kind: str
     args: list[Any]
     line: int
@@ -314,37 +405,37 @@ class ActionStmt:
     payload: Any = None
 
 
-@dataclass
-class Log:
+class Log(Node):
+    _fields = ('value', 'line', 'level')
     value: Any
     line: int
     # 💡 level は debug / info / warn / error
     level: str = "info"
 
 
-@dataclass
-class Stop:
+class Stop(Node):
+    _fields = ('line',)
     line: int
 
 
-@dataclass
-class Return:
+class Return(Node):
+    _fields = ('value', 'line')
     value: Any
     line: int
 
 
-@dataclass
-class Break:
+class Break(Node):
+    _fields = ('line',)
     line: int
 
 
-@dataclass
-class Continue:
+class Continue(Node):
+    _fields = ('line',)
     line: int
 
 
-@dataclass
-class For:
+class For(Node):
+    _fields = ('name', 'iterable', 'body', 'line', 'value_name')
     name: str
     iterable: Any
     body: list[Any]
@@ -353,15 +444,15 @@ class For:
     value_name: str | None = None
 
 
-@dataclass
-class While:
+class While(Node):
+    _fields = ('condition', 'body', 'line')
     condition: Any
     body: list[Any]
     line: int
 
 
-@dataclass
-class Try:
+class Try(Node):
+    _fields = ('body', 'line', 'catch_name', 'catch_body', 'finally_body', 'has_catch')
     body: list[Any]
     line: int
     # 💡 catch の変数名（任意）と本体、finally 本体（任意）
@@ -371,14 +462,14 @@ class Try:
     has_catch: bool = False
 
 
-@dataclass
-class Throw:
+class Throw(Node):
+    _fields = ('value', 'line')
     value: Any
     line: int
 
 
-@dataclass
-class Remind:
+class Remind(Node):
+    _fields = ('name', 'args', 'line', 'delay_seconds', 'at_text')
     # 💡 remind 名前(引数) in 数値 単位 / at 日時文字列
     name: str
     args: list[Any]
@@ -387,22 +478,22 @@ class Remind:
     at_text: Any = None
 
 
-@dataclass
-class ExprStmt:
+class ExprStmt(Node):
+    _fields = ('value', 'line')
     value: Any
     line: int
 
 
-@dataclass
-class Reset:
+class Reset(Node):
+    _fields = ('target', 'line')
     # 💡 target は store の項目（Property）
     target: Any
     line: int
 
 
 # 📌 宣言
-@dataclass
-class BotDecl:
+class BotDecl(Node):
+    _fields = ('name', 'intents', 'line', 'prefix', 'sync_mode', 'sync_guild_ids', 'presence_status', 'presence_activity', 'presence_text', 'presence_url', 'voice_recording', 'timezone_name', 'shard_mode', 'shard_count', 'shard_ids', 'log_level', 'log_format', 'http_allow_hosts', 'http_allow_local', 'http_allow_http', 'http_timeout', 'http_max_bytes', 'reminder_restart', 'env_allow', 'env_override', 'guild_leave', 'owner_ids', 'owner_env', 'speech_max_chars', 'speech_on_exceed', 'execution_log', 'external_commands')
     name: str
     intents: list[str]
     line: int
@@ -457,8 +548,8 @@ class BotDecl:
 
 
 # 📌 外部コマンド宣言
-@dataclass
-class ExternalCommandDecl:
+class ExternalCommandDecl(Node):
+    _fields = ('name', 'command', 'line', 'timeout_seconds', 'max_output_bytes', 'max_input_bytes')
     # 💡 name はコードから呼ぶ名前、command は実行ファイルの場所。
     # シェルは使わず、引数はリストで渡す
     name: str
@@ -469,8 +560,8 @@ class ExternalCommandDecl:
     max_input_bytes: int = 65536
 
 
-@dataclass
-class Handler:
+class Handler(Node):
+    _fields = ('event', 'body', 'line', 'target_id', 'permissions', 'bot_permissions', 'bot_owner_only', 'guild_only')
     event: str
     body: list[Any]
     line: int
@@ -483,8 +574,8 @@ class Handler:
     guild_only: bool = False
 
 
-@dataclass
-class ModalField:
+class ModalField(Node):
+    _fields = ('name', 'line', 'label', 'style', 'required', 'placeholder', 'default', 'min_length', 'max_length', 'kind', 'description', 'options', 'min_values', 'max_values', 'channel_types', 'default_expr', 'max_size', 'extensions')
     name: str
     line: int
     label: str = ""
@@ -509,16 +600,16 @@ class ModalField:
     extensions: list[str] = field(default_factory=list)
 
 
-@dataclass
-class ModalDecl:
+class ModalDecl(Node):
+    _fields = ('id', 'line', 'title', 'fields')
     id: str
     line: int
     title: str = ""
     fields: list[ModalField] = field(default_factory=list)
 
 
-@dataclass
-class ChoiceDecl:
+class ChoiceDecl(Node):
+    _fields = ('name', 'value', 'line', 'name_localizations')
     # 💡 固定選択肢。name は表示名、value は渡される値
     name: str
     value: Any
@@ -526,8 +617,8 @@ class ChoiceDecl:
     name_localizations: dict[str, str] = field(default_factory=dict)
 
 
-@dataclass
-class Option:
+class Option(Node):
+    _fields = ('name', 'type_name', 'line', 'description', 'required', 'default', 'has_default', 'minimum', 'maximum', 'min_length', 'max_length', 'choices', 'autocomplete', 'max_size', 'extensions', 'name_localizations', 'description_localizations')
     name: str
     type_name: str
     line: int
@@ -551,8 +642,8 @@ class Option:
         default_factory=dict)
 
 
-@dataclass
-class Command:
+class Command(Node):
+    _fields = ('name', 'line', 'description', 'options', 'body', 'permissions', 'bot_permissions', 'bot_owner_only', 'guild_only', 'kind', 'path', 'contexts', 'installs', 'guild_ids', 'cooldown_seconds', 'cooldown_scope', 'cooldown_rate', 'name_localizations', 'description_localizations', 'aliases', 'prefix', 'channel_ids', 'channel_env')
     name: str
     line: int
     description: str = ""
@@ -604,8 +695,8 @@ class Command:
         return self.contexts is not None and self.contexts == ["guild"]
 
 
-@dataclass
-class CommandGroup:
+class CommandGroup(Node):
+    _fields = ('name', 'line', 'description', 'commands', 'groups', 'permissions', 'bot_permissions', 'bot_owner_only', 'guild_only', 'contexts', 'installs', 'guild_ids', 'cooldown_seconds', 'cooldown_scope', 'cooldown_rate', 'name_localizations', 'description_localizations', 'path', 'channel_ids', 'channel_env')
     # 💡 サブコマンド／グループの入れ物。自身は実行できない
     name: str
     line: int
@@ -639,8 +730,8 @@ class CommandGroup:
         return self.name
 
 
-@dataclass
-class StoreField:
+class StoreField(Node):
+    _fields = ('name', 'type_name', 'line', 'default', 'has_default', 'shared')
     name: str
     type_name: str
     line: int
@@ -650,8 +741,8 @@ class StoreField:
     shared: bool = False
 
 
-@dataclass
-class StoreDecl:
+class StoreDecl(Node):
+    _fields = ('scope', 'line', 'fields', 'shared')
     # 💡 scope は guild / member / global
     scope: str
     line: int
@@ -664,8 +755,8 @@ class StoreDecl:
         return self.shared or field_decl.shared
 
 
-@dataclass
-class ScheduleDecl:
+class ScheduleDecl(Node):
+    _fields = ('name', 'line', 'kind', 'time_text', 'timezone_name', 'interval_seconds', 'per_guild', 'permissions', 'bot_permissions', 'bot_owner_only', 'body')
     name: str
     line: int
     # 💡 kind は daily / interval
@@ -682,8 +773,8 @@ class ScheduleDecl:
     body: list[Any] = field(default_factory=list)
 
 
-@dataclass
-class FunctionDecl:
+class FunctionDecl(Node):
+    _fields = ('name', 'params', 'body', 'line', 'permissions', 'bot_permissions', 'bot_owner_only', 'guild_only')
     name: str
     params: list[tuple[str, str]]
     body: list[Any]
@@ -696,8 +787,8 @@ class FunctionDecl:
     guild_only: bool = False
 
 
-@dataclass
-class HistoryDecl:
+class HistoryDecl(Node):
+    _fields = ('name', 'line', 'limit', 'shared')
     name: str
     line: int
     limit: int = 10000
@@ -705,8 +796,8 @@ class HistoryDecl:
     shared: bool = False
 
 
-@dataclass
-class ReminderDecl:
+class ReminderDecl(Node):
+    _fields = ('name', 'params', 'body', 'line', 'permissions', 'bot_permissions', 'bot_owner_only', 'guild_only')
     # 💡 遅延実行の本体。引数は保存できる値だけを受け取る
     name: str
     params: list[tuple[str, str]]
@@ -720,8 +811,8 @@ class ReminderDecl:
     guild_only: bool = False
 
 
-@dataclass
-class Program:
+class Program(Node):
+    _fields = ('bot', 'handlers', 'commands', 'modals', 'stores', 'schedules', 'functions', 'histories', 'filename', 'command_groups', 'context_menus', 'prefix_commands', 'reminders', 'extensions', 'imports', 'source_files', 'entry_file')
     bot: BotDecl | None
     handlers: list[Handler] = field(default_factory=list)
     commands: list[Command] = field(default_factory=list)

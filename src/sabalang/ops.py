@@ -117,7 +117,7 @@ def _project_files(name: str, template: str) -> dict[str, str]:
         from importlib.metadata import version as _pkg_version
         saba_version = _pkg_version("sabalang")
     except Exception:
-        saba_version = "0.33.0"
+        saba_version = "0.34.0"
     return {
         "bot.saba": _TEMPLATES[template].format(name=name),
         "bot.test.json": json.dumps(
@@ -287,14 +287,14 @@ def create_project(name: str, template: str = "minimal",
 
 
 # 📌 動作確認（saba test）
-@dataclass
+@dataclass(slots=True)
 class TestCaseResult:
     name: str
     ok: bool
     detail: str = ""
 
 
-@dataclass
+@dataclass(slots=True)
 class TestReport:
     cases: list[TestCaseResult] = field(default_factory=list)
 
@@ -660,7 +660,7 @@ def run_tests(path_text: str = ".") -> TestReport:
 
 
 # 📌 環境診断（saba doctor）
-@dataclass
+@dataclass(slots=True)
 class DoctorCheck:
     name: str
     status: str  # 💡 ok / warn / error
@@ -1062,13 +1062,19 @@ def _program_action_kinds(program: Any) -> set[str]:
         func_name = getattr(func, "name", None)
         if isinstance(func_name, str):
             kinds.add(func_name)
-        values = vars(node).values() if hasattr(node, "__dict__") else []
+        # 💡 構文木ノードは __slots__ のため _fields から辿る
+        if hasattr(node, "_fields"):
+            values = [getattr(node, name) for name in node._fields]
+        elif hasattr(node, "__dict__"):
+            values = list(vars(node).values())
+        else:
+            values = []
         for value in values:
             if isinstance(value, list):
                 stack.extend(value)
             elif isinstance(value, dict):
                 stack.extend(value.values())
-            elif hasattr(value, "__dict__"):
+            elif hasattr(value, "_fields") or hasattr(value, "__dict__"):
                 stack.append(value)
     return kinds
 
@@ -1076,6 +1082,7 @@ def _program_action_kinds(program: Any) -> set[str]:
 # 📌 エラー通知の抑制
 class ErrorNotifier:
     """同じエラー通知を短時間に繰り返さないための判定。"""
+    __slots__ = ('channel_id', 'interval_seconds', '_last_sent')
 
     def __init__(self, channel_id: str = "",
                  interval_seconds: float = 60.0) -> None:

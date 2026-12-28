@@ -4858,11 +4858,18 @@ def run_bot(program: ast.Program, token: str,
             if isinstance(node, dict):
                 stack.extend(node.values())
                 continue
-            if not hasattr(node, "__dict__") or id(node) in visited:
+            if id(node) in visited:
+                continue
+            if hasattr(node, "_fields"):
+                visited.add(id(node))
+                if isinstance(node, ast.PayloadDecl):
+                    payload_decls.append(node)
+                stack.extend(
+                    getattr(node, name) for name in node._fields)
+                continue
+            if not hasattr(node, "__dict__"):
                 continue
             visited.add(id(node))
-            if isinstance(node, ast.PayloadDecl):
-                payload_decls.append(node)
             stack.extend(vars(node).values())
         # 💡 永続部品は固定ラベルだけなので、文脈なしで組み立てられる
         helper = Runtime(program, LogAdapter(), {}, "ready")

@@ -9,46 +9,22 @@
 """
 
 import os
-from dataclasses import fields, is_dataclass
 from pathlib import Path
 from typing import Any
 
 from . import ast_nodes as ast
 from .errors import SabaError
-from .parser import parse_source
+from .parser import _tag_filename, parse_source
 
 # 📌 上限
 MAX_IMPORT_FILES = 50
 MAX_SOURCE_BYTES = 2_000_000
 
 
-def _tag_filename(node: Any, filename: str,
-                  seen: set[int] | None = None) -> None:
-    """構文木の各ノードへ由来ファイルを持たせる（エラー表示用）。"""
-    visited = seen if seen is not None else set()
-    if id(node) in visited:
-        return
-    visited.add(id(node))
-    if is_dataclass(node):
-        try:
-            node.filename = filename  # type: ignore[attr-defined]
-        except Exception:
-            pass
-        for field_decl in fields(node):
-            _tag_filename(getattr(node, field_decl.name), filename,
-                          visited)
-    elif isinstance(node, (list, tuple)):
-        for item in node:
-            _tag_filename(item, filename, visited)
-    elif isinstance(node, dict):
-        for item in node.values():
-            _tag_filename(item, filename, visited)
-
-
 def parse_tagged(source: str, filename: str) -> ast.Program:
     """構文解析し、ノードへファイル名を付ける。"""
+    # 💡 parse_source が由来ファイルを付けるため二重走査しない
     program = parse_source(source, filename)
-    _tag_filename(program, filename)
     program.filename = filename
     return program
 
@@ -172,6 +148,7 @@ class ProgramReloader:
     intents・シャーディングが変わった場合は再起動が必要なため
     採用しない。
     """
+    __slots__ = ('entry_file', 'program', '_stamps')
 
     def __init__(self, entry_file: str | Path) -> None:
         self.entry_file = str(Path(entry_file).expanduser().resolve())

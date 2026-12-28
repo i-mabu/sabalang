@@ -1,7 +1,6 @@
 # 📌 偽Discord環境
 """実Discordへ接続せず、イベントを流して検証するための環境。"""
 
-import asyncio
 import random
 import threading
 import weakref
@@ -61,7 +60,7 @@ from .store import MemoryStore, SqliteStore, has_shared_store
 
 
 # 📌 偽オブジェクト
-@dataclass
+@dataclass(slots=True)
 class FakeRole:
     id: str = "600000000000000001"
     name: str = "member"
@@ -88,7 +87,7 @@ class FakeRole:
         return len(self.members)
 
 
-@dataclass
+@dataclass(slots=True)
 class FakePresence:
     status: str = "online"
     activity: str = ""
@@ -100,7 +99,7 @@ class FakePresence:
     web_status: str = "offline"
 
 
-@dataclass
+@dataclass(slots=True)
 class FakeMember:
     id: str = "100000000000000001"
     name: str = "tester"
@@ -187,12 +186,12 @@ class FakeMember:
 
 
 # 💡 user オプション用。メンバーとほぼ同じ形にする
-@dataclass
+@dataclass(slots=True)
 class FakeUser(FakeMember):
     pass
 
 
-@dataclass
+@dataclass(slots=True)
 class FakeAttachment:
     # 💡 attachment オプションと送信添付の両方を表す
     id: str = "700000000000000001"
@@ -242,7 +241,7 @@ class FakeAttachment:
         return self.filename
 
 
-@dataclass
+@dataclass(slots=True)
 class FakeMentionable:
     # 💡 mentionable オプション用。メンバーかロールのどちらか
     id: str = "100000000000000001"
@@ -266,7 +265,7 @@ class FakeMentionable:
         return self.mention
 
 
-@dataclass
+@dataclass(slots=True)
 class FakeChannel:
     id: str = "200000000000000001"
     name: str = "general"
@@ -323,7 +322,7 @@ class FakeChannel:
         return f"https://discord.com/channels/{guild_id}/{self.id}"
 
 
-@dataclass
+@dataclass(slots=True)
 class FakeThread(FakeChannel):
     type: str = "public_thread"
     owner: Any = None
@@ -348,13 +347,13 @@ class FakeThread(FakeChannel):
         return max(len(self.members), self.members_count)
 
 
-@dataclass
+@dataclass(slots=True)
 class FakeTrack:
     title: str = ""
     kind: str = ""  # 💡 play / speak
 
 
-@dataclass
+@dataclass(slots=True)
 class FakeInvite:
     code: str = "saba0001"
     channel: Any = None
@@ -376,7 +375,7 @@ class FakeInvite:
         return self.url
 
 
-@dataclass
+@dataclass(slots=True)
 class FakeEmoji:
     id: str = "800000000000000001"
     name: str = "saba"
@@ -396,7 +395,7 @@ class FakeEmoji:
         return f"<{prefix}:{self.name}:{self.id}>"
 
 
-@dataclass
+@dataclass(slots=True)
 class FakeSticker:
     id: str = "810000000000000001"
     name: str = "saba"
@@ -410,7 +409,7 @@ class FakeSticker:
     deleted: bool = False
 
 
-@dataclass
+@dataclass(slots=True)
 class FakeScheduledEvent:
     id: str = "820000000000000001"
     name: str = "イベント"
@@ -436,7 +435,7 @@ class FakeScheduledEvent:
                 if guild_id else "")
 
 
-@dataclass
+@dataclass(slots=True)
 class FakeAutoModRule:
     id: str = "830000000000000001"
     name: str = "AutoMod"
@@ -457,7 +456,7 @@ class FakeAutoModRule:
     deleted: bool = False
 
 
-@dataclass
+@dataclass(slots=True)
 class FakeAutoModExecution:
     rule_id: str = "830000000000000001"
     rule_name: str = "AutoMod"
@@ -476,7 +475,7 @@ class FakeAutoModExecution:
         return self.member
 
 
-@dataclass
+@dataclass(slots=True)
 class FakeAuditLogEntry:
     id: str = "840000000000000001"
     action: str = "channel_update"
@@ -494,7 +493,7 @@ class FakeAuditLogEntry:
 
 
 
-@dataclass
+@dataclass(slots=True)
 class FakeForumTag:
     id: str = "860000000000000001"
     name: str = "質問"
@@ -508,7 +507,7 @@ class FakeForumTag:
         return self.name
 
 
-@dataclass
+@dataclass(slots=True)
 class FakeStageInstance:
     id: str = "870000000000000001"
     topic: str = "ステージ"
@@ -522,7 +521,7 @@ class FakeStageInstance:
         return self.topic
 
 
-@dataclass
+@dataclass(slots=True)
 class FakeSoundboardSound:
     id: str = "880000000000000001"
     name: str = "saba"
@@ -538,7 +537,7 @@ class FakeSoundboardSound:
     def __str__(self) -> str:
         return self.name
 
-@dataclass
+@dataclass(slots=True)
 class FakeWebhook:
     # 💡 URLとトークンは秘密情報のため保持しない
     id: str = "850000000000000001"
@@ -554,7 +553,7 @@ class FakeWebhook:
         return self.name
 
 
-@dataclass
+@dataclass(slots=True)
 class FakeGuild:
     id: str = "300000000000000001"
     name: str = "テストサーバー"
@@ -683,7 +682,7 @@ class FakeGuild:
                 if c.type == "stage_voice" and not c.deleted]
 
 
-@dataclass
+@dataclass(slots=True)
 class FakePollAnswer:
     text: str = ""
     emoji: str | None = None
@@ -691,7 +690,7 @@ class FakePollAnswer:
     id: int = 1
 
 
-@dataclass
+@dataclass(slots=True)
 class FakePoll:
     question: str = ""
     answers: list[FakePollAnswer] = field(default_factory=list)
@@ -715,7 +714,7 @@ class FakePoll:
         return max(self.answers, key=lambda a: a.votes).text
 
 
-@dataclass
+@dataclass(slots=True)
 class FakeMessage:
     content: str = ""
     author: FakeMember = field(default_factory=FakeMember)
@@ -791,7 +790,7 @@ class FakeMessage:
         return len(self.mentions)
 
 
-@dataclass
+@dataclass(slots=True)
 class FakeReaction:
     emoji: str = "👍"
     count: int = 1
@@ -817,7 +816,7 @@ class FakeReaction:
             self.emoji_name = self.emoji
 
 
-@dataclass
+@dataclass(slots=True)
 class FakeVoiceState:
     channel: FakeChannel | None = None
     self_mute: bool = False
@@ -830,7 +829,7 @@ class FakeVoiceState:
     requested_to_speak_at: str = ""
 
 
-@dataclass
+@dataclass(slots=True)
 class FakeInteraction:
     member: FakeMember = field(default_factory=FakeMember)
     channel: FakeChannel = field(default_factory=FakeChannel)
@@ -842,7 +841,7 @@ class FakeInteraction:
         return self.member
 
 
-@dataclass
+@dataclass(slots=True)
 class FakeComponent:
     id: str = ""
 
@@ -868,7 +867,7 @@ def _has_member(members: list[Any], member: Any) -> bool:
                for known in members)
 
 
-@dataclass
+@dataclass(slots=True)
 class FakeBotInfo:
     name: str = ""
     id: str = "100000000000000000"
@@ -1017,12 +1016,15 @@ class _RecordingAdapter:
             id=str(self._next_message_id),
             is_self=True,
             reference=payload.get("reference"),
-            embeds=list(payload.get("embeds", [])),
+            embeds=list(payload["embeds"]) if payload.get("embeds") else [],
             poll=poll,
             layout=payload.get("layout"),
-            components=list(payload.get("components", [])),
-            attachments=self._fake_attachments(payload),
-            stickers=list(payload.get("stickers", [])),
+            components=(list(payload["components"])
+                        if payload.get("components") else []),
+            attachments=(self._fake_attachments(payload)
+                         if payload.get("attachments") else []),
+            stickers=(list(payload["stickers"])
+                      if payload.get("stickers") else []),
             silent=bool(payload.get("silent", False)),
         )
         payload["message"] = message
@@ -3012,7 +3014,7 @@ class FakeDiscord:
         self.warnings = check_program(program).warnings
         self.program = program
         # 💡 同期API用のイベントループとコマンド索引（使い回す）
-        self._loop: asyncio.AbstractEventLoop | None = None
+        self._loop: Any = None
         self._loop_thread: int | None = None
         self._command_index: dict[str, ast.Command] | None = None
         self.adapter = _RecordingAdapter()
@@ -3155,6 +3157,8 @@ class FakeDiscord:
 
     def close(self) -> None:
         if self._loop is not None and not self._loop.is_closed():
+            import asyncio
+
             pending = [task for task in asyncio.all_tasks(self._loop)
                        if not task.done()]
             for task in pending:
@@ -3171,6 +3175,8 @@ class FakeDiscord:
 
     # 📌 同期APIの実行（イベントループを使い回す）
     def _run_sync(self, coroutine: Any) -> Any:
+        import asyncio
+
         try:
             asyncio.get_running_loop()
         except RuntimeError:
@@ -4360,11 +4366,14 @@ class FakeDiscord:
     # 📌 スラッシュコマンド実行
     def find_command(self, name: str) -> ast.Command | None:
         """名前（"config set" 形式）でスラッシュコマンドを探す。"""
-        normalized = " ".join(name.replace("/", " ").split())
         if self._command_index is None:
             self._command_index = {
                 command.qualified_name: command
                 for command in self.program.slash_commands()}
+        found = self._command_index.get(name)
+        if found is not None:
+            return found
+        normalized = " ".join(name.replace("/", " ").split())
         return self._command_index.get(normalized)
 
     def run_command(
@@ -4579,7 +4588,8 @@ class FakeDiscord:
         extra: dict[str, Any] | None = None,
         context_kind: str = "command",
     ) -> ExecutionResult:
-        known = {option.name for option in command.options}
+        known = {option.name for option in command.options} \
+            if values else ()
         for key in values:
             if key not in known:
                 raise SabaError(
@@ -4588,13 +4598,23 @@ class FakeDiscord:
                     command.line,
                     self.program.filename,
                 )
-        notice_text = context_notice(
+        # 💡 制限なし・通常文脈は判定関数を呼ばない高速経路
+        unrestricted = (
+            context == "guild" and install == "guild"
+            and not command.guild_ids and command.contexts is None
+            and command.installs is None
+            and not command.channel_ids and not command.channel_env
+            and not command.permissions
+            and not command.bot_permissions
+            and not command.bot_owner_only
+            and not command.cooldown_seconds)
+        notice_text = None if unrestricted else context_notice(
             command, context=context, install=install,
             guild_id=guild.id if context == "guild" else "")
         if notice_text is not None:
             return ExecutionResult(actions=[Action(
                 kind="notice", text=notice_text, ephemeral=True)])
-        channel_text = channel_notice(
+        channel_text = None if unrestricted else channel_notice(
             command, self.program, self._environ, channel.id,
             shared_store=self.shared_store)
         if channel_text is not None:
@@ -4605,7 +4625,7 @@ class FakeDiscord:
                 kind="notice",
                 text="このコマンドを使う権限がありません。",
                 ephemeral=True)])
-        notice = self._permission_notice(
+        notice = None if unrestricted else self._permission_notice(
             command.permissions, command.bot_permissions,
             actor=member, check_actor=True,
             check_bot=context == "guild",
@@ -4643,7 +4663,7 @@ class FakeDiscord:
                 )
             else:
                 context_vars[option.name] = None
-        remaining = self.cooldowns.check(
+        remaining = 0.0 if unrestricted else self.cooldowns.check(
             command, user_id=member.id,
             guild_id=guild.id if context == "guild" else "",
             channel_id=channel.id, now=self.now)

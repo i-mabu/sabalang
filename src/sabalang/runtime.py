@@ -1,7 +1,6 @@
 # 📌 実行部
 """構文木の評価。Discord への送信はアダプタへ委ねる。"""
 
-import asyncio
 import fnmatch
 import inspect
 import json
@@ -65,9 +64,16 @@ from .extras import (
     split_speech,
     validate_external_args,
 )
-from .http_client import perform_request, prepare_request
 from .scheduling import load_timezone
 from .store import SHARED_STORE_ENV, MemoryStore, StoreScopeView
+
+_MISSING = object()
+
+
+# 📌 await可能判定（inspect.isawaitableより軽い経路）
+def _awaitable(value: Any) -> bool:
+    return hasattr(value, "__await__")
+
 
 # 📌 メンション無効化
 _ROLE_MENTION = re.compile(r"<@&(\d+)>")
@@ -235,7 +241,7 @@ def embed_record(data: Any) -> dict[str, Any]:
     }
 
 
-@dataclass
+@dataclass(slots=True)
 class Action:
     """送信・返信・ログの記録。"""
 
@@ -262,7 +268,7 @@ class Action:
         return self.payload.get("layout") if self.payload else None
 
 
-@dataclass
+@dataclass(slots=True)
 class ExecutionResult:
     actions: list[Action] = field(default_factory=list)
     stopped: bool = False
@@ -401,6 +407,7 @@ class ExecutionResult:
 
 class VoiceView:
     """サーバーの音声状態。アダプタの voice_status へ委ねる。"""
+    __slots__ = ('_adapter', '_guild')
 
     def __init__(self, adapter: Any, guild: Any) -> None:
         self._adapter = adapter
@@ -479,12 +486,35 @@ LIST_LIMIT = 10000
 RECORD_TEXT_LIMIT = 8000
 
 
+# 💡 プログラム単位の索引キャッシュ（id→(program, 索引)）。
+# 参照を保持してid再利用を防ぎ、上限で全消去する
+_PROGRAM_INDEX: dict[int, tuple[Any, dict[str, Any]]] = {}
+
+
+def _program_index(program: Any) -> dict[str, Any]:
+    key = id(program)
+    cached = _PROGRAM_INDEX.get(key)
+    if cached is not None and cached[0] is program:
+        return cached[1]
+    bot = program.bot
+    index = {
+        "stores": {decl.scope: decl for decl in program.stores},
+        "execution_log": bool(bot is not None and bot.execution_log),
+        "functions": {decl.name: decl for decl in program.functions},
+    }
+    if len(_PROGRAM_INDEX) >= 64:
+        _PROGRAM_INDEX.clear()
+    _PROGRAM_INDEX[key] = (program, index)
+    return index
+
+
 class Runtime:
     """1イベント分の実行を担当する。
 
     アダプタは reply / send / log メソッドを持ち、同期・非同期の
     どちらでもよい。非同期の場合は await する。
     """
+    __slots__ = ('program', 'adapter', 'context', 'env', 'context_kind', 'result', 'store', 'shared_store', 'rng', '_call_depth', '_loop_depth', '_current_filename', '_index', '_execution_log_enabled', '_adapter_methods')
 
     def __init__(
         self,
@@ -510,6 +540,9 @@ class Runtime:
         self.rng = rng or getattr(adapter, "rng", None) or random.Random()
         self._call_depth = 0
         self._loop_depth = 0
+        self._index = _program_index(program)
+        self._execution_log_enabled = self._index["execution_log"]
+        self._adapter_methods: dict[str, Any] = {}
         self._current_filename = program.filename
         set_context = getattr(adapter, "set_context", None)
         if set_context is not None:
@@ -520,7 +553,7 @@ class Runtime:
 
     # 📌 store の注入
     def _inject_stores(self, context: dict[str, Any]) -> None:
-        decls = {decl.scope: decl for decl in self.program.stores}
+        decls = self._index["stores"]
         if not decls:
             return
         guild = context.get("guild")
@@ -612,8 +645,7 @@ class Runtime:
 
         本文や値は出さず、文脈・対象ID・件数だけを残す。
         """
-        bot = self.program.bot
-        if bot is None or not bot.execution_log:
+        if not self._execution_log_enabled:
             return
         guild = self.context.get("guild")
         channel = self.context.get("channel")
@@ -635,16 +667,21 @@ class Runtime:
                 kind="execution_log", text=text))
 
     async def run_body(self, body: list[Any]) -> ExecutionResult:
+        if not self._execution_log_enabled:
+            # 💡 実行ログ無効時は計時・ログ組み立てを丸ごと省く
+            try:
+                for stmt in body:
+                    await self.exec_statement(stmt)
+            except (_StopSignal, _ReturnSignal):
+                self.result.stopped = True
+            return self.result
         import time as _time
         started = _time.monotonic()
         self._execution_log("start")
         try:
             for stmt in body:
                 await self.exec_statement(stmt)
-        except _StopSignal:
-            self.result.stopped = True
-        except _ReturnSignal:
-            # 💡 ハンドラ直下の return は stop と同じ扱い
+        except (_StopSignal, _ReturnSignal):
             self.result.stopped = True
         except BaseException as exc:
             elapsed_ms = int((_time.monotonic() - started) * 1000)
@@ -662,9 +699,14 @@ class Runtime:
         return self.result
 
     # 📌 ブロックスコープ
-    @staticmethod
-    def _let_names(body: list[Any]) -> set[str]:
+    _let_cache: dict[int, tuple[Any, frozenset]] = {}
+
+    @classmethod
+    def _let_names(cls, body: list[Any]) -> frozenset:
         """ブロック内で let される名前（入れ子も含む）。"""
+        cached = cls._let_cache.get(id(body))
+        if cached is not None and cached[0] is body:
+            return cached[1]
         names: set[str] = set()
         stack = list(body)
         while stack:
@@ -676,7 +718,11 @@ class Runtime:
                 child = getattr(stmt, attr, None)
                 if isinstance(child, list):
                     stack.extend(child)
-        return names
+        frozen = frozenset(names)
+        if len(cls._let_cache) >= 512:
+            cls._let_cache.clear()
+        cls._let_cache[id(body)] = (body, frozen)
+        return frozen
 
     async def _exec_block(self, body: list[Any]) -> None:
         """ブロックを実行する。
@@ -698,9 +744,11 @@ class Runtime:
     # 📌 文の実行
     async def exec_statement(self, stmt: Any) -> None:
         filename = getattr(stmt, "filename", None)
-        if filename:
+        if filename and filename != self._current_filename:
             self._current_filename = filename
-        if isinstance(stmt, ast.Let):
+        if type(stmt) is ast.Reply or type(stmt) is ast.Followup:
+            await self._exec_reply(stmt)
+        elif isinstance(stmt, ast.Let):
             self.env[stmt.name] = await self.eval_expr(stmt.value)
         elif isinstance(stmt, ast.Assign):
             await self._exec_assign(stmt)
@@ -723,8 +771,6 @@ class Runtime:
                 raise self.error("if の条件は真偽値にしてください。", stmt.line)
             body = stmt.then_body if condition else stmt.else_body
             await self._exec_block(body)
-        elif isinstance(stmt, (ast.Reply, ast.Followup)):
-            await self._exec_reply(stmt)
         elif isinstance(stmt, ast.Defer):
             self.result.actions.append(Action(
                 kind="defer", ephemeral=stmt.ephemeral,
@@ -1063,7 +1109,7 @@ class Runtime:
         resolver = getattr(self.adapter, "resolve_emoji", None)
         if resolver is not None and guild is not None:
             outcome = resolver(guild, text)
-            if inspect.isawaitable(outcome):
+            if _awaitable(outcome):
                 outcome = await outcome
             return str(outcome)
         # 💡 :name: 形式はサーバーの絵文字から引く
@@ -1143,7 +1189,7 @@ class Runtime:
             resolver = getattr(self.adapter, "resolve_sticker", None)
             if resolver is not None and guild is not None:
                 outcome = resolver(guild, value)
-                if inspect.isawaitable(outcome):
+                if _awaitable(outcome):
                     outcome = await outcome
                 value = outcome
             stickers.append(value)
@@ -1181,8 +1227,13 @@ class Runtime:
         if decl is None:
             if not options:
                 # 💡 単純な本文だけの送信は高速経路（安全側の既定値は同じ）
-                text = sanitize_mentions(
-                    to_text(await self.eval_expr(value)))
+                # 💡 リテラル本文は評価を省き、無害化済みで使う
+                if type(value) is ast.Literal and \
+                        type(value.value) is str:
+                    text = sanitize_mentions(value.value)
+                else:
+                    text = sanitize_mentions(
+                        to_text(await self.eval_expr(value)))
                 self._check_length(text, 2000, "本文", line)
                 return {"content": text, "embeds": [], "components": [],
                         "timeout": None, "owner_only": False, "pages": [],
@@ -2541,7 +2592,7 @@ class Runtime:
             resolver = getattr(self.adapter, "resolve_sticker", None)
             if resolver is not None and guild is not None:
                 outcome = resolver(guild, args[1])
-                if inspect.isawaitable(outcome):
+                if _awaitable(outcome):
                     outcome = await outcome
                 args[1] = outcome
             text = to_text(args[1])
@@ -2839,12 +2890,15 @@ class Runtime:
 
     async def _call_adapter(self, method: str, *args: Any,
                             line: int | None = None) -> Any:
-        func = getattr(self.adapter, method, None)
+        func = self._adapter_methods.get(method, _MISSING)
+        if func is _MISSING:
+            func = getattr(self.adapter, method, None)
+            self._adapter_methods[method] = func
         if func is None:
             return None
         try:
             outcome = func(*args)
-            if inspect.isawaitable(outcome):
+            if _awaitable(outcome):
                 outcome = await outcome
         except SabaError:
             raise
@@ -2867,11 +2921,11 @@ class Runtime:
 
     # 📌 式の評価
     async def eval_expr(self, expr: Any) -> Any:
-        filename = getattr(expr, "filename", None)
-        if filename:
-            self._current_filename = filename
-        if isinstance(expr, ast.Literal):
+        if type(expr) is ast.Literal:
             return expr.value
+        filename = getattr(expr, "filename", None)
+        if filename and filename != self._current_filename:
+            self._current_filename = filename
         if isinstance(expr, ast.StringTemplate):
             chunks: list[str] = []
             for part in expr.parts:
@@ -3606,6 +3660,8 @@ class Runtime:
             raise self.error(
                 f"{name} のURLは文字列にしてください。", line)
         # 💡 偽Discordでも許可先・SSRFの形は同じに検査する
+        from .http_client import perform_request, prepare_request
+
         prepared = prepare_request(
             method, url, options, allow_hosts, allow_http,
             default_timeout, default_max, line,
@@ -3613,13 +3669,15 @@ class Runtime:
         handler = getattr(self.adapter, "http_request", None)
         if handler is not None:
             outcome = handler(prepared)
-            if inspect.isawaitable(outcome):
+            if _awaitable(outcome):
                 outcome = await outcome
             if not isinstance(outcome, dict) or "status" not in outcome:
                 raise self.error(
                     "http の応答が正しくありません。", line)
             result = outcome
         else:
+            import asyncio
+
             result = await asyncio.to_thread(
                 perform_request, method, url, options, allow_hosts,
                 allow_http, default_timeout, default_max, line,
@@ -4248,7 +4306,7 @@ class Runtime:
                 "（例: http://127.0.0.1:50021）を"
                 "設定してください。", line)
         result = func()
-        if inspect.isawaitable(result):
+        if _awaitable(result):
             result = await result
         return list(result or [])
 
@@ -4293,11 +4351,13 @@ class Runtime:
                          if timeout is not None else None)
         if getattr(self.adapter, "_external_in_thread", False):
             # 💡 実コマンドはイベントループを止めないよう別スレッドで
+            import asyncio
+
             result = await asyncio.to_thread(
                 func, decl, argv, input_text, timeout_value)
         else:
             result = func(decl, argv, input_text, timeout_value)
-            if inspect.isawaitable(result):
+            if _awaitable(result):
                 result = await result
         record = {
             "exit_code": int(result.get("exit_code", 0)),
@@ -4587,7 +4647,7 @@ class Runtime:
         finder = getattr(self.adapter, "permission_names_for", None)
         if finder is not None:
             outcome = finder(member, channel)
-            if inspect.isawaitable(outcome):
+            if _awaitable(outcome):
                 outcome = await outcome
             if outcome is not None:
                 names = [str(item) for item in outcome]
@@ -4670,7 +4730,7 @@ class Runtime:
             finder = getattr(self.adapter, "local_file", None)
             if finder is not None:
                 outcome = finder(path, options)
-                if inspect.isawaitable(outcome):
+                if _awaitable(outcome):
                     outcome = await outcome
                 result = outcome
             else:
@@ -4743,7 +4803,7 @@ class Runtime:
                     f"{name} はこの実行環境では使えません。", line)
             call_args = list(args[:option_index]) + [options]
             outcome = func(*call_args)
-            if inspect.isawaitable(outcome):
+            if _awaitable(outcome):
                 outcome = await outcome
             self.result.actions.append(Action(
                 kind=name, text=to_text(outcome), target=outcome,
@@ -4776,7 +4836,7 @@ class Runtime:
             func = getattr(self.adapter, "reaction_users", None)
             if func is not None:
                 outcome = func(message, emoji_text, limit)
-                if inspect.isawaitable(outcome):
+                if _awaitable(outcome):
                     outcome = await outcome
                 users = list(outcome or [])
             else:
@@ -4794,7 +4854,7 @@ class Runtime:
             finder = getattr(self.adapter, "find_emoji", None)
             if finder is not None and guild is not None:
                 outcome = finder(guild, wanted)
-                if inspect.isawaitable(outcome):
+                if _awaitable(outcome):
                     outcome = await outcome
                 return outcome
             for emoji in getattr(guild, "emojis", None) or []:
@@ -4891,7 +4951,7 @@ class Runtime:
             func = getattr(self.adapter, "channel_overwrites", None)
             if func is not None:
                 outcome = func(channel)
-                if inspect.isawaitable(outcome):
+                if _awaitable(outcome):
                     outcome = await outcome
                 entries = list(outcome or [])
             else:
@@ -5099,7 +5159,7 @@ class Runtime:
         if resolver is not None:
             try:
                 outcome = resolver(guild, member_id)
-                if inspect.isawaitable(outcome):
+                if _awaitable(outcome):
                     outcome = await outcome
                 if outcome is not None:
                     return outcome
@@ -5109,7 +5169,7 @@ class Runtime:
         if finder is not None:
             try:
                 outcome = finder(guild, member_id)
-                if inspect.isawaitable(outcome):
+                if _awaitable(outcome):
                     outcome = await outcome
                 return outcome
             except Exception:
@@ -5312,7 +5372,7 @@ class Runtime:
         finder = getattr(self.adapter, f"find_{attr[:-1]}", None)
         if finder is not None:
             outcome = finder(guild, wanted)
-            if inspect.isawaitable(outcome):
+            if _awaitable(outcome):
                 outcome = await outcome
             if outcome is not None:
                 return outcome

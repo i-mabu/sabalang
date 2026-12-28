@@ -32,7 +32,7 @@ from .store import validate_store_value
 MAX_IMPORT_ROWS = 100000
 
 
-@dataclass
+@dataclass(slots=True)
 class ImportReport:
     """取り込み結果の件数（値は含めない）。"""
 

@@ -271,6 +271,7 @@ class CooldownTracker:
 
     時刻は呼び出し側が渡す（偽Discordは偽の時計、実接続は単調時計）。
     """
+    __slots__ = ('_uses',)
 
     def __init__(self) -> None:
         self._uses: dict[str, list[float]] = {}
@@ -292,8 +293,13 @@ class CooldownTracker:
         else:
             scope_id = user_id
         key = f"{command.kind}:{command.qualified_name}:{scope}:{scope_id}"
-        window = [t for t in self._uses.get(key, [])
-                  if now - t < seconds]
+        # 💡 古い記録は先頭から落とす（全走査しない）
+        window = self._uses.get(key, [])
+        drop = 0
+        while drop < len(window) and now - window[drop] >= seconds:
+            drop += 1
+        if drop:
+            del window[:drop]
         if len(window) >= max(1, command.cooldown_rate):
             remaining = seconds - (now - window[0])
             self._uses[key] = window
