@@ -66,3 +66,38 @@ test("silent送信のflags", () => {
   assert.equal(
     messageSendFlags(silentAction, {forEdit: true}), undefined);
 });
+
+// 🧪 コマンド実行制限（安全機構）
+import {commandNotice} from "./saba-vm.mjs";
+test("コマンド実行制限", () => {
+  const ir = {bot: {owner_ids: ["111"], owner_env: ""}};
+  const cooldowns = new Map();
+  const actor = {userId: "999", guildId: "222",
+    channelId: "444", permissions: 0n};
+  // 💡 制限なしは通る
+  assert.equal(commandNotice(ir,
+    {name: "ping", kind: "slash"}, actor, cooldowns), "");
+  // 🔐 チャンネル制限
+  const omikuji = {name: "omikuji", kind: "slash",
+    channel_ids: ["555"]};
+  assert.notEqual(commandNotice(
+    ir, omikuji, actor, cooldowns), "");
+  assert.equal(commandNotice(ir, omikuji,
+    {...actor, channelId: "555"}, cooldowns), "");
+  // 🔐 権限とオーナー
+  const mod = {name: "mod", kind: "slash",
+    permissions: ["manage_messages"]};
+  assert.notEqual(commandNotice(ir, mod, actor, cooldowns), "");
+  assert.equal(commandNotice(ir, mod,
+    {...actor, permissions: 8192n}, cooldowns), "");
+  const own = {name: "own", kind: "slash", bot_owner_only: true};
+  assert.notEqual(commandNotice(ir, own, actor, cooldowns), "");
+  assert.equal(commandNotice(ir, own,
+    {...actor, userId: "111"}, cooldowns), "");
+  // 💡 クールダウン
+  const slow = {name: "slow", kind: "slash",
+    cooldown_seconds: 60, cooldown_scope: "user",
+    cooldown_rate: 1};
+  assert.equal(commandNotice(ir, slow, actor, cooldowns), "");
+  assert.notEqual(commandNotice(ir, slow, actor, cooldowns), "");
+});

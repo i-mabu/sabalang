@@ -102,7 +102,7 @@ IRはUTF-8のJSONオブジェクトです。
 |---|---|---|
 | `format` | string | 常に `sabalang-ir` |
 | `version` | number | 現在は `4`。実行系は未知の版を拒否する |
-| `bot` | object | `name`、`intents`、プレゼンス、`prefix`、`timezone`、`reminder_restart` |
+| `bot` | object | `name`、`intents`、プレゼンス、`prefix`、`timezone`、`reminder_restart`、`owner_ids`、`owner_env`（`bot_owner_only`判定用。環境変数の値そのものは含まない） |
 | `handlers` | array | `event`、`target_id`、`permissions`、`guild_only`、`body`、`line` |
 | `commands` | array | スラッシュコマンド。`path` はサブコマンド経路 |
 | `command_groups` | array | グループの入れ子と登録用メタデータ |

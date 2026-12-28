@@ -415,7 +415,11 @@ def compile_program(program: ast.Program) -> dict[str, Any]:
                 "presence_text": program.bot.presence_text,
                 "prefix": program.bot.prefix,
                 "timezone": program.bot.timezone_name,
-                "reminder_restart": program.bot.reminder_restart},
+                "reminder_restart": program.bot.reminder_restart,
+                # 💡 bot_owner_only判定用。値はIDと環境変数名だけで、
+                # 💡 環境変数の値そのものはIRへ入れない
+                "owner_ids": list(program.bot.owner_ids),
+                "owner_env": program.bot.owner_env},
         "handlers": [{
             "event": h.event, "target_id": h.target_id,
             "line": h.line,

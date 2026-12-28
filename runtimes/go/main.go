@@ -118,12 +118,14 @@ func (f *flow) Error() string {
 
 // 📌 IRを実行する仮想機械
 type VM struct {
-	ir        *IR
-	actions   []*ordered
-	steps     int
-	functions map[string]map[string]interface{}
-	storeData map[string]interface{}
-	storePath string
+	ir           *IR
+	actions      []*ordered
+	steps        int
+	functions    map[string]map[string]interface{}
+	storeData    map[string]interface{}
+	storePath    string
+	commandIndex map[string]map[string]interface{}
+	handlerIndex map[string][]map[string]interface{}
 }
 
 // 💡 値の文字列化（Node.js実行系のString()へそろえる）
@@ -1871,10 +1873,7 @@ func (vm *VM) call(expr map[string]interface{},
 
 func (vm *VM) runHandler(event string,
 	context map[string]interface{}, targetID string) error {
-	for _, h := range vm.ir.Handlers {
-		if str(h, "event") != event {
-			continue
-		}
+	for _, h := range vm.handlerIndex[event] {
 		if targetID != "" && str(h, "target_id") != targetID {
 			continue
 		}
@@ -1892,40 +1891,32 @@ func (vm *VM) runHandler(event string,
 
 func (vm *VM) runCommand(name string,
 	options, context map[string]interface{}) error {
-	var names []string
-	for _, cmd := range vm.ir.Commands {
-		var path []string
-		for _, pv := range list(cmd, "path") {
-			path = append(path, toText(pv))
+	cmd := vm.findCommand(name)
+	if cmd == nil {
+		var names []string
+		for _, c := range vm.ir.Commands {
+			names = append(names, commandQualifiedName(c))
 		}
-		if len(path) == 0 {
-			path = []string{str(cmd, "name")}
-		}
-		qualified := strings.Join(path, " ")
-		names = append(names, qualified)
-		if qualified != name && str(cmd, "name") != name {
-			continue
-		}
-		scope, err := vm.scope(context)
-		if err != nil {
-			return err
-		}
-		for _, ov := range list(cmd, "options") {
-			o := obj(ov)
-			if v, ok := options[str(o, "name")]; ok {
-				scope[str(o, "name")] = v
-			} else if o["has_default"] == true {
-				scope[str(o, "name")] = o["default"]
-			}
-		}
-		if err := vm.runBody(list(cmd, "body"), scope); err != nil {
-			return err
-		}
-		vm.saveStore()
-		return nil
+		return fmt.Errorf("コマンドがありません: %s。%s",
+			name, suggestion(name, names))
 	}
-	return fmt.Errorf("コマンドがありません: %s。%s",
-		name, suggestion(name, names))
+	scope, err := vm.scope(context)
+	if err != nil {
+		return err
+	}
+	for _, ov := range list(cmd, "options") {
+		o := obj(ov)
+		if v, ok := options[str(o, "name")]; ok {
+			scope[str(o, "name")] = v
+		} else if o["has_default"] == true {
+			scope[str(o, "name")] = o["default"]
+		}
+	}
+	if err := vm.runBody(list(cmd, "body"), scope); err != nil {
+		return err
+	}
+	vm.saveStore()
+	return nil
 }
 
 func (vm *VM) runSchedule(name string,
@@ -2079,6 +2070,26 @@ func newVM(ir *IR) (*VM, error) {
 		storePath: os.Getenv("SABA_IR_STORE_PATH")}
 	for _, fn := range ir.Functions {
 		vm.functions[str(fn, "name")] = fn
+	}
+	// 💡 コマンドとハンドラは索引化して毎回の線形走査を避ける
+	vm.commandIndex = map[string]map[string]interface{}{}
+	for _, cmd := range ir.Commands {
+		markRestricted(cmd)
+		vm.commandIndex[commandQualifiedName(cmd)] = cmd
+		if _, exists := vm.commandIndex[str(cmd, "name")]; !exists {
+			vm.commandIndex[str(cmd, "name")] = cmd
+		}
+	}
+	for _, cmd := range ir.ContextMenus {
+		markRestricted(cmd)
+	}
+	for _, cmd := range ir.PrefixCommands {
+		markRestricted(cmd)
+	}
+	vm.handlerIndex = map[string][]map[string]interface{}{}
+	for _, h := range ir.Handlers {
+		event := str(h, "event")
+		vm.handlerIndex[event] = append(vm.handlerIndex[event], h)
 	}
 	if vm.storePath != "" {
 		if raw, err := os.ReadFile(vm.storePath); err == nil {

@@ -52,6 +52,7 @@ type discordClient struct {
 	reminderTimers map[string]*time.Timer
 	ownerOnly      map[string]string
 	pageStates     map[string]*pageState
+	cooldowns      cooldownTracker
 }
 
 // 💡 ページ送りの状態（メッセージごと）
@@ -735,25 +736,25 @@ func embedRecord(embed map[string]interface{},
 	video := obj(embed["video"])
 	provider := obj(embed["provider"])
 	return map[string]interface{}{
-		"title": str(embed, "title"),
+		"title":       str(embed, "title"),
 		"description": str(embed, "description"),
-		"url": str(embed, "url"), "type": str(embed, "type"),
+		"url":         str(embed, "url"), "type": str(embed, "type"),
 		"color": color, "timestamp": str(embed, "timestamp"),
-		"footer": str(footer, "text"),
-		"footer_icon": str(footer, "icon_url"),
-		"author": str(author, "name"),
-		"author_url": str(author, "url"),
-		"author_icon": str(author, "icon_url"),
-		"thumbnail": str(thumbnail, "url"),
-		"thumbnail_width": asFloat(thumbnail["width"]),
+		"footer":           str(footer, "text"),
+		"footer_icon":      str(footer, "icon_url"),
+		"author":           str(author, "name"),
+		"author_url":       str(author, "url"),
+		"author_icon":      str(author, "icon_url"),
+		"thumbnail":        str(thumbnail, "url"),
+		"thumbnail_width":  asFloat(thumbnail["width"]),
 		"thumbnail_height": asFloat(thumbnail["height"]),
-		"image": str(image, "url"),
-		"image_width": asFloat(image["width"]),
-		"image_height": asFloat(image["height"]),
-		"video": str(video, "url"),
-		"provider": str(provider, "name"),
-		"provider_url": str(provider, "url"),
-		"fields": fields, "field_count": float64(len(fields)),
+		"image":            str(image, "url"),
+		"image_width":      asFloat(image["width"]),
+		"image_height":     asFloat(image["height"]),
+		"video":            str(video, "url"),
+		"provider":         str(provider, "name"),
+		"provider_url":     str(provider, "url"),
+		"fields":           fields, "field_count": float64(len(fields)),
 	}
 }
 
@@ -777,7 +778,7 @@ func messageObject(msg map[string]interface{},
 		"author":     userObject(obj(msg["author"])),
 		"channel_id": str(msg, "channel_id"),
 		"guild_id":   guildID,
-		"embeds": embeds, "embed_count": float64(len(embeds)),
+		"embeds":     embeds, "embed_count": float64(len(embeds)),
 		"url": "https://discord.com/channels/" + guildPart +
 			"/" + str(msg, "channel_id") + "/" + str(msg, "id"),
 	}
@@ -2245,6 +2246,12 @@ func (c *discordClient) handleMessage(data map[string]interface{}) {
 					options[str(o, "name")] = parts[i+1]
 				}
 			}
+			if notice := c.commandNotice(
+				c.vm.findPrefixCommand(name),
+				actorFromMessage(data)); notice != "" {
+				c.sendNotice(exec, notice)
+				return nil
+			}
 			return c.vm.runPrefixCommand(name, options, ctx)
 		}
 		return nil
@@ -2350,6 +2357,63 @@ func collectOptions(options []interface{},
 	return focused, path
 }
 
+// 🔐 インタラクションから実行者を取り出す（制限判定用）
+func actorFromInteraction(data map[string]interface{}) actorContext {
+	actor := actorContext{
+		guildID:   str(data, "guild_id"),
+		channelID: str(data, "channel_id"),
+	}
+	member := obj(data["member"])
+	if member != nil {
+		if perms, ok := member["permissions"]; ok {
+			actor.permissions = toText(perms)
+			actor.hasPerms = true
+		}
+		if user := obj(member["user"]); user != nil {
+			actor.userID = str(user, "id")
+		}
+	}
+	if actor.userID == "" {
+		if user := obj(data["user"]); user != nil {
+			actor.userID = str(user, "id")
+		}
+	}
+	return actor
+}
+
+// 🔐 メッセージから実行者を取り出す（制限判定用）
+func actorFromMessage(data map[string]interface{}) actorContext {
+	actor := actorContext{
+		guildID:   str(data, "guild_id"),
+		channelID: str(data, "channel_id"),
+	}
+	if author := obj(data["author"]); author != nil {
+		actor.userID = str(author, "id")
+	}
+	if member := obj(data["member"]); member != nil {
+		if perms, ok := member["permissions"]; ok {
+			actor.permissions = toText(perms)
+			actor.hasPerms = true
+		}
+	}
+	return actor
+}
+
+// 💡 制限で実行できない場合の案内（本人だけに見える形）
+func (c *discordClient) sendNotice(
+	exec *execContext, text string) {
+	data := map[string]interface{}{
+		"content": text, "flags": 64,
+		"allowed_mentions": map[string]interface{}{
+			"parse": []interface{}{}}}
+	if exec.interaction != nil {
+		_, _, _ = c.interactionCallback(exec, 4, data)
+		return
+	}
+	delete(data, "flags")
+	_, _, _ = c.sendToChannel(exec.channelID, data)
+}
+
 // 📌 インタラクション受信（スラッシュ・context menu・部品・モーダル）
 func (c *discordClient) handleInteraction(
 	data map[string]interface{}) {
@@ -2425,6 +2489,12 @@ func (c *discordClient) handleCommandInteraction(
 			target = map[string]interface{}{"id": targetID}
 		}
 		extra["target"] = target
+		if notice := c.commandNotice(
+			c.vm.findContextMenu(str(inner, "name"), kind),
+			actorFromInteraction(data)); notice != "" {
+			c.sendNotice(exec, notice)
+			return
+		}
 		ctx := c.baseContext(extra)
 		exec.base = ctx
 		name := str(inner, "name")
@@ -2436,9 +2506,14 @@ func (c *discordClient) handleCommandInteraction(
 	values := map[string]interface{}{}
 	_, path := collectOptions(list(inner, "options"), resolved,
 		[]string{str(inner, "name")}, values)
+	name := strings.Join(path, " ")
+	if notice := c.commandNotice(c.vm.findCommand(name),
+		actorFromInteraction(data)); notice != "" {
+		c.sendNotice(exec, notice)
+		return
+	}
 	ctx := c.baseContext(extra)
 	exec.base = ctx
-	name := strings.Join(path, " ")
 	c.execute(func() error {
 		return c.vm.runCommand(name, values, ctx)
 	}, exec)

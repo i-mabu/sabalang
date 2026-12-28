@@ -23,6 +23,136 @@ function neutralizeMentions(text, allow = []) {
   return text;
 }
 
+
+// 📌 コマンド実行制限（安全機構、Python版commands.pyと同じ意味論）
+// 🔐 制限なしコマンドは判定を省略する高速経路を通す
+const PERMISSION_BITS = {
+  create_instant_invite: 0n, kick_members: 1n, ban_members: 2n,
+  administrator: 3n, manage_channels: 4n, manage_guild: 5n,
+  add_reactions: 6n, view_audit_log: 7n, priority_speaker: 8n,
+  stream: 9n, view_channel: 10n, send_messages: 11n,
+  send_tts_messages: 12n, manage_messages: 13n, embed_links: 14n,
+  attach_files: 15n, read_message_history: 16n,
+  mention_everyone: 17n, use_external_emojis: 18n,
+  view_guild_insights: 19n, connect: 20n, speak: 21n,
+  mute_members: 22n, deafen_members: 23n, move_members: 24n,
+  use_voice_activation: 25n, change_nickname: 26n,
+  manage_nicknames: 27n, manage_roles: 28n, manage_webhooks: 29n,
+  manage_emojis_and_stickers: 30n, use_application_commands: 31n,
+  request_to_speak: 32n, manage_events: 33n, manage_threads: 34n,
+  create_public_threads: 35n, create_private_threads: 36n,
+  use_external_stickers: 37n, send_messages_in_threads: 38n,
+  use_embedded_activities: 39n, moderate_members: 40n,
+  use_soundboard: 42n, create_events: 44n,
+  send_voice_messages: 46n, send_polls: 49n,
+  use_external_apps: 50n, create_expressions: 43n,
+  manage_expressions: 30n, use_external_sounds: 45n,
+  pin_messages: 51n, bypass_slowmode: 52n,
+  manage_permissions: 28n, set_voice_channel_status: 48n,
+  create_polls: 49n,
+};
+
+// 💡 環境変数のカンマ区切りリスト（値は表示しない）
+function envList(name) {
+  return (process.env[name] ?? "").split(",")
+    .map((part) => part.trim()).filter(Boolean);
+}
+
+// 🔐 Botオーナーかどうか（未設定時は常にfalse、安全側）
+export function isBotOwner(ir, userId) {
+  if (!userId) return false;
+  if ((ir.bot.owner_ids ?? []).includes(String(userId))) return true;
+  const envName = ir.bot.owner_env ?? "";
+  if (!envName ||
+      /TOKEN|SECRET|PASSWORD|API_KEY|PRIVATE|CREDENTIAL/i
+        .test(envName)) return false;
+  return envList(envName).includes(String(userId));
+}
+
+// 💡 クールダウン案内文（Python版と同じ文面）
+function cooldownNotice(remaining) {
+  const wait = Math.max(1, Math.ceil(remaining));
+  const text = wait >= 3600 ? `約${Math.ceil(wait / 3600)}時間`
+    : wait >= 60 ? `約${Math.ceil(wait / 60)}分`
+    : `あと${wait}秒`;
+  return `クールダウン中です。${text}待ってからもう一度試してください。`;
+}
+
+// 📌 実行制限の判定（実行できる場合は空文字）
+// 💡 actor: {userId, guildId, channelId, permissions(BigInt|null)}
+// 💡 cooldowns: Map（呼び出し側が保持する）
+export function commandNotice(ir, cmd, actor, cooldowns) {
+  if (!cmd) return "";
+  const restricted = (cmd.guild_ids ?? []).length > 0 ||
+    (cmd.channel_ids ?? []).length > 0 || cmd.channel_env ||
+    (cmd.permissions ?? []).length > 0 || cmd.bot_owner_only ||
+    cmd.guild_only || cmd.contexts != null ||
+    (cmd.cooldown_seconds ?? 0) > 0;
+  if (!restricted) return "";
+  if ((cmd.guild_ids ?? []).length > 0) {
+    if (!actor.guildId ||
+        !cmd.guild_ids.includes(String(actor.guildId))) {
+      return "このコマンドはこのサーバーでは使えません。";
+    }
+  } else if (cmd.contexts != null) {
+    const context = actor.guildId ? "guild" : "bot_dm";
+    if (!cmd.contexts.includes(context)) {
+      return context === "guild"
+        ? "このコマンドはサーバー内では使えません。"
+        : "このコマンドはサーバー内だけで使えます。";
+    }
+  } else if (cmd.guild_only && !actor.guildId) {
+    return "このコマンドはサーバー内だけで使えます。";
+  }
+  if ((cmd.channel_ids ?? []).length > 0 || cmd.channel_env) {
+    // 💡 env指定時は環境変数で上書き、未設定は空＝どこでも不可
+    const allowed = cmd.channel_env
+      ? envList(cmd.channel_env)
+      : cmd.channel_ids.map(String);
+    if (!allowed.includes(String(actor.channelId ?? ""))) {
+      return "このコマンドは決められたチャンネルでだけ使えます。";
+    }
+  }
+  if ((cmd.permissions ?? []).length > 0) {
+    if (!actor.guildId || actor.permissions == null) {
+      return "このコマンドを使う権限がありません。";
+    }
+    const bits = BigInt(actor.permissions);
+    if ((bits & (1n << 3n)) === 0n) {
+      for (const name of cmd.permissions) {
+        const bit = PERMISSION_BITS[name];
+        if (bit === undefined || (bits & (1n << bit)) === 0n) {
+          return "このコマンドを使う権限がありません。";
+        }
+      }
+    }
+  }
+  if (cmd.bot_owner_only && !isBotOwner(ir, actor.userId)) {
+    return "この操作はBotのオーナーだけが使えます。";
+  }
+  const seconds = cmd.cooldown_seconds ?? 0;
+  if (seconds > 0 && cooldowns) {
+    const scope = cmd.cooldown_scope ?? "user";
+    const scopeId = scope === "guild"
+      ? (actor.guildId || `dm:${actor.userId}`)
+      : scope === "channel"
+        ? (actor.channelId || `dm:${actor.userId}`)
+        : scope === "global" ? "global" : actor.userId;
+    const key = `${cmd.kind}:${(cmd.path ?? [cmd.name]).join(" ")}` +
+      `:${scope}:${scopeId}`;
+    const now = Date.now() / 1000;
+    const uses = (cooldowns.get(key) ?? [])
+      .filter((used) => now - used < seconds);
+    if (uses.length >= Math.max(1, cmd.cooldown_rate ?? 1)) {
+      cooldowns.set(key, uses);
+      return cooldownNotice(seconds - (now - uses[0]));
+    }
+    uses.push(now);
+    cooldowns.set(key, uses);
+  }
+  return "";
+}
+
 // 💡 受信した埋め込みを送信時と同じ名前の平らなレコードにする
 function embedRecord(embed) {
   const text = (value) => value == null ? "" : String(value);
@@ -1294,6 +1424,7 @@ export function messageSendFlags(action,
 
 // 📌 discord.js接続（実接続時のみ読み込む）
 export async function runDiscord(ir) {
+  const cooldowns = new Map();
   const { Client, GatewayIntentBits, ModalBuilder,
     TextInputBuilder, TextInputStyle, ActionRowBuilder,
     EmbedBuilder, ButtonBuilder, ButtonStyle,
@@ -1661,6 +1792,17 @@ export async function runDiscord(ir) {
         options[opt.name] = i === cmd.options.length - 1
           ? parts.slice(i).join(" ") : parts[i];
       });
+      const notice = commandNotice(ir, cmd, {
+        userId: message.author.id,
+        guildId: message.guildId ?? "",
+        channelId: message.channelId,
+        permissions: message.member?.permissions?.bitfield ?? null,
+      }, cooldowns);
+      if (notice) {
+        await message.reply({
+          content: notice, allowedMentions: {parse: []}});
+        return;
+      }
       vm.runPrefixCommand(name, options, base);
       break;
     }
@@ -1723,6 +1865,20 @@ export async function runDiscord(ir) {
               .map(embedRecord),
             embed_count:
               (interaction.targetMessage.embeds ?? []).length };
+      const menuCmd = (ir.context_menus ?? []).find((c) =>
+        c.name === interaction.commandName);
+      const menuNotice = commandNotice(ir, menuCmd, {
+        userId: interaction.user.id,
+        guildId: interaction.guildId ?? "",
+        channelId: interaction.channelId,
+        permissions: interaction.memberPermissions?.bitfield ?? null,
+      }, cooldowns);
+      if (menuNotice) {
+        await interaction.reply({
+          content: menuNotice, flags: 64,
+          allowedMentions: {parse: []}});
+        return;
+      }
       vm.runContextMenu(interaction.commandName,
         { ...base, target },
         interaction.isUserContextMenuCommand()
@@ -1743,6 +1899,20 @@ export async function runDiscord(ir) {
       interaction.options.getSubcommandGroup(false),
       interaction.options.getSubcommand(false)]
       .filter(Boolean).join(" ");
+    const slashCmd = (ir.commands ?? []).find((c) =>
+      (c.path ?? [c.name]).join(" ") === path);
+    const slashNotice = commandNotice(ir, slashCmd, {
+      userId: interaction.user.id,
+      guildId: interaction.guildId ?? "",
+      channelId: interaction.channelId,
+      permissions: interaction.memberPermissions?.bitfield ?? null,
+    }, cooldowns);
+    if (slashNotice) {
+      await interaction.reply({
+        content: slashNotice, flags: 64,
+        allowedMentions: {parse: []}});
+      return;
+    }
     vm.runCommand(path, options, base);
     await runActions(interaction, vm.actions, base);
   });

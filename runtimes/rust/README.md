@@ -120,6 +120,11 @@ Rust実行系でもこの前提は変わりません。
   入れ子にも上限があります。
 - エラー文は日本語で、近い名前が1件だけある場合は
   「もしかして」候補を出します。
+- コマンド実行制限（guild_ids・contexts・guild_only・
+  installs・channel_ids/channel_env・permissions・
+  bot_owner_only・クールダウン）はPython版と同じ意味論で
+  判定します。制限なしコマンドは判定を省略します。
+  bot_permissions（Bot側権限）の判定は未対応です。
 
 ## 💡 残件
 

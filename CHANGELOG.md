@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+## v0.35.0 - 2026-12-29
+
+- IR実行系の安全機構を補完した。Go・Rust・Node.js実行系の
+  実接続で、コマンド実行制限（guild_ids・contexts・
+  guild_only・channel_ids/channel_env・permissions・
+  bot_owner_only・クールダウン）をPython版と同じ意味論・
+  同じ案内文で判定するようにした。制限なしコマンドは
+  判定を省略する高速経路を通る。IRのbotへowner_ids・
+  owner_envを追加した（環境変数の値そのものは含まない）。
+  Java・C#・TypeScript実行系の制限判定は未対応のまま
+- Go実行系でコマンドとハンドラを索引化し、毎回の線形走査を
+  避けた。/ping相当の実行は約5.1μs、制限なし判定は
+  約23ns（go test -bench実測）
+- 各実行系を同一IR・同一条件で実測する
+  scripts/benchmark_runtimes.py を追加した。dry-run
+  起動〜終了の中央値はRust約2.8ms、Go約7.1ms、
+  Java約106ms、C#約131ms、Node約188ms
+  （Python版の起動は約120ms）
+
 ## v0.34.0 - 2026-12-29
 
 - 処理速度を大きく改善した。構文木ノードを dataclass から

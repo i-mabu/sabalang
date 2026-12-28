@@ -29,6 +29,21 @@ class IrTest(unittest.TestCase):
         self.assertEqual([c["name"] for c in ir["commands"]],
                          ["ping", "echo"])
 
+    def test_ir_bot_owner_fields(self):
+        # 💡 bot_owner_only判定用にIDと環境変数名だけを運ぶ
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "owner.saba"
+            src.write_text(
+                'bot "x" {\n  intents guilds\n'
+                '  owner_env "SABA_OWNER_ID"\n}\n'
+                'command own {\n  description "d"\n'
+                '  bot_owner_only\n  reply "ok"\n}\n',
+                encoding="utf-8")
+            ir = compile_program(load_program(str(src)))
+        self.assertEqual(ir["bot"]["owner_env"], "SABA_OWNER_ID")
+        self.assertEqual(ir["bot"]["owner_ids"], [])
+        self.assertTrue(ir["commands"][0]["bot_owner_only"])
+
     def test_python_vm_runs_ping_and_echo(self):
         vm = IrVm(_ir("ping.saba"))
         vm.run_handler("ready", CTX)
