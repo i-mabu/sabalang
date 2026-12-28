@@ -1,6 +1,8 @@
 # 📝 更新履歴
 
-## Unreleased
+## [Unreleased]
+
+- CHANGELOGの未リリース節を Keep a Changelog 形式の `## [Unreleased]` へそろえた（全リポジトリCI・設定再確認、2026-12-28）
 
 ## v0.33.0 - 2026-12-27
 
