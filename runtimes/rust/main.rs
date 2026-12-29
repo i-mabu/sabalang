@@ -5309,7 +5309,18 @@ fn voice_sidecar_request(
         std::time::Duration::from_secs(5),
     )
     .map_err(|_| connect_error())?;
-    let timeout = Some(std::time::Duration::from_secs(120));
+    // 💡 文字起こしは最長録音でも終わるまで待つ
+    let long_running = payload
+        .map(|value| {
+            matches!(
+                str_field(value, "name").as_str(),
+                "transcribe_file" | "stop_recording"
+            )
+        })
+        .unwrap_or(false);
+    let timeout = Some(std::time::Duration::from_secs(
+        if long_running { 660 } else { 120 },
+    ));
     let _ = stream.set_read_timeout(timeout);
     let _ = stream.set_write_timeout(timeout);
     let request = format!(

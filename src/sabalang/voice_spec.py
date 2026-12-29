@@ -147,6 +147,9 @@ def channel_summary(value: Any) -> dict[str, Any] | None:
             "name": _to_text(value.get("name")),
             "type": _to_text(value.get("type") or "voice"),
             "members": [member_summary(m) for m in members],
+            "member_count": max(
+                len(members),
+                int(value.get("member_count") or 0)),
         }
     members = getattr(value, "members", None) or []
     return {
@@ -154,6 +157,9 @@ def channel_summary(value: Any) -> dict[str, Any] | None:
         "name": _to_text(getattr(value, "name", "")),
         "type": _to_text(getattr(value, "type", "") or "voice"),
         "members": [member_summary(m) for m in members],
+        "member_count": max(
+            len(members),
+            int(getattr(value, "member_count", 0) or 0)),
     }
 
 

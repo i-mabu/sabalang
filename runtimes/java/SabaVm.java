@@ -4287,9 +4287,16 @@ public class SabaVm {
                     .connectTimeout(Duration.ofSeconds(5))
                     .followRedirects(HttpClient.Redirect.NEVER)
                     .build();
+                // 💡 文字起こしは最長録音でも終わるまで待つ
+                Object actionName = payload == null
+                    ? null : payload.get("name");
+                long timeoutSeconds = "transcribe_file"
+                        .equals(actionName)
+                    || "stop_recording".equals(actionName)
+                    ? 660 : 120;
                 HttpRequest.Builder builder = HttpRequest
                     .newBuilder(URI.create(url))
-                    .timeout(Duration.ofSeconds(120))
+                    .timeout(Duration.ofSeconds(timeoutSeconds))
                     .header("Authorization", "Bearer " + token)
                     .header("User-Agent", "SabaLang/0.37.0")
                     .header("Content-Type", "application/json");

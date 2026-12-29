@@ -10,6 +10,7 @@ install_dave_shim として渡します。各言語の実行系は音声を
 
 import asyncio
 import inspect
+import secrets
 import shutil
 from collections import deque
 from datetime import datetime, timezone
@@ -40,6 +41,7 @@ class VoiceManager:
         self._connect_error = connect_error
         self.states: dict[int, dict[str, Any]] = {}
         self._locks: dict[int, asyncio.Lock] = {}
+        self._recording_locks: dict[int, asyncio.Lock] = {}
         self.on_track_end: Any = None
         self.on_recording_end: Any = None
         self.loop: Any = None
@@ -49,7 +51,7 @@ class VoiceManager:
         if state is None:
             state = {"queue": deque(), "current": None,
                      "listening": False, "recording": None,
-                     "transcribing": False}
+                     "transcribing": False, "recv_client": False}
             self.states[guild_id] = state
         return state
 
@@ -58,6 +60,13 @@ class VoiceManager:
         lock = self._locks.get(guild_id)
         if lock is None:
             lock = self._locks[guild_id] = asyncio.Lock()
+        return lock
+
+    def _recording_lock(self, guild_id: int) -> asyncio.Lock:
+        # 💡 録音開始・停止・退出時の破棄を直列化する
+        lock = self._recording_locks.get(guild_id)
+        if lock is None:
+            lock = self._recording_locks[guild_id] = asyncio.Lock()
         return lock
 
     def _voice_client(self, guild_id: int) -> Any:
@@ -140,6 +149,21 @@ class VoiceManager:
                             raw_channel.id):
                         await voice_client.move_to(raw_channel)
                     return
+                # 💡 同じVCで受信有無だけ変える場合は、受信対応
+                # 💡 クライアントなら入り直さずself_deafだけ切り替える
+                # 💡 （再生キューを破棄しないため）
+                if (int(voice_client.channel.id)
+                        == int(raw_channel.id)
+                        and (state.get("recv_client") or not listen)):
+                    if state.get("recording") is not None:
+                        raise SabaError(
+                            "録音中は音声の受け取り有無を変更"
+                            "できません。stop_recording してから"
+                            "参加し直してください。")
+                    await guild.change_voice_state(
+                        channel=raw_channel, self_deaf=not listen)
+                    state["listening"] = listen
+                    return
                 # 💡 受信有無の切替は入り直しになる（読み上げ参加から
                 # 💡 録音参加へ移る流れ）。録音中だけは止めない。
                 # 💡 再生中・待機中の分は入り直しで破棄する
@@ -156,9 +180,11 @@ class VoiceManager:
                 if not voice_client.is_playing():
                     self._cleanup(current)
                 state["listening"] = False
+                state["recv_client"] = False
                 await voice_client.disconnect(force=False)
             await raw_channel.connect(**connect_kwargs)
             state["listening"] = listen
+            state["recv_client"] = listen
         except SabaError:
             raise
         except Exception as exc:
@@ -166,8 +192,10 @@ class VoiceManager:
 
     async def leave_voice(self, guild: Any,
                           options: dict[str, Any]) -> None:
-        async with self._lock(self._guild_id(guild)):
-            await self._leave_voice(guild, options)
+        guild_id = self._guild_id(guild)
+        async with self._lock(guild_id):
+            async with self._recording_lock(guild_id):
+                await self._leave_voice(guild, options)
 
     async def _leave_voice(self, guild: Any,
                            options: dict[str, Any]) -> None:
@@ -180,9 +208,19 @@ class VoiceManager:
             self._cleanup(queued)
         state["queue"].clear()
         state["listening"] = False
-        state["recording"] = None
+        state["recv_client"] = False
         state["transcribing"] = False
         voice_client = self._voice_client(guild_id)
+        # 💡 録音中の退出は破棄扱い。タイマーとsinkを止め、
+        # 💡 録音ファイルを残さず、recording_endも出さない
+        recording = state.get("recording")
+        state["recording"] = None
+        if recording is not None:
+            timer = recording.get("timer")
+            if timer is not None and not timer.done():
+                timer.cancel()
+            await self._stop_sink(voice_client)
+            Path(recording["path"]).unlink(missing_ok=True)
         if voice_client is not None:
             if not voice_client.is_playing():
                 self._cleanup(current)
@@ -220,6 +258,19 @@ class VoiceManager:
     async def speak(self, guild: Any, text: str,
                     options: dict[str, Any]) -> None:
         self._require_ffmpeg()
+        # 💡 未接続・キュー満杯では合成を走らせない
+        guild_id = self._guild_id(guild)
+        state = self._state(guild_id)
+        voice_client = self._voice_client(guild_id)
+        if (voice_client is None
+                or not voice_client.is_connected()):
+            raise SabaError(
+                "まだVCに参加していません。"
+                "先に join_voice で参加してください。")
+        if len(state["queue"]) >= VOICE_QUEUE_LIMIT:
+            raise SabaError(
+                f"再生キューがいっぱいです"
+                f"（{VOICE_QUEUE_LIMIT}件まで）。")
         # 💡 合成は時間のかかる処理なので別スレッドで行う
         path = await asyncio.to_thread(
             self._tts_engine.synthesize, text,
@@ -267,20 +318,26 @@ class VoiceManager:
                 "先に join_voice で参加してください。")
         state = self._state(guild_id)
         state["current"] = track
-        source = self._discord.PCMVolumeTransformer(
-            self._discord.FFmpegPCMAudio(str(track["path"])),
-            volume=track["volume"])
+        try:
+            source = self._discord.PCMVolumeTransformer(
+                self._discord.FFmpegPCMAudio(str(track["path"])),
+                volume=track["volume"])
 
-        loop = self.loop
+            loop = self.loop
 
-        def after(error: Exception | None) -> None:
-            # 💡 再生スレッドからイベントループへ戻す
-            if loop is not None:
-                asyncio.run_coroutine_threadsafe(
-                    self._track_finished(guild_id, track, error),
-                    loop)
+            def after(error: Exception | None) -> None:
+                # 💡 再生スレッドからイベントループへ戻す
+                if loop is not None:
+                    asyncio.run_coroutine_threadsafe(
+                        self._track_finished(guild_id, track, error),
+                        loop)
 
-        voice_client.play(source, after=after)
+            voice_client.play(source, after=after)
+        except Exception:
+            # 💡 開始失敗でcurrentが残ってキューが詰まらないようにする
+            if state["current"] is track:
+                state["current"] = None
+            raise
 
     async def _track_finished(self, guild_id: int,
                               track: dict[str, Any],
@@ -300,12 +357,17 @@ class VoiceManager:
             state["queue"].appendleft(track)
         elif track.get("cleanup"):
             self._cleanup(track)
-        if state["queue"]:
+        # 💡 次の開始に失敗しても、残りのキューを詰まらせない
+        while state["queue"] and state["current"] is None:
             next_track = state["queue"].popleft()
             try:
                 self._start(guild_id, next_track)
-            except SabaError as exc:
-                await self._report_error("音声再生", exc)
+            except Exception as exc:
+                await self._report_error(
+                    "音声再生",
+                    exc if isinstance(exc, SabaError) else SabaError(
+                        "音声の再生を開始できませんでした。"
+                        "ffmpeg と音声ファイルを確認してください。"))
                 self._cleanup(next_track)
         if self.on_track_end is not None:
             guild = self._client.get_guild(guild_id)
@@ -326,6 +388,12 @@ class VoiceManager:
         入っている場合だけ開始し、無ければ日本語で案内する。
         偽Discordでは常に対象の流れを検証できる。
         """
+        guild_id = self._guild_id(guild)
+        async with self._recording_lock(guild_id):
+            await self._start_recording(guild, options)
+
+    async def _start_recording(self, guild: Any,
+                               options: dict[str, Any]) -> None:
         guild_id = self._guild_id(guild)
         state = self._state(guild_id)
         voice_client = self._voice_client(guild_id)
@@ -367,9 +435,12 @@ class VoiceManager:
                 "録音の保存先 recordings を作れませんでした。"
                 "Botフォルダの書き込み権限を確認してください"
                 f"（{exc.strerror or exc}）。") from exc
+        # 💡 同じ秒の再開でも前の録音を上書きしない
         stamp = datetime.now(timezone.utc).strftime(
-            "%Y%m%d%H%M%S")
-        path = recordings / f"recording-{guild_id}-{stamp}.wav"
+            "%Y%m%d%H%M%S%f")
+        path = recordings / (
+            f"recording-{guild_id}-{stamp}-"
+            f"{secrets.token_hex(4)}.wav")
         sink = wave_sink(str(path))
         started = {**options, "path": path,
                    "channel": self._channel_view(voice_client.channel),
@@ -385,6 +456,7 @@ class VoiceManager:
                 await outcome
         except Exception:
             state["recording"] = None
+            path.unlink(missing_ok=True)
             raise
         max_seconds = int(options.get("max_seconds", 60))
         started["timer"] = asyncio.create_task(
@@ -404,18 +476,8 @@ class VoiceManager:
         # 💡 sink 側の完了通知。停止処理は stop_recording が行う
         return None
 
-    async def stop_recording(self, guild: Any,
-                             options: dict[str, Any]) -> Recording:
-        guild_id = self._guild_id(guild)
-        state = self._state(guild_id)
-        started = state.get("recording")
-        if started is None:
-            raise SabaError("録音中ではありません。")
-        state["recording"] = None
-        timer = started.get("timer")
-        if timer is not None and not timer.done():
-            timer.cancel()
-        voice_client = self._voice_client(guild_id)
+    @staticmethod
+    async def _stop_sink(voice_client: Any) -> None:
         stop = getattr(voice_client, "stop_recording", None)
         if not callable(stop):
             stop = getattr(
@@ -424,6 +486,54 @@ class VoiceManager:
             outcome = stop()
             if inspect.isawaitable(outcome):
                 await outcome
+
+    async def stop_recording(self, guild: Any,
+                             options: dict[str, Any]) -> Recording:
+        guild_id = self._guild_id(guild)
+        async with self._recording_lock(guild_id):
+            recording, transcript, error = (
+                await self._stop_recording(guild, options))
+        # 💡 コールバック実行中は録音ロックを保持しない
+        # 💡 （ハンドラ側の再入で止まらないため）
+        if self.on_recording_end is not None:
+            await self.on_recording_end(
+                self._unwrap(guild), recording, transcript)
+        if error is not None:
+            raise error
+        return recording
+
+    async def _stop_recording(
+            self, guild: Any, options: dict[str, Any]
+    ) -> tuple[Recording, Transcript | None, SabaError | None]:
+        guild_id = self._guild_id(guild)
+        state = self._state(guild_id)
+        started = state.get("recording")
+        if started is None:
+            raise SabaError("録音中ではありません。")
+        state["recording"] = None
+        timer = started.get("timer")
+        # 💡 自動停止タイマー自身が止める場合は自分を取消さない
+        if (timer is not None and not timer.done()
+                and timer is not asyncio.current_task()):
+            timer.cancel()
+        voice_client = self._voice_client(guild_id)
+        error: SabaError | None = None
+        try:
+            await self._stop_sink(voice_client)
+        except Exception:
+            error = SabaError(
+                "録音の停止処理でエラーが発生しました。"
+                "録音ファイルを確認してください。")
+        # 💡 録音後は受信参加のままにせず、通常参加へ戻す
+        if (voice_client is not None
+                and voice_client.is_connected()):
+            try:
+                await guild.change_voice_state(
+                    channel=voice_client.channel, self_deaf=True)
+                state["listening"] = False
+            except Exception:
+                # 💡 戻せなくても録音結果の処理は続ける
+                pass
         path: Path = started["path"]
         # 💡 sink の書き出し完了を少し待つ
         for _ in range(20):
@@ -443,24 +553,24 @@ class VoiceManager:
         transcript: Transcript | None = None
         if transcribe:
             if not path.is_file():
-                raise SabaError(
+                error = error or SabaError(
                     "録音ファイルが見つかりませんでした。")
-            state["transcribing"] = True
-            try:
-                transcript = await asyncio.to_thread(
-                    SpeechToText.from_env().transcribe, path,
-                    str(started.get("language", "") or ""))
-                transcript.channel = recording.channel
-                transcript.guild = guild
-                transcript.recording = recording
-            finally:
-                state["transcribing"] = False
+            else:
+                state["transcribing"] = True
+                try:
+                    transcript = await asyncio.to_thread(
+                        SpeechToText.from_env().transcribe, path,
+                        str(started.get("language", "") or ""))
+                    transcript.channel = recording.channel
+                    transcript.guild = guild
+                    transcript.recording = recording
+                except SabaError as exc:
+                    error = error or exc
+                finally:
+                    state["transcribing"] = False
         if not keep:
             path.unlink(missing_ok=True)
-        if self.on_recording_end is not None:
-            await self.on_recording_end(
-                self._unwrap(guild), recording, transcript)
-        return recording
+        return recording, transcript, error
 
     async def pause_playback(self, guild: Any,
                              options: dict[str, Any]) -> None:
@@ -480,6 +590,9 @@ class VoiceManager:
         state = self._state(guild_id)
         current = state["current"]
         state["current"] = None
+        # 💡 待機中の読み上げ一時ファイルも残さない
+        for queued in state["queue"]:
+            self._cleanup(queued)
         state["queue"].clear()
         voice_client = self._voice_client(guild_id)
         if voice_client is not None and (
