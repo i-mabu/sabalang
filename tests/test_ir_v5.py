@@ -75,6 +75,38 @@ class IrV5Test(unittest.TestCase):
             self.assertTrue(rows)
             self.assertTrue(Path(shared).exists())
 
+    def test_index_and_catch_match_native_semantics(self):
+        # 💡 添字は欠けたキー・範囲外・None対象で日本語エラーになり、
+        # 💡 catch変数は {message, line, filename} で受ける
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "index.saba"
+            src.write_text(
+                'bot "x" {\n  intents guilds\n}\n'
+                'command demo {\n  description "添字"\n'
+                '  try {\n'
+                '    let items = [10, 20]\n'
+                '    reply "{items[-1]}"\n'
+                '    reply "{items[5]}"\n'
+                '  } catch error {\n'
+                '    reply "捕まえた: {error.message}"\n'
+                '  }\n'
+                '  try {\n'
+                '    throw "だめでした"\n'
+                '  } catch error {\n'
+                '    reply "throw: {error.message}"\n'
+                '  }\n'
+                '}\n',
+                encoding="utf-8")
+            ir = compile_program(load_program(str(src)))
+            actions = IrVm(ir).run_dry_run()
+            texts = [a.get("text") for a in actions
+                     if a["kind"] == "reply"]
+            self.assertEqual(texts, [
+                "20",
+                "捕まえた: 添字 5 は範囲外です（2件）。",
+                "throw: だめでした",
+            ])
+
     def test_voice_action_is_explicit_error(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "voice.saba"

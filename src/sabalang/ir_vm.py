@@ -828,9 +828,25 @@ class IrVm:
                 if not stmt.get("has_catch"):
                     raise
                 if stmt.get("catch_name"):
-                    scope[stmt["catch_name"]] = (
-                        exc.value if isinstance(exc, _Throw)
-                        else str(exc))
+                    # 💡 catch変数は本体実行系と同じ
+                    # 💡 {message, line, filename} のレコードにする。
+                    # 💡 throwした値もmessageへ寄せる
+                    if isinstance(exc, _Throw):
+                        value = exc.value
+                        message = to_text(
+                            value["message"]
+                            if isinstance(value, dict)
+                            and "message" in value else value)
+                        line = stmt.get("line", 1)
+                    elif isinstance(exc, SabaError):
+                        message = exc.message
+                        line = exc.line or stmt.get("line", 1)
+                    else:
+                        message = str(exc)
+                        line = stmt.get("line", 1)
+                    scope[stmt["catch_name"]] = {
+                        "message": message, "line": line,
+                        "filename": ""}
                 for st in stmt["catch_body"]:
                     self._stmt(st, scope)
             finally:
@@ -995,8 +1011,35 @@ class IrVm:
         if kind == "list":
             return [self._expr(i, scope) for i in expr["items"]]
         if kind == "index":
-            return self._expr(expr["target"], scope)[
-                self._expr(expr["index"], scope)]
+            # 💡 添字の意味論は本体実行系（runtime.py）とそろえる。
+            # 💡 欠けたキー・範囲外を黙ってNoneにせず日本語エラーにする
+            target = self._expr(expr["target"], scope)
+            index = self._expr(expr["index"], scope)
+            line = expr.get("line", 1)
+            if isinstance(target, dict):
+                if not isinstance(index, str):
+                    raise SabaError(
+                        "レコードのキーは文字列にしてください。", line)
+                if index not in target:
+                    raise SabaError(
+                        f"レコードにキー {index} がありません。", line)
+                return target[index]
+            if not isinstance(target, (list, str)):
+                raise SabaError(
+                    "添字を使えるのはリスト・文字列・レコードです。",
+                    line)
+            if (not isinstance(index, (int, float))
+                    or isinstance(index, bool)
+                    or not float(index).is_integer()):
+                raise SabaError("添字は整数にしてください。", line)
+            position = int(index)
+            if position < 0:
+                position += len(target)
+            if not 0 <= position < len(target):
+                raise SabaError(
+                    f"添字 {int(index)} は範囲外です"
+                    f"（{len(target)}件）。", line)
+            return target[position]
         if kind == "call":
             return self._call(expr, scope)
         raise SabaError(
