@@ -206,25 +206,38 @@ class IrVm:
     def _load_sqlite(self, path: str) -> dict[str, Any]:
         from .store import SqliteStore
         backend = SqliteStore(path)
-        data: dict[str, Any] = {}
-        # 💡 宣言済み項目と内部領域だけを読み、他Botの項目は壊さない
-        for decl in self.ir.get("stores", []):
-            for field in decl.get("fields", []):
-                for scope_id, value in backend.entries(
-                        decl["scope"], field["name"]):
-                    key = ("global" if decl["scope"] == "global"
-                           else f"{decl['scope']}:{scope_id}")
-                    data.setdefault(key, {})[field["name"]] = value
-        for name in self.ir.get("bot", {}).get("env_override", []):
-            data.setdefault("__env_override__", {})[name] = \
-                backend.get_env_override(name)
-        return data
+        try:
+            data: dict[str, Any] = {}
+            # 💡 宣言済み項目と内部領域だけを読み、他Botの項目は壊さない
+            for decl in self.ir.get("stores", []):
+                for field in decl.get("fields", []):
+                    for scope_id, value in backend.entries(
+                            decl["scope"], field["name"]):
+                        key = ("global" if decl["scope"] == "global"
+                               else f"{decl['scope']}:{scope_id}")
+                        data.setdefault(key, {})[field["name"]] = value
+            for name in self.ir.get("bot", {}).get("env_override", []):
+                data.setdefault("__env_override__", {})[name] = \
+                    backend.get_env_override(name)
+            return data
+        finally:
+            # 💡 Windowsでファイル削除を妨げないよう必ず閉じる
+            backend.close()
 
     # 💡 Python版storeと同じ表へ書き戻す（共有項目は共有先へ）
     def _save_sqlite(self, path: str, data: dict[str, Any],
                      shared: bool) -> None:
         from .store import SqliteStore
         backend = SqliteStore(path)
+        try:
+            self._save_sqlite_rows(backend, data, shared)
+        finally:
+            # 💡 Windowsでファイル削除を妨げないよう必ず閉じる
+            backend.close()
+
+    # 💡 開いたSQLite接続へ宣言済み項目を書き戻す
+    def _save_sqlite_rows(self, backend: Any,
+                          data: dict[str, Any], shared: bool) -> None:
         for decl in self.ir.get("stores", []):
             for field in decl.get("fields", []):
                 if bool(field.get("shared")) != shared:

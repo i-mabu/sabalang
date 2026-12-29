@@ -493,6 +493,10 @@ def _gen_rust(out: Path, runtimes: Path, source_name: str,
             'include!("../../main.rs");', 'include!("../main.rs");')
     _write(out / "src" / "main.rs", main_rs)
     written.append("src/main.rs")
+    # 💡 ホスト境界の実装も生成物へ含める（include!先）
+    _copy(src / "discord" / "src" / "host.rs",
+          out / "src" / "host.rs")
+    written.append("src/host.rs")
     ir_json = json.dumps(ir, ensure_ascii=False, indent=2)
     header = _header("//", source_name, "rust", ir)
     program = f'''{header}// 💡 中間表現（IR）。元の .saba の宣言順のまま入っています
