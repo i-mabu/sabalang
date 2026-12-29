@@ -889,6 +889,24 @@ fn cached_message_raw(channel_id: &str, message_id: &str) -> Value {
     })
 }
 
+// 💡 メッセージIDだけからキャッシュ済みチャンネルIDを引く
+// 💡 schedule・reminder文脈にはチャンネルが無いため、edit_messageの
+// 💡 編集先解決に使う（送信・取得時にキャッシュへ入っている）
+fn cached_channel_for_message(message_id: &str) -> Option<String> {
+    MESSAGE_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        for (key, raw) in cache.0.iter() {
+            if key.rsplit(':').next() == Some(message_id) {
+                let channel_id = field_text(raw, "channel_id");
+                if !channel_id.is_empty() {
+                    return Some(channel_id);
+                }
+            }
+        }
+        None
+    })
+}
+
 // 💡 キャッシュからメッセージを消す（削除後）
 fn forget_message_raw(channel_id: &str, message_id: &str) {
     let key = format!("{}:{}", channel_id, message_id);
@@ -2802,9 +2820,13 @@ fn execute_action_free(
         }
         "edit_message" => {
             let message_id = field_text(action, "target");
-            let channel = target.channel_id.clone().ok_or_else(|| {
-                "編集先チャンネルが分かりません。".to_string()
-            })?;
+            let channel = target
+                .channel_id
+                .clone()
+                .or_else(|| cached_channel_for_message(&message_id))
+                .ok_or_else(|| {
+                    "編集先チャンネルが分かりません。".to_string()
+                })?;
             if !is_id(&message_id) {
                 return Err(format!(
                     "編集先メッセージが分かりません: {}",
