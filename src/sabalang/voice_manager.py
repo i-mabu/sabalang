@@ -376,7 +376,11 @@ class VoiceManager:
                    "guild": guild, "timer": None}
         state["recording"] = started
         try:
-            outcome = start(sink, self._recording_finished)
+            try:
+                outcome = start(sink, self._recording_finished)
+            except TypeError:
+                # 💡 voice-recv の listen は sink のみ受け取る
+                outcome = start(sink)
             if inspect.isawaitable(outcome):
                 await outcome
         except Exception:

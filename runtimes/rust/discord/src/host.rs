@@ -10,6 +10,8 @@ struct LiveState {
     known_guilds: std::collections::HashSet<String>,
     ready_done: bool,
     voice_states: HashMap<String, Value>,
+    // 💡 メンバーの直前状態（GUILD_MEMBER_UPDATEのbefore用、キー=ギルド:ユーザー）
+    member_cache: HashMap<String, Value>,
     presence_tx: Option<std::sync::mpsc::Sender<String>>,
     current: Option<Target>,
 }
@@ -27,6 +29,7 @@ impl LiveState {
             known_guilds: std::collections::HashSet::new(),
             ready_done: false,
             voice_states: HashMap::new(),
+            member_cache: HashMap::new(),
             presence_tx: None,
             current: None,
         }
@@ -95,68 +98,279 @@ fn bot_permission_names(guild: &Value, user_id: &str) -> Vec<String> {
     Vec::new()
 }
 
-// 💡 チャンネル種別番号を名前へ
+// 💡 チャンネル種別番号を名前へ（Python版discord.pyのChannelType名）
 fn channel_type_name(raw: &Value) -> String {
     match raw.as_num().map(|n| n as i64) {
         Some(0) => "text".to_string(),
-        Some(1) => "dm".to_string(),
+        Some(1) => "private".to_string(),
         Some(2) => "voice".to_string(),
-        Some(3) => "group_dm".to_string(),
+        Some(3) => "group".to_string(),
         Some(4) => "category".to_string(),
-        Some(5) => "announcement".to_string(),
-        Some(10) => "announcement_thread".to_string(),
+        Some(5) => "news".to_string(),
+        Some(10) => "news_thread".to_string(),
         Some(11) => "public_thread".to_string(),
         Some(12) => "private_thread".to_string(),
-        Some(13) => "stage".to_string(),
+        Some(13) => "stage_voice".to_string(),
+        Some(14) => "directory".to_string(),
         Some(15) => "forum".to_string(),
         Some(16) => "media".to_string(),
         _ => {
             let text = to_text(raw);
-            if text.is_empty() {
-                "text".to_string()
-            } else {
-                text
+            // 💡 旧表記で渡ってきてもPython版の名前にそろえる
+            match text.as_str() {
+                "" => "text".to_string(),
+                "dm" => "private".to_string(),
+                "group_dm" => "group".to_string(),
+                "announcement" => "news".to_string(),
+                "announcement_thread" => "news_thread".to_string(),
+                "stage" => "stage_voice".to_string(),
+                _ => text,
             }
         }
     }
 }
 
+// 💡 チャンネル種別名を番号へ（create_channelの種別引数用）
+fn channel_type_code(name: &str) -> Option<i64> {
+    Some(match name {
+        "text" => 0,
+        "private" | "dm" => 1,
+        "voice" => 2,
+        "group" | "group_dm" => 3,
+        "category" => 4,
+        "news" | "announcement" => 5,
+        "news_thread" | "announcement_thread" => 10,
+        "public_thread" => 11,
+        "private_thread" => 12,
+        "stage_voice" | "stage" => 13,
+        "directory" => 14,
+        "forum" => 15,
+        "media" => 16,
+        _ => return None,
+    })
+}
+
+// 💡 権限上書き1件をPython版と同じ形にする
+fn overwrite_record(item: &Value, target_name: &str) -> Value {
+    let target_id = {
+        let id = field_text(item, "id");
+        if id.is_empty() {
+            field_text(item, "target_id")
+        } else {
+            id
+        }
+    };
+    // 💡 typeは0=ロール、1=メンバー。target_type文字列があれば優先する
+    let type_code = match field_text(item, "target_type").as_str() {
+        "member" => 1,
+        "role" => 0,
+        _ => field(item, "type").as_num().unwrap_or(0.0) as i64,
+    };
+    let names = |key: &str| -> Value {
+        let value = field(item, key);
+        if value.is_list() {
+            // 💡 既に権限名リストならそのまま使う
+            return value;
+        }
+        Value::list(
+            permission_names(&to_text(&value))
+                .iter()
+                .map(|name| text_value(name))
+                .collect(),
+        )
+    };
+    obj(vec![
+        ("target_id", text_value(&target_id)),
+        (
+            "target_type",
+            text_value(if type_code == 1 {
+                "member"
+            } else {
+                "role"
+            }),
+        ),
+        ("target_name", text_value(target_name)),
+        ("allow", names("allow")),
+        ("deny", names("deny")),
+        // 💡 旧形（id・数値type）で読むコード向けの互換項目
+        ("id", text_value(&target_id)),
+        ("type", Value::Num(type_code as f64)),
+    ])
+}
+
+// 💡 チャンネルのメンバー一覧をレコードにする（生メンバー・ユーザー・ID混在可）
+fn channel_members_record(raw: &Value, guild: &Value) -> Vec<Value> {
+    let mut members = Vec::new();
+    for item in list_field(raw, "members") {
+        if item.is_object() {
+            let user = field(&item, "user");
+            if user.is_object() {
+                members.push(member_record(&item, &user, guild));
+            } else if item.get("username").is_some()
+                || item.get("mention").is_some()
+            {
+                // 💡 既にレコード化済み・ユーザー生データはそのまま寄せる
+                if item.get("username").is_some() {
+                    members.push(Bot::user_context(&item));
+                } else {
+                    members.push(item.clone());
+                }
+            } else if !field_text(&item, "id").is_empty() {
+                members.push(Bot::user_context(&item));
+            }
+        } else {
+            let id = to_text(&item);
+            if !id.is_empty() {
+                members.push(Bot::user_context(
+                    &obj(vec![("id", text_value(&id))]),
+                ));
+            }
+        }
+    }
+    members
+}
+
 // 💡 Discordチャンネルをレコードにする
 fn channel_record(raw: &Value) -> Value {
+    channel_record_in(raw, &Value::Null)
+}
+
+// 💡 ギルド生データ付きでチャンネルをレコードにする（上書き先名・メンバー補完用）
+fn channel_record_in(raw: &Value, guild: &Value) -> Value {
     if !raw.is_object() {
         return Value::Null;
     }
-    let overwrites: Vec<Value> =
+    // 💡 既にレコード形（overwritesがtarget_id形）なら権限名を保つ
+    let raw_overwrites = if raw.get("permission_overwrites").is_some() {
         list_field(raw, "permission_overwrites")
-            .iter()
-            .map(|item| {
-                obj(vec![
-                    ("id", text_value(&field_text(item, "id"))),
-                    ("type", field(item, "type")),
-                    (
-                        "allow",
-                        text_value(&field_text(item, "allow")),
-                    ),
-                    ("deny", text_value(&field_text(item, "deny"))),
-                ])
-            })
-            .collect();
-    let parent = field_text(raw, "parent_id");
-    obj(vec![
-        ("id", text_value(&field_text(raw, "id"))),
+    } else {
+        list_field(raw, "overwrites")
+    };
+    let overwrites: Vec<Value> = raw_overwrites
+        .iter()
+        .map(|item| {
+            let target_id = {
+                let id = field_text(item, "id");
+                if id.is_empty() {
+                    field_text(item, "target_id")
+                } else {
+                    id
+                }
+            };
+            let mut target_name = field_text(item, "target_name");
+            if target_name.is_empty() && guild.is_object() {
+                for role in list_field(guild, "roles") {
+                    if field_text(&role, "id") == target_id {
+                        target_name = field_text(&role, "name");
+                    }
+                }
+                if target_name.is_empty() {
+                    for member in list_field(guild, "members") {
+                        let user = field(&member, "user");
+                        if field_text(&user, "id") == target_id {
+                            target_name =
+                                field_text(&user, "username");
+                        }
+                    }
+                }
+            }
+            overwrite_record(item, &target_name)
+        })
+        .collect();
+    let parent_id = {
+        let id = field_text(raw, "parent_id");
+        if id.is_empty() {
+            field_text(raw, "category_id")
+        } else {
+            id
+        }
+    };
+    let type_name = channel_type_name(&field(raw, "type"));
+    let is_thread = matches!(
+        type_name.as_str(),
+        "news_thread" | "public_thread" | "private_thread"
+    );
+    // 💡 parentは生データがあればそれを、無ければIDだけの最小形を入れる
+    let parent_raw = field(raw, "parent");
+    let parent = if parent_raw.is_object()
+        && !field_text(&parent_raw, "id").is_empty()
+    {
+        if parent_raw.get("permission_overwrites").is_some()
+            || parent_raw.get("type").is_some()
+        {
+            channel_record_in(&parent_raw, guild)
+        } else {
+            parent_raw.clone()
+        }
+    } else if parent_id.is_empty() {
+        Value::Null
+    } else {
+        obj(vec![
+            ("id", text_value(&parent_id)),
+            ("name", text_value("")),
+            (
+                "type",
+                text_value(if is_thread { "text" } else { "category" }),
+            ),
+            ("mention", text_value(&format!("<#{}>", parent_id))),
+            ("guild_id", text_value(&field_text(raw, "guild_id"))),
+            ("members", Value::list(Vec::new())),
+            ("member_count", Value::Num(0.0)),
+            ("category_id", text_value("")),
+            ("parent_id", Value::Null),
+            ("parent", Value::Null),
+            ("category", Value::Null),
+        ])
+    };
+    let category = if is_thread {
+        Value::Null
+    } else {
+        parent.clone()
+    };
+    let members = channel_members_record(raw, guild);
+    let member_count = match field(raw, "member_count").as_num() {
+        Some(count) if count > 0.0 || members.is_empty() => count,
+        _ => members.len() as f64,
+    };
+    let guild_id = field_text(raw, "guild_id");
+    let channel_id = field_text(raw, "id");
+    let jump_url = if channel_id.is_empty() {
+        String::new()
+    } else if guild_id.is_empty() {
+        format!(
+            "https://discord.com/channels/@me/{}",
+            channel_id
+        )
+    } else {
+        format!(
+            "https://discord.com/channels/{}/{}",
+            guild_id, channel_id
+        )
+    };
+    let slowmode = field(raw, "rate_limit_per_user")
+        .as_num()
+        .unwrap_or_else(|| {
+            field(raw, "slowmode").as_num().unwrap_or(0.0)
+        });
+    let record = obj(vec![
+        ("id", text_value(&channel_id)),
         ("name", text_value(&field_text(raw, "name"))),
-        ("type", text_value(&channel_type_name(&field(raw, "type")))),
+        ("type", text_value(&type_name)),
         (
             "parent_id",
-            if parent.is_empty() {
+            if parent_id.is_empty() {
                 Value::Null
             } else {
-                text_value(&parent)
+                text_value(&parent_id)
             },
         ),
+        // 💡 Python版category_idは文字列（無ければ空文字）
+        ("category_id", text_value(&parent_id)),
+        ("parent", parent),
+        ("category", category),
         (
             "mention",
-            text_value(&format!("<#{}>", field_text(raw, "id"))),
+            text_value(&format!("<#{}>", channel_id)),
         ),
         (
             "position",
@@ -166,25 +380,76 @@ fn channel_record(raw: &Value) -> Value {
         (
             "voice",
             Value::Bool(matches!(
-                field(raw, "type").as_num().map(|n| n as i64),
-                Some(2) | Some(13)
-            ) || matches!(
-                channel_type_name(&field(raw, "type")).as_str(),
-                "voice" | "stage_voice" | "stage"
+                type_name.as_str(),
+                "voice" | "stage_voice"
             )),
         ),
-        ("guild_id", text_value(&field_text(raw, "guild_id"))),
+        ("guild_id", text_value(&guild_id)),
         ("overwrites", Value::list(overwrites)),
         ("nsfw", Value::Bool(bool_field(raw, "nsfw"))),
+        ("slowmode", Value::Num(slowmode)),
+        ("slowmode_delay", Value::Num(slowmode)),
+        ("members", Value::list(members)),
+        ("member_count", Value::Num(member_count)),
+        ("jump_url", text_value(&jump_url)),
         (
-            "slowmode",
-            Value::Num(
-                field(raw, "rate_limit_per_user")
-                    .as_num()
-                    .unwrap_or(0.0),
+            "owner_id",
+            text_value(&field_text(raw, "owner_id")),
+        ),
+        (
+            "archived",
+            Value::Bool(
+                bool_field(raw, "archived")
+                    || bool_field(&field(raw, "thread_metadata"), "archived"),
             ),
         ),
-    ])
+        (
+            "locked",
+            Value::Bool(
+                bool_field(raw, "locked")
+                    || bool_field(&field(raw, "thread_metadata"), "locked"),
+            ),
+        ),
+        (
+            "private",
+            Value::Bool(type_name == "private_thread"),
+        ),
+        (
+            "auto_archive_duration",
+            Value::Num(
+                field(&field(raw, "thread_metadata"), "auto_archive_duration")
+                    .as_num()
+                    .unwrap_or_else(|| {
+                        field(raw, "auto_archive_duration")
+                            .as_num()
+                            .unwrap_or(0.0)
+                    }),
+            ),
+        ),
+        (
+            "message_count",
+            Value::Num(
+                field(raw, "message_count").as_num().unwrap_or(0.0),
+            ),
+        ),
+        (
+            "applied_tags",
+            Value::list(list_field(raw, "applied_tags")),
+        ),
+        (
+            "available_tags",
+            Value::list(
+                list_field(raw, "available_tags")
+                    .iter()
+                    .map(|tag| {
+                        generic_record(tag, &field_text(tag, "name"))
+                    })
+                    .collect(),
+            ),
+        ),
+        ("kind", text_value("channel")),
+    ]);
+    record
 }
 
 // 💡 Discordロールをレコードにする
@@ -243,6 +508,18 @@ fn emoji_record(raw: &Value) -> Value {
     ])
 }
 
+// 💡 ファイル名の拡張子（ドットなし・小文字）
+fn filename_extension(filename: &str) -> String {
+    let base = filename.replace('\\', "/");
+    let base = base.rsplit('/').next().unwrap_or("");
+    match base.rsplit_once('.') {
+        Some((_, ext)) if !ext.is_empty() => {
+            ext.to_ascii_lowercase()
+        }
+        _ => String::new(),
+    }
+}
+
 // 💡 Discord添付をレコードにする
 fn attachment_record(raw: &Value) -> Value {
     if !raw.is_object() {
@@ -252,23 +529,79 @@ fn attachment_record(raw: &Value) -> Value {
     if filename.is_empty() {
         filename = field_text(raw, "name");
     }
+    let extension = filename_extension(&filename);
+    // 💡 Python版media.pyと同じ拡張子分類
+    let is_image = matches!(
+        extension.as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp"
+    );
+    let is_video = matches!(
+        extension.as_str(),
+        "mp4" | "webm" | "mov" | "m4v"
+    );
+    let is_audio = matches!(
+        extension.as_str(),
+        "mp3" | "wav" | "ogg" | "opus" | "m4a" | "flac" | "webm"
+    );
+    let url = field_text(raw, "url");
+    let proxy_url = {
+        let proxy = field_text(raw, "proxy_url");
+        if proxy.is_empty() {
+            url.clone()
+        } else {
+            proxy
+        }
+    };
     obj(vec![
         ("id", text_value(&field_text(raw, "id"))),
         ("name", text_value(&filename)),
         ("filename", text_value(&filename)),
-        ("url", text_value(&field_text(raw, "url"))),
+        ("url", text_value(&url)),
+        ("proxy_url", text_value(&proxy_url)),
         (
             "size",
             Value::Num(field(raw, "size").as_num().unwrap_or(0.0)),
         ),
         (
+            "width",
+            Value::Num(field(raw, "width").as_num().unwrap_or(0.0)),
+        ),
+        (
+            "height",
+            Value::Num(field(raw, "height").as_num().unwrap_or(0.0)),
+        ),
+        (
             "spoiler",
-            Value::Bool(filename.starts_with("SPOILER_")),
+            Value::Bool(
+                filename.starts_with("SPOILER_")
+                    || bool_field(raw, "spoiler"),
+            ),
         ),
         ("description", text_value(&field_text(raw, "description"))),
         (
             "content_type",
             text_value(&field_text(raw, "content_type")),
+        ),
+        ("extension", text_value(&extension)),
+        ("is_image", Value::Bool(is_image)),
+        ("is_video", Value::Bool(is_video)),
+        ("is_audio", Value::Bool(is_audio)),
+        ("is_gif", Value::Bool(extension == "gif")),
+        (
+            "ephemeral",
+            Value::Bool(bool_field(raw, "ephemeral")),
+        ),
+        (
+            "duration_seconds",
+            Value::Num(
+                field(raw, "duration_secs")
+                    .as_num()
+                    .unwrap_or_else(|| {
+                        field(raw, "duration_seconds")
+                            .as_num()
+                            .unwrap_or(0.0)
+                    }),
+            ),
         ),
         ("kind", text_value("attachment")),
     ])
@@ -280,6 +613,25 @@ fn invite_record(raw: &Value) -> Value {
         return Value::Null;
     }
     let code = field_text(raw, "code");
+    let channel = field(raw, "channel");
+    let inviter = field(raw, "inviter");
+    let guild = field(raw, "guild");
+    let guild_id = {
+        let id = field_text(&guild, "id");
+        if id.is_empty() {
+            field_text(raw, "guild_id")
+        } else {
+            id
+        }
+    };
+    let channel_id = {
+        let id = field_text(&channel, "id");
+        if id.is_empty() {
+            field_text(raw, "channel_id")
+        } else {
+            id
+        }
+    };
     let out = obj(vec![
         ("code", text_value(&code)),
         (
@@ -295,20 +647,55 @@ fn invite_record(raw: &Value) -> Value {
             Value::Num(field(raw, "max_age").as_num().unwrap_or(0.0)),
         ),
         ("temporary", Value::Bool(bool_field(raw, "temporary"))),
-        ("url", text_value(&format!("https://discord.gg/{}", code))),
+        (
+            "url",
+            text_value(&if code.is_empty() {
+                String::new()
+            } else {
+                format!("https://discord.gg/{}", code)
+            }),
+        ),
+        ("guild_id", text_value(&guild_id)),
+        ("channel_id", text_value(&channel_id)),
+        (
+            "inviter_id",
+            text_value(&field_text(&inviter, "id")),
+        ),
+        (
+            "created_at",
+            text_value(&field_text(raw, "created_at")),
+        ),
+        (
+            "expires_at",
+            text_value(&field_text(raw, "expires_at")),
+        ),
+        (
+            "channel",
+            if channel.is_object() {
+                let copied = channel.deep_clone();
+                if copied.get("guild_id").is_none() {
+                    copied.set("guild_id", text_value(&guild_id));
+                }
+                channel_record(&copied)
+            } else if channel_id.is_empty() {
+                Value::Null
+            } else {
+                channel_record(&obj(vec![
+                    ("id", text_value(&channel_id)),
+                    ("guild_id", text_value(&guild_id)),
+                ]))
+            },
+        ),
+        (
+            "inviter",
+            if inviter.is_object() {
+                Bot::user_context(&inviter)
+            } else {
+                Value::Null
+            },
+        ),
+        ("kind", text_value("invite")),
     ]);
-    let channel = field(raw, "channel");
-    if channel.is_object() {
-        out.set("channel", channel_record(&channel));
-    }
-    let inviter = field(raw, "inviter");
-    if inviter.is_object() {
-        out.set("inviter", Bot::user_context(&inviter));
-    }
-    let guild = field(raw, "guild");
-    if guild.is_object() {
-        out.set("guild_id", text_value(&field_text(&guild, "id")));
-    }
     out
 }
 
@@ -361,18 +748,142 @@ fn member_record(member: &Value, user: &Value, guild: &Value) -> Value {
     record
 }
 
+// 📌 メッセージキャッシュ（編集・削除ログの旧本文用）
+// 💡 Gateway受信・REST取得・送信応答の全経路がmessage_recordを通るため、
+// 💡 そこで覚える。MESSAGE_UPDATEの部分ペイロード（author無し）は覚えない
+thread_local! {
+    static MESSAGE_CACHE: RefCell<(
+        HashMap<String, Value>,
+        std::collections::VecDeque<String>,
+    )> = RefCell::new((HashMap::new(), std::collections::VecDeque::new()));
+}
+
+// 💡 メッセージ生データをキャッシュへ入れる（上限1000件・古い順に捨てる）
+fn cache_message_raw(raw: &Value) {
+    if !raw.is_object() {
+        return;
+    }
+    let id = field_text(raw, "id");
+    let channel_id = field_text(raw, "channel_id");
+    // 💡 authorが無い部分ペイロードで旧本文を上書きしない
+    if id.is_empty()
+        || channel_id.is_empty()
+        || !field(raw, "author").is_object()
+    {
+        return;
+    }
+    let key = format!("{}:{}", channel_id, id);
+    MESSAGE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if !cache.0.contains_key(&key) {
+            cache.1.push_back(key.clone());
+        }
+        cache.0.insert(key, raw.deep_clone());
+        while cache.1.len() > 1000 {
+            if let Some(old) = cache.1.pop_front() {
+                cache.0.remove(&old);
+            }
+        }
+    });
+}
+
+// 💡 キャッシュ済みメッセージ生データを取り出す
+fn cached_message_raw(channel_id: &str, message_id: &str) -> Value {
+    let key = format!("{}:{}", channel_id, message_id);
+    MESSAGE_CACHE.with(|cache| {
+        cache
+            .borrow()
+            .0
+            .get(&key)
+            .cloned()
+            .unwrap_or(Value::Null)
+    })
+}
+
+// 💡 キャッシュからメッセージを消す（削除後）
+fn forget_message_raw(channel_id: &str, message_id: &str) {
+    let key = format!("{}:{}", channel_id, message_id);
+    MESSAGE_CACHE.with(|cache| {
+        cache.borrow_mut().0.remove(&key);
+    });
+}
+
+// 💡 部分ペイロードをキャッシュ済み生データへ重ねる（MESSAGE_UPDATE用）
+fn merge_message_raw(base: &Value, patch: &Value) -> Value {
+    if !base.is_object() {
+        return patch.deep_clone();
+    }
+    let merged = base.deep_clone();
+    for (key, value) in patch.entries() {
+        merged.set(&key, value);
+    }
+    merged
+}
+
 // 💡 GUILD_CREATE全体をギルドレコードにする
 fn guild_record(raw: &Value) -> Value {
     if !raw.is_object() {
         return Value::Null;
     }
     let guild_id = field_text(raw, "id");
+    // 💡 VC参加者をvoice_statesからチャンネルへ寄せる（一時VCの人数判定用）
+    let mut voice_members: HashMap<String, Vec<Value>> =
+        HashMap::new();
+    for voice in list_field(raw, "voice_states") {
+        let channel_id = field_text(&voice, "channel_id");
+        let user_id = field_text(&voice, "user_id");
+        if channel_id.is_empty() || user_id.is_empty() {
+            continue;
+        }
+        let member = list_field(raw, "members")
+            .into_iter()
+            .find(|member| {
+                field_text(&field(member, "user"), "id") == user_id
+            })
+            .unwrap_or_else(|| {
+                obj(vec![(
+                    "user",
+                    obj(vec![("id", text_value(&user_id))]),
+                )])
+            });
+        voice_members
+            .entry(channel_id)
+            .or_default()
+            .push(member);
+    }
     let channels: Vec<Value> = list_field(raw, "channels")
         .iter()
+        .chain(list_field(raw, "threads").iter())
         .map(|channel| {
             let copied = channel.deep_clone();
             copied.set("guild_id", text_value(&guild_id));
-            channel_record(&copied)
+            if copied.get("members").is_none() {
+                if let Some(members) =
+                    voice_members.get(&field_text(&copied, "id"))
+                {
+                    copied.set(
+                        "members",
+                        Value::list(members.clone()),
+                    );
+                }
+            }
+            // 💡 親カテゴリ名を引けるようparent生データを寄せる
+            let parent_id = field_text(&copied, "parent_id");
+            if !parent_id.is_empty()
+                && !field(&copied, "parent").is_object()
+            {
+                if let Some(parent) = list_field(raw, "channels")
+                    .into_iter()
+                    .find(|row| {
+                        field_text(row, "id") == parent_id
+                    })
+                {
+                    let parent = parent.deep_clone();
+                    parent.set("guild_id", text_value(&guild_id));
+                    copied.set("parent", parent);
+                }
+            }
+            channel_record_in(&copied, raw)
         })
         .collect();
     let roles: Vec<Value> = list_field(raw, "roles")
@@ -386,7 +897,7 @@ fn guild_record(raw: &Value) -> Value {
         })
         .collect();
     let owner = field_text(raw, "owner_id");
-    obj(vec![
+    let record = obj(vec![
         ("id", text_value(&guild_id)),
         ("name", text_value(&field_text(raw, "name"))),
         ("channels", Value::list(channels)),
@@ -406,29 +917,128 @@ fn guild_record(raw: &Value) -> Value {
                 field(raw, "member_count").as_num().unwrap_or(0.0),
             ),
         ),
-    ])
+    ]);
+    if raw.get("invites").is_some() {
+        record.set(
+            "invites",
+            Value::list(
+                list_field(raw, "invites")
+                    .iter()
+                    .map(invite_record)
+                    .collect(),
+            ),
+        );
+    }
+    record
 }
 
 // 💡 Discordメッセージをレコードにする
 fn message_record(raw: &Value) -> Value {
+    message_record_in(raw, &Value::Null)
+}
+
+// 💡 ギルド生データ付きでメッセージをレコードにする（投稿者ロール補完用）
+fn message_record_in(raw: &Value, guild: &Value) -> Value {
     if !raw.is_object() {
         return Value::Null;
     }
-    let author = field(raw, "author");
+    // 💡 旧本文を編集・削除ログで使えるよう覚える
+    cache_message_raw(raw);
+    let author_raw = field(raw, "author");
+    let member_raw = field(raw, "member");
+    let author = if member_raw.is_object()
+        && author_raw.is_object()
+    {
+        member_record(&member_raw, &author_raw, guild)
+    } else {
+        Bot::user_context(&author_raw)
+    };
     let attachments: Vec<Value> = list_field(raw, "attachments")
         .iter()
         .map(attachment_record)
         .collect();
     let embeds = embed_list(raw);
+    let mentions: Vec<Value> = list_field(raw, "mentions")
+        .iter()
+        .map(|user| {
+            // 💡 mentions内のmember（ロール付き）があれば寄せる
+            let member = field(user, "member");
+            if member.is_object() {
+                member_record(&member, user, guild)
+            } else {
+                Bot::user_context(user)
+            }
+        })
+        .collect();
+    let role_mentions: Vec<Value> = list_field(raw, "mention_roles")
+        .iter()
+        .map(|role_id| {
+            let id = to_text(role_id);
+            let found = list_field(guild, "roles")
+                .into_iter()
+                .find(|role| field_text(role, "id") == id);
+            match found {
+                Some(role) => role_record(&role),
+                None => obj(vec![
+                    ("id", text_value(&id)),
+                    ("name", text_value("")),
+                    (
+                        "mention",
+                        text_value(&format!("<@&{}>", id)),
+                    ),
+                    ("kind", text_value("role")),
+                ]),
+            }
+        })
+        .collect();
+    let channel_mentions: Vec<Value> =
+        list_field(raw, "mention_channels")
+            .iter()
+            .map(|channel| {
+                let copied = channel.deep_clone();
+                if copied.get("guild_id").is_none() {
+                    copied.set(
+                        "guild_id",
+                        text_value(&field_text(raw, "guild_id")),
+                    );
+                }
+                channel_record_in(&copied, guild)
+            })
+            .collect();
+    let reference = field(raw, "message_reference");
+    let reference_id = {
+        let id = field_text(&reference, "message_id");
+        if id.is_empty() {
+            field_text(raw, "reference_id")
+        } else {
+            id
+        }
+    };
+    let guild_id = field_text(raw, "guild_id");
+    let channel_id = field_text(raw, "channel_id");
+    let message_id = field_text(raw, "id");
+    let jump_url = if message_id.is_empty()
+        || channel_id.is_empty()
+    {
+        String::new()
+    } else if guild_id.is_empty() {
+        format!(
+            "https://discord.com/channels/@me/{}/{}",
+            channel_id, message_id
+        )
+    } else {
+        format!(
+            "https://discord.com/channels/{}/{}/{}",
+            guild_id, channel_id, message_id
+        )
+    };
+    let edited_at = field_text(raw, "edited_timestamp");
     let record = obj(vec![
-        ("id", text_value(&field_text(raw, "id"))),
+        ("id", text_value(&message_id)),
         ("content", text_value(&field_text(raw, "content"))),
-        ("author", Bot::user_context(&author)),
-        (
-            "channel_id",
-            text_value(&field_text(raw, "channel_id")),
-        ),
-        ("guild_id", text_value(&field_text(raw, "guild_id"))),
+        ("author", author),
+        ("channel_id", text_value(&channel_id)),
+        ("guild_id", text_value(&guild_id)),
         (
             "attachment_count",
             Value::Num(attachments.len() as f64),
@@ -437,11 +1047,72 @@ fn message_record(raw: &Value) -> Value {
         ("embed_count", Value::Num(embeds.len() as f64)),
         ("embeds", Value::list(embeds)),
         ("created_at", text_value(&field_text(raw, "timestamp"))),
+        ("edited_at", text_value(&edited_at)),
+        ("edited", Value::Bool(!edited_at.is_empty())),
         ("pinned", Value::Bool(bool_field(raw, "pinned"))),
+        ("mention_count", Value::Num(mentions.len() as f64)),
+        ("mentions", Value::list(mentions)),
+        ("role_mentions", Value::list(role_mentions)),
+        ("channel_mentions", Value::list(channel_mentions)),
+        (
+            "mention_everyone",
+            Value::Bool(bool_field(raw, "mention_everyone")),
+        ),
+        ("reference_id", text_value(&reference_id)),
+        (
+            "webhook_id",
+            text_value(&field_text(raw, "webhook_id")),
+        ),
+        ("jump_url", text_value(&jump_url)),
+        (
+            "type",
+            text_value(match field(raw, "type").as_num().map(|n| n as i64) {
+                Some(1) => "recipient_add",
+                Some(2) => "recipient_remove",
+                Some(3) => "call",
+                Some(4) => "channel_name_change",
+                Some(5) => "channel_icon_change",
+                Some(6) => "pins_add",
+                Some(7) => "new_member",
+                Some(8) => "premium_guild_subscription",
+                Some(9) => "premium_guild_tier_1",
+                Some(10) => "premium_guild_tier_2",
+                Some(11) => "premium_guild_tier_3",
+                Some(12) => "channel_follow_add",
+                Some(14) => "guild_discovery_disqualified",
+                Some(15) => "guild_discovery_requalified",
+                Some(18) => "thread_created",
+                Some(19) => "reply",
+                Some(20) => "chat_input_command",
+                Some(21) => "thread_starter_message",
+                Some(22) => "guild_invite_reminder",
+                Some(23) => "context_menu_command",
+                Some(24) => "auto_moderation_action",
+                Some(25) => "role_subscription_purchase",
+                Some(26) => "interaction_premium_upsell",
+                Some(27) => "stage_start",
+                Some(28) => "stage_end",
+                Some(29) => "stage_speaker",
+                Some(31) => "stage_topic",
+                Some(32) => "guild_application_premium_subscription",
+                _ => "default",
+            }),
+        ),
+        ("tts", Value::Bool(bool_field(raw, "tts"))),
+        ("kind", text_value("message")),
     ]);
     let referenced = field(raw, "referenced_message");
     if referenced.is_object() {
-        record.set("referenced_message", message_record(&referenced));
+        let copied = referenced.deep_clone();
+        if copied.get("guild_id").is_none() {
+            copied.set("guild_id", text_value(&guild_id));
+        }
+        let referenced_record = message_record_in(&copied, guild);
+        record.set("referenced_message", referenced_record.clone());
+        record.set("reference", referenced_record);
+    } else {
+        record.set("referenced_message", Value::Null);
+        record.set("reference", Value::Null);
     }
     record
 }
@@ -547,6 +1218,369 @@ fn find_record(rows: &[Value], wanted: &str) -> Value {
     Value::Null
 }
 
+// 💡 チャンネル引数（レコード・ID・名前）をIDへ解決する
+fn resolve_channel_id_arg(
+    state: &LiveState,
+    value: &Value,
+    fallback: &str,
+) -> String {
+    let id = arg_id(value);
+    if is_id(&id) {
+        return id;
+    }
+    if !id.is_empty() {
+        if let Some(found) = state.channels_by_name.get(&id) {
+            return found.clone();
+        }
+        // 💡 名前で引けない文字列はそのまま返さず文脈へ倒す
+        if value.is_object() {
+            return fallback.to_string();
+        }
+    }
+    fallback.to_string()
+}
+
+// 💡 共有状態のキャッシュで補ったチャンネルレコードを作る
+fn channel_record_state(
+    state: &LiveState,
+    raw: &Value,
+    guild_id: &str,
+) -> Value {
+    let mut copied = raw.deep_clone();
+    if !copied.is_object() {
+        copied = Value::empty_object();
+    }
+    let channel_id = field_text(&copied, "id");
+    // 💡 IDだけのレコードはキャッシュの生データで補う
+    if copied.get("type").is_none() && !channel_id.is_empty() {
+        if let Some(cached) = state.channel_cache.get(&channel_id) {
+            let merged = cached.deep_clone();
+            for (key, value) in copied.entries() {
+                if !to_text(&value).is_empty()
+                    || merged.get(&key).is_none()
+                {
+                    merged.set(&key, value);
+                }
+            }
+            copied = merged;
+        }
+    }
+    if field_text(&copied, "guild_id").is_empty()
+        && !guild_id.is_empty()
+    {
+        copied.set("guild_id", text_value(guild_id));
+    }
+    // 💡 親カテゴリの生データを寄せてparent.name等を読めるようにする
+    let parent_id = field_text(&copied, "parent_id");
+    if !parent_id.is_empty()
+        && !field(&copied, "parent").is_object()
+    {
+        if let Some(parent) = state.channel_cache.get(&parent_id) {
+            copied.set("parent", parent.deep_clone());
+        }
+    }
+    // 💡 VC参加者をvoice_statesから寄せる（一時VC誤削除・人数判定用）
+    if copied.get("members").is_none() && !channel_id.is_empty() {
+        let guild_raw = state
+            .guild_cache
+            .get(guild_id)
+            .cloned()
+            .unwrap_or(Value::Null);
+        let mut members = Vec::new();
+        for (key, voice) in &state.voice_states {
+            if field_text(voice, "channel_id") != channel_id {
+                continue;
+            }
+            let user_id = field_text(voice, "user_id");
+            if user_id.is_empty() {
+                continue;
+            }
+            // 💡 キーはギルド:ユーザー。別ギルドの同名VCは混ぜない
+            if !guild_id.is_empty()
+                && !key.starts_with(&format!("{}:", guild_id))
+            {
+                continue;
+            }
+            let member = list_field(&guild_raw, "members")
+                .into_iter()
+                .find(|member| {
+                    field_text(&field(member, "user"), "id")
+                        == user_id
+                })
+                .or_else(|| {
+                    state
+                        .member_cache
+                        .get(&format!("{}:{}", guild_id, user_id))
+                        .cloned()
+                })
+                .unwrap_or_else(|| {
+                    obj(vec![(
+                        "user",
+                        obj(vec![("id", text_value(&user_id))]),
+                    )])
+                });
+            members.push(member);
+        }
+        if !members.is_empty()
+            || matches!(
+                channel_type_name(&field(&copied, "type")).as_str(),
+                "voice" | "stage_voice"
+            )
+        {
+            copied.set("members", Value::list(members));
+        }
+    }
+    let guild_raw = state
+        .guild_cache
+        .get(guild_id)
+        .cloned()
+        .unwrap_or(Value::Null);
+    channel_record_in(&copied, &guild_raw)
+}
+
+// 💡 メッセージ引数から所属チャンネルIDを取る（無ければ文脈）
+fn message_channel_id_arg(value: &Value, fallback: &str) -> String {
+    if value.is_object() {
+        let channel_id = field_text(value, "channel_id");
+        if is_id(&channel_id) {
+            return channel_id;
+        }
+        let channel = field(value, "channel");
+        let channel_id = arg_id(&channel);
+        if is_id(&channel_id) {
+            return channel_id;
+        }
+    }
+    fallback.to_string()
+}
+
+// 💡 権限上書きの対象種別を判定する（0=ロール、1=メンバー）
+fn overwrite_target_type(
+    guild_raw: &Value,
+    guild_id: &str,
+    target: &Value,
+) -> i64 {
+    let target_id = arg_id(target);
+    // 💡 @everyoneロールはギルドIDと同値
+    if !guild_id.is_empty() && target_id == guild_id {
+        return 0;
+    }
+    if target.is_object() {
+        let kind = field_text(target, "kind");
+        if kind == "role" {
+            return 0;
+        }
+        if kind == "member" || kind == "user" {
+            return 1;
+        }
+        let mention = field_text(target, "mention");
+        if mention.starts_with("<@&") {
+            return 0;
+        }
+        if mention.starts_with("<@") {
+            return 1;
+        }
+        // 💡 ロールレコードはpermissions・position・colorを持ちusernameを持たない
+        if target.get("username").is_some()
+            || target.get("role_ids").is_some()
+            || target.get("bot").is_some()
+        {
+            return 1;
+        }
+        if target.get("permissions").is_some()
+            && target.get("position").is_some()
+        {
+            return 0;
+        }
+    }
+    // 💡 IDだけのときはギルドキャッシュのロール・メンバーで判定する
+    for role in list_field(guild_raw, "roles") {
+        if field_text(&role, "id") == target_id {
+            return 0;
+        }
+    }
+    for member in list_field(guild_raw, "members") {
+        if field_text(&field(&member, "user"), "id") == target_id {
+            return 1;
+        }
+    }
+    // 💡 判定できないIDはメンバーとして送る（ロールIDなら上のキャッシュで拾える）
+    1
+}
+
+// 📌 招待追跡（Python版runtime._invite_builtinと同じ意味論）
+// 💡 招待一覧レコードからスナップショットを作る
+fn invite_snapshot_of(invites: &[Value]) -> Value {
+    let snapshot = Value::empty_object();
+    for invite in invites {
+        let code = field_text(invite, "code");
+        if code.is_empty() {
+            continue;
+        }
+        let inviter_id = {
+            let id = field_text(invite, "inviter_id");
+            if id.is_empty() {
+                field_text(&field(invite, "inviter"), "id")
+            } else {
+                id
+            }
+        };
+        let channel_id = {
+            let id = field_text(invite, "channel_id");
+            if id.is_empty() {
+                field_text(&field(invite, "channel"), "id")
+            } else {
+                id
+            }
+        };
+        snapshot.set(
+            &code,
+            obj(vec![
+                (
+                    "uses",
+                    Value::Num(
+                        field(invite, "uses").as_num().unwrap_or(0.0),
+                    ),
+                ),
+                ("inviter_id", text_value(&inviter_id)),
+                ("channel_id", text_value(&channel_id)),
+            ]),
+        );
+    }
+    snapshot
+}
+
+// 💡 スナップショット差分から参加経路を特定する（増えた招待が1件だけのとき）
+fn invite_join_record(
+    guild_id: &str,
+    member_id: &str,
+    before: &Value,
+    after: &Value,
+    joined_at: &str,
+) -> Value {
+    let mut increased: Vec<String> = Vec::new();
+    for (code, info) in after.entries() {
+        let before_uses = field(before, &code)
+            .get("uses")
+            .and_then(|value| value.as_num())
+            .unwrap_or(0.0);
+        let after_uses =
+            field(&info, "uses").as_num().unwrap_or(0.0);
+        if after_uses > before_uses {
+            increased.push(code);
+        }
+    }
+    let vanished = before
+        .entries()
+        .iter()
+        .any(|(code, _)| after.get(code).is_none());
+    let known = increased.len() == 1 && !vanished;
+    let code = if known {
+        increased[0].clone()
+    } else {
+        String::new()
+    };
+    let inviter_id = if known {
+        field_text(&field(after, &code), "inviter_id")
+    } else {
+        String::new()
+    };
+    obj(vec![
+        ("guild_id", text_value(guild_id)),
+        ("member_id", text_value(member_id)),
+        ("inviter_id", text_value(&inviter_id)),
+        ("code", text_value(&code)),
+        ("known", Value::Bool(known)),
+        ("joined_at", text_value(joined_at)),
+        ("left_at", text_value("")),
+        ("present", Value::Bool(true)),
+    ])
+}
+
+// 💡 招待実績を集計する（Python版invite_statsと同じ並び）
+fn invite_stats_of(
+    records: &[(String, Value)],
+    guild_id: &str,
+) -> Vec<Value> {
+    let mut stats: Vec<Value> = Vec::new();
+    for (scope_id, record) in records {
+        if !scope_id.starts_with(&format!("{}:", guild_id))
+            || !record.is_object()
+        {
+            continue;
+        }
+        let inviter_id = field_text(record, "inviter_id");
+        let entry = match stats.iter().find(|entry| {
+            field_text(entry, "inviter_id") == inviter_id
+        }) {
+            Some(entry) => entry.clone(),
+            None => {
+                let entry = obj(vec![
+                    ("inviter_id", text_value(&inviter_id)),
+                    ("joins", Value::Num(0.0)),
+                    ("leaves", Value::Num(0.0)),
+                    ("current", Value::Num(0.0)),
+                    ("net", Value::Num(0.0)),
+                ]);
+                stats.push(entry.clone());
+                entry
+            }
+        };
+        let joins =
+            field(&entry, "joins").as_num().unwrap_or(0.0) + 1.0;
+        entry.set("joins", Value::Num(joins));
+        if bool_field(record, "present") {
+            let current = field(&entry, "current")
+                .as_num()
+                .unwrap_or(0.0)
+                + 1.0;
+            entry.set("current", Value::Num(current));
+        } else {
+            let leaves = field(&entry, "leaves")
+                .as_num()
+                .unwrap_or(0.0)
+                + 1.0;
+            entry.set("leaves", Value::Num(leaves));
+        }
+        let current =
+            field(&entry, "current").as_num().unwrap_or(0.0);
+        entry.set("net", Value::Num(current));
+    }
+    stats.sort_by(|a, b| {
+        let key = |entry: &Value| {
+            (
+                -(field(entry, "current").as_num().unwrap_or(0.0)
+                    as i64),
+                -(field(entry, "joins").as_num().unwrap_or(0.0)
+                    as i64),
+                field_text(entry, "inviter_id"),
+            )
+        };
+        key(a).cmp(&key(b))
+    });
+    stats
+}
+
+// 💡 監査ログ理由をヘッダへ載せられる形に符号化します
+// 💡 DiscordはURL符号化した理由を受け付けます。日本語等をそのまま
+// 💡 ヘッダへ入れるとHTTP層が値として受け付けず、操作自体が失敗します
+fn encode_audit_reason(reason: &str) -> String {
+    let mut encoded = String::new();
+    for ch in reason.chars().take(512) {
+        let mut buf = [0u8; 4];
+        for byte in ch.encode_utf8(&mut buf).bytes() {
+            if byte.is_ascii_alphanumeric()
+                || matches!(byte, b'-' | b'_' | b'.' | b'~')
+            {
+                encoded.push(byte as char);
+            } else {
+                encoded.push_str(&format!("%{byte:02X}"));
+            }
+        }
+    }
+    encoded
+}
+
 // 📌 REST拡張（監査理由・multipart）
 impl Rest {
     // 💡 監査ログ理由付きでAPIを呼ぶ
@@ -560,11 +1594,12 @@ impl Rest {
         if reason.is_empty() {
             return self.request(method, path, body);
         }
+        let encoded = encode_audit_reason(reason);
         self.request_headers(
             method,
             path,
             body,
-            &[("X-Audit-Log-Reason", reason)],
+            &[("X-Audit-Log-Reason", &encoded)],
         )
     }
 
@@ -703,9 +1738,20 @@ impl Rest {
                     serde_json::from_str::<serde_json::Value>(&raw)
                         .ok()
                         .and_then(|v| {
-                            v.get("message")?
-                                .as_str()
-                                .map(|m| m.to_string())
+                            v.get("message")?.as_str().map(|m| {
+                                match v.get("errors") {
+                                    Some(errors) => format!(
+                                        "{} {}",
+                                        m,
+                                        errors
+                                            .to_string()
+                                            .chars()
+                                            .take(500)
+                                            .collect::<String>()
+                                    ),
+                                    None => m.to_string(),
+                                }
+                            })
                         })
                         .unwrap_or_else(|| {
                             raw.chars().take(200).collect()
@@ -875,15 +1921,56 @@ fn attachment_filename(attachment: &Value) -> String {
     "file".to_string()
 }
 
-// 🔐 相対パスを作業ディレクトリ配下へ限定する
+// 💡 素材ファイルの基準ディレクトリ（SABA_AUDIO_DIR優先、無ければ作業ディレクトリ）
+fn audio_base_dir() -> PathBuf {
+    let configured = env::var("SABA_AUDIO_DIR")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    audio_base_from(&configured)
+}
+
+// 💡 基準ディレクトリ指定を解決する（~展開・相対は作業ディレクトリ基準）
+fn audio_base_from(configured: &str) -> PathBuf {
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    if configured.is_empty() {
+        return cwd;
+    }
+    let expanded = if configured == "~" {
+        env::var("HOME").unwrap_or_else(|_| configured.to_string())
+    } else if let Some(rest) = configured.strip_prefix("~/") {
+        match env::var("HOME") {
+            Ok(home) => format!("{}/{}", home.trim_end_matches('/'), rest),
+            Err(_) => configured.to_string(),
+        }
+    } else {
+        configured.to_string()
+    };
+    let path = PathBuf::from(expanded);
+    if path.is_absolute() {
+        path
+    } else {
+        cwd.join(path)
+    }
+}
+
+// 🔐 相対パスを基準ディレクトリ配下へ限定する
 fn safe_local_path(raw: &str) -> Result<(PathBuf, String), String> {
+    safe_local_path_in(&audio_base_dir(), raw)
+}
+
+// 🔐 相対パスを指定基準配下へ限定する（シンボリックリンク越えも防ぐ）
+fn safe_local_path_in(
+    base: &Path,
+    raw: &str,
+) -> Result<(PathBuf, String), String> {
     if raw.is_empty()
         || raw.contains("://")
         || Path::new(raw).is_absolute()
         || raw.starts_with('~')
     {
         return Err(format!(
-            "ファイルは作業ディレクトリ配下の相対パスで指定してください: {}",
+            "ファイルはBotフォルダ配下の相対パスで指定してください: {}",
             raw
         ));
     }
@@ -894,11 +1981,17 @@ fn safe_local_path(raw: &str) -> Result<(PathBuf, String), String> {
             std::path::Component::CurDir => {}
             _ => {
                 return Err(format!(
-                    "作業ディレクトリの外のファイルは使えません: {}",
+                    "Botフォルダの外のファイルは使えません: {}",
                     raw
                 ))
             }
         }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err(format!(
+            "ファイルはBotフォルダ配下の相対パスで指定してください: {}",
+            raw
+        ));
     }
     let ext = clean
         .extension()
@@ -910,14 +2003,38 @@ fn safe_local_path(raw: &str) -> Result<(PathBuf, String), String> {
             raw
         ));
     }
-    let cwd = env::current_dir()
-        .map_err(|_| "作業ディレクトリを読めません。".to_string())?;
-    let full = cwd.join(&clean);
-    if !full.starts_with(&cwd) {
+    let base_full = if base.is_absolute() {
+        base.to_path_buf()
+    } else {
+        env::current_dir()
+            .map_err(|_| "作業ディレクトリを読めません。".to_string())?
+            .join(base)
+    };
+    // 💡 基準自体がシンボリックリンクでも実体で比べる
+    let base_real = fs::canonicalize(&base_full)
+        .unwrap_or_else(|_| base_full.clone());
+    let full = base_real.join(&clean);
+    if !full.starts_with(&base_real) {
         return Err(format!(
-            "作業ディレクトリの外のファイルは使えません: {}",
+            "Botフォルダの外のファイルは使えません: {}",
             raw
         ));
+    }
+    // 💡 既存ファイル・既存の親がリンクで外を指していないか確かめる
+    let mut probe = full.clone();
+    loop {
+        if let Ok(real) = fs::canonicalize(&probe) {
+            if !real.starts_with(&base_real) {
+                return Err(format!(
+                    "Botフォルダの外のファイルは使えません: {}",
+                    raw
+                ));
+            }
+            break;
+        }
+        if !probe.pop() {
+            break;
+        }
     }
     Ok((full, clean.to_string_lossy().into_owned()))
 }
@@ -965,6 +2082,7 @@ fn local_file_record(
     if spoiler && !filename.starts_with("SPOILER_") {
         filename = format!("SPOILER_{}", filename);
     }
+    let extension = filename_extension(&filename);
     let record = obj(vec![
         ("id", text_value(&clean)),
         ("name", text_value(&filename)),
@@ -974,6 +2092,30 @@ fn local_file_record(
         ("spoiler", Value::Bool(spoiler)),
         ("kind", text_value("local_file")),
         ("path", text_value(&clean)),
+        ("extension", text_value(&extension)),
+        (
+            "is_image",
+            Value::Bool(matches!(
+                extension.as_str(),
+                "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp"
+            )),
+        ),
+        (
+            "is_video",
+            Value::Bool(matches!(
+                extension.as_str(),
+                "mp4" | "webm" | "mov" | "m4v"
+            )),
+        ),
+        (
+            "is_audio",
+            Value::Bool(matches!(
+                extension.as_str(),
+                "mp3" | "wav" | "ogg" | "opus" | "m4a" | "flac"
+                    | "webm"
+            )),
+        ),
+        ("is_gif", Value::Bool(extension == "gif")),
     ]);
     let description = field_text(&options, "description");
     if !description.is_empty() {
@@ -1031,11 +2173,27 @@ fn download_attachment_record(
     } else {
         to_text(&args[0])
     };
+    // 💡 local_file・相対パス指定はBotフォルダ内の複製として扱う（Python版と同じ）
+    let local_source = if args[0].is_object() {
+        let path = field_text(&args[0], "path");
+        if !path.is_empty()
+            && !source_url.starts_with("https://")
+        {
+            path
+        } else {
+            String::new()
+        }
+    } else if !source_url.contains("://") {
+        source_url.clone()
+    } else {
+        String::new()
+    };
     let host = source_url
         .strip_prefix("https://")
         .and_then(|rest| rest.split('/').next())
         .unwrap_or("");
-    if host != "cdn.discordapp.com"
+    if local_source.is_empty()
+        && host != "cdn.discordapp.com"
         && host != "media.discordapp.net"
     {
         return Err(
@@ -1046,6 +2204,23 @@ fn download_attachment_record(
     let dest_raw = to_text(&args[1]);
     let (full, clean) = safe_local_path(&dest_raw)?;
     let options = args.get(2).cloned().unwrap_or(Value::Null);
+    // 💡 保存先拡張子の許可リスト（Python版extensions）
+    let allowed = list_field(&options, "extensions");
+    if !allowed.is_empty() {
+        let extension = filename_extension(&clean);
+        let ok = allowed.iter().any(|item| {
+            to_text(item)
+                .trim_start_matches('.')
+                .to_ascii_lowercase()
+                == extension
+        });
+        if !ok {
+            return Err(
+                "保存先の拡張子が extensions に入っていません。"
+                    .to_string(),
+            );
+        }
+    }
     let max_size = option_number(&options, 10000000.0, &["max_size"])
         as usize;
     if full.exists() && !bool_field(&options, "overwrite") {
@@ -1053,6 +2228,35 @@ fn download_attachment_record(
             "保存先が既にあります: {}（overwrite指定で上書きできます）",
             dest_raw
         ));
+    }
+    if !local_source.is_empty() {
+        let (source_full, _) = safe_local_path(&local_source)?;
+        let data = fs::read(&source_full).map_err(|_| {
+            format!("ファイルが見つかりません: {}", local_source)
+        })?;
+        if data.len() > max_size {
+            return Err(format!(
+                "添付が大きすぎます（上限 {} バイト）。",
+                max_size
+            ));
+        }
+        if let Some(parent) = full.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        fs::write(&full, &data)
+            .map_err(|_| "添付を保存できませんでした。".to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(
+                &full,
+                fs::Permissions::from_mode(0o600),
+            );
+        }
+        return local_file_record(
+            "local_file",
+            &[text_value(&clean)],
+        );
     }
     let config = ureq::Agent::config_builder()
         .http_status_as_error(false)
@@ -1393,6 +2597,8 @@ fn execute_action_free(
                         )?
                     }
                 };
+                // 💡 自分の送信も削除・編集ログで引けるよう覚える
+                cache_message_raw(&response);
                 return Ok((
                     field_text(&response, "channel_id"),
                     field_text(&response, "id"),
@@ -1432,6 +2638,7 @@ fn execute_action_free(
                         &body,
                         action,
                     )?;
+                    cache_message_raw(&response);
                     return Ok((
                         channel,
                         field_text(&response, "id"),
@@ -1444,6 +2651,7 @@ fn execute_action_free(
                 &body,
                 action,
             )?;
+            cache_message_raw(&response);
             Ok((channel, field_text(&response, "id")))
         }
         "send" => {
@@ -1464,6 +2672,7 @@ fn execute_action_free(
                         &message_body(action),
                         action,
                     )?;
+                    cache_message_raw(&response);
                     Ok((channel, field_text(&response, "id")))
                 }
                 None => Err(format!(
@@ -1485,7 +2694,7 @@ fn execute_action_free(
             }
             let body = message_body(action);
             remove_flags(&body, 4096);
-            send_message_files_method(
+            let response = send_message_files_method(
                 &state.borrow().rest,
                 "PATCH",
                 &format!(
@@ -1495,6 +2704,7 @@ fn execute_action_free(
                 &body,
                 action,
             )?;
+            cache_message_raw(&response);
             Ok((channel, message_id))
         }
         "typing" => {
@@ -1695,14 +2905,17 @@ impl HostBoundary for LiveHost {
     // 💡 ホスト組み込みの実接続実装へ委ねる
     fn host_call(
         &mut self,
-        _vm: &mut Vm,
+        vm: &mut Vm,
         name: &str,
         args: &[Value],
         context: &Value,
     ) -> VmResult<Option<Value>> {
         let target = self.take_target();
+        // 💡 招待追跡の記録はVMのstore（__invites__）へ永続化する
+        let invites = vm.invites();
         let outcome = host_call_live(
             &self.state,
+            &invites,
             name,
             args,
             context,
@@ -1710,7 +2923,12 @@ impl HostBoundary for LiveHost {
         );
         self.put_target(target);
         match outcome {
-            Ok(value) => Ok(value),
+            Ok(value) => {
+                if name.starts_with("invite_") {
+                    vm.save_store()?;
+                }
+                Ok(value)
+            }
             Err(message) => fail(message),
         }
     }
@@ -1824,24 +3042,43 @@ fn purge_messages_live(
     options: &Value,
 ) -> Result<(), String> {
     let limit = limit.clamp(1, 100);
-    let rows = state.borrow().rest.request(
-        "GET",
-        &format!(
-            "/channels/{}/messages?limit={}",
-            path_escape(channel_id),
-            limit
-        ),
-        None,
-    )?;
-    let user_id = option_text(options, &["user", "user_id", "author"]);
+    let mut path = format!(
+        "/channels/{}/messages?limit={}",
+        path_escape(channel_id),
+        limit
+    );
+    for key in ["before", "after"] {
+        let id = arg_id(&field(options, key));
+        if is_id(&id) {
+            path.push_str(&format!("&{}={}", key, path_escape(&id)));
+        }
+    }
+    let rows = state.borrow().rest.request("GET", &path, None)?;
+    // 💡 Python版optionsは from（メンバー）・contains・before・after
+    let user_id = {
+        let from = arg_id(&field(options, "from"));
+        if from.is_empty() {
+            let user = arg_id(&field(options, "user"));
+            if user.is_empty() {
+                option_text(options, &["user_id", "author"])
+            } else {
+                user
+            }
+        } else {
+            from
+        }
+    };
     let contains = option_text(options, &["contains", "text"]);
     let now = now_seconds();
     let mut recent: Vec<String> = Vec::new();
     let mut old: Vec<String> = Vec::new();
     for row in rows.items() {
+        // 💡 ピン留めは安全側として残す（Python版と同じ）
+        if bool_field(&row, "pinned") {
+            continue;
+        }
         if !user_id.is_empty()
             && field_text(&field(&row, "author"), "id") != user_id
-            && arg_id(&field(options, "user")) != field_text(&field(&row, "author"), "id")
         {
             continue;
         }
@@ -1904,6 +3141,7 @@ fn purge_messages_live(
 // 📌 ホスト組み込みの実接続実装（find/list/fetch/create系）
 fn host_call_live(
     state: &Rc<RefCell<LiveState>>,
+    invites_store: &Value,
     name: &str,
     args: &[Value],
     context: &Value,
@@ -1925,8 +3163,6 @@ fn host_call_live(
         }
     }
     let guild_path = format!("/guilds/{}", path_escape(&guild_id));
-    let channel_path =
-        format!("/channels/{}", path_escape(&channel_id));
     let mut options = Value::empty_object();
     for arg in args {
         if arg.is_object() {
@@ -1947,15 +3183,37 @@ fn host_call_live(
         "download_attachment" => download_attachment_record(args)?,
         "find_channel" | "list_channels" | "search_channels"
         | "list_categories" => {
-            let mut records = rest_records(
-                state,
+            let rows = state.borrow().rest.request(
+                "GET",
                 &format!("{}/channels", guild_path),
-                |row| {
-                    let copied = row.deep_clone();
-                    copied.set("guild_id", text_value(&guild_id));
-                    channel_record(&copied)
-                },
+                None,
             )?;
+            let mut records = Vec::new();
+            for row in rows.items() {
+                let copied = row.deep_clone();
+                copied.set("guild_id", text_value(&guild_id));
+                {
+                    let mut borrowed = state.borrow_mut();
+                    let id = field_text(&copied, "id");
+                    if !id.is_empty() {
+                        borrowed
+                            .channel_cache
+                            .insert(id.clone(), copied.clone());
+                        let channel_name =
+                            field_text(&copied, "name");
+                        if !channel_name.is_empty() {
+                            borrowed
+                                .channels_by_name
+                                .insert(channel_name, id);
+                        }
+                    }
+                }
+                records.push(channel_record_state(
+                    &state.borrow(),
+                    &copied,
+                    &guild_id,
+                ));
+            }
             if name == "list_categories" {
                 records.retain(|record| {
                     field_text(record, "type") == "category"
@@ -2071,15 +3329,18 @@ fn host_call_live(
             Value::list(records)
         }
         "fetch_message" => {
+            // 💡 引数は (channel, message_id)。404はNone相当（Python版と同じ）
             let message_id = arg_id(&last);
-            let mut target_channel = channel_id.clone();
-            if args.len() >= 2 {
-                let id = arg_id(&args[0]);
-                if is_id(&id) {
-                    target_channel = id;
-                }
-            }
-            let raw = state.borrow().rest.request(
+            let target_channel = if args.len() >= 2 {
+                resolve_channel_id_arg(
+                    &state.borrow(),
+                    &args[0],
+                    &channel_id,
+                )
+            } else {
+                channel_id.clone()
+            };
+            let outcome = state.borrow().rest.request(
                 "GET",
                 &format!(
                     "/channels/{}/messages/{}",
@@ -2087,148 +3348,811 @@ fn host_call_live(
                     path_escape(&message_id)
                 ),
                 None,
-            )?;
-            let copied = raw.deep_clone();
-            copied.set("guild_id", text_value(&guild_id));
-            message_record(&copied)
+            );
+            match outcome {
+                Ok(raw) => {
+                    let copied = raw.deep_clone();
+                    if field_text(&copied, "guild_id").is_empty() {
+                        copied
+                            .set("guild_id", text_value(&guild_id));
+                    }
+                    message_record_in(&copied, &guild_raw)
+                }
+                Err(message)
+                    if message.contains(" 404")
+                        || message.contains("Unknown Message") =>
+                {
+                    Value::Null
+                }
+                Err(message) => return Err(message),
+            }
         }
         "fetch_messages" | "search_messages" => {
-            let mut limit = 50usize;
-            if let Some(number) = last.as_num() {
-                if number > 0.0 {
-                    limit = number as usize;
-                }
-            }
-            let rows = state.borrow().rest.request(
-                "GET",
-                &format!(
-                    "{}/messages?limit={}",
-                    channel_path,
-                    limit.min(100)
-                ),
-                None,
-            )?;
-            let query = if name == "search_messages" {
-                args.first()
-                    .map(|value| to_text(value).to_ascii_lowercase())
-                    .unwrap_or_default()
+            // 💡 引数は fetch=(channel, limit[, options])、search=(channel, keyword, limit)
+            let target_channel = args
+                .first()
+                .map(|value| {
+                    resolve_channel_id_arg(
+                        &state.borrow(),
+                        value,
+                        &channel_id,
+                    )
+                })
+                .unwrap_or_else(|| channel_id.clone());
+            let (limit, query, fetch_options) =
+                if name == "search_messages" {
+                    let query = args
+                        .get(1)
+                        .map(|value| to_text(value))
+                        .unwrap_or_default();
+                    let limit = args
+                        .get(2)
+                        .and_then(|value| value.as_num())
+                        .map(|number| number as usize)
+                        .unwrap_or(50);
+                    (limit, query, Value::empty_object())
+                } else {
+                    let limit = args
+                        .get(1)
+                        .and_then(|value| value.as_num())
+                        .map(|number| number as usize)
+                        .unwrap_or(50);
+                    let fetch_options = args
+                        .get(2)
+                        .filter(|value| value.is_object())
+                        .cloned()
+                        .unwrap_or_else(Value::empty_object);
+                    let query =
+                        field_text(&fetch_options, "contains");
+                    (limit, query, fetch_options)
+                };
+            let limit = limit.clamp(1, 100);
+            let from_id = arg_id(&field(&fetch_options, "from"));
+            // 💡 絞り込みがあるときは多めに読んでから絞る（Python版・上限200件）
+            let scan_limit = if !from_id.is_empty()
+                || !query.is_empty()
+            {
+                200
             } else {
-                String::new()
+                limit
             };
             let mut records = Vec::new();
-            for row in rows.items() {
-                let copied = row.deep_clone();
-                copied.set("guild_id", text_value(&guild_id));
-                let record = message_record(&copied);
-                if query.is_empty()
-                    || field_text(&record, "content")
-                        .to_ascii_lowercase()
-                        .contains(&query)
-                {
-                    records.push(record);
+            let mut scanned = 0usize;
+            let mut before = arg_id(&field(&fetch_options, "before"));
+            let after = arg_id(&field(&fetch_options, "after"));
+            while records.len() < limit && scanned < scan_limit {
+                let page = (scan_limit - scanned).min(100);
+                let mut path = format!(
+                    "/channels/{}/messages?limit={}",
+                    path_escape(&target_channel),
+                    page
+                );
+                if is_id(&before) {
+                    path.push_str(&format!(
+                        "&before={}",
+                        path_escape(&before)
+                    ));
                 }
+                if is_id(&after) {
+                    path.push_str(&format!(
+                        "&after={}",
+                        path_escape(&after)
+                    ));
+                }
+                let rows =
+                    state.borrow().rest.request("GET", &path, None)?;
+                let items = rows.items();
+                if items.is_empty() {
+                    break;
+                }
+                scanned += items.len();
+                let mut last_id = String::new();
+                for row in &items {
+                    last_id = field_text(row, "id");
+                    if !from_id.is_empty()
+                        && field_text(&field(row, "author"), "id")
+                            != from_id
+                    {
+                        continue;
+                    }
+                    if !query.is_empty()
+                        && !field_text(row, "content")
+                            .contains(&query)
+                    {
+                        continue;
+                    }
+                    let copied = row.deep_clone();
+                    if field_text(&copied, "guild_id").is_empty() {
+                        copied
+                            .set("guild_id", text_value(&guild_id));
+                    }
+                    records.push(message_record_in(
+                        &copied, &guild_raw,
+                    ));
+                    if records.len() >= limit {
+                        break;
+                    }
+                }
+                if items.len() < page || last_id.is_empty() {
+                    break;
+                }
+                before = last_id;
             }
             Value::list(records)
         }
         "purge_messages" => {
-            let limit = args
-                .first()
-                .and_then(|value| value.as_num())
-                .map(|number| number as usize)
-                .unwrap_or(50);
-            purge_messages_live(state, &channel_id, limit, &options)?;
+            // 💡 引数は (channel, limit[, options])。数値だけの旧形も受ける
+            let (target_channel, limit) =
+                if args.first().and_then(|v| v.as_num()).is_some() {
+                    (
+                        channel_id.clone(),
+                        args.first()
+                            .and_then(|value| value.as_num())
+                            .map(|number| number as usize)
+                            .unwrap_or(50),
+                    )
+                } else {
+                    (
+                        args.first()
+                            .map(|value| {
+                                resolve_channel_id_arg(
+                                    &state.borrow(),
+                                    value,
+                                    &channel_id,
+                                )
+                            })
+                            .unwrap_or_else(|| channel_id.clone()),
+                        args.get(1)
+                            .and_then(|value| value.as_num())
+                            .map(|number| number as usize)
+                            .unwrap_or(50),
+                    )
+                };
+            let purge_options = args
+                .iter()
+                .rev()
+                .find(|value| value.is_object())
+                .cloned()
+                .unwrap_or_else(|| options.clone());
+            purge_messages_live(
+                state,
+                &target_channel,
+                limit,
+                &purge_options,
+            )?;
             Value::Null
         }
-        "list_invites" => Value::list(rest_records(
-            state,
-            &format!("{}/invites", guild_path),
-            invite_record,
-        )?),
-        "create_invite" => {
-            let mut target_channel = channel_id.clone();
-            if let Some(first) = args.first() {
-                let id = arg_id(first);
-                if is_id(&id) {
-                    target_channel = id;
+        "list_channel_overwrites" | "channel_overwrite" => {
+            // 💡 引数は (channel[, target])。最新状態をRESTで取り直す
+            let target_channel = args
+                .first()
+                .map(|value| {
+                    resolve_channel_id_arg(
+                        &state.borrow(),
+                        value,
+                        &channel_id,
+                    )
+                })
+                .unwrap_or_else(|| channel_id.clone());
+            let raw = state.borrow().rest.request(
+                "GET",
+                &format!(
+                    "/channels/{}",
+                    path_escape(&target_channel)
+                ),
+                None,
+            )?;
+            let copied = raw.deep_clone();
+            if field_text(&copied, "guild_id").is_empty() {
+                copied.set("guild_id", text_value(&guild_id));
+            }
+            {
+                let mut borrowed = state.borrow_mut();
+                borrowed
+                    .channel_cache
+                    .insert(target_channel.clone(), copied.clone());
+            }
+            let record = channel_record_state(
+                &state.borrow(),
+                &copied,
+                &guild_id,
+            );
+            let entries = list_field(&record, "overwrites");
+            if name == "channel_overwrite" {
+                let wanted = args
+                    .get(1)
+                    .map(|value| arg_id(value))
+                    .unwrap_or_default();
+                let mut found = Value::Null;
+                for entry in entries {
+                    if field_text(&entry, "target_id") == wanted {
+                        found = entry;
+                        break;
+                    }
+                }
+                found
+            } else {
+                Value::list(entries)
+            }
+        }
+        "invite_snapshot" | "invite_join" | "invite_leave"
+        | "invite_stats" | "invite_stats_for" => {
+            // 💡 Python版runtime._invite_builtinと同じ意味論。
+            // 💡 記録はVMのstore（__invites__）へ置き、呼び出し側で保存する
+            if guild_id.is_empty() || guild_id == "dm" {
+                return Err(format!(
+                    "{} はサーバー内だけで使えます。",
+                    name
+                ));
+            }
+            let fetch_snapshot = |state: &Rc<RefCell<LiveState>>|
+             -> Result<Value, String> {
+                let rows = state.borrow().rest.request(
+                    "GET",
+                    &format!(
+                        "/guilds/{}/invites",
+                        path_escape(&guild_id)
+                    ),
+                    None,
+                )?;
+                let records: Vec<Value> = rows
+                    .items()
+                    .iter()
+                    .map(|row| {
+                        let copied = row.deep_clone();
+                        if field_text(&copied, "guild_id")
+                            .is_empty()
+                        {
+                            copied.set(
+                                "guild_id",
+                                text_value(&guild_id),
+                            );
+                        }
+                        invite_record(&copied)
+                    })
+                    .collect();
+                Ok(invite_snapshot_of(&records))
+            };
+            let now_iso = iso8601_utc_z(now_seconds());
+            match name {
+                "invite_snapshot" => {
+                    let snapshot = fetch_snapshot(state)?;
+                    let count = snapshot.entries().len();
+                    invites_store.set(
+                        &format!("snapshot:{}", guild_id),
+                        snapshot,
+                    );
+                    obj(vec![
+                        ("guild_id", text_value(&guild_id)),
+                        (
+                            "invite_count",
+                            Value::Num(count as f64),
+                        ),
+                    ])
+                }
+                "invite_join" => {
+                    let member = args
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            let member =
+                                field(context, "member");
+                            if member.is_object() {
+                                member
+                            } else {
+                                field(context, "author")
+                            }
+                        });
+                    let member_id = arg_id(&member);
+                    if member_id.is_empty() {
+                        return Err(
+                            "invite_join の対象メンバーがありません。"
+                                .to_string(),
+                        );
+                    }
+                    let before = invites_store
+                        .get(&format!("snapshot:{}", guild_id))
+                        .unwrap_or_else(Value::empty_object);
+                    let after = fetch_snapshot(state)?;
+                    invites_store.set(
+                        &format!("snapshot:{}", guild_id),
+                        after.clone(),
+                    );
+                    let record = invite_join_record(
+                        &guild_id,
+                        &member_id,
+                        &before,
+                        &after,
+                        &now_iso,
+                    );
+                    invites_store.set(
+                        &format!(
+                            "member:{}:{}",
+                            guild_id, member_id
+                        ),
+                        record.clone(),
+                    );
+                    record
+                }
+                "invite_leave" => {
+                    let member = args
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            let member =
+                                field(context, "member");
+                            if member.is_object() {
+                                member
+                            } else {
+                                field(context, "author")
+                            }
+                        });
+                    let member_id = arg_id(&member);
+                    if member_id.is_empty() {
+                        return Err(
+                            "invite_leave の対象メンバーがありません。"
+                                .to_string(),
+                        );
+                    }
+                    let key =
+                        format!("member:{}:{}", guild_id, member_id);
+                    match invites_store.get(&key) {
+                        Some(record) if record.is_object() => {
+                            let record = record.deep_clone();
+                            record.set(
+                                "left_at",
+                                text_value(&now_iso),
+                            );
+                            record.set(
+                                "present",
+                                Value::Bool(false),
+                            );
+                            invites_store
+                                .set(&key, record.clone());
+                            record
+                        }
+                        _ => obj(vec![
+                            ("guild_id", text_value(&guild_id)),
+                            (
+                                "member_id",
+                                text_value(&member_id),
+                            ),
+                            ("inviter_id", text_value("")),
+                            ("code", text_value("")),
+                            ("known", Value::Bool(false)),
+                            ("joined_at", text_value("")),
+                            ("left_at", text_value(&now_iso)),
+                            ("present", Value::Bool(false)),
+                        ]),
+                    }
+                }
+                _ => {
+                    let records: Vec<(String, Value)> =
+                        invites_store
+                            .entries()
+                            .into_iter()
+                            .filter_map(|(key, value)| {
+                                key.strip_prefix("member:")
+                                    .map(|rest| {
+                                        (rest.to_string(), value)
+                                    })
+                            })
+                            .collect();
+                    let stats =
+                        invite_stats_of(&records, &guild_id);
+                    if name == "invite_stats_for" {
+                        let target_id = args
+                            .first()
+                            .map(|value| arg_id(value))
+                            .unwrap_or_default();
+                        stats
+                            .into_iter()
+                            .find(|entry| {
+                                field_text(entry, "inviter_id")
+                                    == target_id
+                            })
+                            .unwrap_or_else(|| {
+                                obj(vec![
+                                    (
+                                        "inviter_id",
+                                        text_value(&target_id),
+                                    ),
+                                    ("joins", Value::Num(0.0)),
+                                    ("leaves", Value::Num(0.0)),
+                                    ("current", Value::Num(0.0)),
+                                    ("net", Value::Num(0.0)),
+                                ])
+                            })
+                    } else {
+                        Value::list(stats)
+                    }
                 }
             }
+        }
+        "list_invites" => {
+            // 💡 引数は guild か channel。チャンネル指定ならその招待だけ返す
+            let first = args.first().cloned().unwrap_or(Value::Null);
+            let first_id = arg_id(&first);
+            let is_channel = first.is_object()
+                && (first.get("type").is_some()
+                    || field_text(&first, "kind") == "channel")
+                || (!first_id.is_empty()
+                    && first_id != guild_id
+                    && state
+                        .borrow()
+                        .channel_cache
+                        .contains_key(&first_id));
+            let path = if is_channel {
+                format!(
+                    "/channels/{}/invites",
+                    path_escape(&first_id)
+                )
+            } else {
+                let target_guild = if is_id(&first_id) {
+                    first_id.clone()
+                } else {
+                    guild_id.clone()
+                };
+                format!(
+                    "/guilds/{}/invites",
+                    path_escape(&target_guild)
+                )
+            };
+            let rows =
+                state.borrow().rest.request("GET", &path, None)?;
+            Value::list(
+                rows.items()
+                    .iter()
+                    .map(|row| {
+                        let copied = row.deep_clone();
+                        if field_text(&copied, "guild_id")
+                            .is_empty()
+                        {
+                            copied.set(
+                                "guild_id",
+                                text_value(&guild_id),
+                            );
+                        }
+                        invite_record(&copied)
+                    })
+                    .collect(),
+            )
+        }
+        "create_invite" => {
+            // 💡 引数は (channel[, options])
+            let target_channel = args
+                .first()
+                .map(|value| {
+                    resolve_channel_id_arg(
+                        &state.borrow(),
+                        value,
+                        &channel_id,
+                    )
+                })
+                .unwrap_or_else(|| channel_id.clone());
+            let invite_options = args
+                .get(1)
+                .filter(|value| value.is_object())
+                .cloned()
+                .unwrap_or_else(|| options.clone());
             let body = Value::empty_object();
             for key in ["max_age", "max_uses"] {
-                if let Some(value) = options.get(key) {
+                if let Some(value) = invite_options.get(key) {
                     body.set(
                         key,
                         Value::Num(
-                            value.as_num().unwrap_or(0.0) as i64 as f64,
+                            value.as_num().unwrap_or(0.0) as i64
+                                as f64,
                         ),
                     );
                 }
             }
             for key in ["temporary", "unique"] {
-                if options.get(key).is_some() {
-                    body.set(key, Value::Bool(bool_field(&options, key)));
+                if invite_options.get(key).is_some() {
+                    body.set(
+                        key,
+                        Value::Bool(bool_field(
+                            &invite_options,
+                            key,
+                        )),
+                    );
                 }
             }
-            let raw = state.borrow().rest.request(
+            let raw = state.borrow().rest.request_reason(
                 "POST",
                 &format!(
                     "/channels/{}/invites",
                     path_escape(&target_channel)
                 ),
                 Some(&body),
+                &field_text(&invite_options, "reason"),
             )?;
-            invite_record(&raw)
+            let copied = raw.deep_clone();
+            if field_text(&copied, "guild_id").is_empty() {
+                copied.set("guild_id", text_value(&guild_id));
+            }
+            invite_record(&copied)
         }
-        "list_webhooks" => Value::list(rest_records(
-            state,
-            &format!("{}/webhooks", channel_path),
-            |row| generic_record(row, &field_text(row, "name")),
-        )?),
-        "create_webhook" => {
-            let webhook_name = args
+        "list_webhooks" => {
+            // 💡 引数は channel（無ければ文脈チャンネル）
+            let target_channel = args
                 .first()
-                .filter(|value| !value.is_object())
-                .map(|value| to_text(value))
-                .unwrap_or_else(|| "SabaLang".to_string());
+                .map(|value| {
+                    resolve_channel_id_arg(
+                        &state.borrow(),
+                        value,
+                        &channel_id,
+                    )
+                })
+                .unwrap_or_else(|| channel_id.clone());
+            Value::list(rest_records(
+                state,
+                &format!(
+                    "/channels/{}/webhooks",
+                    path_escape(&target_channel)
+                ),
+                |row| generic_record(row, &field_text(row, "name")),
+            )?)
+        }
+        "create_webhook" => {
+            // 💡 引数は (channel, name[, options])
+            let (target_channel, webhook_name) =
+                if args.len() >= 2 {
+                    (
+                        resolve_channel_id_arg(
+                            &state.borrow(),
+                            &args[0],
+                            &channel_id,
+                        ),
+                        to_text(&args[1]),
+                    )
+                } else {
+                    (
+                        channel_id.clone(),
+                        args.first()
+                            .filter(|value| !value.is_object())
+                            .map(|value| to_text(value))
+                            .unwrap_or_else(|| {
+                                "SabaLang".to_string()
+                            }),
+                    )
+                };
+            let webhook_name = if webhook_name.trim().is_empty() {
+                "SabaLang".to_string()
+            } else {
+                webhook_name
+            };
             let body = obj(vec![("name", text_value(&webhook_name))]);
-            let raw = state.borrow().rest.request(
+            let raw = state.borrow().rest.request_reason(
                 "POST",
-                &format!("{}/webhooks", channel_path),
+                &format!(
+                    "/channels/{}/webhooks",
+                    path_escape(&target_channel)
+                ),
                 Some(&body),
+                &field_text(&options, "reason"),
             )?;
             generic_record(&raw, &webhook_name)
         }
         "create_channel" => {
+            // 💡 引数は (name[, "voice"等の種別][, options])（Python版と同じ）
             let channel_name = args
                 .first()
                 .filter(|value| !value.is_object())
                 .map(|value| to_text(value))
                 .unwrap_or_else(|| "new-channel".to_string());
-            let body = obj(vec![("name", text_value(&channel_name))]);
-            if let Some(value) = options.get("type") {
-                body.set(
-                    "type",
-                    Value::Num(value.as_num().unwrap_or(0.0)),
-                );
-            }
-            if options.get("topic").is_some() {
-                body.set(
-                    "topic",
-                    text_value(&field_text(&options, "topic")),
-                );
-            }
-            for key in ["parent_id", "category"] {
-                if let Some(value) = options.get(key) {
-                    body.set("parent_id", text_value(&arg_id(&value)));
+            let mut kind_name = "text".to_string();
+            let mut create_options = Value::empty_object();
+            for arg in args.iter().skip(1) {
+                if arg.is_object() {
+                    create_options = arg.clone();
+                } else if !to_text(arg).trim().is_empty() {
+                    kind_name = to_text(arg).trim().to_string();
                 }
             }
-            let raw = state.borrow().rest.request(
+            if let Some(value) = create_options.get("type") {
+                if let Some(code) = value.as_num() {
+                    kind_name =
+                        channel_type_name(&Value::Num(code));
+                } else if !to_text(&value).is_empty() {
+                    kind_name = to_text(&value);
+                }
+            }
+            let type_code = channel_type_code(&kind_name)
+                .ok_or_else(|| {
+                    "チャンネルの種類は text、voice、category、news、stage_voice、forum、media のどれかです。"
+                        .to_string()
+                })?;
+            let body = obj(vec![
+                ("name", text_value(&channel_name)),
+                ("type", Value::Num(type_code as f64)),
+            ]);
+            // 💡 カテゴリ指定はレコード・ID・名前のどれでも受ける
+            for key in ["category", "parent_id", "parent"] {
+                if let Some(value) = create_options.get(key) {
+                    if matches!(value, Value::Null) {
+                        continue;
+                    }
+                    let parent_id = resolve_channel_id_arg(
+                        &state.borrow(),
+                        &value,
+                        "",
+                    );
+                    if is_id(&parent_id) {
+                        body.set(
+                            "parent_id",
+                            text_value(&parent_id),
+                        );
+                    }
+                }
+            }
+            if create_options.get("topic").is_some()
+                && matches!(
+                    kind_name.as_str(),
+                    "text" | "news" | "forum" | "media"
+                )
+            {
+                body.set(
+                    "topic",
+                    text_value(&field_text(
+                        &create_options,
+                        "topic",
+                    )),
+                );
+            }
+            if let Some(position) = create_options.get("position") {
+                body.set(
+                    "position",
+                    Value::Num(position.as_num().unwrap_or(0.0)),
+                );
+            }
+            if create_options.get("nsfw").is_some() {
+                body.set(
+                    "nsfw",
+                    Value::Bool(bool_field(&create_options, "nsfw")),
+                );
+            }
+            // 💡 slowmodeは種別で送る項目名が変わる
+            let slowmode = create_options
+                .get("slowmode")
+                .or_else(|| create_options.get("slowmode_delay"));
+            if let Some(slowmode) = slowmode {
+                let key = if matches!(
+                    kind_name.as_str(),
+                    "forum" | "media"
+                ) {
+                    "default_thread_rate_limit_per_user"
+                } else {
+                    "rate_limit_per_user"
+                };
+                body.set(
+                    key,
+                    Value::Num(slowmode.as_num().unwrap_or(0.0)),
+                );
+            }
+            if matches!(kind_name.as_str(), "voice" | "stage_voice")
+            {
+                if let Some(bitrate) =
+                    create_options.get("bitrate")
+                {
+                    body.set(
+                        "bitrate",
+                        Value::Num(bitrate.as_num().unwrap_or(0.0)),
+                    );
+                }
+                if let Some(user_limit) =
+                    create_options.get("user_limit")
+                {
+                    body.set(
+                        "user_limit",
+                        Value::Num(
+                            user_limit.as_num().unwrap_or(0.0),
+                        ),
+                    );
+                }
+            }
+            if matches!(kind_name.as_str(), "forum" | "media") {
+                // 💡 フォーラム系の並び順・レイアウトは番号で送る
+                if let Some(value) =
+                    create_options.get("default_sort_order")
+                {
+                    let code = match to_text(&value).as_str() {
+                        "creation_date" => 1.0,
+                        _ => value.as_num().unwrap_or(0.0),
+                    };
+                    body.set(
+                        "default_sort_order",
+                        Value::Num(code),
+                    );
+                }
+                if let Some(value) =
+                    create_options.get("default_layout")
+                {
+                    let code = match to_text(&value).as_str() {
+                        "list_view" => 1.0,
+                        "gallery_view" => 2.0,
+                        _ => value.as_num().unwrap_or(0.0),
+                    };
+                    body.set("default_layout", Value::Num(code));
+                }
+                if create_options.get("require_tag").is_some() {
+                    // 💡 require_tagはflagsのbit4
+                    if bool_field(&create_options, "require_tag") {
+                        body.set("flags", Value::Num(16.0));
+                    }
+                }
+                if let Some(value) =
+                    create_options.get("default_thread_slowmode")
+                {
+                    body.set(
+                        "default_thread_rate_limit_per_user",
+                        Value::Num(value.as_num().unwrap_or(0.0)),
+                    );
+                }
+                let emoji = field_text(
+                    &create_options,
+                    "default_reaction_emoji",
+                );
+                if !emoji.is_empty() {
+                    // 💡 カスタム絵文字は name:id、通常絵文字はemoji_name
+                    let emoji_body = match emoji.rsplit_once(':') {
+                        Some((emoji_name, emoji_id))
+                            if is_id(emoji_id) =>
+                        {
+                            obj(vec![
+                                (
+                                    "emoji_id",
+                                    text_value(emoji_id),
+                                ),
+                                (
+                                    "emoji_name",
+                                    text_value(
+                                        emoji_name
+                                            .trim_matches(|ch| {
+                                                ch == '<'
+                                                    || ch == '>'
+                                                    || ch == ':'
+                                            }),
+                                    ),
+                                ),
+                            ])
+                        }
+                        _ => obj(vec![
+                            ("emoji_id", Value::Null),
+                            ("emoji_name", text_value(&emoji)),
+                        ]),
+                    };
+                    body.set(
+                        "default_reaction_emoji",
+                        emoji_body,
+                    );
+                }
+            }
+            let raw = state.borrow().rest.request_reason(
                 "POST",
                 &format!("{}/channels", guild_path),
                 Some(&body),
+                &field_text(&create_options, "reason"),
             )?;
             let copied = raw.deep_clone();
             copied.set("guild_id", text_value(&guild_id));
-            channel_record(&copied)
+            {
+                let mut borrowed = state.borrow_mut();
+                let id = field_text(&copied, "id");
+                if !id.is_empty() {
+                    borrowed
+                        .channel_cache
+                        .insert(id.clone(), copied.clone());
+                    borrowed
+                        .channels_by_name
+                        .insert(channel_name.clone(), id);
+                }
+            }
+            channel_record_state(
+                &state.borrow(),
+                &copied,
+                &guild_id,
+            )
         }
         "create_role" => {
             let role_name = args
@@ -2271,23 +4195,106 @@ fn host_call_live(
             channel_record(&raw)
         }
         "create_thread" | "create_forum_post" => {
-            let thread_name = args
+            // 💡 引数は thread=(channel, name[, options])、
+            // 💡 forum=(channel, name, content[, options])
+            let target_channel = args
                 .first()
+                .map(|value| {
+                    resolve_channel_id_arg(
+                        &state.borrow(),
+                        value,
+                        &channel_id,
+                    )
+                })
+                .unwrap_or_else(|| channel_id.clone());
+            let thread_name = args
+                .get(1)
                 .filter(|value| !value.is_object())
                 .map(|value| to_text(value))
                 .unwrap_or_else(|| "thread".to_string());
+            let thread_options = args
+                .iter()
+                .rev()
+                .find(|value| value.is_object())
+                .filter(|value| {
+                    // 💡 チャンネルレコード自体をoptionsと誤認しない
+                    arg_id(value) != target_channel
+                        || value.get("auto_archive_minutes").is_some()
+                        || value.get("tags").is_some()
+                        || value.get("private").is_some()
+                })
+                .cloned()
+                .unwrap_or_else(Value::empty_object);
+            // 💡 種別が分かる場合はPython版と同じく事前に弾く
+            let known_type = {
+                let borrowed = state.borrow();
+                borrowed
+                    .channel_cache
+                    .get(&target_channel)
+                    .map(|raw| {
+                        channel_type_name(&field(raw, "type"))
+                    })
+                    .or_else(|| {
+                        args.first()
+                            .and_then(|value| value.get("type"))
+                            .map(|value| channel_type_name(&value))
+                            .filter(|kind| !kind.is_empty())
+                    })
+                    .unwrap_or_default()
+            };
+            if name == "create_thread"
+                && matches!(known_type.as_str(), "forum" | "media")
+            {
+                return Err(
+                    "フォーラムへ投稿するには create_forum_post を使ってください。"
+                        .to_string(),
+                );
+            }
+            if name == "create_forum_post"
+                && !known_type.is_empty()
+                && !matches!(known_type.as_str(), "forum" | "media")
+            {
+                return Err(
+                    "create_forum_post にはフォーラムチャンネルが必要です。"
+                        .to_string(),
+                );
+            }
             let body = obj(vec![("name", text_value(&thread_name))]);
-            if let Some(value) = options.get("auto_archive_minutes") {
+            if let Some(value) =
+                thread_options.get("auto_archive_minutes")
+            {
                 body.set(
                     "auto_archive_duration",
                     Value::Num(value.as_num().unwrap_or(0.0)),
                 );
             }
-            if name == "create_forum_post" {
-                let mut content =
-                    option_text(&options, &["content", "message"]);
+            let slowmode = thread_options
+                .get("slowmode")
+                .or_else(|| thread_options.get("slowmode_delay"));
+            if let Some(slowmode) = slowmode {
+                body.set(
+                    "rate_limit_per_user",
+                    Value::Num(slowmode.as_num().unwrap_or(0.0)),
+                );
+            }
+            let reason = field_text(&thread_options, "reason");
+            let raw = if name == "create_forum_post" {
+                let mut content = args
+                    .get(2)
+                    .filter(|value| !value.is_object())
+                    .map(|value| to_text(value))
+                    .unwrap_or_default();
                 if content.is_empty() {
-                    content = thread_name.clone();
+                    content = option_text(
+                        &thread_options,
+                        &["content", "message"],
+                    );
+                }
+                if content.trim().is_empty() {
+                    return Err(
+                        "create_forum_post の本文が空です。"
+                            .to_string(),
+                    );
                 }
                 body.set(
                     "message",
@@ -2302,41 +4309,167 @@ fn host_call_live(
                         ),
                     ]),
                 );
-                let tags = list_field(&options, "tags");
+                let tags = list_field(&thread_options, "tags");
                 if !tags.is_empty() {
+                    // 💡 タグ名指定はフォーラムのavailable_tagsでIDへ寄せる
+                    let available = {
+                        let borrowed = state.borrow();
+                        borrowed
+                            .channel_cache
+                            .get(&target_channel)
+                            .map(|raw| {
+                                list_field(raw, "available_tags")
+                            })
+                            .unwrap_or_default()
+                    };
+                    let mut applied = Vec::new();
+                    for tag in &tags {
+                        let wanted = arg_id(tag);
+                        if is_id(&wanted) {
+                            applied.push(text_value(&wanted));
+                            continue;
+                        }
+                        let found = available.iter().find(|row| {
+                            field_text(row, "name") == wanted
+                        });
+                        match found {
+                            Some(row) => applied.push(text_value(
+                                &field_text(row, "id"),
+                            )),
+                            None => {
+                                return Err(format!(
+                                    "フォーラムタグ {} が見つかりません。list_forum_tags で確認してください。",
+                                    wanted
+                                ));
+                            }
+                        }
+                    }
+                    body.set("applied_tags", Value::list(applied));
+                }
+                state.borrow().rest.request_reason(
+                    "POST",
+                    &format!(
+                        "/channels/{}/threads",
+                        path_escape(&target_channel)
+                    ),
+                    Some(&body),
+                    &reason,
+                )?
+            } else {
+                if bool_field(&thread_options, "private") {
+                    body.set("type", Value::Num(12.0));
+                }
+                if thread_options.get("invitable").is_some() {
                     body.set(
-                        "applied_tags",
-                        Value::list(
-                            tags.iter()
-                                .map(|tag| text_value(&arg_id(tag)))
-                                .collect(),
-                        ),
+                        "invitable",
+                        Value::Bool(bool_field(
+                            &thread_options,
+                            "invitable",
+                        )),
                     );
                 }
-            }
-            let raw = state.borrow().rest.request(
-                "POST",
-                &format!("{}/threads", channel_path),
-                Some(&body),
-            )?;
+                // 💡 message指定はそのメッセージからスレッドを作る
+                let message_id =
+                    arg_id(&field(&thread_options, "message"));
+                let path = if is_id(&message_id) {
+                    format!(
+                        "/channels/{}/messages/{}/threads",
+                        path_escape(&target_channel),
+                        path_escape(&message_id)
+                    )
+                } else {
+                    format!(
+                        "/channels/{}/threads",
+                        path_escape(&target_channel)
+                    )
+                };
+                state.borrow().rest.request_reason(
+                    "POST",
+                    &path,
+                    Some(&body),
+                    &reason,
+                )?
+            };
             let copied = raw.deep_clone();
             copied.set("guild_id", text_value(&guild_id));
-            channel_record(&copied)
+            if field_text(&copied, "parent_id").is_empty() {
+                copied
+                    .set("parent_id", text_value(&target_channel));
+            }
+            {
+                let mut borrowed = state.borrow_mut();
+                let id = field_text(&copied, "id");
+                if !id.is_empty() {
+                    borrowed
+                        .channel_cache
+                        .insert(id, copied.clone());
+                }
+            }
+            channel_record_state(
+                &state.borrow(),
+                &copied,
+                &guild_id,
+            )
         }
         "list_threads" | "find_thread" => {
+            // 💡 引数は list=(guild|channel[, limit])、find=(guild, wanted)
             let raw = state.borrow().rest.request(
                 "GET",
                 &format!("{}/threads/active", guild_path),
                 None,
             )?;
-            let records: Vec<Value> = list_field(&raw, "threads")
+            let parent_filter = if name == "list_threads" {
+                args.first()
+                    .map(|value| arg_id(value))
+                    .filter(|id| {
+                        is_id(id)
+                            && id != &guild_id
+                            && state
+                                .borrow()
+                                .channel_cache
+                                .contains_key(id)
+                    })
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let limit = args
                 .iter()
-                .map(|thread| {
-                    let copied = thread.deep_clone();
-                    copied.set("guild_id", text_value(&guild_id));
-                    channel_record(&copied)
-                })
-                .collect();
+                .filter_map(|value| value.as_num())
+                .last()
+                .map(|number| number as usize)
+                .unwrap_or(100)
+                .clamp(1, 100);
+            let mut records = Vec::new();
+            for thread in list_field(&raw, "threads") {
+                if !parent_filter.is_empty()
+                    && field_text(&thread, "parent_id")
+                        != parent_filter
+                {
+                    continue;
+                }
+                let copied = thread.deep_clone();
+                copied.set("guild_id", text_value(&guild_id));
+                {
+                    let mut borrowed = state.borrow_mut();
+                    let id = field_text(&copied, "id");
+                    if !id.is_empty() {
+                        borrowed
+                            .channel_cache
+                            .insert(id, copied.clone());
+                    }
+                }
+                records.push(channel_record_state(
+                    &state.borrow(),
+                    &copied,
+                    &guild_id,
+                ));
+                if name == "list_threads"
+                    && records.len() >= limit
+                {
+                    break;
+                }
+            }
             if name == "find_thread" {
                 return Ok(Some(find_record(
                     &records,
@@ -2346,10 +4479,25 @@ fn host_call_live(
             Value::list(records)
         }
         "list_forum_tags" | "create_forum_tag" => {
+            // 💡 引数は list=(channel)、create=(channel, name[, options])
+            let target_channel = args
+                .first()
+                .map(|value| {
+                    resolve_channel_id_arg(
+                        &state.borrow(),
+                        value,
+                        &channel_id,
+                    )
+                })
+                .unwrap_or_else(|| channel_id.clone());
+            let target_path = format!(
+                "/channels/{}",
+                path_escape(&target_channel)
+            );
             let raw = state
                 .borrow()
                 .rest
-                .request("GET", &channel_path, None)?;
+                .request("GET", &target_path, None)?;
             if name == "list_forum_tags" {
                 Value::list(
                     list_field(&raw, "available_tags")
@@ -2363,20 +4511,67 @@ fn host_call_live(
                         .collect(),
                 )
             } else {
-                let tag_name = to_text(&last);
+                let tag_name = args
+                    .get(1)
+                    .map(|value| to_text(value))
+                    .unwrap_or_else(|| to_text(&last));
+                let tag_options = args
+                    .get(2)
+                    .filter(|value| value.is_object())
+                    .cloned()
+                    .unwrap_or_else(Value::empty_object);
                 let mut tags = list_field(&raw, "available_tags");
-                tags.push(obj(vec![
+                let new_tag = obj(vec![
                     ("name", text_value(&tag_name)),
-                    ("moderated", Value::Bool(false)),
-                ]));
+                    (
+                        "moderated",
+                        Value::Bool(bool_field(
+                            &tag_options,
+                            "moderated",
+                        )),
+                    ),
+                ]);
+                let emoji = field_text(&tag_options, "emoji");
+                if !emoji.is_empty() {
+                    match emoji.rsplit_once(':') {
+                        Some((emoji_name, emoji_id))
+                            if is_id(emoji_id) =>
+                        {
+                            new_tag.set(
+                                "emoji_id",
+                                text_value(emoji_id),
+                            );
+                            new_tag.set(
+                                "emoji_name",
+                                text_value(
+                                    emoji_name.trim_matches(
+                                        |ch| {
+                                            ch == '<'
+                                                || ch == '>'
+                                                || ch == ':'
+                                        },
+                                    ),
+                                ),
+                            );
+                        }
+                        _ => {
+                            new_tag.set(
+                                "emoji_name",
+                                text_value(&emoji),
+                            );
+                        }
+                    }
+                }
+                tags.push(new_tag);
                 let body = obj(vec![(
                     "available_tags",
                     Value::list(tags),
                 )]);
-                let updated = state.borrow().rest.request(
+                let updated = state.borrow().rest.request_reason(
                     "PATCH",
-                    &channel_path,
+                    &target_path,
                     Some(&body),
+                    &field_text(&tag_options, "reason"),
                 )?;
                 let mut found = generic_record(&Value::Null, &tag_name);
                 for row in list_field(&updated, "available_tags") {
@@ -2388,32 +4583,89 @@ fn host_call_live(
             }
         }
         "start_stage" => {
-            let topic = args
-                .first()
-                .filter(|value| !value.is_object())
-                .map(|value| to_text(value))
-                .unwrap_or_else(|| "stage".to_string());
+            // 💡 引数は (channel, topic[, options])
+            let (target_channel, topic) = if args.len() >= 2 {
+                (
+                    resolve_channel_id_arg(
+                        &state.borrow(),
+                        &args[0],
+                        &channel_id,
+                    ),
+                    to_text(&args[1]),
+                )
+            } else {
+                (
+                    channel_id.clone(),
+                    args.first()
+                        .filter(|value| !value.is_object())
+                        .map(|value| to_text(value))
+                        .unwrap_or_else(|| "stage".to_string()),
+                )
+            };
             let body = obj(vec![
-                ("channel_id", text_value(&channel_id)),
+                ("channel_id", text_value(&target_channel)),
                 ("topic", text_value(&topic)),
             ]);
-            let raw = state.borrow().rest.request(
+            if let Some(privacy) = options.get("privacy") {
+                let code = match to_text(&privacy).as_str() {
+                    "guild_only" => 2.0,
+                    _ => privacy.as_num().unwrap_or(1.0),
+                };
+                body.set("privacy_level", Value::Num(code));
+            }
+            if options.get("send_start_notification").is_some() {
+                body.set(
+                    "send_start_notification",
+                    Value::Bool(bool_field(
+                        &options,
+                        "send_start_notification",
+                    )),
+                );
+            }
+            let scheduled = arg_id(&field(&options, "scheduled_event"));
+            if is_id(&scheduled) {
+                body.set(
+                    "guild_scheduled_event_id",
+                    text_value(&scheduled),
+                );
+            }
+            let raw = state.borrow().rest.request_reason(
                 "POST",
                 "/stage-instances",
                 Some(&body),
+                &field_text(&options, "reason"),
             )?;
             generic_record(&raw, &topic)
         }
         "stage_instance" => {
-            let raw = state.borrow().rest.request(
+            // 💡 引数は channel
+            let target_channel = args
+                .first()
+                .map(|value| {
+                    resolve_channel_id_arg(
+                        &state.borrow(),
+                        value,
+                        &channel_id,
+                    )
+                })
+                .unwrap_or_else(|| channel_id.clone());
+            let outcome = state.borrow().rest.request(
                 "GET",
                 &format!(
                     "/stage-instances/{}",
-                    path_escape(&channel_id)
+                    path_escape(&target_channel)
                 ),
                 None,
-            )?;
-            generic_record(&raw, &field_text(&raw, "topic"))
+            );
+            match outcome {
+                Ok(raw) => {
+                    generic_record(&raw, &field_text(&raw, "topic"))
+                }
+                Err(message) if message.contains(" 404") => {
+                    Value::Null
+                }
+                Err(message) => return Err(message),
+            }
         }
         "list_scheduled_events" | "find_scheduled_event"
         | "create_scheduled_event" => {
@@ -2707,11 +4959,18 @@ fn host_call_live(
                 Some(value) => to_text(value),
                 None => String::new(),
             };
+            // 💡 メッセージ引数の所属チャンネルを優先する
+            let target_channel = args
+                .first()
+                .map(|value| {
+                    message_channel_id_arg(value, &channel_id)
+                })
+                .unwrap_or_else(|| channel_id.clone());
             Value::list(rest_records(
                 state,
                 &format!(
-                    "{}/messages/{}/reactions/{}?limit=100",
-                    channel_path,
+                    "/channels/{}/messages/{}/reactions/{}?limit=100",
+                    path_escape(&target_channel),
                     path_escape(&message_id),
                     path_escape(&emoji)
                 ),
@@ -2736,7 +4995,7 @@ fn reaction_emoji(value: &Value) -> String {
 }
 
 // 💡 ISO8601のUTC時刻を作る（timeout用）
-fn iso8601_utc(epoch: f64) -> String {
+fn iso8601_utc_z(epoch: f64) -> String {
     let record = datetime_record(epoch, "UTC");
     format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
@@ -2777,13 +5036,6 @@ fn action_call_live(
             target_id
         };
         format!("/channels/{}", path_escape(target_id))
-    };
-    let message_path = |message_id: &str| {
-        format!(
-            "{}/messages/{}",
-            channel_path(&channel_id),
-            path_escape(message_id)
-        )
     };
     let do_req = |method: &str,
                   path: &str,
@@ -2840,7 +5092,7 @@ fn action_call_live(
             }
             let body = obj(vec![(
                 "communication_disabled_until",
-                text_value(&iso8601_utc(
+                text_value(&iso8601_utc_z(
                     now_seconds() + minutes * 60.0,
                 )),
             )]);
@@ -2983,38 +5235,111 @@ fn action_call_live(
         }
         "set_channel_overwrite" | "edit_channel_overwrite"
         | "clear_channel_overwrite" => {
-            let (target_channel, target_id) = if args.len() >= 2 {
-                (id(0), id(1))
+            // 💡 引数は (channel, target)。targetがメンバーならtype=1、ロールならtype=0
+            let (target_channel, target_arg) = if args.len() >= 2 {
+                (
+                    resolve_channel_id_arg(
+                        &state.borrow(),
+                        &arg(0),
+                        &channel_id,
+                    ),
+                    arg(1),
+                )
             } else {
-                (channel_id.clone(), id(0))
+                (channel_id.clone(), arg(0))
             };
+            let target_id = arg_id(&target_arg);
             let path = format!(
                 "{}/permissions/{}",
                 channel_path(&target_channel),
                 path_escape(&target_id)
             );
             if name == "clear_channel_overwrite" {
-                return do_req("DELETE", &path, None);
+                do_req("DELETE", &path, None)?;
+                // 💡 キャッシュ側の上書きも消して古い判定を残さない
+                let borrowed = state.borrow_mut();
+                if let Some(cached) =
+                    borrowed.channel_cache.get(&target_channel)
+                {
+                    let cached = cached.clone();
+                    let kept: Vec<Value> =
+                        list_field(&cached, "permission_overwrites")
+                            .into_iter()
+                            .filter(|item| {
+                                field_text(item, "id") != target_id
+                            })
+                            .collect();
+                    cached.set(
+                        "permission_overwrites",
+                        Value::list(kept),
+                    );
+                }
+                return Ok(());
             }
+            let guild_raw = state
+                .borrow()
+                .guild_cache
+                .get(&guild_id)
+                .cloned()
+                .unwrap_or(Value::Null);
+            // 💡 options.typeの明示指定があればそれを優先する
+            let type_code = match options.get("type") {
+                Some(value) if value.as_num().is_some() => {
+                    value.as_num().unwrap_or(0.0) as i64
+                }
+                Some(value)
+                    if matches!(
+                        to_text(&value).as_str(),
+                        "member" | "role"
+                    ) =>
+                {
+                    if to_text(&value) == "member" {
+                        1
+                    } else {
+                        0
+                    }
+                }
+                _ => overwrite_target_type(
+                    &guild_raw,
+                    &guild_id,
+                    &target_arg,
+                ),
+            };
+            let allow_bits = permission_bits_text(
+                &options.get("allow").unwrap_or(Value::Null),
+            );
+            let deny_bits = permission_bits_text(
+                &options.get("deny").unwrap_or(Value::Null),
+            );
             let body = obj(vec![
-                (
-                    "type",
-                    Value::Num(option_number(options, 0.0, &["type"])),
-                ),
-                (
-                    "allow",
-                    text_value(&permission_bits_text(
-                        &options.get("allow").unwrap_or(Value::Null),
-                    )),
-                ),
-                (
-                    "deny",
-                    text_value(&permission_bits_text(
-                        &options.get("deny").unwrap_or(Value::Null),
-                    )),
-                ),
+                ("type", Value::Num(type_code as f64)),
+                ("allow", text_value(&allow_bits)),
+                ("deny", text_value(&deny_bits)),
             ]);
-            do_req("PUT", &path, Some(&body))
+            do_req("PUT", &path, Some(&body))?;
+            // 💡 キャッシュ側の上書きも更新する（チケット判定の材料）
+            let borrowed = state.borrow_mut();
+            if let Some(cached) =
+                borrowed.channel_cache.get(&target_channel)
+            {
+                let cached = cached.clone();
+                let mut overwrites =
+                    list_field(&cached, "permission_overwrites");
+                overwrites.retain(|item| {
+                    field_text(item, "id") != target_id
+                });
+                overwrites.push(obj(vec![
+                    ("id", text_value(&target_id)),
+                    ("type", Value::Num(type_code as f64)),
+                    ("allow", text_value(&allow_bits)),
+                    ("deny", text_value(&deny_bits)),
+                ]));
+                cached.set(
+                    "permission_overwrites",
+                    Value::list(overwrites),
+                );
+            }
+            Ok(())
         }
         "sync_channel_permissions" | "lock_channel"
         | "unlock_channel" => {
@@ -3093,36 +5418,62 @@ fn action_call_live(
                 Some(&body),
             )
         }
-        "pin" => do_req(
-            "PUT",
-            &format!(
-                "{}/pins/{}",
-                channel_path(&channel_id),
-                path_escape(&id(0))
-            ),
-            None,
-        ),
-        "unpin" => do_req(
-            "DELETE",
-            &format!(
-                "{}/pins/{}",
-                channel_path(&channel_id),
-                path_escape(&id(0))
-            ),
-            None,
-        ),
+        "pin" | "unpin" => {
+            // 💡 メッセージ引数の所属チャンネルを優先する
+            let target_channel =
+                message_channel_id_arg(&arg(0), &channel_id);
+            do_req(
+                if name == "pin" { "PUT" } else { "DELETE" },
+                &format!(
+                    "/channels/{}/messages/pins/{}",
+                    path_escape(&target_channel),
+                    path_escape(&id(0))
+                ),
+                None,
+            )
+        }
         "delete_message" => {
-            do_req("DELETE", &message_path(&id(0)), None)
+            let target_channel =
+                message_channel_id_arg(&arg(0), &channel_id);
+            let message_id = id(0);
+            let path = format!(
+                "/channels/{}/messages/{}",
+                path_escape(&target_channel),
+                path_escape(&message_id)
+            );
+            let delay = option_number(options, 0.0, &["delay"]);
+            if delay > 0.0 {
+                // 💡 delayは別スレッドで待つ（Gatewayを止めない）
+                let rest = state.borrow().rest.clone_client();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs_f64(
+                        delay.clamp(0.0, 3600.0),
+                    ));
+                    let _ = rest.request("DELETE", &path, None);
+                });
+                forget_message_raw(&target_channel, &message_id);
+                return Ok(());
+            }
+            do_req("DELETE", &path, None)?;
+            forget_message_raw(&target_channel, &message_id);
+            Ok(())
         }
         "end_poll" => {
+            let target_channel =
+                message_channel_id_arg(&arg(0), &channel_id);
             state.borrow().rest.request(
                 "POST",
-                &format!("{}/polls/expire", message_path(&id(0))),
+                &format!(
+                    "/channels/{}/messages/{}/polls/expire",
+                    path_escape(&target_channel),
+                    path_escape(&id(0))
+                ),
                 None,
             )?;
             Ok(())
         }
         "add_reaction" | "remove_reaction" | "clear_reaction" => {
+            // 💡 引数は (message, emoji)
             let emoji = reaction_emoji(&arg(1));
             let method = if name == "add_reaction" {
                 "PUT"
@@ -3134,11 +5485,14 @@ fn action_call_live(
             } else {
                 "/@me".to_string()
             };
+            let target_channel =
+                message_channel_id_arg(&arg(0), &channel_id);
             do_req(
                 method,
                 &format!(
-                    "{}/reactions/{}{}",
-                    message_path(&id(0)),
+                    "/channels/{}/messages/{}/reactions/{}{}",
+                    path_escape(&target_channel),
+                    path_escape(&id(0)),
                     path_escape(&emoji),
                     suffix
                 ),
@@ -3146,27 +5500,45 @@ fn action_call_live(
             )
         }
         "remove_user_reaction" => {
-            let emoji = reaction_emoji(&arg(2));
+            // 💡 引数は (message, emoji, user)（Python版と同じ順）
+            let emoji = reaction_emoji(&arg(1));
+            let target_channel =
+                message_channel_id_arg(&arg(0), &channel_id);
             do_req(
                 "DELETE",
                 &format!(
-                    "{}/reactions/{}/{}",
-                    message_path(&id(0)),
+                    "/channels/{}/messages/{}/reactions/{}/{}",
+                    path_escape(&target_channel),
+                    path_escape(&id(0)),
                     path_escape(&emoji),
-                    path_escape(&id(1))
+                    path_escape(&id(2))
                 ),
                 None,
             )
         }
-        "clear_reactions" => do_req(
-            "DELETE",
-            &format!("{}/reactions", message_path(&id(0))),
-            None,
-        ),
+        "clear_reactions" => {
+            let target_channel =
+                message_channel_id_arg(&arg(0), &channel_id);
+            do_req(
+                "DELETE",
+                &format!(
+                    "/channels/{}/messages/{}/reactions",
+                    path_escape(&target_channel),
+                    path_escape(&id(0))
+                ),
+                None,
+            )
+        }
         "crosspost" => {
+            let target_channel =
+                message_channel_id_arg(&arg(0), &channel_id);
             state.borrow().rest.request(
                 "POST",
-                &format!("{}/crosspost", message_path(&id(0))),
+                &format!(
+                    "/channels/{}/messages/{}/crosspost",
+                    path_escape(&target_channel),
+                    path_escape(&id(0))
+                ),
                 None,
             )?;
             Ok(())
@@ -3730,12 +6102,34 @@ fn action_call_live(
             do_req("PATCH", &member_path(&id(0)), Some(&body))
         }
         "purge_messages" => {
-            let limit = args
-                .first()
-                .and_then(|value| value.as_num())
-                .map(|number| number as usize)
-                .unwrap_or(50);
-            purge_messages_live(state, &channel_id, limit, options)
+            // 💡 action形は purge_messages channel limit N from member contains "..."
+            let target_channel = if args.is_empty()
+                || args.first().and_then(|v| v.as_num()).is_some()
+            {
+                channel_id.clone()
+            } else {
+                resolve_channel_id_arg(
+                    &state.borrow(),
+                    &arg(0),
+                    &channel_id,
+                )
+            };
+            let limit = option_number(options, 0.0, &["limit"]);
+            let limit = if limit > 0.0 {
+                limit as usize
+            } else {
+                args.iter()
+                    .filter_map(|value| value.as_num())
+                    .last()
+                    .map(|number| number as usize)
+                    .unwrap_or(50)
+            };
+            purge_messages_live(
+                state,
+                &target_channel,
+                limit,
+                options,
+            )
         }
         _ => Err(format!(
             "action {} はこの実行系の実接続では未対応です。\
@@ -4266,7 +6660,14 @@ impl Bot {
             });
         let mut extra: Vec<(&str, Value)> = vec![
             ("guild", guild_value),
-            ("channel", channel_record(&channel_raw)),
+            (
+                "channel",
+                channel_record_state(
+                    &self.state.borrow(),
+                    &channel_raw,
+                    &guild_id,
+                ),
+            ),
         ];
         let mut message_id: Option<String> = None;
         let handler = match event {
@@ -4283,11 +6684,78 @@ impl Bot {
             "GUILD_MEMBER_ADD" | "GUILD_MEMBER_REMOVE"
             | "GUILD_MEMBER_UPDATE" => {
                 let user = field(data, "user");
+                let user_id = field_text(&user, "id");
+                let key = format!("{}:{}", guild_id, user_id);
+                // 💡 beforeはメンバーキャッシュ、無ければGUILD_CREATE時点のメンバー
+                let before_raw = self
+                    .state
+                    .borrow()
+                    .member_cache
+                    .get(&key)
+                    .cloned()
+                    .or_else(|| {
+                        list_field(&guild_raw, "members")
+                            .into_iter()
+                            .find(|member| {
+                                field_text(
+                                    &field(member, "user"),
+                                    "id",
+                                ) == user_id
+                            })
+                    })
+                    .unwrap_or(Value::Null);
+                // 💡 UPDATEは部分ペイロードなのでbeforeへ重ねてafterを作る
+                let after_raw = if event == "GUILD_MEMBER_UPDATE"
+                    && before_raw.is_object()
+                {
+                    merge_message_raw(&before_raw, data)
+                } else {
+                    data.clone()
+                };
+                let before = if before_raw.is_object() {
+                    member_record(
+                        &before_raw,
+                        &field(&before_raw, "user"),
+                        &guild_raw,
+                    )
+                } else {
+                    member_record(data, &user, &guild_raw)
+                };
                 let member =
-                    member_record(data, &user, &guild_raw);
+                    member_record(&after_raw, &user, &guild_raw);
+                {
+                    let mut state = self.state.borrow_mut();
+                    if event == "GUILD_MEMBER_REMOVE" {
+                        state.member_cache.remove(&key);
+                    } else {
+                        state
+                            .member_cache
+                            .insert(key, after_raw.clone());
+                    }
+                    // 💡 guild_cacheのメンバー一覧も追随させる
+                    if let Some(guild) =
+                        state.guild_cache.get(&guild_id).cloned()
+                    {
+                        let mut members =
+                            list_field(&guild, "members");
+                        members.retain(|row| {
+                            field_text(&field(row, "user"), "id")
+                                != user_id
+                        });
+                        if event != "GUILD_MEMBER_REMOVE" {
+                            members.push(after_raw.clone());
+                        }
+                        guild.set("members", Value::list(members));
+                        extra[0].1 = guild_record(&guild);
+                    }
+                }
                 extra.push(("member", member.clone()));
                 extra.push(("author", member.clone()));
-                extra.push(("user", member));
+                extra.push(("user", member.clone()));
+                if event == "GUILD_MEMBER_UPDATE" {
+                    extra.push(("before", before));
+                    extra.push(("after", member));
+                }
                 match event {
                     "GUILD_MEMBER_ADD" => "member_join",
                     "GUILD_MEMBER_REMOVE" => "member_leave",
@@ -4295,11 +6763,74 @@ impl Bot {
                 }
             }
             "MESSAGE_UPDATE" | "MESSAGE_DELETE" => {
-                let message = message_record(data);
-                message_id = Some(field_text(data, "id"));
+                let message_id_text = field_text(data, "id");
+                message_id = Some(message_id_text.clone());
+                // 💡 旧本文・投稿者・添付はキャッシュから取る
+                let cached =
+                    cached_message_raw(&channel_id, &message_id_text);
+                let (before_raw, after_raw) =
+                    if event == "MESSAGE_UPDATE" {
+                        if cached.is_object() {
+                            (
+                                cached.clone(),
+                                merge_message_raw(&cached, data),
+                            )
+                        } else {
+                            // 💡 キャッシュに無い編集はRESTで現在形を取り、
+                            // 💡 投稿者だけでも欠けないようにする
+                            let fetched = self
+                                .state
+                                .borrow()
+                                .rest
+                                .request(
+                                    "GET",
+                                    &format!(
+                                        "/channels/{}/messages/{}",
+                                        path_escape(&channel_id),
+                                        path_escape(&message_id_text)
+                                    ),
+                                    None,
+                                )
+                                .unwrap_or(Value::Null);
+                            if fetched.is_object() {
+                                (data.clone(), fetched)
+                            } else {
+                                (data.clone(), data.clone())
+                            }
+                        }
+                    } else if cached.is_object() {
+                        (cached.clone(), cached)
+                    } else {
+                        (data.clone(), data.clone())
+                    };
+                let enrich = |raw: &Value| -> Value {
+                    let copied = raw.deep_clone();
+                    if field_text(&copied, "guild_id").is_empty() {
+                        copied
+                            .set("guild_id", text_value(&guild_id));
+                    }
+                    if field_text(&copied, "channel_id").is_empty() {
+                        copied.set(
+                            "channel_id",
+                            text_value(&channel_id),
+                        );
+                    }
+                    message_record_in(&copied, &guild_raw)
+                };
+                let before = enrich(&before_raw);
+                let message = enrich(&after_raw);
+                if event == "MESSAGE_UPDATE" {
+                    // 💡 次の編集・削除に備えて新しい形を覚える
+                    cache_message_raw(&after_raw);
+                } else {
+                    forget_message_raw(
+                        &channel_id,
+                        &message_id_text,
+                    );
+                }
                 let author = field(&message, "author");
                 extra.push(("message", message.clone()));
-                extra.push(("before", message.clone()));
+                extra.push(("before", before));
                 extra.push(("after", message));
                 extra.push(("member", author.clone()));
                 extra.push(("author", author.clone()));
@@ -4312,17 +6843,47 @@ impl Bot {
             }
             "MESSAGE_DELETE_BULK" => {
                 let ids = list_field(data, "ids");
+                // 💡 件数はids全体、本文はキャッシュにある分だけ補う
                 let messages: Vec<Value> = ids
                     .iter()
                     .map(|id| {
-                        obj(vec![
-                            ("id", text_value(&to_text(id))),
-                            (
-                                "channel_id",
-                                text_value(&channel_id),
-                            ),
-                            ("guild_id", text_value(&guild_id)),
-                        ])
+                        let message_id_text = to_text(id);
+                        let cached = cached_message_raw(
+                            &channel_id,
+                            &message_id_text,
+                        );
+                        let raw = if cached.is_object() {
+                            cached
+                        } else {
+                            obj(vec![
+                                (
+                                    "id",
+                                    text_value(&message_id_text),
+                                ),
+                                (
+                                    "channel_id",
+                                    text_value(&channel_id),
+                                ),
+                                (
+                                    "guild_id",
+                                    text_value(&guild_id),
+                                ),
+                            ])
+                        };
+                        let copied = raw.deep_clone();
+                        if field_text(&copied, "guild_id")
+                            .is_empty()
+                        {
+                            copied.set(
+                                "guild_id",
+                                text_value(&guild_id),
+                            );
+                        }
+                        forget_message_raw(
+                            &channel_id,
+                            &message_id_text,
+                        );
+                        message_record_in(&copied, &guild_raw)
                     })
                     .collect();
                 extra.push(("messages", Value::list(messages)));
@@ -4343,7 +6904,23 @@ impl Bot {
                     .get(&key)
                     .cloned()
                     .unwrap_or(Value::Null);
-                // 💡 before/afterは音声状態の形（仕様どおり）
+                // 💡 先に音声状態を更新してからチャンネルを作る。
+                // 💡 退室直後のbefore.channel.member_countが0になる
+                // 💡 （一時VCの誤削除・消し忘れ防止、discord.pyと同じ）
+                {
+                    let mut state = self.state.borrow_mut();
+                    if field_text(data, "channel_id").is_empty() {
+                        state.voice_states.remove(&key);
+                    } else {
+                        state
+                            .voice_states
+                            .insert(key.clone(), data.clone());
+                    }
+                    let member_raw = field(data, "member");
+                    if member_raw.is_object() {
+                        state.member_cache.insert(key, member_raw);
+                    }
+                }
                 let channel_of = |state: &Value| -> Value {
                     let id = field_text(state, "channel_id");
                     if id.is_empty() {
@@ -4354,17 +6931,22 @@ impl Bot {
                         .borrow()
                         .channel_cache
                         .get(&id)
-                        .cloned();
-                    match raw {
-                        Some(raw) => channel_record(&raw),
-                        None => obj(vec![
-                            ("id", text_value(&id)),
-                            ("name", text_value("")),
-                            ("type", text_value("voice")),
-                            ("voice", Value::Bool(true)),
-                            ("members", Value::list(Vec::new())),
-                        ]),
-                    }
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            obj(vec![
+                                ("id", text_value(&id)),
+                                ("type", Value::Num(2.0)),
+                                (
+                                    "guild_id",
+                                    text_value(&guild_id),
+                                ),
+                            ])
+                        });
+                    channel_record_state(
+                        &self.state.borrow(),
+                        &raw,
+                        &guild_id,
+                    )
                 };
                 let state_of = |state: &Value| -> Value {
                     obj(vec![
@@ -4412,22 +6994,24 @@ impl Bot {
                         ),
                     ])
                 };
+                let before_state = state_of(&before);
                 let after_state = state_of(data);
                 let after_channel = field(&after_state, "channel");
-                {
-                    let mut state = self.state.borrow_mut();
-                    if field_text(data, "channel_id").is_empty() {
-                        state.voice_states.remove(&key);
-                    } else {
-                        state.voice_states.insert(key, data.clone());
-                    }
-                }
                 let member_raw = field(data, "member");
                 let user = field(&member_raw, "user");
                 let member =
                     member_record(&member_raw, &user, &guild_raw);
-                member.set("voice_channel", after_channel);
-                extra.push(("before", state_of(&before)));
+                member.set(
+                    "voice_channel",
+                    after_channel.clone(),
+                );
+                // 💡 文脈チャンネルは入室先、退室時は退室元
+                extra[1].1 = if after_channel.is_object() {
+                    after_channel
+                } else {
+                    field(&before_state, "channel")
+                };
+                extra.push(("before", before_state));
                 extra.push(("after", after_state));
                 extra.push(("member", member.clone()));
                 extra.push(("author", member.clone()));
@@ -4435,18 +7019,42 @@ impl Bot {
                 "voice_state"
             }
             "THREAD_CREATE" | "THREAD_UPDATE" | "THREAD_DELETE" => {
-                let thread = channel_record(data);
+                let id = field_text(data, "id");
+                let before_raw = self
+                    .state
+                    .borrow()
+                    .channel_cache
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or(Value::Null);
                 {
                     let mut state = self.state.borrow_mut();
-                    let id = field_text(data, "id");
                     if event == "THREAD_DELETE" {
                         state.channel_cache.remove(&id);
                     } else if !id.is_empty() {
-                        state.channel_cache.insert(id, data.clone());
+                        state.channel_cache.insert(id.clone(), data.clone());
                     }
                 }
+                let thread = channel_record_state(
+                    &self.state.borrow(),
+                    data,
+                    &guild_id,
+                );
                 extra[1].1 = thread.clone();
-                extra.push(("thread", thread));
+                extra.push(("thread", thread.clone()));
+                if event == "THREAD_UPDATE" {
+                    let before = if before_raw.is_object() {
+                        channel_record_state(
+                            &self.state.borrow(),
+                            &before_raw,
+                            &guild_id,
+                        )
+                    } else {
+                        thread.clone()
+                    };
+                    extra.push(("before", before));
+                    extra.push(("after", thread));
+                }
                 match event {
                     "THREAD_CREATE" => "thread_create",
                     "THREAD_UPDATE" => "thread_update",
@@ -4454,7 +7062,12 @@ impl Bot {
                 }
             }
             "INVITE_CREATE" | "INVITE_DELETE" => {
-                extra.push(("invite", invite_record(data)));
+                let invite = invite_record(data);
+                let invite_channel = field(&invite, "channel");
+                if invite_channel.is_object() {
+                    extra[1].1 = invite_channel;
+                }
+                extra.push(("invite", invite));
                 if event == "INVITE_CREATE" {
                     "invite_create"
                 } else {
@@ -4463,14 +7076,20 @@ impl Bot {
             }
             "CHANNEL_CREATE" | "CHANNEL_UPDATE"
             | "CHANNEL_DELETE" => {
-                let channel = channel_record(data);
+                let id = field_text(data, "id");
+                let before_raw = self
+                    .state
+                    .borrow()
+                    .channel_cache
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or(Value::Null);
                 {
                     let mut state = self.state.borrow_mut();
-                    let id = field_text(data, "id");
                     if event == "CHANNEL_DELETE" {
                         state.channel_cache.remove(&id);
                     } else if !id.is_empty() {
-                        state.channel_cache.insert(id, data.clone());
+                        state.channel_cache.insert(id.clone(), data.clone());
                         let name = field_text(data, "name");
                         if !name.is_empty() {
                             state.channels_by_name.insert(
@@ -4479,8 +7098,41 @@ impl Bot {
                             );
                         }
                     }
+                    // 💡 guild_cacheのチャンネル一覧も追随させる
+                    if let Some(guild) =
+                        state.guild_cache.get(&guild_id).cloned()
+                    {
+                        let mut channels =
+                            list_field(&guild, "channels");
+                        channels.retain(|row| {
+                            field_text(row, "id") != id
+                        });
+                        if event != "CHANNEL_DELETE" {
+                            channels.push(data.clone());
+                        }
+                        guild.set("channels", Value::list(channels));
+                        extra[0].1 = guild_record(&guild);
+                    }
                 }
-                extra[1].1 = channel;
+                let channel = channel_record_state(
+                    &self.state.borrow(),
+                    data,
+                    &guild_id,
+                );
+                extra[1].1 = channel.clone();
+                if event == "CHANNEL_UPDATE" {
+                    let before = if before_raw.is_object() {
+                        channel_record_state(
+                            &self.state.borrow(),
+                            &before_raw,
+                            &guild_id,
+                        )
+                    } else {
+                        channel.clone()
+                    };
+                    extra.push(("before", before));
+                    extra.push(("after", channel));
+                }
                 match event {
                     "CHANNEL_CREATE" => "channel_create",
                     "CHANNEL_UPDATE" => "channel_update",
@@ -4489,15 +7141,51 @@ impl Bot {
             }
             "GUILD_ROLE_CREATE" | "GUILD_ROLE_UPDATE"
             | "GUILD_ROLE_DELETE" => {
-                let role = if event == "GUILD_ROLE_DELETE" {
-                    obj(vec![(
-                        "id",
-                        text_value(&field_text(data, "role_id")),
-                    )])
+                let role_raw = field(data, "role");
+                let role_id = if event == "GUILD_ROLE_DELETE" {
+                    field_text(data, "role_id")
                 } else {
-                    role_record(&field(data, "role"))
+                    field_text(&role_raw, "id")
                 };
-                extra.push(("role", role));
+                let before_raw = list_field(&guild_raw, "roles")
+                    .into_iter()
+                    .find(|row| field_text(row, "id") == role_id)
+                    .unwrap_or(Value::Null);
+                {
+                    let state = self.state.borrow_mut();
+                    if let Some(guild) =
+                        state.guild_cache.get(&guild_id).cloned()
+                    {
+                        let mut roles = list_field(&guild, "roles");
+                        roles.retain(|row| {
+                            field_text(row, "id") != role_id
+                        });
+                        if event != "GUILD_ROLE_DELETE" {
+                            roles.push(role_raw.clone());
+                        }
+                        guild.set("roles", Value::list(roles));
+                        extra[0].1 = guild_record(&guild);
+                    }
+                }
+                let role = if event == "GUILD_ROLE_DELETE" {
+                    if before_raw.is_object() {
+                        role_record(&before_raw)
+                    } else {
+                        obj(vec![("id", text_value(&role_id))])
+                    }
+                } else {
+                    role_record(&role_raw)
+                };
+                extra.push(("role", role.clone()));
+                if event == "GUILD_ROLE_UPDATE" {
+                    let before = if before_raw.is_object() {
+                        role_record(&before_raw)
+                    } else {
+                        role.clone()
+                    };
+                    extra.push(("before", before));
+                    extra.push(("after", role));
+                }
                 match event {
                     "GUILD_ROLE_CREATE" => "role_create",
                     "GUILD_ROLE_UPDATE" => "role_update",
@@ -4507,7 +7195,9 @@ impl Bot {
             "MESSAGE_REACTION_ADD" | "MESSAGE_REACTION_REMOVE" => {
                 let emoji_raw = field(data, "emoji");
                 let emoji = emoji_record(&emoji_raw);
-                message_id = Some(field_text(data, "message_id"));
+                let reaction_message_id =
+                    field_text(data, "message_id");
+                message_id = Some(reaction_message_id.clone());
                 extra.push(("emoji", emoji.clone()));
                 extra.push((
                     "reaction",
@@ -4519,19 +7209,27 @@ impl Bot {
                         ("count", Value::Num(1.0)),
                     ]),
                 ));
-                extra.push((
-                    "message",
+                // 💡 対象メッセージはキャッシュがあれば本文付きで渡す
+                let cached = cached_message_raw(
+                    &channel_id,
+                    &reaction_message_id,
+                );
+                let message = if cached.is_object() {
+                    let copied = cached.deep_clone();
+                    if field_text(&copied, "guild_id").is_empty() {
+                        copied
+                            .set("guild_id", text_value(&guild_id));
+                    }
+                    message_record_in(&copied, &guild_raw)
+                } else {
                     obj(vec![
-                        (
-                            "id",
-                            text_value(&field_text(
-                                data, "message_id",
-                            )),
-                        ),
+                        ("id", text_value(&reaction_message_id)),
                         ("channel_id", text_value(&channel_id)),
                         ("guild_id", text_value(&guild_id)),
-                    ]),
-                ));
+                        ("content", text_value("")),
+                    ])
+                };
+                extra.push(("message", message));
                 let member_raw = field(data, "member");
                 let user = if member_raw.is_object() {
                     field(&member_raw, "user")

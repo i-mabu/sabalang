@@ -886,7 +886,21 @@ trait HostBoundary {
 struct StoreBucketInfo {
     key: String,
     bucket: Value,
-    targets: Vec<(String, Value)>,
+    targets: Vec<StoreTargetInfo>,
+}
+
+// 💡 store項目1件の保存先と、最後に同期した値の写し
+// 💡 写しと違う項目だけを書き戻すので、他プロセスの新しい値を
+// 💡 起動時スナップショットで上書きしない
+#[derive(Clone)]
+struct StoreTargetInfo {
+    name: String,
+    target: Value,
+    scope: String,
+    scope_id: String,
+    shared: bool,
+    default: Value,
+    snapshot: Option<String>,
 }
 
 // 📌 実行系（VM）
@@ -910,6 +924,8 @@ struct Vm {
     // 💡 サーバーごとのvoice状態と再生キュー（写し）
     voice_statuses: Rc<RefCell<HashMap<String, Value>>>,
     voice_queues: Rc<RefCell<HashMap<String, Vec<String>>>>,
+    // 💡 このプロセスが把握している未実行リマインダーのID
+    known_reminder_ids: Rc<RefCell<Vec<String>>>,
 }
 
 impl Vm {
@@ -950,9 +966,16 @@ impl Vm {
         for function in list_field(&ir, "functions") {
             functions.insert(str_field(&function, "name"), function);
         }
-        // 💡 storeは実行系が保持する。保存先はホスト指定時のみ
+        // 💡 storeは項目単位で都度読み書きする。起動時は表の用意と
+        // 💡 共有定義の登録だけを行い、全件スナップショットは持たない
         let store_data = load_store_path(&ir, &store_path)?;
         let shared_data = load_store_path(&ir, &shared_store_path)?;
+        if let Some(path) = &shared_store_path {
+            if is_sqlite_path(path) {
+                sqlite_register_shared_schema(&ir, path)
+                    .map_err(|flow| flow_message(&flow))?;
+            }
+        }
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u32)
@@ -977,10 +1000,14 @@ impl Vm {
             rng_state: if seed == 0 { 42 } else { seed },
             voice_statuses: Rc::new(RefCell::new(HashMap::new())),
             voice_queues: Rc::new(RefCell::new(HashMap::new())),
+            known_reminder_ids: Rc::new(RefCell::new(Vec::new())),
         };
         // 💡 履歴と未実行リマインダーもホスト指定ファイルへ残す
         vm.histories();
         vm.pending_reminders();
+        // 💡 Python版が残した未実行リマインダーを読み戻す
+        vm.load_pending_reminders()
+            .map_err(|flow| flow_message(&flow))?;
         Ok(vm)
     }
 
@@ -1002,20 +1029,352 @@ impl Vm {
     }
 
     // 💡 未実行リマインダーの置き場を用意する
+    // 💡 SQLite指定時は表の現在値と突き合わせ、他プロセスや
+    // 💡 Python版が足した分も再起動なしで見えるようにする
     fn pending_reminders(&self) -> Value {
-        match self.store_data.get("__reminders__") {
+        let pending = match self.store_data.get("__reminders__") {
             Some(value) if value.is_list() => value,
             _ => {
                 let value = Value::list(Vec::new());
-                self.store_data.set("__reminders__", value.clone());
+                self.store_data
+                    .set("__reminders__", value.clone());
                 value
             }
+        };
+        if let Some(path) = self.sqlite_path_for(false) {
+            match sqlite_list_reminders(&path) {
+                Ok(rows) => {
+                    let mut known =
+                        self.known_reminder_ids.borrow_mut();
+                    let db_ids: Vec<String> = rows
+                        .iter()
+                        .map(|row| str_field(row, "id"))
+                        .collect();
+                    let mut items: Vec<Value> = pending
+                        .items()
+                        .into_iter()
+                        .filter(|record| {
+                            let id = str_field(record, "id");
+                            !known.contains(&id)
+                                || db_ids.contains(&id)
+                        })
+                        .collect();
+                    for row in &rows {
+                        let id = str_field(row, "id");
+                        if !known.contains(&id) {
+                            known.push(id.clone());
+                        }
+                        if !items.iter().any(|record| {
+                            str_field(record, "id") == id
+                        }) {
+                            items.push(
+                                self.reminder_pending_record(row),
+                            );
+                        }
+                    }
+                    self.store_data
+                        .set("__reminders__", Value::list(items));
+                }
+                Err(flow) => {
+                    eprintln!(
+                        "リマインダーを読み取れませんでした: {}",
+                        flow_message(&flow)
+                    );
+                }
+            }
+        }
+        match self.store_data.get("__reminders__") {
+            Some(value) if value.is_list() => value,
+            _ => pending,
         }
     }
 
-    // 💡 未実行リマインダーを差し替える
+    // 💡 未実行リマインダーを差し替える（保存はsave_store側）
     fn set_pending_reminders(&self, value: Value) {
         self.store_data.set("__reminders__", value);
+    }
+
+    // 💡 項目の保存先パス（shared側／Bot専用側）
+    fn store_path_for(&self, shared: bool) -> Option<PathBuf> {
+        if shared {
+            self.shared_store_path.clone()
+        } else {
+            self.store_path.clone()
+        }
+    }
+
+    // 💡 SQLite保存先のパス（JSON・未指定ならNone）
+    fn sqlite_path_for(&self, shared: bool) -> Option<PathBuf> {
+        self.store_path_for(shared)
+            .filter(|path| is_sqlite_path(path))
+    }
+
+    // 💡 JSON保存先のパス（SQLite・未指定ならNone）
+    fn json_path_for(&self, shared: bool) -> Option<PathBuf> {
+        self.store_path_for(shared)
+            .filter(|path| !is_sqlite_path(path))
+    }
+
+    // 💡 メモリ側の置き場（JSON・未指定時の実体）
+    fn memory_data(&self, shared: bool) -> Value {
+        if shared {
+            self.shared_data.clone()
+        } else {
+            self.store_data.clone()
+        }
+    }
+
+    // 💡 現在時刻（SQLite保存時は実時刻、dry-runは固定時刻）
+    fn store_now(&self) -> f64 {
+        if self.sqlite_path_for(false).is_some()
+            || self.sqlite_path_for(true).is_some()
+        {
+            now_seconds()
+        } else {
+            self.now_seconds()
+        }
+    }
+
+    // 💡 store項目を1件だけ都度読む（Python版SqliteStore.get相当）
+    // 💡 json_cacheはJSON保存先を項目ごとに読み直さないための写し
+    fn read_store_row(
+        &self,
+        shared: bool,
+        scope: &str,
+        scope_id: &str,
+        field_name: &str,
+        json_cache: &mut Option<Value>,
+    ) -> VmResult<Option<Value>> {
+        if let Some(path) = self.sqlite_path_for(shared) {
+            return sqlite_get_row(&path, scope, scope_id, field_name);
+        }
+        let data = if let Some(path) = self.json_path_for(shared) {
+            if json_cache.is_none() {
+                *json_cache = Some(
+                    load_json_store(&path).map_err(flow_error)?,
+                );
+            }
+            json_cache.clone().unwrap_or_else(Value::empty_object)
+        } else {
+            self.memory_data(shared)
+        };
+        let Some(key) = store_key_of(scope, scope_id) else {
+            return Ok(None);
+        };
+        Ok(data
+            .get(&key)
+            .and_then(|bucket| bucket.get(field_name)))
+    }
+
+    // 💡 store項目を1件だけ都度書く（Noneは削除）
+    // 💡 全件上書きをしないので他プロセスの変更を消さない
+    fn write_store_row(
+        &self,
+        shared: bool,
+        scope: &str,
+        scope_id: &str,
+        field_name: &str,
+        value: Option<&Value>,
+    ) -> VmResult<()> {
+        if let Some(path) = self.sqlite_path_for(shared) {
+            return match value {
+                Some(value) => sqlite_set_row(
+                    &path, scope, scope_id, field_name, value,
+                ),
+                None => sqlite_delete_row(
+                    &path, scope, scope_id, field_name,
+                ),
+            };
+        }
+        let Some(key) = store_key_of(scope, scope_id) else {
+            return Ok(());
+        };
+        // 💡 JSONは読み直して対象項目だけ差し替えて書き戻す
+        let data = if let Some(path) = self.json_path_for(shared) {
+            let data =
+                load_json_store(&path).map_err(flow_error)?;
+            let bucket = match data.get(&key) {
+                Some(bucket) if bucket.is_object() => bucket,
+                _ => {
+                    let bucket = Value::empty_object();
+                    data.set(&key, bucket.clone());
+                    bucket
+                }
+            };
+            match value {
+                Some(value) => {
+                    bucket.set(field_name, value.deep_clone())
+                }
+                None => {
+                    bucket.remove(field_name);
+                }
+            }
+            save_json_store(&path, &data)?;
+            data
+        } else {
+            self.memory_data(shared)
+        };
+        // 💡 メモリ側の写しもそろえる
+        let memory = self.memory_data(shared);
+        if !same_object(&memory, &data) {
+            let bucket = match memory.get(&key) {
+                Some(bucket) if bucket.is_object() => bucket,
+                _ => {
+                    let bucket = Value::empty_object();
+                    memory.set(&key, bucket.clone());
+                    bucket
+                }
+            };
+            match value {
+                Some(value) => {
+                    bucket.set(field_name, value.deep_clone())
+                }
+                None => {
+                    bucket.remove(field_name);
+                }
+            }
+        } else {
+            let bucket = match data.get(&key) {
+                Some(bucket) if bucket.is_object() => bucket,
+                _ => {
+                    let bucket = Value::empty_object();
+                    data.set(&key, bucket.clone());
+                    bucket
+                }
+            };
+            match value {
+                Some(value) => {
+                    bucket.set(field_name, value.clone())
+                }
+                None => {
+                    bucket.remove(field_name);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // 💡 保存済み項目の列挙を都度読む（Python版entries相当）
+    fn store_entries_fresh(
+        &self,
+        shared: bool,
+        scope: &str,
+        field_name: &str,
+    ) -> VmResult<Vec<(String, Value)>> {
+        if let Some(path) = self.sqlite_path_for(shared) {
+            return sqlite_entries(&path, scope, field_name);
+        }
+        let data = if let Some(path) = self.json_path_for(shared) {
+            load_json_store(&path).map_err(flow_error)?
+        } else {
+            self.memory_data(shared)
+        };
+        let mut rows: Vec<(String, Value)> = Vec::new();
+        for (key, bucket) in data.entries() {
+            if !bucket.is_object() {
+                continue;
+            }
+            let Some((bucket_scope, scope_id)) =
+                store_scope_of(&key)
+            else {
+                continue;
+            };
+            if bucket_scope != scope {
+                continue;
+            }
+            if let Some(value) = bucket.get(field_name) {
+                rows.push((scope_id, value.deep_clone()));
+            }
+        }
+        Ok(rows)
+    }
+
+    // 💡 バケット項目の保存先情報を探す
+    fn bucket_target(
+        &self,
+        bucket: &Value,
+        name: &str,
+    ) -> Option<StoreTargetInfo> {
+        let buckets = self.buckets.borrow().clone();
+        for info in buckets.iter().rev() {
+            if !same_object(&info.bucket, bucket) {
+                continue;
+            }
+            for target in &info.targets {
+                if target.name == name {
+                    return Some(target.clone());
+                }
+            }
+        }
+        None
+    }
+
+    // 💡 同期済みの写しを更新する
+    fn update_bucket_snapshot(
+        &self,
+        bucket: &Value,
+        name: &str,
+        snapshot: Option<String>,
+        value: Option<&Value>,
+    ) {
+        let mut buckets = self.buckets.borrow_mut();
+        for info in buckets.iter_mut().rev() {
+            if !same_object(&info.bucket, bucket) {
+                continue;
+            }
+            for target in info.targets.iter_mut() {
+                if target.name == name {
+                    target.snapshot = snapshot.clone();
+                    match value {
+                        Some(value) => {
+                            target.target.set(name, value.clone())
+                        }
+                        None => {
+                            target.target.remove(name);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+    }
+
+    // 💡 バケットの未変更項目を保存先の現在値へそろえる
+    // 💡 変更済み（写しと違う）項目は上書きしない
+    fn refresh_bucket(
+        &self,
+        info: &StoreBucketInfo,
+    ) -> VmResult<()> {
+        let mut json_caches: [Option<Value>; 2] = [None, None];
+        for target in &info.targets {
+            let current = info.bucket.get(&target.name);
+            let current_json =
+                current.as_ref().map(|value| value_json(value));
+            if current_json != target.snapshot {
+                continue;
+            }
+            let cache = &mut json_caches[target.shared as usize];
+            let fresh = self.read_store_row(
+                target.shared,
+                &target.scope,
+                &target.scope_id,
+                &target.name,
+                cache,
+            )?;
+            let value = fresh
+                .unwrap_or_else(|| target.default.deep_clone());
+            let snapshot = Some(value_json(&value));
+            if snapshot != target.snapshot {
+                info.bucket.set(&target.name, value.clone());
+                self.update_bucket_snapshot(
+                    &info.bucket,
+                    &target.name,
+                    snapshot,
+                    Some(&value),
+                );
+            }
+        }
+        Ok(())
     }
 
     // 💡 storeの保存先（メンバー・サーバー・全体）
@@ -1061,26 +1420,35 @@ impl Vm {
             id_text(guild_id, &["guild"], "dry-run-guild");
         let member_text =
             id_text(member_id, &["member", "author"], "dry-run-member");
-        let key = if scope_name == "global" {
+        // 💡 scope_idはPython版と同じ形（memberは guild:member、
+        // 💡 DMは dm:member、globalは global）
+        let scope_id = if scope_name == "global" {
             "global".to_string()
         } else if scope_name == "guild" {
-            format!("guild:{}", guild_text)
+            guild_text.clone()
+        } else if guild_text.is_empty() {
+            format!("dm:{}", member_text)
         } else {
-            format!("member:{}:{}", guild_text, member_text)
+            format!("{}:{}", guild_text, member_text)
         };
-        // 💡 storeビューは使い回す（毎イベントの再生成と
-        // バケット一覧の際限ない増加を避ける）
+        let key = store_key_of(scope_name, &scope_id)
+            .unwrap_or_else(|| scope_name.to_string());
+        // 💡 storeビューは使い回すが、項目は毎回都度読み直す
+        // 💡 （他プロセスの変更を再起動なしで見るため）
         let view_key = format!("{}:{}", scope_name, key);
-        if let Some(info) = self
+        let cached = self
             .buckets
             .borrow()
             .iter()
             .find(|info| info.key == view_key)
-        {
+            .cloned();
+        if let Some(info) = cached {
+            self.refresh_bucket(&info)?;
             return Ok(info.bucket.clone());
         }
         let bucket = Value::empty_object();
-        let mut targets: Vec<(String, Value)> = Vec::new();
+        let mut targets: Vec<StoreTargetInfo> = Vec::new();
+        let mut json_caches: [Option<Value>; 2] = [None, None];
         for field_decl in list_field(&decl, "fields") {
             let name = str_field(&field_decl, "name");
             let shared = bool_field(&field_decl, "shared");
@@ -1093,11 +1461,23 @@ impl Vm {
                         .to_string(),
                 );
             }
-            let data = if shared {
-                &self.shared_data
+            let default = if bool_field(&field_decl, "has_default") {
+                field(&field_decl, "default").deep_clone()
             } else {
-                &self.store_data
+                Value::Null
             };
+            let cache = &mut json_caches[shared as usize];
+            let fresh = self.read_store_row(
+                shared,
+                scope_name,
+                &scope_id,
+                &name,
+                cache,
+            )?;
+            let value =
+                fresh.unwrap_or_else(|| default.deep_clone());
+            let snapshot = Some(value_json(&value));
+            let data = self.memory_data(shared);
             let target = match data.get(&key) {
                 Some(value) if value.is_object() => value,
                 _ => {
@@ -1106,19 +1486,17 @@ impl Vm {
                     value
                 }
             };
-            if target.get(&name).is_none() {
-                let default = if bool_field(&field_decl, "has_default") {
-                    field(&field_decl, "default").deep_clone()
-                } else {
-                    Value::Null
-                };
-                target.set(&name, default);
-            }
-            bucket.set(
-                &name,
-                target.get(&name).unwrap_or(Value::Null),
-            );
-            targets.push((name, target));
+            target.set(&name, value.clone());
+            bucket.set(&name, value);
+            targets.push(StoreTargetInfo {
+                name,
+                target,
+                scope: scope_name.to_string(),
+                scope_id: scope_id.clone(),
+                shared,
+                default,
+                snapshot,
+            });
         }
         self.buckets.borrow_mut().push(StoreBucketInfo {
             key: view_key,
@@ -1200,35 +1578,224 @@ impl Vm {
     }
 
     // 🔐 保存先はホストが指定した場合だけ書く（プログラムからは見えない）
+    // 💡 変更した項目だけを書く。全件上書きはしないので、
+    // 💡 他プロセスが書いた新しい値を古い写しで消さない
     fn save_store(&self) -> VmResult<()> {
-        if let Some(path) = &self.store_path {
-            save_store_path(&self.ir, path, &self.store_data, false)?;
-        }
-        if let Some(path) = &self.shared_store_path {
-            save_store_path(&self.ir, path, &self.shared_data, true)?;
+        self.flush_dirty_buckets()?;
+        self.sync_reminders_to_store()?;
+        // 💡 JSON保存先の招待記録だけは読み直して差し替える
+        if let Some(path) = self.json_path_for(false) {
+            if let Some(invites) = self.store_data.get("__invites__") {
+                let data =
+                    load_json_store(&path).map_err(flow_error)?;
+                let current = data.get("__invites__");
+                let same = match &current {
+                    Some(value) => {
+                        value_json(value) == value_json(&invites)
+                    }
+                    None => false,
+                };
+                if !same {
+                    data.set("__invites__", invites.deep_clone());
+                    save_json_store(&path, &data)?;
+                }
+            }
         }
         Ok(())
     }
 
-    // 💡 storeバケットへの代入を通常・共有先へ即時反映する
-    fn sync_bucket_field(&self, bucket: &Value, name: &str) {
+    // 💡 写しと違う項目（辞書の入れ子変更を含む）だけ書き戻す
+    fn flush_dirty_buckets(&self) -> VmResult<()> {
         let buckets = self.buckets.borrow().clone();
-        for info in buckets.iter().rev() {
-            if !same_object(&info.bucket, bucket) {
-                continue;
-            }
-            for (field_name, target) in &info.targets {
-                if field_name == name {
-                    match bucket.get(name) {
-                        Some(value) => target.set(name, value),
-                        None => {
-                            target.remove(name);
-                        }
+        for info in &buckets {
+            for target in &info.targets {
+                let current = info.bucket.get(&target.name);
+                let current_json =
+                    current.as_ref().map(|value| value_json(value));
+                if current_json == target.snapshot {
+                    continue;
+                }
+                match &current {
+                    Some(value) => {
+                        self.write_store_row(
+                            target.shared,
+                            &target.scope,
+                            &target.scope_id,
+                            &target.name,
+                            Some(value),
+                        )?;
+                        self.update_bucket_snapshot(
+                            &info.bucket,
+                            &target.name,
+                            current_json,
+                            Some(value),
+                        );
+                    }
+                    None => {
+                        self.write_store_row(
+                            target.shared,
+                            &target.scope,
+                            &target.scope_id,
+                            &target.name,
+                            None,
+                        )?;
+                        let default = target.default.deep_clone();
+                        info.bucket.set(&target.name, default.clone());
+                        self.update_bucket_snapshot(
+                            &info.bucket,
+                            &target.name,
+                            Some(value_json(&default)),
+                            Some(&default),
+                        );
                     }
                 }
             }
-            return;
         }
+        Ok(())
+    }
+
+    // 💡 storeバケットへの代入をその項目だけ即時反映する
+    fn sync_bucket_field(
+        &self,
+        bucket: &Value,
+        name: &str,
+    ) -> VmResult<()> {
+        let Some(target) = self.bucket_target(bucket, name) else {
+            return Ok(());
+        };
+        match bucket.get(name) {
+            Some(value) => {
+                self.write_store_row(
+                    target.shared,
+                    &target.scope,
+                    &target.scope_id,
+                    name,
+                    Some(&value),
+                )?;
+                self.update_bucket_snapshot(
+                    bucket,
+                    name,
+                    Some(value_json(&value)),
+                    Some(&value),
+                );
+            }
+            None => {
+                self.write_store_row(
+                    target.shared,
+                    &target.scope,
+                    &target.scope_id,
+                    name,
+                    None,
+                )?;
+                let default = target.default.deep_clone();
+                bucket.set(name, default.clone());
+                self.update_bucket_snapshot(
+                    bucket,
+                    name,
+                    Some(value_json(&default)),
+                    Some(&default),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    // 💡 += 等をSQLiteの即時取引で原子的に行う
+    // 💡 （Python版SqliteStore.add相当。他プロセスと競合しても
+    // 💡 加減が消えない）。対象でなければNone
+    #[cfg(unix)]
+    fn atomic_store_assign(
+        &self,
+        bucket: &Value,
+        name: &str,
+        value: &Value,
+        op: &str,
+    ) -> Option<VmResult<Value>> {
+        if op == "=" || op.is_empty() {
+            return None;
+        }
+        let target = self.bucket_target(bucket, name)?;
+        let path = self.sqlite_path_for(target.shared)?;
+        let result = (|| -> VmResult<Value> {
+            let conn = sqlite_conn(&path)?;
+            conn.exec("BEGIN IMMEDIATE")?;
+            let inner = (|| -> VmResult<Value> {
+                let rows = conn.query(
+                    "SELECT value FROM sabalang_store \
+                     WHERE scope=? AND scope_id=? AND field=?",
+                    &[
+                        SqlParam::Text(target.scope.clone()),
+                        SqlParam::Text(target.scope_id.clone()),
+                        SqlParam::Text(name.to_string()),
+                    ],
+                )?;
+                let current = match rows.first() {
+                    Some(row) => match &row[0] {
+                        Some(raw) => JsonParser::parse(raw)
+                            .map_err(|_| {
+                                flow_error(format!(
+                                    "store の保存内容が壊れています。\
+                                     （{}.{}）",
+                                    target.scope, name
+                                ))
+                            })?,
+                        None => target.default.deep_clone(),
+                    },
+                    None => target.default.deep_clone(),
+                };
+                let updated =
+                    self.apply_assign(current, value.clone(), op)?;
+                conn.execute(
+                    "INSERT INTO sabalang_store \
+                     (scope, scope_id, field, value) \
+                     VALUES (?, ?, ?, ?) \
+                     ON CONFLICT(scope, scope_id, field) \
+                     DO UPDATE SET value=excluded.value, \
+                     updated_at=CURRENT_TIMESTAMP",
+                    &[
+                        SqlParam::Text(target.scope.clone()),
+                        SqlParam::Text(target.scope_id.clone()),
+                        SqlParam::Text(name.to_string()),
+                        SqlParam::Text(
+                            to_json(&updated).map_err(flow_error)?,
+                        ),
+                    ],
+                )?;
+                Ok(updated)
+            })();
+            match inner {
+                Ok(updated) => {
+                    conn.exec("COMMIT")?;
+                    Ok(updated)
+                }
+                Err(flow) => {
+                    let _ = conn.exec("ROLLBACK");
+                    Err(flow)
+                }
+            }
+        })();
+        Some(result.map(|updated| {
+            bucket.set(name, updated.clone());
+            self.update_bucket_snapshot(
+                bucket,
+                name,
+                Some(value_json(&updated)),
+                Some(&updated),
+            );
+            updated
+        }))
+    }
+
+    // 💡 非Unixでは原子的な加減を使わない（通常経路へ落とす）
+    #[cfg(not(unix))]
+    fn atomic_store_assign(
+        &self,
+        _bucket: &Value,
+        _name: &str,
+        _value: &Value,
+        _op: &str,
+    ) -> Option<VmResult<Value>> {
+        None
     }
 
     // 💡 実接続側用: イベントごとにアクションと命令数を戻す
@@ -2266,10 +2833,24 @@ impl Vm {
                 let at_text = self
                     .eval_field(stmt, "at_text", scope)?
                     .unwrap_or(Value::Null);
-                let pending = self.pending_reminders();
-                let id = format!("{}", pending.items().len() + 1);
-                let record = Value::object(vec![
-                    ("id".to_string(), Value::Str(id)),
+                let context = scope_get(scope, "__context__")
+                    .unwrap_or_else(Value::empty_object);
+                let record = self.schedule_reminder_record(
+                    &str_field(stmt, "name"),
+                    &args,
+                    delay.as_num(),
+                    Some(&at_text),
+                    &context,
+                )?;
+                let action = Value::object(vec![
+                    (
+                        "kind".to_string(),
+                        Value::Str("remind".to_string()),
+                    ),
+                    (
+                        "id".to_string(),
+                        Value::Str(str_field(&record, "id")),
+                    ),
                     (
                         "name".to_string(),
                         Value::Str(str_field(stmt, "name")),
@@ -2278,16 +2859,6 @@ impl Vm {
                     ("delay_seconds".to_string(), delay),
                     ("at_text".to_string(), at_text),
                 ]);
-                if let Value::List(items) = &pending {
-                    items.borrow_mut().push(record.clone());
-                }
-                let action = Value::object(vec![(
-                    "kind".to_string(),
-                    Value::Str("remind".to_string()),
-                )]);
-                for (name, value) in record.entries() {
-                    action.set(&name, value);
-                }
                 self.actions.push(action);
                 Ok(())
             }
@@ -2336,15 +2907,22 @@ impl Vm {
                 let value = self
                     .eval_field(stmt, "value", scope)?
                     .unwrap_or(Value::Null);
+                let assign_op = str_field(stmt, "assign_op");
+                if let Some(result) = self.atomic_store_assign(
+                    &target, &name, &value, &assign_op,
+                ) {
+                    result?;
+                    return Ok(());
+                }
                 let current =
                     target.get(&name).unwrap_or(Value::Null);
                 let value = self.apply_assign(
                     current,
                     value,
-                    &str_field(stmt, "assign_op"),
+                    &assign_op,
                 )?;
                 target.set(&name, value);
-                self.sync_bucket_field(&target, &name);
+                self.sync_bucket_field(&target, &name)?;
                 Ok(())
             }
             "assign_index" => {
@@ -2383,14 +2961,26 @@ impl Vm {
                 let value = self
                     .eval_field(stmt, "value", scope)?
                     .unwrap_or(Value::Null);
+                let assign_op = str_field(stmt, "assign_op");
+                if target.is_object() {
+                    if let Some(result) = self.atomic_store_assign(
+                        &target,
+                        &to_text(&index),
+                        &value,
+                        &assign_op,
+                    ) {
+                        result?;
+                        return Ok(());
+                    }
+                }
                 let value = self.apply_assign(
                     current,
                     value,
-                    &str_field(stmt, "assign_op"),
+                    &assign_op,
                 )?;
                 if target.is_object() {
                     target.set(&to_text(&index), value);
-                    self.sync_bucket_field(&target, &to_text(&index));
+                    self.sync_bucket_field(&target, &to_text(&index))?;
                 } else if let Value::List(items) = &target {
                     // 💡 範囲外の正の添字は穴（null）で伸ばす。
                     // 💡 負・非整数・文字列の添字は要素に触れない
@@ -2432,8 +3022,13 @@ impl Vm {
                     }
                 }
                 if target.is_object() {
-                    target.set(&name, fallback);
-                    self.sync_bucket_field(&target, &name);
+                    // 💡 resetは行を消してdefaultへ戻す（Python版相当）
+                    if self.bucket_target(&target, &name).is_some() {
+                        target.remove(&name);
+                    } else {
+                        target.set(&name, fallback);
+                    }
+                    self.sync_bucket_field(&target, &name)?;
                 }
                 Ok(())
             }
@@ -3011,63 +3606,67 @@ impl Vm {
             }
             "append_record" if args.len() == 3 => {
                 let history_name = to_text(&args[0]);
-                let decl = self
-                    .section("histories")
-                    .into_iter()
-                    .find(|history| {
-                        str_field(history, "name") == history_name
-                    });
-                let decl = match decl {
-                    Some(decl) => decl,
-                    None => {
-                        return fail(format!(
-                            "履歴 {} が宣言されていません。",
-                            history_name
-                        ))
+                let decl = self.history_decl(&history_name)?;
+                let context = scope_get(scope, "__context__")
+                    .unwrap_or_else(Value::empty_object);
+                let guild_id =
+                    Self::context_id(&context, &["guild"]);
+                let member_id = if matches!(args[1], Value::Null) {
+                    String::new()
+                } else if args[1].is_object() {
+                    let id = to_text(&field(&args[1], "id"));
+                    if id.is_empty() {
+                        return fail(
+                            "append_record の対象メンバーが                             ありません。"
+                                .to_string(),
+                        );
                     }
-                };
-                let histories = self.histories();
-                let entries = match histories.get(&history_name) {
-                    Some(value) if value.is_list() => value,
-                    _ => {
-                        let value = Value::list(Vec::new());
-                        histories
-                            .set(&history_name, value.clone());
-                        value
-                    }
-                };
-                let member_id = if args[1].is_object() {
-                    field(&args[1], "id")
+                    id
                 } else {
-                    args[1].clone()
+                    to_text(&args[1])
                 };
-                if let Value::List(items) = &entries {
-                    let mut items = items.borrow_mut();
-                    items.push(Value::object(vec![
-                        ("member_id".to_string(), member_id),
-                        (
-                            "record".to_string(),
-                            args[2].deep_clone(),
-                        ),
-                    ]));
-                    let mut limit =
-                        field(&decl, "limit").as_num().unwrap_or(0.0)
-                            as i64;
-                    if limit <= 0 {
-                        limit = 10000;
-                    }
-                    let excess =
-                        items.len().saturating_sub(limit as usize);
-                    if excess > 0 {
-                        for _ in items.drain(..excess) {}
+                let data = &args[2];
+                if !data.is_object() {
+                    return fail(
+                        "append_record の3番目はレコードに                         してください（例: {game: \"dice\"}）。"
+                            .to_string(),
+                    );
+                }
+                for reserved in
+                    ["id", "guild_id", "member_id", "created_at"]
+                {
+                    if data.get(reserved).is_some() {
+                        return fail(
+                            "履歴レコードに id、guild_id、member_id、                             created_at は書けません。                             自動で付きます。"
+                                .to_string(),
+                        );
                     }
                 }
-                Ok(Value::Null)
+                let encoded = to_json(data).map_err(|_| {
+                    flow_error(
+                        "履歴レコードには文字列・数値・真偽値・                         リスト・レコードだけ入れられます。"
+                            .to_string(),
+                    )
+                })?;
+                if encoded.chars().count() > 8000 {
+                    return fail(
+                        "履歴レコードは8000文字以内にしてください。"
+                            .to_string(),
+                    );
+                }
+                self.history_append(
+                    &decl, &guild_id, &member_id, data,
+                )
             }
             "recent_records" | "count_records"
                 if !args.is_empty() =>
             {
                 let history_name = to_text(&args[0]);
+                let decl = self.history_decl(&history_name)?;
+                let context = scope_get(scope, "__context__")
+                    .unwrap_or_else(Value::empty_object);
+                let guild_id =
+                    Self::context_id(&context, &["guild"]);
                 let member = if name == "count_records"
                     && args.len() == 2
                 {
@@ -3077,73 +3676,71 @@ impl Vm {
                 } else {
                     None
                 };
-                let member = match member {
+                let member_id: Option<String> = match &member {
                     Some(value)
                         if !matches!(value, Value::Null) =>
                     {
-                        Some(value)
+                        if value.is_object() {
+                            let id =
+                                to_text(&field(value, "id"));
+                            if id.is_empty() {
+                                return fail(format!(
+                                    "{} の対象メンバーが                                     ありません。",
+                                    name
+                                ));
+                            }
+                            Some(id)
+                        } else {
+                            Some(to_text(value))
+                        }
                     }
                     _ => None,
                 };
-                let member_id = match &member {
-                    Some(value) if value.is_object() => {
-                        field(value, "id")
-                    }
-                    Some(value) => value.clone(),
-                    None => Value::Null,
-                };
-                let all = self
-                    .histories()
-                    .get(&history_name)
-                    .map(|value| value.items())
-                    .unwrap_or_default();
-                let entries: Vec<Value> = all
-                    .into_iter()
-                    .filter(|entry| {
-                        member.is_none()
-                            || field(entry, "member_id")
-                                .deep_eq(&member_id)
-                    })
-                    .collect();
                 if name == "count_records" {
-                    return Ok(Value::Num(entries.len() as f64));
+                    let count = self.history_count(
+                        &decl,
+                        &guild_id,
+                        member_id.as_deref(),
+                    )?;
+                    return Ok(Value::Num(count as f64));
                 }
                 let limit = if args.len() > 1 {
-                    args[1].as_num().unwrap_or(20.0) as i64
+                    match args[1].as_num() {
+                        Some(number)
+                            if number.fract() == 0.0
+                                && (1.0..=1000.0)
+                                    .contains(&number) =>
+                        {
+                            number as i64
+                        }
+                        _ => {
+                            return fail(
+                                "recent_records の件数は1〜1000に                                 してください。"
+                                    .to_string(),
+                            );
+                        }
+                    }
                 } else {
                     20
                 };
-                let limit = limit.max(0) as usize;
-                let start = entries.len().saturating_sub(limit);
-                let records: Vec<Value> = entries[start..]
-                    .iter()
-                    .rev()
-                    .map(|entry| {
-                        field(entry, "record").deep_clone()
-                    })
-                    .collect();
+                let records = self.history_list(
+                    &decl,
+                    &guild_id,
+                    member_id.as_deref(),
+                    limit,
+                )?;
                 Ok(Value::list(records))
             }
-            "reminder_count" if args.is_empty() => Ok(Value::Num(
-                self.pending_reminders().items().len() as f64,
-            )),
+            "reminder_count" if args.is_empty() => {
+                let context = scope_get(scope, "__context__")
+                    .unwrap_or_else(Value::empty_object);
+                let records =
+                    self.list_reminder_records(&context, usize::MAX)?;
+                Ok(Value::Num(records.len() as f64))
+            }
             "schedule_reminder" if args.len() >= 2 => {
                 let reminder_name = to_text(&args[0]);
-                let decl = self
-                    .section("reminders")
-                    .into_iter()
-                    .find(|reminder| {
-                        str_field(reminder, "name") == reminder_name
-                    });
-                let decl = match decl {
-                    Some(decl) => decl,
-                    None => {
-                        return fail(format!(
-                            "reminder {} が宣言されていません。",
-                            reminder_name
-                        ))
-                    }
-                };
+                let decl = self.reminder_decl(&reminder_name)?;
                 let values = if args.len() > 2 && args[2].is_object()
                 {
                     args[2].clone()
@@ -3159,36 +3756,50 @@ impl Vm {
                                 .unwrap_or(Value::Null)
                         })
                         .collect();
-                let pending = self.pending_reminders();
-                let id = format!("{}", pending.items().len() + 1);
-                let record = Value::object(vec![
-                    ("id".to_string(), Value::Str(id.clone())),
-                    ("name".to_string(), Value::Str(reminder_name)),
-                    ("args".to_string(), Value::list(params)),
-                    ("delay_seconds".to_string(), args[1].clone()),
-                    ("at_text".to_string(), Value::Null),
-                ]);
-                if let Value::List(items) = &pending {
-                    items.borrow_mut().push(record);
-                }
-                Ok(Value::Str(id))
+                let context = scope_get(scope, "__context__")
+                    .unwrap_or_else(Value::empty_object);
+                let record = self.schedule_reminder_record(
+                    &reminder_name,
+                    &params,
+                    args[1].as_num(),
+                    None,
+                    &context,
+                )?;
+                Ok(Value::Str(str_field(&record, "id")))
             }
             "cancel_reminder" if args.len() == 1 => {
-                let pending = self.pending_reminders().items();
-                let kept: Vec<Value> = pending
-                    .iter()
-                    .filter(|record| {
-                        to_text(&field(record, "id"))
-                            != to_text(&args[0])
-                    })
-                    .cloned()
-                    .collect();
-                let changed = kept.len() != pending.len();
-                self.set_pending_reminders(Value::list(kept));
+                let context = scope_get(scope, "__context__")
+                    .unwrap_or_else(Value::empty_object);
+                let changed = self.cancel_reminder_record(
+                    &to_text(&args[0]).trim().to_string(),
+                    &context,
+                )?;
                 Ok(Value::Bool(changed))
             }
-            "list_reminders" if args.is_empty() => {
-                Ok(self.pending_reminders().deep_clone())
+            "list_reminders" if args.len() <= 1 => {
+                let context = scope_get(scope, "__context__")
+                    .unwrap_or_else(Value::empty_object);
+                let limit = if args.is_empty() {
+                    20
+                } else {
+                    match args[0].as_num() {
+                        Some(number)
+                            if number.fract() == 0.0
+                                && (1.0..=100.0).contains(&number) =>
+                        {
+                            number as usize
+                        }
+                        _ => {
+                            return fail(
+                                "list_reminders の件数は1〜100に                                 してください。"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                };
+                let records =
+                    self.list_reminder_records(&context, limit)?;
+                Ok(Value::list(records))
             }
             _ => {
                 if is_host_builtin(&name) {
@@ -5154,109 +5765,41 @@ impl Vm {
         ))
     }
 
-    // 💡 env上書き状態を読む（無ければ空状態）
-    fn env_state(&self, name: &str) -> Value {
-        let overrides = field(&self.shared_data, "__env_override__");
-        normalize_env_state(&field(&overrides, name))
-    }
-
-    // 💡 env上書き状態を共有storeへ書く
-    fn set_env_state(
-        &mut self,
-        name: &str,
-        state: &Value,
-    ) -> VmResult<()> {
+    // 💡 env上書き状態を都度読む（無ければ空状態）
+    // 💡 他プロセスの変更を再起動なしで見るため、写しは使わない
+    fn env_state(&self, name: &str) -> VmResult<Value> {
         if !self
             .bot_string_list("env_override")
             .iter()
             .any(|allowed| allowed == name)
         {
-            return fail(format!(
-                "環境変数 {} は上書きが許可されていません。",
-                name
-            ));
+            return Ok(normalize_env_state(&Value::Null));
         }
-        if self.host.is_some() && self.shared_store_path.is_none() {
-            return fail(
-                "環境変数の上書きには SABA_SHARED_STORE_PATH の\\
-                 指定が必要です。"
-                    .to_string(),
-            );
+        if let Some(path) = self.sqlite_path_for(true) {
+            let row =
+                sqlite_get_row(&path, "env_override", name, "state")?;
+            return Ok(match row {
+                Some(value) => normalize_env_state(&value),
+                None => normalize_env_state(&Value::Null),
+            });
         }
-        let overrides =
-            match self.shared_data.get("__env_override__") {
-                Some(value) if value.is_object() => value,
-                _ => {
-                    let value = Value::empty_object();
-                    self.shared_data
-                        .set("__env_override__", value.clone());
-                    value
-                }
-            };
-        overrides.set(name, normalize_env_state(state));
-        Ok(())
+        if let Some(path) = self.json_path_for(true) {
+            let data = load_json_store(&path).map_err(flow_error)?;
+            let overrides = field(&data, "__env_override__");
+            return Ok(normalize_env_state(&field(&overrides, name)));
+        }
+        let overrides = field(&self.shared_data, "__env_override__");
+        Ok(normalize_env_state(&field(&overrides, name)))
     }
 
-    // 💡 env系組み込みを実行する
-    fn env_builtin(
-        &mut self,
+    // 💡 env上書きの変更を現在の状態へ適用する
+    fn apply_env_mutation(
+        &self,
         name: &str,
         args: &[Value],
+        state: &Value,
     ) -> VmResult<Value> {
-        let env_name = self.env_name(args)?;
-        match name {
-            "env" => {
-                let fallback = if args.len() > 1 {
-                    to_text(&args[1])
-                } else {
-                    String::new()
-                };
-                let state = self.env_state(&env_name);
-                if bool_field(&state, "has_set") {
-                    return Ok(Value::Str(to_text(&field(
-                        &state, "set",
-                    ))));
-                }
-                if self.dry_run {
-                    return Ok(Value::Str(fallback));
-                }
-                return Ok(Value::Str(
-                    env::var(&env_name).unwrap_or(fallback),
-                ));
-            }
-            "env_list" => {
-                let state = self.env_state(&env_name);
-                let base = if bool_field(&state, "has_set") {
-                    parse_env_list(&to_text(&field(&state, "set")))
-                } else if self.dry_run {
-                    Vec::new()
-                } else {
-                    parse_env_list(&env::var(&env_name).unwrap_or_default())
-                };
-                let remove: Vec<String> = field(&state, "remove")
-                    .items()
-                    .iter()
-                    .map(|value| to_text(value))
-                    .collect();
-                let mut out: Vec<Value> = Vec::new();
-                for item in base {
-                    if !remove.contains(&item)
-                        && !out.iter().any(|v| to_text(v) == item)
-                    {
-                        out.push(Value::Str(item));
-                    }
-                }
-                for item in field(&state, "add").items() {
-                    let text = to_text(&item);
-                    if !out.iter().any(|v| to_text(v) == text) {
-                        out.push(Value::Str(text));
-                    }
-                }
-                return Ok(Value::list(out));
-            }
-            _ => {}
-        }
-        let mut state = self.env_state(&env_name);
+        let mut state = normalize_env_state(state);
         match name {
             "env_set" => {
                 if args.len() < 2 {
@@ -5298,11 +5841,223 @@ impl Vm {
             }
             _ => {}
         }
-        self.set_env_state(&env_name, &state)?;
+        Ok(normalize_env_state(&state))
+    }
+
+    // 💡 env上書き状態を原子的に書き換える
+    // 💡 （Python版mutate_env_override相当。読み取り・変更・保存を
+    // 💡 即時取引の中で行い、同時変更で上書きが消えない）
+    fn mutate_env_state(
+        &mut self,
+        env_name: &str,
+        name: &str,
+        args: &[Value],
+    ) -> VmResult<()> {
+        if !self
+            .bot_string_list("env_override")
+            .iter()
+            .any(|allowed| allowed == env_name)
+        {
+            return fail(format!(
+                "環境変数 {} は上書きが許可されていません。",
+                env_name
+            ));
+        }
+        if self.host.is_some() && self.shared_store_path.is_none() {
+            return fail(
+                "環境変数の上書きには SABA_SHARED_STORE_PATH の\
+                 指定が必要です。"
+                    .to_string(),
+            );
+        }
+        if let Some(path) = self.sqlite_path_for(true) {
+            return self.mutate_env_state_sqlite(
+                &path, env_name, name, args,
+            );
+        }
+        if let Some(path) = self.json_path_for(true) {
+            // 💡 JSONは読み直して対象だけ差し替える
+            let data = load_json_store(&path).map_err(flow_error)?;
+            let overrides = match data.get("__env_override__") {
+                Some(value) if value.is_object() => value,
+                _ => {
+                    let value = Value::empty_object();
+                    data.set("__env_override__", value.clone());
+                    value
+                }
+            };
+            let current =
+                normalize_env_state(&field(&overrides, env_name));
+            let updated =
+                self.apply_env_mutation(name, args, &current)?;
+            overrides.set(env_name, updated.clone());
+            save_json_store(&path, &data)?;
+            self.shared_data.set("__env_override__", overrides);
+            return Ok(());
+        }
+        let current = self.env_state(env_name)?;
+        let updated = self.apply_env_mutation(name, args, &current)?;
+        let overrides =
+            match self.shared_data.get("__env_override__") {
+                Some(value) if value.is_object() => value,
+                _ => {
+                    let value = Value::empty_object();
+                    self.shared_data
+                        .set("__env_override__", value.clone());
+                    value
+                }
+            };
+        overrides.set(env_name, updated);
+        Ok(())
+    }
+
+    // 💡 env上書きのSQLite原子更新
+    #[cfg(unix)]
+    fn mutate_env_state_sqlite(
+        &self,
+        path: &Path,
+        env_name: &str,
+        name: &str,
+        args: &[Value],
+    ) -> VmResult<()> {
+        let conn = sqlite_conn(path)?;
+        conn.exec("BEGIN IMMEDIATE")?;
+        let inner = (|| -> VmResult<()> {
+            let rows = conn.query(
+                "SELECT value FROM sabalang_store \
+                 WHERE scope=? AND scope_id=? AND field=?",
+                &[
+                    SqlParam::Text("env_override".to_string()),
+                    SqlParam::Text(env_name.to_string()),
+                    SqlParam::Text("state".to_string()),
+                ],
+            )?;
+            let current = match rows.first() {
+                Some(row) => match &row[0] {
+                    Some(raw) => normalize_env_state(
+                        &JsonParser::parse(raw).map_err(|_| {
+                            flow_error(format!(
+                                "環境変数 {} の上書き状態が\
+                                 壊れています。共有storeの内容を\
+                                 確認してください\
+                                 （値は表示しません）。",
+                                env_name
+                            ))
+                        })?,
+                    ),
+                    None => normalize_env_state(&Value::Null),
+                },
+                None => normalize_env_state(&Value::Null),
+            };
+            let updated =
+                self.apply_env_mutation(name, args, &current)?;
+            conn.execute(
+                "INSERT INTO sabalang_store \
+                 (scope, scope_id, field, value) \
+                 VALUES (?, ?, ?, ?) \
+                 ON CONFLICT(scope, scope_id, field) \
+                 DO UPDATE SET value=excluded.value, \
+                 updated_at=CURRENT_TIMESTAMP",
+                &[
+                    SqlParam::Text("env_override".to_string()),
+                    SqlParam::Text(env_name.to_string()),
+                    SqlParam::Text("state".to_string()),
+                    SqlParam::Text(
+                        to_json(&updated).map_err(flow_error)?,
+                    ),
+                ],
+            )?;
+            Ok(())
+        })();
+        match inner {
+            Ok(()) => conn.exec("COMMIT"),
+            Err(flow) => {
+                let _ = conn.exec("ROLLBACK");
+                Err(flow)
+            }
+        }
+    }
+
+    // 💡 非UnixではSQLite上書きを使えない旨を明示する
+    #[cfg(not(unix))]
+    fn mutate_env_state_sqlite(
+        &self,
+        _path: &Path,
+        _env_name: &str,
+        _name: &str,
+        _args: &[Value],
+    ) -> VmResult<()> {
+        fail(
+            "SQLite storeはこのビルドでは使えません。JSON保存先を\
+             使ってください。（黙ってJSONへは切り替えません）"
+                .to_string(),
+        )
+    }
+
+    // 💡 env系組み込みを実行する
+    fn env_builtin(
+        &mut self,
+        name: &str,
+        args: &[Value],
+    ) -> VmResult<Value> {
+        let env_name = self.env_name(args)?;
+        match name {
+            "env" => {
+                let fallback = if args.len() > 1 {
+                    to_text(&args[1])
+                } else {
+                    String::new()
+                };
+                let state = self.env_state(&env_name)?;
+                if bool_field(&state, "has_set") {
+                    return Ok(Value::Str(to_text(&field(
+                        &state, "set",
+                    ))));
+                }
+                if self.dry_run {
+                    return Ok(Value::Str(fallback));
+                }
+                return Ok(Value::Str(
+                    env::var(&env_name).unwrap_or(fallback),
+                ));
+            }
+            "env_list" => {
+                let state = self.env_state(&env_name)?;
+                let base = if bool_field(&state, "has_set") {
+                    parse_env_list(&to_text(&field(&state, "set")))
+                } else if self.dry_run {
+                    Vec::new()
+                } else {
+                    parse_env_list(&env::var(&env_name).unwrap_or_default())
+                };
+                let remove: Vec<String> = field(&state, "remove")
+                    .items()
+                    .iter()
+                    .map(|value| to_text(value))
+                    .collect();
+                let mut out: Vec<Value> = Vec::new();
+                for item in base {
+                    if !remove.contains(&item)
+                        && !out.iter().any(|v| to_text(v) == item)
+                    {
+                        out.push(Value::Str(item));
+                    }
+                }
+                for item in field(&state, "add").items() {
+                    let text = to_text(&item);
+                    if !out.iter().any(|v| to_text(v) == text) {
+                        out.push(Value::Str(text));
+                    }
+                }
+                return Ok(Value::list(out));
+            }
+            _ => {}
+        }
+        self.mutate_env_state(&env_name, name, args)?;
         Ok(Value::Null)
     }
 
-    // 💡 session入れ物を読む
+    // 💡 session入れ物を読む（JSON・メモリ保存時の実体）
     fn sessions(&self) -> Value {
         match self.store_data.get("__sessions__") {
             Some(value) if value.is_object() => value,
@@ -5312,6 +6067,906 @@ impl Vm {
                 value
             }
         }
+    }
+
+    // 💡 session記録の形へそろえる（旧Rust版の生値も読める）
+    // 💡 Python版と同じ {value, expires_at, updated_at}
+    fn session_record_of(raw: &Value) -> Value {
+        if raw.is_object()
+            && raw.get("value").is_some()
+            && (raw.get("expires_at").is_some()
+                || raw.get("updated_at").is_some())
+        {
+            return raw.deep_clone();
+        }
+        Value::object(vec![
+            ("value".to_string(), raw.deep_clone()),
+            ("expires_at".to_string(), Value::Null),
+            ("updated_at".to_string(), Value::Num(0.0)),
+        ])
+    }
+
+    // 💡 session全件を都度読む
+    fn session_entries(&self) -> VmResult<Vec<(String, Value)>> {
+        if let Some(path) = self.sqlite_path_for(false) {
+            let rows = sqlite_entries(&path, "__session", "state")?;
+            return Ok(rows
+                .into_iter()
+                .map(|(key, value)| {
+                    (key, Self::session_record_of(&value))
+                })
+                .collect());
+        }
+        if let Some(path) = self.json_path_for(false) {
+            let data = load_json_store(&path).map_err(flow_error)?;
+            let map = field(&data, "__sessions__");
+            return Ok(map
+                .entries()
+                .into_iter()
+                .map(|(key, value)| {
+                    (key, Self::session_record_of(&value))
+                })
+                .collect());
+        }
+        Ok(self
+            .sessions()
+            .entries()
+            .into_iter()
+            .map(|(key, value)| {
+                (key, Self::session_record_of(&value))
+            })
+            .collect())
+    }
+
+    // 💡 session1件を都度書く（Noneは削除）
+    fn session_write(
+        &self,
+        key: &str,
+        record: Option<&Value>,
+    ) -> VmResult<()> {
+        if let Some(path) = self.sqlite_path_for(false) {
+            return match record {
+                Some(record) => sqlite_set_row(
+                    &path, "__session", key, "state", record,
+                ),
+                None => {
+                    sqlite_delete_row(&path, "__session", key, "state")
+                }
+            };
+        }
+        if let Some(path) = self.json_path_for(false) {
+            let data = load_json_store(&path).map_err(flow_error)?;
+            let map = match data.get("__sessions__") {
+                Some(value) if value.is_object() => value,
+                _ => {
+                    let value = Value::empty_object();
+                    data.set("__sessions__", value.clone());
+                    value
+                }
+            };
+            match record {
+                Some(record) => {
+                    map.set(key, record.deep_clone())
+                }
+                None => {
+                    map.remove(key);
+                }
+            }
+            save_json_store(&path, &data)?;
+            self.store_data.set("__sessions__", map);
+            return Ok(());
+        }
+        match record {
+            Some(record) => {
+                self.sessions().set(key, record.deep_clone())
+            }
+            None => {
+                self.sessions().remove(key);
+            }
+        }
+        Ok(())
+    }
+
+    // 💡 期限切れsessionを落とす（Python版_session_prune相当）
+    fn session_prune(&self) -> VmResult<Vec<(String, Value)>> {
+        let now = self.store_now();
+        let entries = self.session_entries()?;
+        let mut kept: Vec<(String, Value)> = Vec::new();
+        for (key, record) in entries {
+            let expires = field(&record, "expires_at").as_num();
+            if let Some(expires) = expires {
+                if expires <= now {
+                    self.session_write(&key, None)?;
+                    continue;
+                }
+            }
+            kept.push((key, record));
+        }
+        Ok(kept)
+    }
+
+    // 💡 sessionキーを検査する（Python版と同じ条件）
+    fn session_key(
+        &self,
+        name: &str,
+        args: &[Value],
+    ) -> VmResult<String> {
+        let key = args
+            .first()
+            .map(|value| to_text(value).trim().to_string())
+            .unwrap_or_default();
+        if key.is_empty()
+            || key.chars().count() > 200
+            || key.contains('\0')
+        {
+            return fail(format!(
+                "{} のキーは1〜200文字にしてください\
+                 （例: \"panel:\" + sent.id）。",
+                name
+            ));
+        }
+        Ok(key)
+    }
+
+    // 📌 session組み込み（再起動後も残る。Python版互換）
+    fn session_builtin(
+        &mut self,
+        name: &str,
+        args: &[Value],
+    ) -> VmResult<Value> {
+        match name {
+            "session_set" => {
+                if args.len() < 2 {
+                    return fail(
+                        "session_set にはキーと値が必要です。"
+                            .to_string(),
+                    );
+                }
+                let key = self.session_key(name, args)?;
+                let value = args[1].deep_clone();
+                // 💡 ttl_seconds（既定86400、0は期限なし、最大30日）
+                let mut ttl: i64 = 86400;
+                if let Some(options) = args.get(2) {
+                    if !matches!(options, Value::Null) {
+                        if !options.is_object() {
+                            return fail(
+                                "session_set のオプションはレコードに\
+                                 してください。"
+                                    .to_string(),
+                            );
+                        }
+                        for (option_name, _) in options.entries() {
+                            if option_name != "ttl_seconds" {
+                                return fail(format!(
+                                    "session_set に {} は書けません。\
+                                     使えるのは ttl_seconds です。",
+                                    option_name
+                                ));
+                            }
+                        }
+                        if let Some(raw) =
+                            options.get("ttl_seconds")
+                        {
+                            match raw.as_num() {
+                                Some(number)
+                                    if number.fract() == 0.0
+                                        && (0.0..=2592000.0)
+                                            .contains(&number) =>
+                                {
+                                    ttl = number as i64;
+                                }
+                                _ => {
+                                    return fail(
+                                        "session_set の ttl_seconds は\
+                                         0〜2592000（30日）の整数に\
+                                         してください（0は期限なし、\
+                                         既定は86400）。"
+                                            .to_string(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                let encoded = to_json(&value).map_err(|_| {
+                    flow_error(
+                        "session_set の値には文字列・数値・真偽値・\
+                         none・リスト・辞書だけ入れられます。"
+                            .to_string(),
+                    )
+                })?;
+                if encoded.chars().count() > 16384 {
+                    return fail(
+                        "session_set の値は16384文字分以内に\
+                         してください。"
+                            .to_string(),
+                    );
+                }
+                let entries = self.session_prune()?;
+                if entries.len() >= 10000
+                    && !entries.iter().any(|(saved, _)| saved == &key)
+                {
+                    return fail(
+                        "セッションは10000件までです。\
+                         session_delete で破棄してください。"
+                            .to_string(),
+                    );
+                }
+                let now = self.store_now();
+                let record = Value::object(vec![
+                    ("value".to_string(), value.clone()),
+                    (
+                        "expires_at".to_string(),
+                        if ttl == 0 {
+                            Value::Null
+                        } else {
+                            Value::Num(now + ttl as f64)
+                        },
+                    ),
+                    ("updated_at".to_string(), Value::Num(now)),
+                ]);
+                self.session_write(&key, Some(&record))?;
+                Ok(value)
+            }
+            "session_get" | "session_exists" | "session_delete" => {
+                let key = self.session_key(name, args)?;
+                let entries = self.session_prune()?;
+                let record = entries
+                    .iter()
+                    .find(|(saved, _)| saved == &key)
+                    .map(|(_, record)| record.clone());
+                if name == "session_delete" {
+                    let existed = record.is_some();
+                    self.session_write(&key, None)?;
+                    return Ok(Value::Bool(existed));
+                }
+                if name == "session_exists" {
+                    return Ok(Value::Bool(record.is_some()));
+                }
+                match record {
+                    Some(record) => {
+                        Ok(field(&record, "value").deep_clone())
+                    }
+                    None => Ok(args
+                        .get(1)
+                        .map(|value| value.deep_clone())
+                        .unwrap_or(Value::Null)),
+                }
+            }
+            "session_keys" => {
+                let prefix = args
+                    .first()
+                    .map(|value| to_text(value))
+                    .unwrap_or_default();
+                let entries = self.session_prune()?;
+                let mut keys: Vec<String> = entries
+                    .into_iter()
+                    .map(|(key, _)| key)
+                    .filter(|key| key.starts_with(&prefix))
+                    .collect();
+                keys.sort();
+                keys.truncate(1000);
+                Ok(Value::list(
+                    keys.into_iter().map(Value::Str).collect(),
+                ))
+            }
+            _ => fail(format!("{} は呼び出せません。", name)),
+        }
+    }
+
+    // 💡 文脈からIDを読む（無ければ空文字）
+    fn context_id(context: &Value, owners: &[&str]) -> String {
+        for owner in owners {
+            let id = field(&field(context, owner), "id");
+            if !matches!(id, Value::Null) {
+                let text = to_text(&id);
+                if !text.is_empty() {
+                    return text;
+                }
+            }
+        }
+        String::new()
+    }
+
+    // 💡 履歴宣言を探す
+    fn history_decl(&self, name: &str) -> VmResult<Value> {
+        self.section("histories")
+            .into_iter()
+            .find(|history| str_field(history, "name") == name)
+            .ok_or_else(|| {
+                flow_error(format!(
+                    "履歴 {} が宣言されていません。",
+                    name
+                ))
+            })
+    }
+
+    // 💡 履歴の保存先が共有側かどうか（未指定は明示エラー）
+    fn history_shared(&self, decl: &Value) -> VmResult<bool> {
+        let shared = bool_field(decl, "shared");
+        if shared && self.host.is_some()
+            && self.shared_store_path.is_none()
+        {
+            return fail(format!(
+                "共有履歴 {} の保存先が指定されていません。\
+                 環境変数 SABA_SHARED_STORE_PATH で、共有するBot\
+                 全員に同じSQLiteファイルを指定してください。",
+                str_field(decl, "name")
+            ));
+        }
+        Ok(shared)
+    }
+
+    // 💡 旧Rust版の履歴記録 {member_id, record} をPython版の形へ
+    fn history_record_of(raw: &Value, position: usize) -> Value {
+        if raw.is_object()
+            && raw.get("record").is_some()
+            && raw.get("id").is_none()
+        {
+            let record = Value::empty_object();
+            for (key, value) in field(raw, "record").entries() {
+                record.set(&key, value);
+            }
+            record.set("id", Value::Num((position + 1) as f64));
+            record.set("guild_id", Value::Str(String::new()));
+            record.set(
+                "member_id",
+                Value::Str(to_text(&field(raw, "member_id"))),
+            );
+            record.set("created_at", Value::Str(String::new()));
+            return record;
+        }
+        raw.deep_clone()
+    }
+
+    // 💡 JSON・メモリ保存時の履歴一覧（古い順）
+    fn history_memory_records(
+        &self,
+        shared: bool,
+        name: &str,
+    ) -> VmResult<Vec<Value>> {
+        let data = if let Some(path) = self.json_path_for(shared) {
+            load_json_store(&path).map_err(flow_error)?
+        } else {
+            self.memory_data(shared)
+        };
+        let map = field(&data, "__histories__");
+        Ok(field(&map, name)
+            .items()
+            .into_iter()
+            .enumerate()
+            .map(|(index, raw)| Self::history_record_of(&raw, index))
+            .collect())
+    }
+
+    // 💡 JSON・メモリ保存時の履歴一覧を書き戻す
+    fn history_memory_write(
+        &self,
+        shared: bool,
+        name: &str,
+        records: &[Value],
+    ) -> VmResult<()> {
+        if let Some(path) = self.json_path_for(shared) {
+            let data = load_json_store(&path).map_err(flow_error)?;
+            let map = match data.get("__histories__") {
+                Some(value) if value.is_object() => value,
+                _ => {
+                    let value = Value::empty_object();
+                    data.set("__histories__", value.clone());
+                    value
+                }
+            };
+            map.set(name, Value::list(records.to_vec()));
+            save_json_store(&path, &data)?;
+            self.memory_data(shared).set("__histories__", map);
+            return Ok(());
+        }
+        let histories = match self
+            .memory_data(shared)
+            .get("__histories__")
+        {
+            Some(value) if value.is_object() => value,
+            _ => {
+                let value = Value::empty_object();
+                self.memory_data(shared)
+                    .set("__histories__", value.clone());
+                value
+            }
+        };
+        histories.set(name, Value::list(records.to_vec()));
+        Ok(())
+    }
+
+    // 📌 履歴へ1件追記する（Python版append_history相当）
+    // 💡 専用テーブルへ追記し、保持上限を超えた古い分を落とす
+    fn history_append(
+        &self,
+        decl: &Value,
+        guild_id: &str,
+        member_id: &str,
+        data: &Value,
+    ) -> VmResult<Value> {
+        let name = str_field(decl, "name");
+        let shared = self.history_shared(decl)?;
+        let mut limit =
+            field(decl, "limit").as_num().unwrap_or(0.0) as i64;
+        if limit <= 0 {
+            limit = 10000;
+        }
+        let created_at = store_iso8601_utc(self.store_now());
+        if let Some(path) = self.sqlite_path_for(shared) {
+            return sqlite_append_history(
+                &path,
+                &name,
+                guild_id,
+                member_id,
+                data,
+                limit,
+                &created_at,
+            );
+        }
+        let mut records =
+            self.history_memory_records(shared, &name)?;
+        let next_id = records
+            .iter()
+            .map(|record| {
+                field(record, "id").as_num().unwrap_or(0.0) as i64
+            })
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let record = Value::empty_object();
+        for (key, value) in data.entries() {
+            record.set(&key, value.deep_clone());
+        }
+        record.set("id", Value::Num(next_id as f64));
+        record.set("guild_id", Value::Str(guild_id.to_string()));
+        record.set("member_id", Value::Str(member_id.to_string()));
+        record.set("created_at", Value::Str(created_at));
+        records.push(record.clone());
+        // 💡 同じサーバーの分だけ上限で間引く（Python版と同じ）
+        let same_count = records
+            .iter()
+            .filter(|saved| {
+                str_field(saved, "guild_id") == guild_id
+            })
+            .count();
+        let mut excess =
+            same_count.saturating_sub(limit as usize);
+        if excess > 0 {
+            records.retain(|saved| {
+                if excess > 0
+                    && str_field(saved, "guild_id") == guild_id
+                {
+                    excess -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        self.history_memory_write(shared, &name, &records)?;
+        Ok(record)
+    }
+
+    // 💡 履歴を新しい順に読む（Python版list_history相当）
+    fn history_list(
+        &self,
+        decl: &Value,
+        guild_id: &str,
+        member_id: Option<&str>,
+        limit: i64,
+    ) -> VmResult<Vec<Value>> {
+        let name = str_field(decl, "name");
+        let shared = self.history_shared(decl)?;
+        if let Some(path) = self.sqlite_path_for(shared) {
+            return sqlite_list_history(
+                &path, &name, guild_id, member_id, limit,
+            );
+        }
+        let records = self.history_memory_records(shared, &name)?;
+        let mut rows: Vec<Value> = records
+            .into_iter()
+            .filter(|record| {
+                str_field(record, "guild_id") == guild_id
+                    && member_id.map_or(true, |want| {
+                        str_field(record, "member_id") == want
+                    })
+            })
+            .collect();
+        rows.reverse();
+        rows.truncate(limit.max(0) as usize);
+        Ok(rows)
+    }
+
+    // 💡 履歴の件数を数える（Python版count_history相当）
+    fn history_count(
+        &self,
+        decl: &Value,
+        guild_id: &str,
+        member_id: Option<&str>,
+    ) -> VmResult<i64> {
+        let name = str_field(decl, "name");
+        let shared = self.history_shared(decl)?;
+        if let Some(path) = self.sqlite_path_for(shared) {
+            return sqlite_count_history(
+                &path, &name, guild_id, member_id,
+            );
+        }
+        let records = self.history_memory_records(shared, &name)?;
+        Ok(records
+            .iter()
+            .filter(|record| {
+                str_field(record, "guild_id") == guild_id
+                    && member_id.map_or(true, |want| {
+                        str_field(record, "member_id") == want
+                    })
+            })
+            .count() as i64)
+    }
+
+    // 💡 リマインダー宣言を探す
+    fn reminder_decl(&self, name: &str) -> VmResult<Value> {
+        self.section("reminders")
+            .into_iter()
+            .find(|reminder| str_field(reminder, "name") == name)
+            .ok_or_else(|| {
+                flow_error(format!(
+                    "reminder {} が宣言されていません。\
+                     reminder {} {{ ... }} のように宣言してください。",
+                    name, name
+                ))
+            })
+    }
+
+    // 💡 保存済みリマインダーを未実行一覧の形へそろえる
+    fn reminder_pending_record(&self, row: &Value) -> Value {
+        let name = str_field(row, "name");
+        let payload = field(row, "payload");
+        let args: Vec<Value> = self
+            .section("reminders")
+            .into_iter()
+            .find(|decl| str_field(decl, "name") == name)
+            .map(|decl| {
+                list_field(&decl, "params")
+                    .iter()
+                    .map(|param| {
+                        payload
+                            .get(&to_text(param))
+                            .unwrap_or(Value::Null)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let due_at = field(row, "due_at").as_num().unwrap_or(0.0);
+        let record = Value::empty_object();
+        record.set("id", Value::Str(str_field(row, "id")));
+        record.set("name", Value::Str(name));
+        record.set("args", Value::list(args));
+        record.set(
+            "delay_seconds",
+            Value::Num((due_at - self.store_now()).max(0.0)),
+        );
+        // 💡 実接続側が期限を正確に読めるようISO表記も持たせる
+        record.set(
+            "at_text",
+            if due_at > 0.0 {
+                Value::Str(store_iso8601_utc(due_at))
+            } else {
+                Value::Null
+            },
+        );
+        record.set("due_at", Value::Num(due_at));
+        for key in [
+            "guild_id",
+            "channel_id",
+            "member_id",
+            "guild_name",
+            "channel_name",
+            "member_name",
+            "status",
+            "created_at",
+        ] {
+            record.set(key, Value::Str(str_field(row, key)));
+        }
+        record.set("payload", payload.deep_clone());
+        record
+    }
+
+    // 💡 起動時に未実行リマインダーを読み戻す
+    // 💡 reminder_restart skip のときは期限切れを実行しない
+    fn load_pending_reminders(&self) -> VmResult<()> {
+        if let Some(path) = self.sqlite_path_for(false) {
+            let bot = field(&self.ir, "bot");
+            if str_field(&bot, "reminder_restart") == "skip" {
+                sqlite_drop_overdue_reminders(
+                    &path,
+                    self.store_now(),
+                )?;
+            }
+            let rows = sqlite_list_reminders(&path)?;
+            let records: Vec<Value> = rows
+                .iter()
+                .map(|row| self.reminder_pending_record(row))
+                .collect();
+            *self.known_reminder_ids.borrow_mut() = records
+                .iter()
+                .map(|record| str_field(record, "id"))
+                .collect();
+            self.set_pending_reminders(Value::list(records));
+            return Ok(());
+        }
+        // 💡 JSON・メモリは読み込み済み一覧を把握済みにする
+        let pending = self.pending_reminders().items();
+        *self.known_reminder_ids.borrow_mut() = pending
+            .iter()
+            .map(|record| str_field(record, "id"))
+            .collect();
+        Ok(())
+    }
+
+    // 📌 リマインダーを予約して保存する（Python版互換の表へ）
+    fn schedule_reminder_record(
+        &self,
+        name: &str,
+        values: &[Value],
+        delay_seconds: Option<f64>,
+        at_text: Option<&Value>,
+        context: &Value,
+    ) -> VmResult<Value> {
+        let decl = self.reminder_decl(name)?;
+        let params = list_field(&decl, "params");
+        let payload = Value::empty_object();
+        for (index, param) in params.iter().enumerate() {
+            payload.set(
+                &to_text(param),
+                values
+                    .get(index)
+                    .map(|value| value.deep_clone())
+                    .unwrap_or(Value::Null),
+            );
+        }
+        let now = self.store_now();
+        let due_at = match at_text {
+            Some(value)
+                if !matches!(value, Value::Null)
+                    && !to_text(value).trim().is_empty() =>
+            {
+                let bot = field(&self.ir, "bot");
+                let zone = str_field(&bot, "timezone");
+                let zone = if zone.is_empty() {
+                    "Asia/Tokyo".to_string()
+                } else {
+                    zone
+                };
+                parse_moment(value, &zone)?
+            }
+            _ => now + delay_seconds.unwrap_or(0.0),
+        };
+        let guild_id = Self::context_id(context, &["guild"]);
+        let channel_id = Self::context_id(context, &["channel"]);
+        let member_id =
+            Self::context_id(context, &["member", "author"]);
+        let name_of = |owner: &str| -> String {
+            let record = field(context, owner);
+            let display = str_field(&record, "display_name");
+            if display.is_empty() {
+                str_field(&record, "name")
+            } else {
+                display
+            }
+        };
+        let row = Value::empty_object();
+        row.set("name", Value::Str(name.to_string()));
+        row.set("due_at", Value::Num(due_at));
+        row.set("guild_id", Value::Str(guild_id));
+        row.set("channel_id", Value::Str(channel_id));
+        row.set("member_id", Value::Str(member_id));
+        row.set("guild_name", Value::Str(name_of("guild")));
+        row.set("channel_name", Value::Str(name_of("channel")));
+        let member_name = {
+            let display = name_of("member");
+            if display.is_empty() {
+                name_of("author")
+            } else {
+                display
+            }
+        };
+        row.set("member_name", Value::Str(member_name));
+        row.set("payload", payload);
+        row.set("status", Value::Str("pending".to_string()));
+        row.set(
+            "created_at",
+            Value::Str(store_iso8601_utc(now)),
+        );
+        if let Some(path) = self.sqlite_path_for(false) {
+            let id = sqlite_insert_reminder(&path, &row)?;
+            row.set("id", Value::Str(id));
+            let record = self.reminder_pending_record(&row);
+            // 💡 未実行一覧へ反映する（表との突き合わせでも入る）
+            let pending = self.pending_reminders();
+            if !pending.items().iter().any(|saved| {
+                str_field(saved, "id") == str_field(&record, "id")
+            }) {
+                if let Value::List(items) = &pending {
+                    items.borrow_mut().push(record.clone());
+                }
+            }
+            return Ok(record);
+        }
+        let pending = self.pending_reminders();
+        let next_id = pending
+            .items()
+            .iter()
+            .map(|record| {
+                str_field(record, "id").parse::<i64>().unwrap_or(0)
+            })
+            .max()
+            .unwrap_or(0)
+            + 1;
+        row.set("id", Value::Str(next_id.to_string()));
+        let record = self.reminder_pending_record(&row);
+        if let Value::List(items) = &pending {
+            items.borrow_mut().push(record.clone());
+        }
+        self.known_reminder_ids
+            .borrow_mut()
+            .push(next_id.to_string());
+        self.sync_reminders_to_store()?;
+        Ok(record)
+    }
+
+    // 💡 リマインダーの絞り込み条件（現在のサーバー・本人）
+    fn reminder_scope(
+        context: &Value,
+    ) -> (Option<String>, Option<String>) {
+        let guild_id = Self::context_id(context, &["guild"]);
+        let member_id =
+            Self::context_id(context, &["member", "author"]);
+        (
+            if guild_id.is_empty() {
+                None
+            } else {
+                Some(guild_id)
+            },
+            if member_id.is_empty() {
+                None
+            } else {
+                Some(member_id)
+            },
+        )
+    }
+
+    // 💡 リマインダーを取り消す（Python版cancel_reminder相当）
+    fn cancel_reminder_record(
+        &self,
+        reminder_id: &str,
+        context: &Value,
+    ) -> VmResult<bool> {
+        let (guild_id, member_id) = Self::reminder_scope(context);
+        let changed = if let Some(path) = self.sqlite_path_for(false)
+        {
+            sqlite_cancel_reminder(
+                &path,
+                reminder_id,
+                guild_id.as_deref(),
+                member_id.as_deref(),
+            )?
+        } else {
+            self.pending_reminders()
+                .items()
+                .iter()
+                .any(|record| {
+                    str_field(record, "id") == reminder_id
+                        && guild_id.as_ref().map_or(true, |want| {
+                            str_field(record, "guild_id") == *want
+                                || str_field(record, "guild_id")
+                                    .is_empty()
+                        })
+                        && member_id.as_ref().map_or(true, |want| {
+                            str_field(record, "member_id") == *want
+                                || str_field(record, "member_id")
+                                    .is_empty()
+                        })
+                })
+        };
+        if changed {
+            let kept: Vec<Value> = self
+                .pending_reminders()
+                .items()
+                .into_iter()
+                .filter(|record| {
+                    str_field(record, "id") != reminder_id
+                })
+                .collect();
+            self.set_pending_reminders(Value::list(kept));
+            self.sync_reminders_to_store()?;
+        }
+        Ok(changed)
+    }
+
+    // 💡 未実行リマインダーを都度読む（絞り込み付き）
+    fn list_reminder_records(
+        &self,
+        context: &Value,
+        limit: usize,
+    ) -> VmResult<Vec<Value>> {
+        let (guild_id, member_id) = Self::reminder_scope(context);
+        let mut records: Vec<Value> =
+            self.pending_reminders().items();
+        records.retain(|record| {
+            guild_id.as_ref().map_or(true, |want| {
+                str_field(record, "guild_id") == *want
+            }) && member_id.as_ref().map_or(true, |want| {
+                str_field(record, "member_id") == *want
+            })
+        });
+        records.sort_by(|a, b| {
+            let due_a = field(a, "due_at").as_num().unwrap_or(0.0);
+            let due_b = field(b, "due_at").as_num().unwrap_or(0.0);
+            due_a
+                .partial_cmp(&due_b)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        records.truncate(limit);
+        Ok(records
+            .into_iter()
+            .map(|record| {
+                let public = record.deep_clone();
+                // 💡 due_atはPython版と同じISO表記で返す
+                let due_at =
+                    field(&public, "due_at").as_num().unwrap_or(0.0);
+                public.set("due_epoch", Value::Num(due_at));
+                public.set(
+                    "due_at",
+                    Value::Str(store_iso8601_utc(due_at)),
+                );
+                public
+            })
+            .collect())
+    }
+
+    // 💡 未実行一覧の差分を保存先へ反映する
+    // 💡 把握済みIDが一覧から消えた分は実行済みにする
+    // 💡 （他プロセスが足した分は消さない）
+    fn sync_reminders_to_store(&self) -> VmResult<()> {
+        let pending = match self.store_data.get("__reminders__") {
+            Some(value) if value.is_list() => value.items(),
+            _ => Vec::new(),
+        };
+        let pending_ids: Vec<String> = pending
+            .iter()
+            .map(|record| str_field(record, "id"))
+            .collect();
+        if let Some(path) = self.sqlite_path_for(false) {
+            let finished: Vec<String> = self
+                .known_reminder_ids
+                .borrow()
+                .iter()
+                .filter(|id| !pending_ids.contains(id))
+                .cloned()
+                .collect();
+            if !finished.is_empty() {
+                sqlite_finish_reminders(&path, &finished)?;
+            }
+            *self.known_reminder_ids.borrow_mut() = pending_ids;
+            return Ok(());
+        }
+        if let Some(path) = self.json_path_for(false) {
+            let data = load_json_store(&path).map_err(flow_error)?;
+            let current = field(&data, "__reminders__");
+            if value_json(&current)
+                != value_json(&Value::list(pending.clone()))
+            {
+                data.set(
+                    "__reminders__",
+                    Value::list(pending).deep_clone(),
+                );
+                save_json_store(&path, &data)?;
+            }
+        }
+        *self.known_reminder_ids.borrow_mut() = pending_ids;
+        Ok(())
     }
 
     // 💡 invite記録入れ物を読む
@@ -5483,11 +7138,24 @@ impl Vm {
                 scope_name, field_name, names
             )));
         };
-        let data = if bool_field(&field_decl, "shared") {
-            &self.shared_data
-        } else {
-            &self.store_data
-        };
+        // 💡 集計も保存先の現在値を都度読む（写しでは数えない）
+        let shared = bool_field(&field_decl, "shared");
+        if shared && self.host.is_some()
+            && self.shared_store_path.is_none()
+        {
+            return Err(flow_error(format!(
+                "共有store {}.{} の保存先が指定されていません。\
+                 環境変数 SABA_SHARED_STORE_PATH で指定してください。",
+                scope_name, field_name
+            )));
+        }
+        // 💡 自分の未保存変更（辞書の入れ子等）を先に反映する
+        self.flush_dirty_buckets()?;
+        let entries = self.store_entries_fresh(
+            shared,
+            &scope_name,
+            &field_name,
+        )?;
         let guild = field(context, "guild");
         let guild_id = str_field(&guild, "id");
         struct Row {
@@ -5497,26 +7165,14 @@ impl Vm {
             value: Value,
         }
         let mut rows: Vec<Row> = Vec::new();
-        for (key, bucket) in data.entries() {
-            if !bucket.is_object() {
-                continue;
-            }
-            let Some(value) = bucket.get(&field_name) else {
-                continue;
-            };
+        for (scope_id, value) in entries {
             match scope_name.as_str() {
                 "member" => {
-                    let Some(scope_id) =
-                        key.strip_prefix("member:")
-                    else {
-                        continue;
-                    };
                     let (saved_guild, member_id) =
                         match scope_id.split_once(':') {
                             Some((g, m)) =>
                                 (g.to_string(), m.to_string()),
-                            None => (scope_id.to_string(),
-                                     String::new()),
+                            None => (scope_id.clone(), String::new()),
                         };
                     if !guild_id.is_empty()
                         && saved_guild != guild_id
@@ -5524,34 +7180,26 @@ impl Vm {
                         continue;
                     }
                     rows.push(Row {
-                        id: scope_id.to_string(),
+                        id: scope_id,
                         guild_id: saved_guild,
                         member_id,
-                        value: value.deep_clone(),
+                        value,
                     });
                 }
                 "guild" => {
-                    let Some(scope_id) =
-                        key.strip_prefix("guild:")
-                    else {
-                        continue;
-                    };
                     rows.push(Row {
-                        id: scope_id.to_string(),
-                        guild_id: scope_id.to_string(),
+                        guild_id: scope_id.clone(),
+                        id: scope_id,
                         member_id: String::new(),
-                        value: value.deep_clone(),
+                        value,
                     });
                 }
                 _ => {
-                    if key != "global" {
-                        continue;
-                    }
                     rows.push(Row {
-                        id: "global".to_string(),
+                        id: scope_id,
                         guild_id: String::new(),
                         member_id: String::new(),
-                        value: value.deep_clone(),
+                        value,
                     });
                 }
             }
@@ -5844,59 +7492,24 @@ impl Vm {
             return self.http_builtin(name, args);
         }
         match name {
-            "session_set" => {
-                if args.len() < 2 {
-                    return fail(
-                        "session_set にはキーと値が必要です。".to_string(),
-                    );
-                }
-                self.sessions()
-                    .set(&to_text(&args[0]), args[1].deep_clone());
-                return Ok(Value::Null);
+            "session_set" | "session_get" | "session_exists"
+            | "session_delete" | "session_keys" => {
+                return self.session_builtin(name, args);
             }
-            "session_get" => {
-                if args.is_empty() {
-                    return fail(
-                        "session_get にはキーが必要です。".to_string(),
-                    );
-                }
+            "invite_snapshot" | "invite_join" | "invite_leave"
+            | "invite_stats" | "invite_stats_for"
+            | "list_channel_overwrites" | "channel_overwrite"
+                if self.host.is_some() =>
+            {
+                // 💡 実接続ではhost側の実実装へ委譲する
+                let host = self.host.clone().unwrap();
+                self.flush_host()?;
                 if let Some(value) =
-                    self.sessions().get(&to_text(&args[0]))
+                    host.borrow_mut().host_call(self, name, args, context)?
                 {
-                    return Ok(value.deep_clone());
-                }
-                if args.len() > 1 {
-                    return Ok(args[1].deep_clone());
+                    return Ok(value);
                 }
                 return Ok(Value::Null);
-            }
-            "session_exists" => {
-                if args.is_empty() {
-                    return Ok(Value::Bool(false));
-                }
-                return Ok(Value::Bool(
-                    self.sessions().get(&to_text(&args[0])).is_some(),
-                ));
-            }
-            "session_delete" => {
-                if args.is_empty() {
-                    return Ok(Value::Bool(false));
-                }
-                return Ok(Value::Bool(
-                    self.sessions().remove(&to_text(&args[0])).is_some(),
-                ));
-            }
-            "session_keys" => {
-                let mut keys: Vec<String> = self
-                    .sessions()
-                    .entries()
-                    .into_iter()
-                    .map(|(key, _)| key)
-                    .collect();
-                keys.sort();
-                return Ok(Value::list(
-                    keys.into_iter().map(Value::Str).collect(),
-                ));
             }
             "invite_snapshot" => {
                 let mut guild = field(context, "guild");
@@ -6524,6 +8137,7 @@ fn pure_builtin(name: &str, args: &[Value]) -> VmResult<Option<Value>> {
         rng_state: 42,
         voice_statuses: Rc::new(RefCell::new(HashMap::new())),
         voice_queues: Rc::new(RefCell::new(HashMap::new())),
+        known_reminder_ids: Rc::new(RefCell::new(Vec::new())),
     };
     vm.pure_builtin(name, args)
 }
@@ -6969,7 +8583,7 @@ impl Vm {
         "dict_set" | "set_value" if args.len() == 3 => {
             if args[0].is_object() {
                 args[0].set(&t(&args[1]), args[2].clone());
-                self.sync_bucket_field(&args[0], &t(&args[1]));
+                self.sync_bucket_field(&args[0], &t(&args[1]))?;
             }
             args[0].clone()
         }
@@ -6978,7 +8592,7 @@ impl Vm {
         {
             let removed =
                 args[0].remove(&t(&args[1])).unwrap_or(Value::Null);
-            self.sync_bucket_field(&args[0], &t(&args[1]));
+            self.sync_bucket_field(&args[0], &t(&args[1]))?;
             removed
         }
         "dict_has" | "has_key" if args.len() == 2 => {
@@ -7730,6 +9344,39 @@ fn parse_number(value: &Value) -> VmResult<f64> {
     }
 }
 
+// 💡 UNIX秒をISO8601 UTC表記へ（Python版isoformat互換）
+fn store_iso8601_utc(epoch: f64) -> String {
+    let secs = epoch.floor() as i64;
+    let micros =
+        ((epoch - secs as f64) * 1_000_000.0).round() as i64;
+    let (secs, micros) = if micros >= 1_000_000 {
+        (secs + 1, micros - 1_000_000)
+    } else {
+        (secs, micros)
+    };
+    let days = secs.div_euclid(86400);
+    let rest = secs.rem_euclid(86400);
+    let (year, month, day) = civil_from_days(days);
+    let (hour, minute, second) =
+        (rest / 3600, (rest % 3600) / 60, rest % 60);
+    if micros > 0 {
+        format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:06}+00:00",
+            year, month, day, hour, minute, second, micros
+        )
+    } else {
+        format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}+00:00",
+            year, month, day, hour, minute, second
+        )
+    }
+}
+
+// 💡 値のJSON写し（変更検出用。書けない値は空文字）
+fn value_json(value: &Value) -> String {
+    to_json(value).unwrap_or_default()
+}
+
 // 📌 store保存（JSON従来互換・SQLiteはPython版と同じ表）
 // 💡 SQLite指定かどうか
 fn is_sqlite_path(path: &Path) -> bool {
@@ -7847,35 +9494,26 @@ fn save_json_store(path: &Path, data: &Value) -> VmResult<()> {
     })
 }
 
-// 💡 保存先を読む（SQLiteは黙ってJSONへ落とさない）
+// 💡 保存先を読む（SQLiteは表を用意するだけ。全件は読まない）
+// 💡 項目は使うときに都度読むので、他プロセスの変更が見える
 fn load_store_path(
-    ir: &Value,
+    _ir: &Value,
     path: &Option<PathBuf>,
 ) -> Result<Value, String> {
     let Some(path) = path else {
         return Ok(Value::empty_object());
     };
     if is_sqlite_path(path) {
-        return sqlite_load(ir, path)
-            .map_err(|message| flow_message(&message));
+        sqlite_prepare(path)
+            .map_err(|flow| flow_message(&flow))?;
+        return Ok(Value::empty_object());
     }
     load_json_store(path)
 }
 
-// 💡 保存先へ書く（shared側は共有項目とenv上書きのみ）
-fn save_store_path(
-    ir: &Value,
-    path: &Path,
-    data: &Value,
-    shared: bool,
-) -> VmResult<()> {
-    if is_sqlite_path(path) {
-        return sqlite_save(ir, path, data, shared);
-    }
-    save_json_store(path, data)
-}
-
 // 📌 SQLite（システムlibsqlite3をdlopenし、依存を増やさない）
+// 💡 表の形はPython版store.pyの_create_tablesと完全互換にする
+// 💡 （既存Python DBを開け、Rust新規DBをPython版でも開ける）
 #[cfg(unix)]
 mod sqlite_ffi {
     use std::ffi::{c_char, c_int, c_void, CString};
@@ -7918,11 +9556,19 @@ mod sqlite_ffi {
         c_int,
         *mut c_void,
     ) -> c_int;
+    pub type BindIntFn =
+        unsafe extern "C" fn(*mut c_void, c_int, i64) -> c_int;
+    pub type BindDoubleFn =
+        unsafe extern "C" fn(*mut c_void, c_int, f64) -> c_int;
     pub type ColumnTextFn =
         unsafe extern "C" fn(*mut c_void, c_int) -> *const u8;
+    pub type ColumnCountFn =
+        unsafe extern "C" fn(*mut c_void) -> c_int;
     pub type ErrmsgFn =
         unsafe extern "C" fn(*mut c_void) -> *const c_char;
     pub type FreeFn = unsafe extern "C" fn(*mut c_void);
+    pub type ChangesFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+    pub type LastIdFn = unsafe extern "C" fn(*mut c_void) -> i64;
 
     // 💡 読み込んだ関数表
     pub struct Sqlite {
@@ -7933,11 +9579,14 @@ mod sqlite_ffi {
         pub step: StepFn,
         pub finalize: FinalizeFn,
         pub bind_text: BindTextFn,
+        pub bind_int: BindIntFn,
+        pub bind_double: BindDoubleFn,
         pub column_text: ColumnTextFn,
+        pub column_count: ColumnCountFn,
         pub errmsg: ErrmsgFn,
         pub free: FreeFn,
-        pub reset: FinalizeFn,
-        pub clear_bindings: FinalizeFn,
+        pub changes: ChangesFn,
+        pub last_id: LastIdFn,
     }
 
     // 🔐 libsqlite3を読み込む（無ければ明示エラー）
@@ -7958,8 +9607,8 @@ mod sqlite_ffi {
             }
             if handle.is_null() {
                 return Err(
-                    "SQLite storeにはシステムのlibsqlite3が必要です。\\
-                     JSON保存先を使うか、libsqlite3を入れてください。\\
+                    "SQLite storeにはシステムのlibsqlite3が必要です。\
+                     JSON保存先を使うか、libsqlite3を入れてください。\
                      （黙ってJSONへは切り替えません）"
                         .to_string(),
                 );
@@ -7984,452 +9633,1270 @@ mod sqlite_ffi {
                 step: sym!("sqlite3_step", StepFn),
                 finalize: sym!("sqlite3_finalize", FinalizeFn),
                 bind_text: sym!("sqlite3_bind_text", BindTextFn),
-                column_text: sym!("sqlite3_column_text", ColumnTextFn),
+                bind_int: sym!("sqlite3_bind_int64", BindIntFn),
+                bind_double: sym!(
+                    "sqlite3_bind_double",
+                    BindDoubleFn
+                ),
+                column_text: sym!(
+                    "sqlite3_column_text",
+                    ColumnTextFn
+                ),
+                column_count: sym!(
+                    "sqlite3_column_count",
+                    ColumnCountFn
+                ),
                 errmsg: sym!("sqlite3_errmsg", ErrmsgFn),
                 free: sym!("sqlite3_free", FreeFn),
-                reset: sym!("sqlite3_reset", FinalizeFn),
-                clear_bindings: sym!(
-                    "sqlite3_clear_bindings",
-                    FinalizeFn
+                changes: sym!("sqlite3_changes", ChangesFn),
+                last_id: sym!(
+                    "sqlite3_last_insert_rowid",
+                    LastIdFn
                 ),
             })
         }
     }
 }
 
-// 💡 SQLite接続を開き、Python版と同じ表を用意する
-#[cfg(unix)]
-fn sqlite_open(
-    path: &Path,
-) -> VmResult<(sqlite_ffi::Sqlite, *mut std::ffi::c_void)> {
-    use std::ffi::CString;
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            let _ = fs::create_dir_all(parent);
-        }
-    }
-    let sqlite = sqlite_ffi::load().map_err(flow_error)?;
-    let c_path = CString::new(path.to_string_lossy().as_bytes())
-        .map_err(|_| {
-            flow_error("store保存先のパスが不正です。".to_string())
-        })?;
-    let mut db: *mut std::ffi::c_void = std::ptr::null_mut();
-    let rc = unsafe { (sqlite.open)(c_path.as_ptr(), &mut db) };
-    if rc != 0 || db.is_null() {
-        if !db.is_null() {
-            unsafe { (sqlite.close)(db) };
-        }
-        return fail(format!(
-            "SQLite storeを開けません: {}",
-            path.display()
-        ));
-    }
-    let ddl = CString::new(
-        "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; \
-         CREATE TABLE IF NOT EXISTS sabalang_store(\
-         scope TEXT NOT NULL, scope_id TEXT NOT NULL, \
-         field TEXT NOT NULL, value TEXT NOT NULL, \
-         updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, \
-         PRIMARY KEY(scope,scope_id,field)); \
-         CREATE TABLE IF NOT EXISTS sabalang_history(\
-         id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, \
-         scope_id TEXT NOT NULL, field TEXT NOT NULL, \
-         value TEXT NOT NULL, created_at TEXT NOT NULL \
-         DEFAULT CURRENT_TIMESTAMP); \
-         CREATE INDEX IF NOT EXISTS idx_sabalang_history \
-         ON sabalang_history(scope,scope_id,field,id); \
-         CREATE TABLE IF NOT EXISTS sabalang_reminders(\
-         id TEXT PRIMARY KEY, name TEXT NOT NULL, args TEXT NOT NULL, \
-         due_at TEXT NOT NULL, context TEXT NOT NULL, \
-         created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP); \
-         CREATE INDEX IF NOT EXISTS idx_sabalang_reminders_due \
-         ON sabalang_reminders(due_at); \
-         CREATE TABLE IF NOT EXISTS sabalang_shared_schema(\
-         scope TEXT NOT NULL, field TEXT NOT NULL, \
-         type_name TEXT NOT NULL, default_value TEXT, \
-         PRIMARY KEY(scope,field));",
-    )
-    .unwrap();
-    let mut err: *mut std::ffi::c_char = std::ptr::null_mut();
-    let rc = unsafe {
-        (sqlite.exec)(
-            db,
-            ddl.as_ptr(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut err,
-        )
-    };
-    if rc != 0 {
-        let message = sqlite_error(&sqlite, db, err);
-        unsafe { (sqlite.close)(db) };
-        return fail(message);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for suffix in ["", "-wal", "-shm"] {
-            let file = PathBuf::from(format!(
-                "{}{}",
-                path.display(),
-                suffix
-            ));
-            let _ = fs::set_permissions(
-                file,
-                fs::Permissions::from_mode(0o600),
-            );
-        }
-    }
-    Ok((sqlite, db))
+// 💡 SQLiteへ渡す値
+enum SqlParam {
+    Text(String),
+    Int(i64),
+    Real(f64),
 }
 
-// 💡 SQLiteのエラー文を読む（値は含めない）
+// 💡 SQLite接続（開くたびにPython版と同じ表を用意する）
 #[cfg(unix)]
-fn sqlite_error(
-    sqlite: &sqlite_ffi::Sqlite,
+struct SqliteConn {
+    sqlite: sqlite_ffi::Sqlite,
     db: *mut std::ffi::c_void,
-    err: *mut std::ffi::c_char,
-) -> String {
-    unsafe {
-        let ptr = if !err.is_null() {
-            err
-        } else {
-            (sqlite.errmsg)(db)
-        };
-        let text = if ptr.is_null() {
-            "不明なエラー".to_string()
-        } else {
-            std::ffi::CStr::from_ptr(ptr)
-                .to_string_lossy()
-                .into_owned()
-        };
-        if !err.is_null() {
-            (sqlite.free)(err as *mut std::ffi::c_void);
-        }
-        format!("SQLite storeの操作に失敗しました: {}", text)
-    }
 }
 
-// 💡 文字列をバインドする（SQLITE_TRANSIENT相当）
 #[cfg(unix)]
-fn sqlite_bind(
-    sqlite: &sqlite_ffi::Sqlite,
-    stmt: *mut std::ffi::c_void,
-    index: i32,
-    text: &str,
-) -> i32 {
-    unsafe {
-        (sqlite.bind_text)(
-            stmt,
-            index,
-            text.as_ptr() as *const std::ffi::c_char,
-            text.len() as i32,
-            (-1isize) as *mut std::ffi::c_void,
-        )
-    }
-}
-
-// 💡 列の文字列を読む
-#[cfg(unix)]
-fn sqlite_column(
-    sqlite: &sqlite_ffi::Sqlite,
-    stmt: *mut std::ffi::c_void,
-    index: i32,
-) -> String {
-    unsafe {
-        let ptr = (sqlite.column_text)(stmt, index);
-        if ptr.is_null() {
-            String::new()
-        } else {
-            std::ffi::CStr::from_ptr(
-                ptr as *const std::ffi::c_char,
-            )
-            .to_string_lossy()
-            .into_owned()
+impl Drop for SqliteConn {
+    // 💡 接続を閉じる（WALの後始末はSQLite側に任せる）
+    fn drop(&mut self) {
+        if !self.db.is_null() {
+            unsafe { (self.sqlite.close)(self.db) };
+            self.db = std::ptr::null_mut();
         }
     }
 }
 
-// 💡 SQLiteから宣言済み項目とenv上書きを読む
 #[cfg(unix)]
-fn sqlite_load(ir: &Value, path: &Path) -> VmResult<Value> {
-    use std::ffi::CString;
-    let (sqlite, db) = sqlite_open(path)?;
-    let result = (|| -> VmResult<Value> {
-        let data = Value::empty_object();
-        let sql = CString::new(
-            "SELECT scope, scope_id, field, value \
-             FROM sabalang_store ORDER BY scope, scope_id, field",
-        )
-        .unwrap();
-        let mut stmt: *mut std::ffi::c_void = std::ptr::null_mut();
-        let rc = unsafe {
-            (sqlite.prepare)(
-                db,
-                sql.as_ptr(),
-                -1,
-                &mut stmt,
-                std::ptr::null_mut(),
-            )
-        };
-        if rc != 0 {
-            return fail(sqlite_error(
-                &sqlite,
-                db,
-                std::ptr::null_mut(),
+impl SqliteConn {
+    // 💡 接続を開き、Python版store.pyと同じ表と索引を用意する
+    fn open(path: &Path) -> VmResult<SqliteConn> {
+        use std::ffi::CString;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(parent);
+            }
+        }
+        let sqlite = sqlite_ffi::load().map_err(flow_error)?;
+        let c_path =
+            CString::new(path.to_string_lossy().as_bytes())
+                .map_err(|_| {
+                    flow_error(
+                        "store保存先のパスが不正です。".to_string(),
+                    )
+                })?;
+        let mut db: *mut std::ffi::c_void = std::ptr::null_mut();
+        let rc = unsafe { (sqlite.open)(c_path.as_ptr(), &mut db) };
+        if rc != 0 || db.is_null() {
+            if !db.is_null() {
+                unsafe { (sqlite.close)(db) };
+            }
+            return fail(format!(
+                "SQLite storeを開けません: {}。\
+                 書き込める場所を指定してください。",
+                path.display()
             ));
         }
-        let declared: Vec<(String, String)> = store_field_defs(ir)
-            .iter()
-            .map(|def| {
-                (
-                    str_field(def, "scope"),
-                    str_field(def, "name"),
-                )
-            })
-            .collect();
-        let overrides: Vec<String> =
-            list_field(&field(ir, "bot"), "env_override")
-                .iter()
-                .map(|value| to_text(value))
-                .collect();
-        loop {
-            let rc = unsafe { (sqlite.step)(stmt) };
-            if rc == 101 {
-                break;
-            }
-            if rc != 100 {
-                let message =
-                    sqlite_error(&sqlite, db, std::ptr::null_mut());
-                unsafe { (sqlite.finalize)(stmt) };
-                return fail(message);
-            }
-            let scope = sqlite_column(&sqlite, stmt, 0);
-            let scope_id = sqlite_column(&sqlite, stmt, 1);
-            let field_name = sqlite_column(&sqlite, stmt, 2);
-            let raw = sqlite_column(&sqlite, stmt, 3);
-            let value = JsonParser::parse(&raw)
-                .unwrap_or(Value::Null);
-            if scope == "env_override"
-                && field_name == "state"
-                && overrides.contains(&scope_id)
-            {
-                let map = match data.get("__env_override__") {
-                    Some(value) if value.is_object() => value,
-                    _ => {
-                        let value = Value::empty_object();
-                        data.set("__env_override__", value.clone());
-                        value
-                    }
-                };
-                map.set(&scope_id, normalize_env_state(&value));
-                continue;
-            }
-            if !declared
-                .iter()
-                .any(|(s, f)| s == &scope && f == &field_name)
-            {
-                continue;
-            }
-            if let Some(key) = store_key_of(&scope, &scope_id) {
-                let bucket = match data.get(&key) {
-                    Some(value) if value.is_object() => value,
-                    _ => {
-                        let value = Value::empty_object();
-                        data.set(&key, value.clone());
-                        value
-                    }
-                };
-                bucket.set(&field_name, value);
+        let conn = SqliteConn { sqlite, db };
+        // 💡 複数プロセスで同じファイルを使う前提の設定
+        // 💡 （Python版と同じWAL＋busy_timeout 5秒）
+        conn.exec("PRAGMA journal_mode=WAL")?;
+        conn.exec("PRAGMA busy_timeout=5000")?;
+        conn.create_tables()?;
+        // 💡 保存内容を他人に読まれにくくする（WAL側も含める）
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for suffix in ["", "-wal", "-shm"] {
+                let file = PathBuf::from(format!(
+                    "{}{}",
+                    path.display(),
+                    suffix
+                ));
+                let _ = fs::set_permissions(
+                    file,
+                    fs::Permissions::from_mode(0o600),
+                );
             }
         }
-        unsafe { (sqlite.finalize)(stmt) };
-        Ok(data)
-    })();
-    unsafe { (sqlite.close)(db) };
-    result
-}
+        Ok(conn)
+    }
 
-// 💡 SQLiteへ宣言済み項目とenv上書きを書く
-#[cfg(unix)]
-fn sqlite_save(
-    ir: &Value,
-    path: &Path,
-    data: &Value,
-    shared: bool,
-) -> VmResult<()> {
-    use std::ffi::CString;
-    let (sqlite, db) = sqlite_open(path)?;
-    let result = (|| -> VmResult<()> {
-        let exec = |sql: &str| -> VmResult<()> {
-            let c_sql = CString::new(sql).unwrap();
+    // 💡 Python版_create_tablesと完全互換の表を作る
+    fn create_tables(&self) -> VmResult<()> {
+        self.exec(
+            "CREATE TABLE IF NOT EXISTS sabalang_store (\
+             scope TEXT NOT NULL, scope_id TEXT NOT NULL, \
+             field TEXT NOT NULL, value TEXT NOT NULL, \
+             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, \
+             PRIMARY KEY (scope, scope_id, field))",
+        )?;
+        self.exec(
+            "CREATE TABLE IF NOT EXISTS sabalang_shared_schema (\
+             scope TEXT NOT NULL, field TEXT NOT NULL, \
+             type_name TEXT NOT NULL, default_value TEXT NOT NULL, \
+             PRIMARY KEY (scope, field))",
+        )?;
+        // 💡 旧Rust版の形（履歴・リマインダー）で空の表が残って
+        // 💡 いたら作り直す。データがあれば消さずに明示エラー
+        self.drop_legacy_table(
+            "sabalang_history",
+            &[
+                "id",
+                "name",
+                "guild_id",
+                "member_id",
+                "data",
+                "created_at",
+            ],
+        )?;
+        self.drop_legacy_table(
+            "sabalang_reminders",
+            &[
+                "id",
+                "name",
+                "due_at",
+                "guild_id",
+                "channel_id",
+                "member_id",
+                "guild_name",
+                "channel_name",
+                "member_name",
+                "payload",
+                "status",
+                "created_at",
+            ],
+        )?;
+        self.exec(
+            "CREATE TABLE IF NOT EXISTS sabalang_history (\
+             id INTEGER PRIMARY KEY AUTOINCREMENT, \
+             name TEXT NOT NULL, guild_id TEXT NOT NULL, \
+             member_id TEXT NOT NULL, data TEXT NOT NULL, \
+             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)",
+        )?;
+        self.exec(
+            "CREATE TABLE IF NOT EXISTS sabalang_reminders (\
+             id INTEGER PRIMARY KEY AUTOINCREMENT, \
+             name TEXT NOT NULL, due_at REAL NOT NULL, \
+             guild_id TEXT NOT NULL DEFAULT '', \
+             channel_id TEXT NOT NULL DEFAULT '', \
+             member_id TEXT NOT NULL DEFAULT '', \
+             guild_name TEXT NOT NULL DEFAULT '', \
+             channel_name TEXT NOT NULL DEFAULT '', \
+             member_name TEXT NOT NULL DEFAULT '', \
+             payload TEXT NOT NULL DEFAULT '{}', \
+             status TEXT NOT NULL DEFAULT 'pending', \
+             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)",
+        )?;
+        self.ensure_columns()?;
+        // 💡 索引は列追加の後で作る（旧版DBの列不足で失敗させない）
+        self.exec(
+            "CREATE INDEX IF NOT EXISTS sabalang_history_lookup \
+             ON sabalang_history (name, guild_id, member_id, id)",
+        )?;
+        self.exec(
+            "CREATE INDEX IF NOT EXISTS sabalang_reminders_due \
+             ON sabalang_reminders (status, due_at, id)",
+        )?;
+        Ok(())
+    }
+
+    // 💡 表の列名一覧を読む
+    fn table_columns(
+        &self,
+        table: &str,
+    ) -> VmResult<Vec<String>> {
+        let rows =
+            self.query(&format!("PRAGMA table_info({})", table), &[])?;
+        Ok(rows
+            .iter()
+            .filter_map(|row| row.get(1).cloned().flatten())
+            .collect())
+    }
+
+    // 💡 Python版と形が違う空表だけ作り直す
+    fn drop_legacy_table(
+        &self,
+        table: &str,
+        required: &[&str],
+    ) -> VmResult<()> {
+        let columns = self.table_columns(table)?;
+        if columns.is_empty()
+            || required
+                .iter()
+                .all(|name| columns.iter().any(|saved| saved == name))
+        {
+            return Ok(());
+        }
+        // 💡 列追加で足りる不足（旧Python版）は残して足す
+        let addable = [
+            "updated_at",
+            "created_at",
+            "guild_id",
+            "channel_id",
+            "member_id",
+            "guild_name",
+            "channel_name",
+            "member_name",
+            "payload",
+            "status",
+        ];
+        if required.iter().all(|name| {
+            columns.iter().any(|saved| saved == name)
+                || addable.contains(name)
+        }) {
+            return Ok(());
+        }
+        let rows = self.query(
+            &format!("SELECT COUNT(*) FROM {}", table),
+            &[],
+        )?;
+        let count: i64 = rows
+            .first()
+            .and_then(|row| row.first().cloned().flatten())
+            .and_then(|text| text.parse().ok())
+            .unwrap_or(0);
+        if count > 0 {
+            return fail(format!(
+                "storeの表 {} がPython版と違う形で、データが{}件\
+                 残っています。消さずに止めるので、ファイルを退避\
+                 してから再実行してください。",
+                table, count
+            ));
+        }
+        self.exec(&format!("DROP TABLE {}", table))
+    }
+
+    // 💡 旧版DBへの列追加（Python版_ensure_columns相当）
+    fn ensure_columns(&self) -> VmResult<()> {
+        let wanted: [(&str, &[(&str, &str)]); 3] = [
+            (
+                "sabalang_store",
+                &[("updated_at", "TEXT NOT NULL DEFAULT ''")],
+            ),
+            (
+                "sabalang_history",
+                &[("created_at", "TEXT NOT NULL DEFAULT ''")],
+            ),
+            (
+                "sabalang_reminders",
+                &[
+                    ("guild_id", "TEXT NOT NULL DEFAULT ''"),
+                    ("channel_id", "TEXT NOT NULL DEFAULT ''"),
+                    ("member_id", "TEXT NOT NULL DEFAULT ''"),
+                    ("guild_name", "TEXT NOT NULL DEFAULT ''"),
+                    ("channel_name", "TEXT NOT NULL DEFAULT ''"),
+                    ("member_name", "TEXT NOT NULL DEFAULT ''"),
+                    ("payload", "TEXT NOT NULL DEFAULT '{}'"),
+                    ("status", "TEXT NOT NULL DEFAULT 'pending'"),
+                    ("created_at", "TEXT NOT NULL DEFAULT ''"),
+                ],
+            ),
+        ];
+        for (table, columns) in wanted {
+            let existing = self.table_columns(table)?;
+            for (name, definition) in columns {
+                if !existing.iter().any(|saved| saved == name) {
+                    self.exec(&format!(
+                        "ALTER TABLE {} ADD COLUMN {} {}",
+                        table, name, definition
+                    ))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // 💡 SQLiteのエラー文を読む（値は含めない）
+    fn error_text(
+        &self,
+        err: *mut std::ffi::c_char,
+    ) -> String {
+        unsafe {
+            let ptr = if !err.is_null() {
+                err
+            } else {
+                (self.sqlite.errmsg)(self.db)
+            };
+            let text = if ptr.is_null() {
+                "不明なエラー".to_string()
+            } else {
+                std::ffi::CStr::from_ptr(ptr)
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            if !err.is_null() {
+                (self.sqlite.free)(err as *mut std::ffi::c_void);
+            }
+            format!("SQLite storeの操作に失敗しました: {}", text)
+        }
+    }
+
+    // 💡 競合（locked/busy）かどうか
+    fn is_locked(rc: i32) -> bool {
+        rc == 5 || rc == 6
+    }
+
+    // 💡 SQLを実行する（競合時は少し待って再試行）
+    fn exec(&self, sql: &str) -> VmResult<()> {
+        use std::ffi::CString;
+        let c_sql = CString::new(sql).map_err(|_| {
+            flow_error("storeの操作が不正です。".to_string())
+        })?;
+        let mut delay_ms = 20u64;
+        for attempt in 0..12 {
             let mut err: *mut std::ffi::c_char =
                 std::ptr::null_mut();
             let rc = unsafe {
-                (sqlite.exec)(
-                    db,
+                (self.sqlite.exec)(
+                    self.db,
                     c_sql.as_ptr(),
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
                     &mut err,
                 )
             };
-            if rc != 0 {
-                return fail(sqlite_error(&sqlite, db, err));
+            if rc == 0 {
+                return Ok(());
             }
-            Ok(())
-        };
-        exec("BEGIN IMMEDIATE")?;
-        let inner = (|| -> VmResult<()> {
-            let sql = CString::new(
-                "INSERT INTO sabalang_store\
-                 (scope,scope_id,field,value,updated_at) \
-                 VALUES(?,?,?,?,CURRENT_TIMESTAMP) \
-                 ON CONFLICT(scope,scope_id,field) DO UPDATE SET \
-                 value=excluded.value, \
-                 updated_at=CURRENT_TIMESTAMP",
-            )
-            .unwrap();
+            let message = self.error_text(err);
+            if !Self::is_locked(rc) || attempt == 11 {
+                return fail(message);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(
+                delay_ms,
+            ));
+            delay_ms = (delay_ms * 2).min(500);
+        }
+        unreachable!()
+    }
+
+    // 💡 値をバインドする
+    fn bind(
+        &self,
+        stmt: *mut std::ffi::c_void,
+        params: &[SqlParam],
+    ) -> Result<(), i32> {
+        for (index, param) in params.iter().enumerate() {
+            let pos = (index + 1) as i32;
+            let rc = unsafe {
+                match param {
+                    SqlParam::Text(text) => (self.sqlite.bind_text)(
+                        stmt,
+                        pos,
+                        text.as_ptr() as *const std::ffi::c_char,
+                        text.len() as i32,
+                        (-1isize) as *mut std::ffi::c_void,
+                    ),
+                    SqlParam::Int(number) => {
+                        (self.sqlite.bind_int)(stmt, pos, *number)
+                    }
+                    SqlParam::Real(number) => {
+                        (self.sqlite.bind_double)(stmt, pos, *number)
+                    }
+                }
+            };
+            if rc != 0 {
+                return Err(rc);
+            }
+        }
+        Ok(())
+    }
+
+    // 💡 文を用意して1回実行し、行と変更件数を返す
+    fn run(
+        &self,
+        sql: &str,
+        params: &[SqlParam],
+    ) -> VmResult<(Vec<Vec<Option<String>>>, i64)> {
+        use std::ffi::CString;
+        let c_sql = CString::new(sql).map_err(|_| {
+            flow_error("storeの操作が不正です。".to_string())
+        })?;
+        let mut delay_ms = 20u64;
+        for attempt in 0..12 {
             let mut stmt: *mut std::ffi::c_void =
                 std::ptr::null_mut();
             let rc = unsafe {
-                (sqlite.prepare)(
-                    db,
-                    sql.as_ptr(),
+                (self.sqlite.prepare)(
+                    self.db,
+                    c_sql.as_ptr(),
                     -1,
                     &mut stmt,
                     std::ptr::null_mut(),
                 )
             };
             if rc != 0 {
-                return fail(sqlite_error(
-                    &sqlite,
-                    db,
-                    std::ptr::null_mut(),
-                ));
+                if Self::is_locked(rc) && attempt < 11 {
+                    std::thread::sleep(
+                        std::time::Duration::from_millis(delay_ms),
+                    );
+                    delay_ms = (delay_ms * 2).min(500);
+                    continue;
+                }
+                return fail(self.error_text(std::ptr::null_mut()));
             }
-            let write_row = |scope: &str,
-                                 scope_id: &str,
-                                 field_name: &str,
-                                 value: &Value|
-             -> VmResult<()> {
-                let raw = to_json(value).map_err(flow_error)?;
-                for (index, text) in
-                    [scope, scope_id, field_name, raw.as_str()]
-                        .iter()
-                        .enumerate()
-                {
-                    if sqlite_bind(
-                        &sqlite,
-                        stmt,
-                        (index + 1) as i32,
-                        text,
-                    ) != 0
+            if let Err(rc) = self.bind(stmt, params) {
+                unsafe { (self.sqlite.finalize)(stmt) };
+                if Self::is_locked(rc) && attempt < 11 {
+                    std::thread::sleep(
+                        std::time::Duration::from_millis(delay_ms),
+                    );
+                    delay_ms = (delay_ms * 2).min(500);
+                    continue;
+                }
+                return fail(self.error_text(std::ptr::null_mut()));
+            }
+            let mut rows: Vec<Vec<Option<String>>> = Vec::new();
+            let mut failure: Option<i32> = None;
+            loop {
+                let rc = unsafe { (self.sqlite.step)(stmt) };
+                if rc == 101 {
+                    break;
+                }
+                if rc != 100 {
+                    failure = Some(rc);
+                    break;
+                }
+                let count =
+                    unsafe { (self.sqlite.column_count)(stmt) };
+                let mut row: Vec<Option<String>> = Vec::new();
+                for index in 0..count {
+                    let ptr = unsafe {
+                        (self.sqlite.column_text)(stmt, index)
+                    };
+                    if ptr.is_null() {
+                        row.push(None);
+                    } else {
+                        row.push(Some(unsafe {
+                            std::ffi::CStr::from_ptr(
+                                ptr as *const std::ffi::c_char,
+                            )
+                            .to_string_lossy()
+                            .into_owned()
+                        }));
+                    }
+                }
+                rows.push(row);
+            }
+            let changes =
+                unsafe { (self.sqlite.changes)(self.db) } as i64;
+            unsafe { (self.sqlite.finalize)(stmt) };
+            match failure {
+                None => return Ok((rows, changes)),
+                Some(rc) if Self::is_locked(rc) && attempt < 11 => {
+                    std::thread::sleep(
+                        std::time::Duration::from_millis(delay_ms),
+                    );
+                    delay_ms = (delay_ms * 2).min(500);
+                }
+                Some(_) => {
+                    return fail(
+                        self.error_text(std::ptr::null_mut()),
+                    );
+                }
+            }
+        }
+        unreachable!()
+    }
+
+    // 💡 行を読む
+    fn query(
+        &self,
+        sql: &str,
+        params: &[SqlParam],
+    ) -> VmResult<Vec<Vec<Option<String>>>> {
+        Ok(self.run(sql, params)?.0)
+    }
+
+    // 💡 書き込んで変更件数を返す
+    fn execute(
+        &self,
+        sql: &str,
+        params: &[SqlParam],
+    ) -> VmResult<i64> {
+        Ok(self.run(sql, params)?.1)
+    }
+
+    // 💡 直前に挿入した行のID
+    fn last_id(&self) -> i64 {
+        unsafe { (self.sqlite.last_id)(self.db) }
+    }
+}
+
+// 💡 接続はプロセス内で使い回す（項目ごとの開閉とDDL競合を避ける）
+// 💡 読み書きは都度行うので他プロセスの変更はそのまま見える
+#[cfg(unix)]
+thread_local! {
+    static SQLITE_CONNS: RefCell<HashMap<PathBuf, Rc<SqliteConn>>> =
+        RefCell::new(HashMap::new());
+}
+
+// 💡 キャッシュ済み接続を返す（無ければ開いて表を用意する）
+#[cfg(unix)]
+fn sqlite_conn(path: &Path) -> VmResult<Rc<SqliteConn>> {
+    if let Some(conn) = SQLITE_CONNS.with(|conns| {
+        conns.borrow().get(path).cloned()
+    }) {
+        return Ok(conn);
+    }
+    let conn = Rc::new(SqliteConn::open(path)?);
+    SQLITE_CONNS.with(|conns| {
+        conns
+            .borrow_mut()
+            .insert(path.to_path_buf(), conn.clone());
+    });
+    Ok(conn)
+}
+
+// 💡 SQLite保存先の表を用意する（起動時確認）
+#[cfg(unix)]
+fn sqlite_prepare(path: &Path) -> VmResult<()> {
+    sqlite_conn(path).map(|_| ())
+}
+
+// 💡 store項目を1件読む（Python版get相当）
+#[cfg(unix)]
+fn sqlite_get_row(
+    path: &Path,
+    scope: &str,
+    scope_id: &str,
+    field_name: &str,
+) -> VmResult<Option<Value>> {
+    let conn = sqlite_conn(path)?;
+    let rows = conn.query(
+        "SELECT value FROM sabalang_store \
+         WHERE scope=? AND scope_id=? AND field=?",
+        &[
+            SqlParam::Text(scope.to_string()),
+            SqlParam::Text(scope_id.to_string()),
+            SqlParam::Text(field_name.to_string()),
+        ],
+    )?;
+    match rows.first() {
+        Some(row) => match &row[0] {
+            Some(raw) => JsonParser::parse(raw).map(Some).map_err(
+                |_| {
+                    flow_error(format!(
+                        "store の保存内容が壊れています。（{}.{}）",
+                        scope, field_name
+                    ))
+                },
+            ),
+            None => Ok(None),
+        },
+        None => Ok(None),
+    }
+}
+
+// 💡 store項目を1件書く（Python版set相当）
+#[cfg(unix)]
+fn sqlite_set_row(
+    path: &Path,
+    scope: &str,
+    scope_id: &str,
+    field_name: &str,
+    value: &Value,
+) -> VmResult<()> {
+    let conn = sqlite_conn(path)?;
+    conn.execute(
+        "INSERT INTO sabalang_store (scope, scope_id, field, value) \
+         VALUES (?, ?, ?, ?) \
+         ON CONFLICT(scope, scope_id, field) \
+         DO UPDATE SET value=excluded.value, \
+         updated_at=CURRENT_TIMESTAMP",
+        &[
+            SqlParam::Text(scope.to_string()),
+            SqlParam::Text(scope_id.to_string()),
+            SqlParam::Text(field_name.to_string()),
+            SqlParam::Text(to_json(value).map_err(flow_error)?),
+        ],
+    )?;
+    Ok(())
+}
+
+// 💡 store項目を1件消す（Python版delete相当）
+#[cfg(unix)]
+fn sqlite_delete_row(
+    path: &Path,
+    scope: &str,
+    scope_id: &str,
+    field_name: &str,
+) -> VmResult<()> {
+    let conn = sqlite_conn(path)?;
+    conn.execute(
+        "DELETE FROM sabalang_store \
+         WHERE scope=? AND scope_id=? AND field=?",
+        &[
+            SqlParam::Text(scope.to_string()),
+            SqlParam::Text(scope_id.to_string()),
+            SqlParam::Text(field_name.to_string()),
+        ],
+    )?;
+    Ok(())
+}
+
+// 💡 保存済み項目を列挙する（Python版entries相当）
+#[cfg(unix)]
+fn sqlite_entries(
+    path: &Path,
+    scope: &str,
+    field_name: &str,
+) -> VmResult<Vec<(String, Value)>> {
+    let conn = sqlite_conn(path)?;
+    let rows = conn.query(
+        "SELECT scope_id, value FROM sabalang_store \
+         WHERE scope=? AND field=?",
+        &[
+            SqlParam::Text(scope.to_string()),
+            SqlParam::Text(field_name.to_string()),
+        ],
+    )?;
+    let mut result: Vec<(String, Value)> = Vec::new();
+    for row in rows {
+        let scope_id = row[0].clone().unwrap_or_default();
+        let raw = row[1].clone().unwrap_or_default();
+        let value = JsonParser::parse(&raw).map_err(|_| {
+            flow_error(format!(
+                "store の保存内容が壊れています。（{}.{}）",
+                scope, field_name
+            ))
+        })?;
+        result.push((scope_id, value));
+    }
+    Ok(result)
+}
+
+// 💡 共有storeの定義を登録し、食い違いを弾く
+// 💡 （Python版register_shared_schema相当。登録と検査は同じ取引）
+#[cfg(unix)]
+fn sqlite_register_shared_schema(
+    ir: &Value,
+    path: &Path,
+) -> VmResult<()> {
+    let conn = sqlite_conn(path)?;
+    conn.exec("BEGIN IMMEDIATE")?;
+    let inner = (|| -> VmResult<()> {
+        for history in list_field(ir, "histories") {
+            if !bool_field(&history, "shared") {
+                continue;
+            }
+            let name = str_field(&history, "name");
+            let limit =
+                field(&history, "limit").as_num().unwrap_or(0.0);
+            let rows = conn.query(
+                "SELECT type_name, default_value \
+                 FROM sabalang_shared_schema \
+                 WHERE scope=? AND field=?",
+                &[
+                    SqlParam::Text("history".to_string()),
+                    SqlParam::Text(name.clone()),
+                ],
+            )?;
+            match rows.first() {
+                None => {
+                    conn.execute(
+                        "INSERT INTO sabalang_shared_schema \
+                         (scope, field, type_name, default_value) \
+                         VALUES (?, ?, ?, ?)",
+                        &[
+                            SqlParam::Text("history".to_string()),
+                            SqlParam::Text(name),
+                            SqlParam::Text("history".to_string()),
+                            SqlParam::Text(format_number(limit)),
+                        ],
+                    )?;
+                }
+                Some(row) => {
+                    let registered_type =
+                        row[0].clone().unwrap_or_default();
+                    let registered_limit: f64 = row[1]
+                        .clone()
+                        .unwrap_or_default()
+                        .parse()
+                        .map_err(|_| {
+                            flow_error(format!(
+                                "共有履歴の登録済み定義が\
+                                 壊れています。（{}）",
+                                name
+                            ))
+                        })?;
+                    if registered_type != "history"
+                        || registered_limit != limit
                     {
-                        return fail(sqlite_error(
-                            &sqlite,
-                            db,
-                            std::ptr::null_mut(),
+                        return fail(format!(
+                            "共有履歴 {} の limit が、共有先に登録済みの\
+                             定義と合いません（登録済み: limit {} / \
+                             このBot: limit {}）。共有するBot同士で \
+                             limit をそろえてください。",
+                            name,
+                            format_number(registered_limit),
+                            format_number(limit)
                         ));
                     }
                 }
-                let rc = unsafe { (sqlite.step)(stmt) };
-                unsafe {
-                    (sqlite.reset)(stmt);
-                    (sqlite.clear_bindings)(stmt);
-                }
-                if rc != 101 {
-                    return fail(sqlite_error(
-                        &sqlite,
-                        db,
-                        std::ptr::null_mut(),
-                    ));
-                }
-                Ok(())
-            };
-            let outcome = (|| -> VmResult<()> {
-                for def in store_field_defs(ir) {
-                    if bool_field(&def, "shared") != shared {
-                        continue;
-                    }
-                    let scope = str_field(&def, "scope");
-                    let field_name = str_field(&def, "name");
-                    for (key, bucket) in data.entries() {
-                        if !bucket.is_object() {
-                            continue;
-                        }
-                        let Some((bucket_scope, scope_id)) =
-                            store_scope_of(&key)
-                        else {
-                            continue;
-                        };
-                        if bucket_scope != scope {
-                            continue;
-                        }
-                        if let Some(value) =
-                            bucket.get(&field_name)
-                        {
-                            write_row(
-                                &scope,
-                                &scope_id,
-                                &field_name,
-                                &value,
-                            )?;
-                        }
-                    }
-                }
-                if shared {
-                    let overrides =
-                        field(data, "__env_override__");
-                    for (name, state) in overrides.entries() {
-                        write_row(
-                            "env_override",
-                            &name,
-                            "state",
-                            &normalize_env_state(&state),
-                        )?;
-                    }
-                }
-                Ok(())
-            })();
-            unsafe { (sqlite.finalize)(stmt) };
-            outcome
-        })();
-        match inner {
-            Ok(()) => exec("COMMIT"),
-            Err(flow) => {
-                let _ = exec("ROLLBACK");
-                Err(flow)
             }
         }
+        for def in store_field_defs(ir) {
+            if !bool_field(&def, "shared") {
+                continue;
+            }
+            let scope = str_field(&def, "scope");
+            let name = str_field(&def, "name");
+            let type_name = str_field(&def, "type");
+            let default = field(&def, "default");
+            let rows = conn.query(
+                "SELECT type_name, default_value \
+                 FROM sabalang_shared_schema \
+                 WHERE scope=? AND field=?",
+                &[
+                    SqlParam::Text(scope.clone()),
+                    SqlParam::Text(name.clone()),
+                ],
+            )?;
+            match rows.first() {
+                None => {
+                    conn.execute(
+                        "INSERT INTO sabalang_shared_schema \
+                         (scope, field, type_name, default_value) \
+                         VALUES (?, ?, ?, ?)",
+                        &[
+                            SqlParam::Text(scope),
+                            SqlParam::Text(name),
+                            SqlParam::Text(type_name),
+                            SqlParam::Text(
+                                to_json(&default)
+                                    .map_err(flow_error)?,
+                            ),
+                        ],
+                    )?;
+                }
+                Some(row) => {
+                    let registered_type =
+                        row[0].clone().unwrap_or_default();
+                    let registered_default = JsonParser::parse(
+                        &row[1].clone().unwrap_or_default(),
+                    )
+                    .map_err(|_| {
+                        flow_error(format!(
+                            "共有storeの登録済み定義が\
+                             壊れています。（{}.{}）",
+                            scope, name
+                        ))
+                    })?;
+                    if registered_type != type_name
+                        || !registered_default.deep_eq(&default)
+                    {
+                        return fail(format!(
+                            "共有store {}.{} の定義が、共有先に\
+                             登録済みの定義と合いません（登録済み: {} \
+                             default {} / このBot: {} default {}）。\
+                             共有するBot同士で型と default を\
+                             そろえてください。",
+                            scope,
+                            name,
+                            registered_type,
+                            to_json(&registered_default)
+                                .unwrap_or_default(),
+                            type_name,
+                            to_json(&default).unwrap_or_default()
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
     })();
-    unsafe { (sqlite.close)(db) };
-    result
+    match inner {
+        Ok(()) => conn.exec("COMMIT"),
+        Err(flow) => {
+            let _ = conn.exec("ROLLBACK");
+            Err(flow)
+        }
+    }
+}
+
+// 💡 履歴へ追記して間引く（Python版append_history相当）
+#[cfg(unix)]
+fn sqlite_append_history(
+    path: &Path,
+    name: &str,
+    guild_id: &str,
+    member_id: &str,
+    data: &Value,
+    limit: i64,
+    created_at: &str,
+) -> VmResult<Value> {
+    let conn = sqlite_conn(path)?;
+    conn.exec("BEGIN IMMEDIATE")?;
+    let inner = (|| -> VmResult<i64> {
+        conn.execute(
+            "INSERT INTO sabalang_history \
+             (name, guild_id, member_id, data, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
+            &[
+                SqlParam::Text(name.to_string()),
+                SqlParam::Text(guild_id.to_string()),
+                SqlParam::Text(member_id.to_string()),
+                SqlParam::Text(
+                    to_json(data).map_err(flow_error)?,
+                ),
+                SqlParam::Text(created_at.to_string()),
+            ],
+        )?;
+        let record_id = conn.last_id();
+        conn.execute(
+            "DELETE FROM sabalang_history WHERE name=? \
+             AND guild_id=? AND id NOT IN (\
+             SELECT id FROM sabalang_history WHERE name=? \
+             AND guild_id=? ORDER BY id DESC LIMIT ?)",
+            &[
+                SqlParam::Text(name.to_string()),
+                SqlParam::Text(guild_id.to_string()),
+                SqlParam::Text(name.to_string()),
+                SqlParam::Text(guild_id.to_string()),
+                SqlParam::Int(limit),
+            ],
+        )?;
+        Ok(record_id)
+    })();
+    let record_id = match inner {
+        Ok(id) => {
+            conn.exec("COMMIT")?;
+            id
+        }
+        Err(flow) => {
+            let _ = conn.exec("ROLLBACK");
+            return Err(flow);
+        }
+    };
+    let record = Value::empty_object();
+    for (key, value) in data.entries() {
+        record.set(&key, value.deep_clone());
+    }
+    record.set("id", Value::Num(record_id as f64));
+    record.set("guild_id", Value::Str(guild_id.to_string()));
+    record.set("member_id", Value::Str(member_id.to_string()));
+    record.set("created_at", Value::Str(created_at.to_string()));
+    Ok(record)
+}
+
+// 💡 履歴を新しい順に読む（Python版list_history相当）
+#[cfg(unix)]
+fn sqlite_list_history(
+    path: &Path,
+    name: &str,
+    guild_id: &str,
+    member_id: Option<&str>,
+    limit: i64,
+) -> VmResult<Vec<Value>> {
+    let conn = sqlite_conn(path)?;
+    let mut sql = "SELECT id, guild_id, member_id, data, created_at \
+                   FROM sabalang_history WHERE name=? AND guild_id=?"
+        .to_string();
+    let mut params = vec![
+        SqlParam::Text(name.to_string()),
+        SqlParam::Text(guild_id.to_string()),
+    ];
+    if let Some(member_id) = member_id {
+        sql.push_str(" AND member_id=?");
+        params.push(SqlParam::Text(member_id.to_string()));
+    }
+    sql.push_str(" ORDER BY id DESC LIMIT ?");
+    params.push(SqlParam::Int(limit));
+    let rows = conn.query(&sql, &params)?;
+    let mut result: Vec<Value> = Vec::new();
+    for row in rows {
+        let data = JsonParser::parse(
+            &row[3].clone().unwrap_or_default(),
+        )
+        .map_err(|_| {
+            flow_error(format!(
+                "履歴 {} の保存内容が壊れています。",
+                name
+            ))
+        })?;
+        let record = Value::empty_object();
+        for (key, value) in data.entries() {
+            record.set(&key, value);
+        }
+        let id: f64 = row[0]
+            .clone()
+            .unwrap_or_default()
+            .parse()
+            .unwrap_or(0.0);
+        record.set("id", Value::Num(id));
+        record.set(
+            "guild_id",
+            Value::Str(row[1].clone().unwrap_or_default()),
+        );
+        record.set(
+            "member_id",
+            Value::Str(row[2].clone().unwrap_or_default()),
+        );
+        record.set(
+            "created_at",
+            Value::Str(row[4].clone().unwrap_or_default()),
+        );
+        result.push(record);
+    }
+    Ok(result)
+}
+
+// 💡 履歴の件数を数える（Python版count_history相当）
+#[cfg(unix)]
+fn sqlite_count_history(
+    path: &Path,
+    name: &str,
+    guild_id: &str,
+    member_id: Option<&str>,
+) -> VmResult<i64> {
+    let conn = sqlite_conn(path)?;
+    let mut sql = "SELECT COUNT(*) FROM sabalang_history \
+                   WHERE name=? AND guild_id=?"
+        .to_string();
+    let mut params = vec![
+        SqlParam::Text(name.to_string()),
+        SqlParam::Text(guild_id.to_string()),
+    ];
+    if let Some(member_id) = member_id {
+        sql.push_str(" AND member_id=?");
+        params.push(SqlParam::Text(member_id.to_string()));
+    }
+    let rows = conn.query(&sql, &params)?;
+    Ok(rows
+        .first()
+        .and_then(|row| row.first().cloned().flatten())
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(0))
+}
+
+// 💡 リマインダー行をレコードへそろえる
+#[cfg(unix)]
+fn reminder_row_record(row: &[Option<String>]) -> Value {
+    let text = |index: usize| -> String {
+        row.get(index).cloned().flatten().unwrap_or_default()
+    };
+    let payload = JsonParser::parse(&text(9))
+        .unwrap_or_else(|_| Value::empty_object());
+    let record = Value::empty_object();
+    record.set("id", Value::Str(text(0)));
+    record.set("name", Value::Str(text(1)));
+    record.set(
+        "due_at",
+        Value::Num(text(2).parse().unwrap_or(0.0)),
+    );
+    record.set("guild_id", Value::Str(text(3)));
+    record.set("channel_id", Value::Str(text(4)));
+    record.set("member_id", Value::Str(text(5)));
+    record.set("guild_name", Value::Str(text(6)));
+    record.set("channel_name", Value::Str(text(7)));
+    record.set("member_name", Value::Str(text(8)));
+    record.set(
+        "payload",
+        if payload.is_object() {
+            payload
+        } else {
+            Value::empty_object()
+        },
+    );
+    record.set("status", Value::Str(text(10)));
+    record.set("created_at", Value::Str(text(11)));
+    record
+}
+
+// 💡 未実行リマインダーを読む（Python版list_reminders相当）
+#[cfg(unix)]
+fn sqlite_list_reminders(path: &Path) -> VmResult<Vec<Value>> {
+    let conn = sqlite_conn(path)?;
+    let rows = conn.query(
+        "SELECT id, name, due_at, guild_id, channel_id, member_id, \
+         guild_name, channel_name, member_name, payload, status, \
+         created_at FROM sabalang_reminders \
+         WHERE status='pending' ORDER BY due_at, id",
+        &[],
+    )?;
+    Ok(rows.iter().map(|row| reminder_row_record(row)).collect())
+}
+
+// 💡 リマインダーを1件入れる（Python版schedule_reminder相当）
+#[cfg(unix)]
+fn sqlite_insert_reminder(
+    path: &Path,
+    row: &Value,
+) -> VmResult<String> {
+    let conn = sqlite_conn(path)?;
+    conn.execute(
+        "INSERT INTO sabalang_reminders (name, due_at, guild_id, \
+         channel_id, member_id, guild_name, channel_name, \
+         member_name, payload, status, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
+        &[
+            SqlParam::Text(str_field(row, "name")),
+            SqlParam::Real(
+                field(row, "due_at").as_num().unwrap_or(0.0),
+            ),
+            SqlParam::Text(str_field(row, "guild_id")),
+            SqlParam::Text(str_field(row, "channel_id")),
+            SqlParam::Text(str_field(row, "member_id")),
+            SqlParam::Text(str_field(row, "guild_name")),
+            SqlParam::Text(str_field(row, "channel_name")),
+            SqlParam::Text(str_field(row, "member_name")),
+            SqlParam::Text(
+                to_json(&field(row, "payload"))
+                    .map_err(flow_error)?,
+            ),
+            SqlParam::Text(str_field(row, "created_at")),
+        ],
+    )?;
+    Ok(conn.last_id().to_string())
+}
+
+// 💡 リマインダーを取り消す（Python版cancel_reminder相当）
+#[cfg(unix)]
+fn sqlite_cancel_reminder(
+    path: &Path,
+    reminder_id: &str,
+    guild_id: Option<&str>,
+    member_id: Option<&str>,
+) -> VmResult<bool> {
+    let conn = sqlite_conn(path)?;
+    let mut sql = "UPDATE sabalang_reminders \
+                   SET status='cancelled' \
+                   WHERE id=? AND status='pending'"
+        .to_string();
+    let mut params = vec![match reminder_id.parse::<i64>() {
+        Ok(id) => SqlParam::Int(id),
+        Err(_) => SqlParam::Text(reminder_id.to_string()),
+    }];
+    if let Some(guild_id) = guild_id {
+        sql.push_str(" AND guild_id=?");
+        params.push(SqlParam::Text(guild_id.to_string()));
+    }
+    if let Some(member_id) = member_id {
+        sql.push_str(" AND member_id=?");
+        params.push(SqlParam::Text(member_id.to_string()));
+    }
+    Ok(conn.execute(&sql, &params)? > 0)
+}
+
+// 💡 実行済みリマインダーを落とす（未実行の分だけ）
+#[cfg(unix)]
+fn sqlite_finish_reminders(
+    path: &Path,
+    ids: &[String],
+) -> VmResult<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let conn = sqlite_conn(path)?;
+    let placeholders = ids
+        .iter()
+        .map(|_| "?")
+        .collect::<Vec<_>>()
+        .join(",");
+    let params: Vec<SqlParam> = ids
+        .iter()
+        .map(|id| match id.parse::<i64>() {
+            Ok(number) => SqlParam::Int(number),
+            Err(_) => SqlParam::Text(id.clone()),
+        })
+        .collect();
+    conn.execute(
+        &format!(
+            "UPDATE sabalang_reminders SET status='done' \
+             WHERE status='pending' AND id IN ({})",
+            placeholders
+        ),
+        &params,
+    )?;
+    // 💡 古い実行済み・取消済みは掃除する（Python版claim相当）
+    conn.execute(
+        "DELETE FROM sabalang_reminders \
+         WHERE status!='pending' AND due_at<?",
+        &[SqlParam::Real(now_seconds() - 7.0 * 86400.0)],
+    )?;
+    Ok(())
+}
+
+// 💡 期限切れを落とす（Python版drop_overdue_reminders相当）
+#[cfg(unix)]
+fn sqlite_drop_overdue_reminders(
+    path: &Path,
+    now: f64,
+) -> VmResult<()> {
+    let conn = sqlite_conn(path)?;
+    conn.execute(
+        "UPDATE sabalang_reminders SET status='skipped' \
+         WHERE status='pending' AND due_at<=?",
+        &[SqlParam::Real(now)],
+    )?;
+    Ok(())
 }
 
 // 💡 非UnixではSQLiteを使えない旨を明示する
 #[cfg(not(unix))]
-fn sqlite_load(_ir: &Value, _path: &Path) -> VmResult<Value> {
+fn sqlite_unavailable<T>() -> VmResult<T> {
     fail(
-        "SQLite storeはこのビルドでは使えません。JSON保存先を\\
+        "SQLite storeはこのビルドでは使えません。JSON保存先を\
          使ってください。（黙ってJSONへは切り替えません）"
             .to_string(),
     )
 }
 
-// 💡 非UnixではSQLiteを使えない旨を明示する
+// 💡 非Unix向けの受け口（表の用意）
 #[cfg(not(unix))]
-fn sqlite_save(
+fn sqlite_prepare(_path: &Path) -> VmResult<()> {
+    sqlite_unavailable()
+}
+
+// 💡 非Unix向けの受け口（項目の読み取り）
+#[cfg(not(unix))]
+fn sqlite_get_row(
+    _path: &Path,
+    _scope: &str,
+    _scope_id: &str,
+    _field_name: &str,
+) -> VmResult<Option<Value>> {
+    sqlite_unavailable()
+}
+
+// 💡 非Unix向けの受け口（項目の書き込み）
+#[cfg(not(unix))]
+fn sqlite_set_row(
+    _path: &Path,
+    _scope: &str,
+    _scope_id: &str,
+    _field_name: &str,
+    _value: &Value,
+) -> VmResult<()> {
+    sqlite_unavailable()
+}
+
+// 💡 非Unix向けの受け口（項目の削除）
+#[cfg(not(unix))]
+fn sqlite_delete_row(
+    _path: &Path,
+    _scope: &str,
+    _scope_id: &str,
+    _field_name: &str,
+) -> VmResult<()> {
+    sqlite_unavailable()
+}
+
+// 💡 非Unix向けの受け口（項目の列挙）
+#[cfg(not(unix))]
+fn sqlite_entries(
+    _path: &Path,
+    _scope: &str,
+    _field_name: &str,
+) -> VmResult<Vec<(String, Value)>> {
+    sqlite_unavailable()
+}
+
+// 💡 非Unix向けの受け口（共有定義の登録）
+#[cfg(not(unix))]
+fn sqlite_register_shared_schema(
     _ir: &Value,
     _path: &Path,
-    _data: &Value,
-    _shared: bool,
 ) -> VmResult<()> {
-    fail(
-        "SQLite storeはこのビルドでは使えません。JSON保存先を\\
-         使ってください。（黙ってJSONへは切り替えません）"
-            .to_string(),
-    )
+    sqlite_unavailable()
+}
+
+// 💡 非Unix向けの受け口（履歴の追記）
+#[cfg(not(unix))]
+fn sqlite_append_history(
+    _path: &Path,
+    _name: &str,
+    _guild_id: &str,
+    _member_id: &str,
+    _data: &Value,
+    _limit: i64,
+    _created_at: &str,
+) -> VmResult<Value> {
+    sqlite_unavailable()
+}
+
+// 💡 非Unix向けの受け口（履歴の読み取り）
+#[cfg(not(unix))]
+fn sqlite_list_history(
+    _path: &Path,
+    _name: &str,
+    _guild_id: &str,
+    _member_id: Option<&str>,
+    _limit: i64,
+) -> VmResult<Vec<Value>> {
+    sqlite_unavailable()
+}
+
+// 💡 非Unix向けの受け口（履歴の件数）
+#[cfg(not(unix))]
+fn sqlite_count_history(
+    _path: &Path,
+    _name: &str,
+    _guild_id: &str,
+    _member_id: Option<&str>,
+) -> VmResult<i64> {
+    sqlite_unavailable()
+}
+
+// 💡 非Unix向けの受け口（リマインダーの読み取り）
+#[cfg(not(unix))]
+fn sqlite_list_reminders(_path: &Path) -> VmResult<Vec<Value>> {
+    sqlite_unavailable()
+}
+
+// 💡 非Unix向けの受け口（リマインダーの追加）
+#[cfg(not(unix))]
+fn sqlite_insert_reminder(
+    _path: &Path,
+    _row: &Value,
+) -> VmResult<String> {
+    sqlite_unavailable()
+}
+
+// 💡 非Unix向けの受け口（リマインダーの取消）
+#[cfg(not(unix))]
+fn sqlite_cancel_reminder(
+    _path: &Path,
+    _reminder_id: &str,
+    _guild_id: Option<&str>,
+    _member_id: Option<&str>,
+) -> VmResult<bool> {
+    sqlite_unavailable()
+}
+
+// 💡 非Unix向けの受け口（リマインダーの完了）
+#[cfg(not(unix))]
+fn sqlite_finish_reminders(
+    _path: &Path,
+    _ids: &[String],
+) -> VmResult<()> {
+    sqlite_unavailable()
+}
+
+// 💡 非Unix向けの受け口（期限切れの破棄）
+#[cfg(not(unix))]
+fn sqlite_drop_overdue_reminders(
+    _path: &Path,
+    _now: f64,
+) -> VmResult<()> {
+    sqlite_unavailable()
 }
 
 // 📌 入口
@@ -8909,5 +11376,540 @@ fn main() {
     match to_json(&Value::list(vm.actions.clone())) {
         Ok(json) => println!("{}", json),
         Err(message) => exit_with_error(&message),
+    }
+}
+
+// 📌 store系P0の回帰テスト
+// 🧪 Python版DB互換・共有store競合・session/history永続化
+#[cfg(all(test, unix))]
+mod store_p0_tests {
+    use super::*;
+
+    // 🧪 テスト用の一時フォルダを作る
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "saba-store-p0-{}-{}-{}",
+            name,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("一時フォルダを作れる");
+        dir
+    }
+
+    // 🧪 テスト用IRを作る（コマンドは名前と本文の組）
+    fn make_ir(
+        commands: &[(&str, &str)],
+        stores: &str,
+        histories: &str,
+        reminders: &str,
+    ) -> Value {
+        let command_json: Vec<String> = commands
+            .iter()
+            .map(|(name, body)| {
+                format!(
+                    "{{\"name\":\"{}\",\"path\":[\"{}\"],\
+                     \"options\":[],\"body\":{}}}",
+                    name, name, body
+                )
+            })
+            .collect();
+        JsonParser::parse(&format!(
+            "{{\"format\":\"sabalang-ir\",\"version\":5,\
+             \"bot\":{{\"name\":\"t\",\"intents\":[\"guilds\"],\
+             \"timezone\":\"Asia/Tokyo\",\
+             \"reminder_restart\":\"fire\",\
+             \"env_allow\":[\"TEST_IDS\"],\
+             \"env_override\":[\"TEST_IDS\"]}},\
+             \"handlers\":[],\"commands\":[{}],\"stores\":{},\
+             \"command_groups\":[],\"schedules\":[],\"modals\":[],\
+             \"context_menus\":[],\"prefix_commands\":[],\
+             \"reminders\":{},\"histories\":{},\"functions\":[]}}",
+            command_json.join(","),
+            stores,
+            reminders,
+            histories
+        ))
+        .expect("テストIRを読める")
+    }
+
+    // 🧪 ログ出力の文字列一覧を取り出す
+    fn log_texts(vm: &Vm) -> Vec<String> {
+        vm.actions
+            .iter()
+            .filter(|action| str_field(action, "kind") == "log")
+            .map(|action| str_field(action, "text"))
+            .collect()
+    }
+
+    // 🧪 guild_store項目への代入文を作る
+    fn assign(field_name: &str, op: &str, value: &str) -> String {
+        format!(
+            "{{\"op\":\"assign_property\",\"target\":\
+             {{\"kind\":\"var\",\"name\":\"guild_store\"}},\
+             \"name\":\"{}\",\"assign_op\":\"{}\",\"value\":\
+             {{\"kind\":\"literal\",\"value\":{}}}}}",
+            field_name, op, value
+        )
+    }
+
+    // 🧪 guild_store項目のログ文を作る
+    fn log_field(field_name: &str) -> String {
+        format!(
+            "{{\"op\":\"log\",\"value\":{{\"kind\":\"template\",\
+             \"parts\":[{{\"kind\":\"property\",\"name\":\"{}\",\
+             \"target\":{{\"kind\":\"var\",\
+             \"name\":\"guild_store\"}}}}]}}}}",
+            field_name
+        )
+    }
+
+    const STORES: &str = "[{\"scope\":\"guild\",\"fields\":[\
+        {\"name\":\"counter\",\"type\":\"number\",\"default\":0,\
+         \"has_default\":true,\"shared\":false},\
+        {\"name\":\"shared_a\",\"type\":\"number\",\"default\":0,\
+         \"has_default\":true,\"shared\":true},\
+        {\"name\":\"shared_b\",\"type\":\"number\",\"default\":0,\
+         \"has_default\":true,\"shared\":true}]}]";
+
+    // 🧪 Python版が作った形のDBを開けて、書き戻しも互換なこと
+    #[test]
+    fn python_db_compat() {
+        let dir = temp_dir("python-compat");
+        let private = dir.join("private.db");
+        let shared = dir.join("shared.db");
+        // 🧪 Python版store.pyのDDLで既存DBを用意する
+        for path in [&private, &shared] {
+            let conn = SqliteConn::open(path).expect("開ける");
+            conn.exec(
+                "INSERT INTO sabalang_store \
+                 (scope, scope_id, field, value) VALUES \
+                 ('guild', 'dry-run-guild', 'counter', '41')",
+            )
+            .expect("入る");
+        }
+        {
+            let conn = SqliteConn::open(&shared).expect("開ける");
+            conn.execute(
+                "INSERT INTO sabalang_store \
+                 (scope, scope_id, field, value) VALUES \
+                 (?, ?, ?, ?)",
+                &[
+                    SqlParam::Text("guild".to_string()),
+                    SqlParam::Text("dry-run-guild".to_string()),
+                    SqlParam::Text("shared_a".to_string()),
+                    SqlParam::Text("7".to_string()),
+                ],
+            )
+            .expect("入る");
+            conn.execute(
+                "INSERT INTO sabalang_history \
+                 (name, guild_id, member_id, data, created_at) \
+                 VALUES (?, ?, ?, ?, ?)",
+                &[
+                    SqlParam::Text("game_logs".to_string()),
+                    SqlParam::Text("dry-run-guild".to_string()),
+                    SqlParam::Text("dry-run-member".to_string()),
+                    SqlParam::Text(
+                        "{\"game\":\"dice\",\"score\":3}"
+                            .to_string(),
+                    ),
+                    SqlParam::Text(
+                        "2026-01-01T00:00:00+00:00".to_string(),
+                    ),
+                ],
+            )
+            .expect("入る");
+            conn.execute(
+                "INSERT INTO sabalang_shared_schema \
+                 (scope, field, type_name, default_value) \
+                 VALUES (?, ?, ?, ?)",
+                &[
+                    SqlParam::Text("guild".to_string()),
+                    SqlParam::Text("shared_a".to_string()),
+                    SqlParam::Text("number".to_string()),
+                    SqlParam::Text("0".to_string()),
+                ],
+            )
+            .expect("入る");
+        }
+        let body = format!(
+            "[{},{},{},\
+             {{\"op\":\"expr\",\"value\":{{\"kind\":\"call\",\
+              \"name\":\"append_record\",\"args\":[\
+              {{\"kind\":\"literal\",\"value\":\"game_logs\"}},\
+              {{\"kind\":\"var\",\"name\":\"member\"}},\
+              {{\"kind\":\"record\",\"items\":\
+               [[\"game\",{{\"kind\":\"literal\",\
+                 \"value\":\"slot\"}}]]}}]}}}}]",
+            log_field("counter"),
+            assign("counter", "+=", "1"),
+            log_field("shared_a")
+        );
+        let ir = make_ir(
+            &[("test", &body)],
+            STORES,
+            "[{\"name\":\"game_logs\",\"limit\":100,\
+              \"shared\":true}]",
+            "[]",
+        );
+        let mut vm = Vm::new_with_shared(
+            ir,
+            Some(private.clone()),
+            Some(shared.clone()),
+        )
+        .expect("Python版DBを開ける");
+        vm.run_command(
+            "test",
+            &Value::empty_object(),
+            &dry_run_context(),
+        )
+        .expect("実行できる");
+        assert_eq!(log_texts(&vm), vec!["41", "7"]);
+        // 🧪 書き戻しがPython版の表・列のままであること
+        let counter = sqlite_get_row(
+            &private,
+            "guild",
+            "dry-run-guild",
+            "counter",
+        )
+        .expect("読める")
+        .expect("ある");
+        assert_eq!(counter.as_num(), Some(42.0));
+        let history = sqlite_list_history(
+            &shared,
+            "game_logs",
+            "dry-run-guild",
+            None,
+            5,
+        )
+        .expect("履歴を読める");
+        assert_eq!(history.len(), 2);
+        assert_eq!(str_field(&history[0], "game"), "slot");
+        assert_eq!(str_field(&history[1], "game"), "dice");
+        assert_eq!(
+            str_field(&history[1], "created_at"),
+            "2026-01-01T00:00:00+00:00"
+        );
+        // 🧪 表の列がPython版と一致すること
+        let conn = SqliteConn::open(&shared).expect("開ける");
+        assert_eq!(
+            conn.table_columns("sabalang_history")
+                .expect("列を読める"),
+            vec![
+                "id",
+                "name",
+                "guild_id",
+                "member_id",
+                "data",
+                "created_at"
+            ]
+        );
+        assert_eq!(
+            conn.table_columns("sabalang_reminders")
+                .expect("列を読める"),
+            vec![
+                "id",
+                "name",
+                "due_at",
+                "guild_id",
+                "channel_id",
+                "member_id",
+                "guild_name",
+                "channel_name",
+                "member_name",
+                "payload",
+                "status",
+                "created_at"
+            ]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 🧪 旧Rust版の空表が残っていても起動できること
+    #[test]
+    fn legacy_rust_tables_recreated() {
+        let dir = temp_dir("legacy");
+        let private = dir.join("private.db");
+        {
+            let conn = SqliteConn::open(&private).expect("開ける");
+            conn.exec("DROP TABLE sabalang_history")
+                .expect("落とせる");
+            conn.exec(
+                "CREATE TABLE sabalang_history(\
+                 id INTEGER PRIMARY KEY AUTOINCREMENT, \
+                 scope TEXT NOT NULL, scope_id TEXT NOT NULL, \
+                 field TEXT NOT NULL, value TEXT NOT NULL, \
+                 created_at TEXT NOT NULL \
+                 DEFAULT CURRENT_TIMESTAMP)",
+            )
+            .expect("旧形を作れる");
+            conn.exec("DROP TABLE sabalang_reminders")
+                .expect("落とせる");
+            conn.exec(
+                "CREATE TABLE sabalang_reminders(\
+                 id TEXT PRIMARY KEY, name TEXT NOT NULL, \
+                 args TEXT NOT NULL, due_at TEXT NOT NULL, \
+                 context TEXT NOT NULL, \
+                 created_at TEXT NOT NULL \
+                 DEFAULT CURRENT_TIMESTAMP)",
+            )
+            .expect("旧形を作れる");
+        }
+        let ir = make_ir(&[("test", "[]")], STORES, "[]", "[]");
+        let _vm = Vm::new_with_shared(ir, Some(private.clone()), None)
+            .expect("旧形の空表でも開ける");
+        let conn = SqliteConn::open(&private).expect("開ける");
+        assert!(conn
+            .table_columns("sabalang_history")
+            .expect("列を読める")
+            .contains(&"data".to_string()));
+        assert!(conn
+            .table_columns("sabalang_reminders")
+            .expect("列を読める")
+            .contains(&"payload".to_string()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 🧪 共有storeで古い値の上書きが起きず、変更が見えること
+    #[test]
+    fn shared_store_no_stale_overwrite() {
+        let dir = temp_dir("shared");
+        let shared = dir.join("shared.db");
+        let commands: Vec<(&str, String)> = vec![
+            ("set_a", format!("[{}]", assign("shared_a", "=", "1"))),
+            ("set_b", format!("[{}]", assign("shared_b", "=", "2"))),
+            (
+                "read",
+                format!(
+                    "[{},{},\
+                     {{\"op\":\"log\",\"value\":\
+                      {{\"kind\":\"template\",\"parts\":\
+                       [{{\"kind\":\"call\",\"name\":\"env_list\",\
+                         \"args\":[{{\"kind\":\"literal\",\
+                          \"value\":\"TEST_IDS\"}}]}}]}}}}]",
+                    log_field("shared_a"),
+                    log_field("shared_b")
+                ),
+            ),
+            (
+                "env_add",
+                "[{\"op\":\"expr\",\"value\":{\"kind\":\"call\",\
+                  \"name\":\"env_list_add\",\"args\":[\
+                  {\"kind\":\"literal\",\"value\":\"TEST_IDS\"},\
+                  {\"kind\":\"literal\",\"value\":\"from-a\"}]}}]"
+                    .to_string(),
+            ),
+            (
+                "env_add_b",
+                "[{\"op\":\"expr\",\"value\":{\"kind\":\"call\",\
+                  \"name\":\"env_list_add\",\"args\":[\
+                  {\"kind\":\"literal\",\"value\":\"TEST_IDS\"},\
+                  {\"kind\":\"literal\",\"value\":\"from-b\"}]}}]"
+                    .to_string(),
+            ),
+        ];
+        let command_refs: Vec<(&str, &str)> = commands
+            .iter()
+            .map(|(name, body)| (*name, body.as_str()))
+            .collect();
+        // 🧪 2プロセス相当を同時に生かしたまま交互に書く
+        let mut vm_a = Vm::new_with_shared(
+            make_ir(&command_refs, STORES, "[]", "[]"),
+            Some(dir.join("a.db")),
+            Some(shared.clone()),
+        )
+        .expect("Aを開ける");
+        let mut vm_b = Vm::new_with_shared(
+            make_ir(&command_refs, STORES, "[]", "[]"),
+            Some(dir.join("b.db")),
+            Some(shared.clone()),
+        )
+        .expect("Bを開ける");
+        let context = dry_run_context();
+        let options = Value::empty_object();
+        vm_a.run_command("set_a", &options, &context)
+            .expect("Aが書ける");
+        vm_b.run_command("set_b", &options, &context)
+            .expect("Bが書ける");
+        vm_a.run_command("env_add", &options, &context)
+            .expect("Aがenvを足せる");
+        vm_b.run_command("env_add_b", &options, &context)
+            .expect("Bがenvを足せる");
+        // 🧪 どちらから読んでも両方の変更が見えること
+        vm_a.actions.clear();
+        vm_a.run_command("read", &options, &context)
+            .expect("Aが読める");
+        assert_eq!(
+            log_texts(&vm_a),
+            vec!["1", "2", "from-a,from-b"]
+        );
+        vm_b.actions.clear();
+        vm_b.run_command("read", &options, &context)
+            .expect("Bが読める");
+        assert_eq!(
+            log_texts(&vm_b),
+            vec!["1", "2", "from-a,from-b"]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 🧪 共有定義の食い違いを起動時に弾くこと
+    #[test]
+    fn shared_schema_mismatch_rejected() {
+        let dir = temp_dir("schema");
+        let shared = dir.join("shared.db");
+        let _vm = Vm::new_with_shared(
+            make_ir(&[("test", "[]")], STORES, "[]", "[]"),
+            Some(dir.join("a.db")),
+            Some(shared.clone()),
+        )
+        .expect("先に登録できる");
+        let other_stores = "[{\"scope\":\"guild\",\"fields\":[\
+            {\"name\":\"shared_a\",\"type\":\"number\",\
+             \"default\":99,\"has_default\":true,\
+             \"shared\":true}]}]";
+        let result = Vm::new_with_shared(
+            make_ir(&[("test", "[]")], other_stores, "[]", "[]"),
+            Some(dir.join("b.db")),
+            Some(shared.clone()),
+        );
+        assert!(result.is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 🧪 sessionと履歴とリマインダーが再起動後も残ること
+    #[test]
+    fn session_history_reminder_restart() {
+        let dir = temp_dir("restart");
+        let private = dir.join("private.db");
+        let shared = dir.join("shared.db");
+        let histories = "[{\"name\":\"game_logs\",\"limit\":100,\
+            \"shared\":true},{\"name\":\"invite_joins\",\
+            \"limit\":100,\"shared\":false}]";
+        let reminders = "[{\"name\":\"later\",\
+            \"params\":[\"text\"],\"param_types\":[\"string\"],\
+            \"body\":[]}]";
+        let write_body = "[\
+            {\"op\":\"expr\",\"value\":{\"kind\":\"call\",\
+             \"name\":\"session_set\",\"args\":[\
+             {\"kind\":\"literal\",\"value\":\"panel:1\"},\
+             {\"kind\":\"record\",\"items\":[[\"role\",\
+              {\"kind\":\"literal\",\"value\":\"r1\"}]]},\
+             {\"kind\":\"record\",\"items\":[[\"ttl_seconds\",\
+              {\"kind\":\"literal\",\"value\":3600}]]}]}},\
+            {\"op\":\"expr\",\"value\":{\"kind\":\"call\",\
+             \"name\":\"append_record\",\"args\":[\
+             {\"kind\":\"literal\",\"value\":\"game_logs\"},\
+             {\"kind\":\"var\",\"name\":\"member\"},\
+             {\"kind\":\"record\",\"items\":[[\"game\",\
+              {\"kind\":\"literal\",\"value\":\"dice\"}]]}]}},\
+            {\"op\":\"expr\",\"value\":{\"kind\":\"call\",\
+             \"name\":\"append_record\",\"args\":[\
+             {\"kind\":\"literal\",\"value\":\"invite_joins\"},\
+             {\"kind\":\"var\",\"name\":\"member\"},\
+             {\"kind\":\"record\",\"items\":[[\"code\",\
+              {\"kind\":\"literal\",\"value\":\"abc\"}]]}]}},\
+            {\"op\":\"expr\",\"value\":{\"kind\":\"call\",\
+             \"name\":\"schedule_reminder\",\"args\":[\
+             {\"kind\":\"literal\",\"value\":\"later\"},\
+             {\"kind\":\"literal\",\"value\":7200},\
+             {\"kind\":\"record\",\"items\":[[\"text\",\
+              {\"kind\":\"literal\",\"value\":\"hello\"}]]}]}}]";
+        let read_body = "[\
+            {\"op\":\"log\",\"value\":{\"kind\":\"template\",\
+             \"parts\":[{\"kind\":\"property\",\"name\":\"role\",\
+              \"target\":{\"kind\":\"call\",\
+               \"name\":\"session_get\",\"args\":[\
+               {\"kind\":\"literal\",\
+                \"value\":\"panel:1\"}]}}]}},\
+            {\"op\":\"log\",\"value\":{\"kind\":\"template\",\
+             \"parts\":[{\"kind\":\"call\",\
+              \"name\":\"count_records\",\"args\":[\
+              {\"kind\":\"literal\",\
+               \"value\":\"game_logs\"}]}]}},\
+            {\"op\":\"log\",\"value\":{\"kind\":\"template\",\
+             \"parts\":[{\"kind\":\"call\",\
+              \"name\":\"count_records\",\"args\":[\
+              {\"kind\":\"literal\",\
+               \"value\":\"invite_joins\"}]}]}},\
+            {\"op\":\"log\",\"value\":{\"kind\":\"template\",\
+             \"parts\":[{\"kind\":\"call\",\
+              \"name\":\"reminder_count\",\"args\":[]}]}}]";
+        let context = dry_run_context();
+        let options = Value::empty_object();
+        {
+            let mut vm = Vm::new_with_shared(
+                make_ir(
+                    &[("write", write_body)],
+                    STORES,
+                    histories,
+                    reminders,
+                ),
+                Some(private.clone()),
+                Some(shared.clone()),
+            )
+            .expect("開ける");
+            vm.run_command("write", &options, &context)
+                .expect("書ける");
+        }
+        // 🧪 作り直してもロールパネル状態・履歴・予約が残る
+        let mut vm = Vm::new_with_shared(
+            make_ir(
+                &[("read", read_body)],
+                STORES,
+                histories,
+                reminders,
+            ),
+            Some(private.clone()),
+            Some(shared.clone()),
+        )
+        .expect("再起動できる");
+        vm.run_command("read", &options, &context)
+            .expect("読める");
+        assert_eq!(log_texts(&vm), vec!["r1", "1", "1", "1"]);
+        let pending = vm.pending_reminders().items();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            str_field(&field(&pending[0], "payload"), "text"),
+            "hello"
+        );
+        // 🧪 期限切れsessionは消えて既定値へ戻ること
+        let expired = Value::object(vec![
+            ("value".to_string(), Value::Str("old".to_string())),
+            ("expires_at".to_string(), Value::Num(1.0)),
+            ("updated_at".to_string(), Value::Num(1.0)),
+        ]);
+        sqlite_set_row(
+            &private,
+            "__session",
+            "panel:old",
+            "state",
+            &expired,
+        )
+        .expect("期限切れを置ける");
+        let got = vm
+            .session_builtin(
+                "session_get",
+                &[
+                    Value::Str("panel:old".to_string()),
+                    Value::Str("fallback".to_string()),
+                ],
+            )
+            .expect("読める");
+        assert_eq!(to_text(&got), "fallback");
+        assert!(sqlite_get_row(
+            &private,
+            "__session",
+            "panel:old",
+            "state"
+        )
+        .expect("読める")
+        .is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
