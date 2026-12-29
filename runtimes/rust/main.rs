@@ -4780,7 +4780,8 @@ fn delegate_voice_action(
     voice_sidecar_request("POST", "/v1/voice", Some(&payload), environ)
 }
 
-// 💡 音声イベントを取得する（長ポーリング）
+// 💡 音声イベントを取得する（長ポーリング、実接続側から使う）
+#[allow(dead_code)]
 fn fetch_voice_events(
     since: i64,
     wait_seconds: f64,
