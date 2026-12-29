@@ -16,9 +16,9 @@ from . import ast_nodes as ast
 from .errors import SabaError
 
 IR_FORMAT = "sabalang-ir"
-IR_VERSION = 4
+IR_VERSION = 5
 # 💡 実行系が読める版（古いIRもそのまま実行できる）
-SUPPORTED_IR_VERSIONS = (1, 2, 3, 4)
+SUPPORTED_IR_VERSIONS = (1, 2, 3, 4, 5)
 
 
 # 💡 未対応の構文は黙って落とさず、行番号付きで知らせる
@@ -41,7 +41,30 @@ def _unsupported(node: Any) -> SabaError:
         f"確認してください。", line)
 
 
+# 💡 操作オプションは式・リテラル・入れ子を保ってIRへ運ぶ
+def _option_value(value: Any) -> Any:
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return {"kind": "literal", "value": value, "line": 1}
+    if isinstance(value, (list, tuple)):
+        return {"kind": "list", "line": 1,
+                "items": [_option_value(v) for v in value]}
+    if isinstance(value, dict):
+        return {"kind": "record", "line": 1, "items": [
+            [str(k), _option_value(v)] for k, v in value.items()]}
+    return _expr(value)
+
+
+def _options(options: dict[str, Any] | None) -> dict[str, Any]:
+    return {str(k): _option_value(v)
+            for k, v in (options or {}).items()}
+
+
 def _expr(expr: Any) -> dict[str, Any]:
+    if isinstance(expr, (ast.Reply, ast.Send, ast.Update,
+                         ast.Followup, ast.EditMessage)):
+        # 💡 send等の戻り値（メッセージ）を使う形もIR v5で運ぶ
+        return {"kind": "message_effect", "stmt": _stmt(expr),
+                "line": expr.line}
     if isinstance(expr, ast.Literal):
         return {"kind": "literal", "value": expr.value,
                 "line": expr.line}
@@ -114,6 +137,17 @@ def _button(button: Any) -> dict[str, Any]:
 
 
 
+# 💡 選択肢1件をIRへ
+def _select_option(o: Any) -> dict[str, Any]:
+    return {
+        "value": _expr(o.value), "label": _expr(o.label),
+        "description": _expr(o.description)
+        if o.description is not None else None,
+        "emoji": _expr(o.emoji) if o.emoji is not None else None,
+        "default": o.default, "line": o.line,
+    }
+
+
 # 💡 選択メニュー1件をIRへ
 def _select(select: Any) -> dict[str, Any]:
     return {
@@ -162,8 +196,7 @@ def _payload(stmt: Any) -> dict[str, Any] | None:
     options = getattr(stmt, "options", {}) or {}
     if payload is None and not options:
         return None
-    if options.get("attachments"):
-        raise _unsupported(stmt)
+    # 💡 添付は式として運び、実ファイル読み取りはホスト境界で制限する
     if payload is None:
         # 💡 単文送信の後置修飾（reply_to等）もpayloadとして保持する
         return {
@@ -182,10 +215,13 @@ def _payload(stmt: Any) -> dict[str, Any] | None:
             "pages": [],
             # 💡 silent は通知なし送信の明示だけを保持する
             "silent": bool(options.get("silent", False)),
+            "attachments": [_expr(a) for a in
+                            options.get("attachments", [])],
+            "clear_attachments": bool(
+                options.get("clear_attachments", False)),
         }
     # 💡 添付ファイルはファイルアクセスになるためIRへ入れない
-    if (payload.layout is not None
-            or payload.attachments or payload.clear_attachments):
+    if payload.layout is not None:
         raise _unsupported(stmt)
     return {
         "line": payload.line,
@@ -212,6 +248,8 @@ def _payload(stmt: Any) -> dict[str, Any] | None:
         } for page in payload.pages],
         # 💡 silent は通知なし送信の明示だけを保持する
         "silent": bool(payload.silent),
+        "attachments": [_expr(a) for a in payload.attachments],
+        "clear_attachments": bool(payload.clear_attachments),
     }
 
 def _stmt(stmt: Any) -> dict[str, Any]:
@@ -327,6 +365,24 @@ def _stmt(stmt: Any) -> dict[str, Any]:
                 "channel": _expr(stmt.channel)
                 if stmt.channel is not None else None,
                 "line": stmt.line}
+    if isinstance(stmt, ast.ActionStmt):
+        # 💡 音声操作はP2方針決定まで黙って落とさず明示エラーにする
+        if stmt.kind in {"join_voice", "leave_voice", "play",
+                         "speak", "pause_playback",
+                         "resume_playback", "stop_playback",
+                         "start_recording", "stop_recording"}:
+            raise _unsupported(stmt)
+        return {"op": "action", "name": stmt.kind,
+                "args": [_expr(a) for a in stmt.args],
+                "options": _options(stmt.options),
+                "payload": _payload(stmt) if getattr(
+                    stmt, "payload", None) is not None else None,
+                "line": stmt.line}
+    if isinstance(stmt, ast.PurgeMessages):
+        return {"op": "action", "name": "purge_messages",
+                "args": [_expr(stmt.channel)],
+                "options": _options(stmt.options),
+                "payload": None, "line": stmt.line}
     if isinstance(stmt, ast.ExprStmt):
         return {"op": "expr", "value": _expr(stmt.value),
                 "line": stmt.line}
@@ -346,6 +402,11 @@ def _option(o: Any) -> dict[str, Any]:
         "choices": [{"name": c.name, "value": c.value}
                     for c in o.choices],
         "autocomplete": o.autocomplete,
+        "max_size": o.max_size,
+        "extensions": list(o.extensions),
+        "name_localizations": dict(o.name_localizations),
+        "description_localizations":
+            dict(o.description_localizations),
     }
 
 
@@ -400,6 +461,9 @@ def _group(group: Any) -> dict[str, Any]:
         "guild_ids": list(group.guild_ids),
         "channel_ids": list(group.channel_ids),
         "channel_env": group.channel_env,
+        "cooldown_seconds": group.cooldown_seconds,
+        "cooldown_scope": group.cooldown_scope,
+        "cooldown_rate": group.cooldown_rate,
         "commands": [c.name for c in group.commands],
         "groups": [_group(g) for g in group.groups],
     }
@@ -410,6 +474,9 @@ def compile_program(program: ast.Program) -> dict[str, Any]:
     """検査済みプログラムを中間表現（dict）へ変換する。"""
     if program.bot is None:
         raise SabaError("bot宣言がありません。", 1)
+    if program.bot.external_commands:
+        # 💡 外部プロセス実行はIRへ入れず、黙って落とさない
+        raise _unsupported(program.bot.external_commands[0])
     commands = []
     for cmd in program.slash_commands():
         if cmd.kind != "slash":
@@ -429,11 +496,37 @@ def compile_program(program: ast.Program) -> dict[str, Any]:
                 # 💡 bot_owner_only判定用。値はIDと環境変数名だけで、
                 # 💡 環境変数の値そのものはIRへ入れない
                 "owner_ids": list(program.bot.owner_ids),
-                "owner_env": program.bot.owner_env},
+                "owner_env": program.bot.owner_env,
+                # 💡 IR v5: 安全機構の宣言を黙って落とさない。
+                # 💡 値は許可リストと上限だけで、秘密値自体は含まない
+                "sync_mode": program.bot.sync_mode,
+                "sync_guild_ids": list(program.bot.sync_guild_ids),
+                "presence_url": program.bot.presence_url,
+                "voice_recording": program.bot.voice_recording,
+                "shard_mode": program.bot.shard_mode,
+                "shard_count": program.bot.shard_count,
+                "shard_ids": list(program.bot.shard_ids),
+                "log_level": program.bot.log_level,
+                "log_format": program.bot.log_format,
+                "http_allow_hosts": list(
+                    program.bot.http_allow_hosts),
+                "http_allow_local": list(
+                    program.bot.http_allow_local),
+                "http_allow_http": program.bot.http_allow_http,
+                "http_timeout": program.bot.http_timeout,
+                "http_max_bytes": program.bot.http_max_bytes,
+                "env_allow": list(program.bot.env_allow),
+                "env_override": list(program.bot.env_override),
+                "guild_leave": program.bot.guild_leave,
+                "speech_max_chars": program.bot.speech_max_chars,
+                "speech_on_exceed": program.bot.speech_on_exceed,
+                "execution_log": program.bot.execution_log},
         "handlers": [{
             "event": h.event, "target_id": h.target_id,
             "line": h.line,
             "permissions": list(h.permissions),
+            "bot_permissions": list(h.bot_permissions),
+            "bot_owner_only": h.bot_owner_only,
             "guild_only": h.guild_only,
             "body": [_stmt(s) for s in h.body],
         } for h in program.handlers],
@@ -456,6 +549,9 @@ def compile_program(program: ast.Program) -> dict[str, Any]:
             "timezone": sc.timezone_name,
             "interval_seconds": sc.interval_seconds,
             "per_guild": sc.per_guild, "line": sc.line,
+            "permissions": list(sc.permissions),
+            "bot_permissions": list(sc.bot_permissions),
+            "bot_owner_only": sc.bot_owner_only,
             "body": [_stmt(s) for s in sc.body],
         } for sc in program.schedules],
         "modals": [{
@@ -469,6 +565,14 @@ def compile_program(program: ast.Program) -> dict[str, Any]:
                 "max_length": f.max_length,
                 "kind": f.kind,
                 "description": f.description,
+                "options": [_select_option(o) for o in f.options],
+                "min_values": f.min_values,
+                "max_values": f.max_values,
+                "channel_types": list(f.channel_types),
+                "default_expr": _expr(f.default_expr)
+                if f.default_expr is not None else None,
+                "max_size": f.max_size,
+                "extensions": list(f.extensions),
             } for f in m.fields],
         } for m in program.modals],
         "context_menus": [_command(c)
@@ -482,6 +586,7 @@ def compile_program(program: ast.Program) -> dict[str, Any]:
             "line": r.line,
             "permissions": list(r.permissions),
             "bot_permissions": list(r.bot_permissions),
+            "bot_owner_only": r.bot_owner_only,
             "guild_only": r.guild_only,
             "body": [_stmt(s) for s in r.body],
         } for r in program.reminders],
@@ -492,6 +597,11 @@ def compile_program(program: ast.Program) -> dict[str, Any]:
         "functions": [{
             "name": f.name,
             "params": [p[0] for p in f.params],
+            "param_types": [p[1] for p in f.params],
+            "permissions": list(f.permissions),
+            "bot_permissions": list(f.bot_permissions),
+            "bot_owner_only": f.bot_owner_only,
+            "guild_only": f.guild_only,
             "line": f.line,
             "body": [_stmt(s) for s in f.body],
         } for f in program.functions],

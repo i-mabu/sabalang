@@ -51,7 +51,7 @@ READMEとリリース文に明記します。
 
 ## 現在の対応範囲
 
-- IRの版は4。各実行系は版1・2・3・4を読み、未知の版は
+- IRの版は5。各実行系は版1・2・3・4・5を読み、未知の版は
   日本語エラーで拒否する
 - bot宣言（intents・プレゼンス・prefix・timezone・
   reminder_restart）、`on ready` / `on message` /
@@ -84,13 +84,25 @@ READMEとリリース文に明記します。
   入力フォームを表示し、送信値を受け取る
 - edit_message文、typing文、レコード／リストへの添字代入
 - 純粋な組み込み（文字列・数値・レコード・リスト・日時の
-  変換と整形）。ファイル・ネットワーク・プロセス・環境変数へ
-  触れる組み込みはIRに入れない
-- Components V2レイアウト、添付ファイル、Discord操作の文
-  （モデレーション・スレッド・ボイス・ギルド操作など）は
-  IR未対応で、変換時に原因と次の一手を含む日本語エラーになる。
-  Python版ではそのまま実行できる。添付はファイルアクセスに
-  つながるため、安全機構の境界としてIRへ入れない
+  変換と整形）
+- IR v5のホスト境界: bot宣言のenv allow/override、http
+  allow/allow_local/allow_http/timeout/max_bytes、guild_leave、
+  speech、voice_recording、sync、shard、log等の宣言を保持し、
+  安全機構を黙って落とさない。env/env_listと上書き、許可
+  ホスト検証付きhttp_*、find/fetch/list/create系、session、
+  招待追跡、has_role/has_permission、添付記述子、Discord
+  操作文（leave_guild、チャンネル・ロール・メッセージ操作等）、
+  send/reply等の戻り値、per_guild schedule、autocomplete
+  関数評価を全実行系で同じ意味論にする。秘密らしいenv名は
+  読めず、bearer_envの値はIR・アクション・ログへ出さない
+- storeはJSON保存先に加え、`.db` / `.sqlite` / `.sqlite3`
+  指定時はPython版と同じSQLite表（sabalang_store等）を使う。
+  shared項目とenv overrideは `SABA_SHARED_STORE_PATH` の
+  共有先へ振り分け、未指定の実接続では黙って分断せず止める
+- Components V2レイアウト、外部コマンド実行、音声操作
+  （join_voice・speak・録音等）はIR未対応で、変換時に原因と
+  次の一手を含む日本語エラーになる。音声は依存方針の決定後に
+  別途対応する
 
 ## IR仕様
 
@@ -101,16 +113,16 @@ IRはUTF-8のJSONオブジェクトです。
 | キー | 型 | 内容 |
 |---|---|---|
 | `format` | string | 常に `sabalang-ir` |
-| `version` | number | 現在は `4`。実行系は未知の版を拒否する |
-| `bot` | object | `name`、`intents`、プレゼンス、`prefix`、`timezone`、`reminder_restart`、`owner_ids`、`owner_env`（`bot_owner_only`判定用。環境変数の値そのものは含まない） |
-| `handlers` | array | `event`、`target_id`、`permissions`、`guild_only`、`body`、`line` |
+| `version` | number | 現在は `5`。実行系は未知の版を拒否する |
+| `bot` | object | `name`、`intents`、プレゼンス、`prefix`、`timezone`、`reminder_restart`、`owner_ids`、`owner_env`、env/http/guild_leave/speech/voice_recording/sync/shard/log宣言（許可リストと上限のみ。秘密値そのものは含まない） |
+| `handlers` | array | `event`、`target_id`、`permissions`、`bot_permissions`、`bot_owner_only`、`guild_only`、`body`、`line` |
 | `commands` | array | スラッシュコマンド。`path` はサブコマンド経路 |
 | `command_groups` | array | グループの入れ子と登録用メタデータ（`permissions`、`bot_permissions`、`bot_owner_only`、`guild_only`、`contexts`、`installs`、`guild_ids`、`channel_ids`、`channel_env` を含む。旧IRでは欠ける場合があり、実行系は配下コマンドの共通制限から補う） |
 | `context_menus` | array | `kind` は `context_user` / `context_message` |
 | `prefix_commands` | array | `aliases`、`prefix`、オプションを含む |
 | `stores` | array | `scope`、`shared`、`fields` |
 | `histories` | array | `name`、`limit`、`shared` |
-| `schedules` | array | `kind` は `daily` / `interval` |
+| `schedules` | array | `kind` は `daily` / `interval`。`per_guild` と権限制限を含む |
 | `reminders` | array | `name`、`params`、`param_types`、`body` |
 | `modals` | array | `id`、`title`、`fields` |
 | `functions` | array | `name`、`params`、`body` |
@@ -146,6 +158,7 @@ IRはUTF-8のJSONオブジェクトです。
 | `try` | `body`、`catch_name`、`catch_body`、`finally_body`、`has_catch` | 例外処理 |
 | `throw` | `value` | 例外を投げる |
 | `expr` | `value` | 式文 |
+| `action` | `name`、`args`、`options`、`payload` | Discord操作文（leave_guild等。音声操作は除く） |
 
 `payload` は `null` か、`content`（式またはnull）、`embeds`、
 `buttons`、`selects`、`poll`、`reference`、`stickers`、
@@ -184,9 +197,11 @@ dry-runのアクションでは、評価済みpayloadを `payload`、`embeds`、
 | `record` | `items` | `[キー, 式]` の並び |
 | `index` | `target`、`index` | 添字参照 |
 | `call` | `name`、`args` | 組み込みまたはユーザー関数 |
-| `method` | `target`、`name`、`args` | 対象のメソッド呼び出し |
+| `method` | `target`、`name`、`args` | 対象のメソッド呼び出し（has_role等は実判定） |
+| `message_effect` | `stmt` | send/reply等の文を実行し、メッセージ記録を返す |
 
-組み込みは `append`、`len`、`count`、`text`、`number`、
+組み込みはホスト境界（env/http/find/fetch/list/create/session/
+invite/添付/権限判定等）に加え、`append`、`len`、`count`、`text`、`number`、
 `integer`、`member_store_for`、`guild_store_for`、
 `append_record`、`recent_records`、`count_records`、
 `reminder_count`、`schedule_reminder`、`cancel_reminder`、
@@ -209,16 +224,27 @@ dry-runのアクションでは、評価済みpayloadを `payload`、`embeds`、
 
 1. `ready` ハンドラ
 2. `message` ハンドラ（本文は「おはよう」）
-3. スラッシュコマンド（必須オプションは「テスト」）
-4. context_menu
-5. prefix_command（必須オプションは「テスト」）
-6. modal送信（入力値は「テスト」）
-7. schedule
-8. reminder本体（引数は「テスト」）
+3. イベント系ハンドラ（guild_join、member_join/leave/update、
+   message_edit/delete/bulk_delete、voice_state、thread_create、
+   invite_create、channel/role系、reaction系の順）
+4. スラッシュコマンド（必須オプションは「テスト」、任意はnull）
+5. context_menu
+6. prefix_command（必須オプションは「テスト」）
+7. button/selectハンドラ（selectedは「テスト」）
+8. modal送信（入力値は「テスト」、capacity/count/number/amount
+   で終わる項目は「1」）
+9. schedule
+10. reminder本体（引数は「テスト」）
+
+dry-runのenvは空、httpは許可ホスト検証だけ行って決定的な
+200応答を返し、ホスト効果は `host_call` / `action`
+アクションとして記録します。実環境・実通信はdry-runでは
+読みません。
 
 アクションはJSON配列で、主な `kind` は `reply`、`send`、
 `update`、`followup`、`log`、`show_modal`、`defer`、
-`disable_components`、`remind`、`edit_message`、`typing` です。標準出力はUTF-8の
+`disable_components`、`remind`、`edit_message`、`typing`、
+`action`、`host_call` です。標準出力はUTF-8の
 JSON1行に固定してください。
 
 ### 新しいランタイムを書く手順
@@ -272,9 +298,10 @@ sabalangは安全機構の上で動作する初心者向け言語であり、
 どの言語の実行系でもこの前提は変わりません。
 
 - 逃げ道を用意しない: 任意コード実行、ファイルや
-  ネットワークへの無制限アクセス、プロセス起動、
-  環境変数やトークンの読み取りは、IRの命令にも実行系の
-  機能にも入れない。トークンは実接続ランタイムが環境変数から
+  ネットワークへの無制限アクセス、プロセス起動、トークンの
+  読み取りは入れない。envはbot宣言のallowにある非秘密名だけ、
+  httpはallow/allow_localの許可先だけ、添付はホスト境界の
+  記述子だけを扱う。トークンは実接続ランタイムが環境変数から
   読むだけで、プログラムからは見えない
 - 安全側の既定値: メンションは許可宣言がない限り無効化する。
   命令数上限（10000）を全実行系で共通にし、無限ループは

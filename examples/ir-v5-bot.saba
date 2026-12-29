@@ -1,0 +1,75 @@
+# 📌 IR v5ホスト境界のサンプル
+# 💡 env・http・leave_guild・操作文・session・招待・添付・
+# 💡 send戻り値を、全実行系dry-runで同じアクション列にします。
+bot "irv5bot" {
+  intents guilds, guild_members, guild_messages, message_content, guild_invites
+  guild_leave enabled
+  env {
+    allow "SABA_ALLOWED_GUILD_IDS", "SABA_API_BASE_URL"
+    override "SABA_ALLOWED_GUILD_IDS"
+  }
+  http {
+    allow "api.example.com"
+    timeout 5
+    max_bytes 262144
+  }
+}
+
+store guild {
+  shared_note: string default "" shared
+  counter: number default 0
+}
+
+fn genre_choices(current) {
+  return ["テスト"]
+}
+
+on ready {
+  log "許可 {count(env_list(\"SABA_ALLOWED_GUILD_IDS\"))} 件"
+}
+
+on guild_join {
+  if env_list("SABA_ALLOWED_GUILD_IDS") contains guild.id {
+    log "{guild.name} は許可サーバーです"
+  } else {
+    leave_guild guild reason "許可サーバーではありません"
+  }
+}
+
+on member_join {
+  log "{member.display_name} が参加しました"
+}
+
+on message_edit {
+  log "編集: {before.content} -> {after.content}"
+}
+
+command host {
+  description "ホスト境界を確認します"
+  option genre: string {
+    description "ジャンル"
+    autocomplete genre_choices
+  }
+  let response = http_get("https://api.example.com/status")
+  let target = find_channel(guild, "dry-run-channel")
+  let role = find_role(guild, "dry-run-role")
+  session_set("last", author.id)
+  let sent = send channel "ホスト確認 {response.status}"
+  reply ephemeral "送信 {sent.id} / 権限 {has_permission(author, \"manage_guild\")} / ロール {author.has_role(role)} / session {session_get(\"last\", \"\")}"
+}
+
+command attach {
+  description "添付を確認します"
+  bot_permission attach_files
+  reply {
+    content "添付です"
+    attach local_file("note.txt")
+  }
+}
+
+schedule poll {
+  every 1 minutes
+  let response = http_post("https://api.example.com/heartbeat", {json: {bot: "irv5"}})
+  guild_store.counter += 1
+  log "poll {response.status} {guild_store.counter}"
+}
