@@ -25,7 +25,9 @@ from .extras import split_command
 
 # 💡 合成結果の上限。暴走したエンジンから守る
 _MAX_AUDIO_BYTES = 20 * 1024 * 1024
-_TIMEOUT_SECONDS = 30
+# 💡 合成は文章の長さに比例して時間がかかり、話者モデルの初回
+# 💡 読み込みでも数十秒かかることがあるため、余裕を持たせる
+_TIMEOUT_SECONDS = 120
 
 
 class TextToSpeech:
@@ -117,7 +119,17 @@ class TextToSpeech:
                 "読み上げエンジンがエラーを返しました"
                 f"（HTTP {exc.code}）。話者IDと文章、"
                 "SABA_TTS_URL を確認してください。") from exc
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except TimeoutError as exc:
+            raise SabaError(
+                "読み上げエンジンの応答が時間内に返りませんでした。"
+                "文章を短くするか、時間をおいて再度お試しください。"
+                ) from exc
+        except (urllib.error.URLError, OSError) as exc:
+            if isinstance(getattr(exc, "reason", None), TimeoutError):
+                raise SabaError(
+                    "読み上げエンジンの応答が時間内に返りませんでした。"
+                    "文章を短くするか、時間をおいて再度お試しください。"
+                    ) from exc
             raise SabaError(
                 "読み上げエンジンへ接続できませんでした。"
                 "エンジンが起動しているか、SABA_TTS_URL が"
@@ -181,7 +193,17 @@ class TextToSpeech:
                 "読み上げエンジンがエラーを返しました"
                 f"（HTTP {exc.code}）。話者IDと文章、"
                 "SABA_TTS_URL を確認してください。") from exc
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except TimeoutError as exc:
+            raise SabaError(
+                "読み上げエンジンの応答が時間内に返りませんでした。"
+                "文章を短くするか、時間をおいて再度お試しください。"
+                ) from exc
+        except (urllib.error.URLError, OSError) as exc:
+            if isinstance(getattr(exc, "reason", None), TimeoutError):
+                raise SabaError(
+                    "読み上げエンジンの応答が時間内に返りませんでした。"
+                    "文章を短くするか、時間をおいて再度お試しください。"
+                    ) from exc
             raise SabaError(
                 "読み上げエンジンへ接続できませんでした。"
                 "エンジンが起動しているか、SABA_TTS_URL が"
