@@ -5499,9 +5499,11 @@ fn gateway_once(
                         bot.on_generic_event(&event, &data);
                     }
                     "GUILD_MEMBER_UPDATE" => {
+                        // 💡 before（変更前ロール等）を取るため、メンバー
+                        // 💡 キャッシュを書き換える前にハンドラへ渡します
+                        bot.on_generic_event(&event, &data);
                         bot.update_cache_for_event(&event, &data);
                         bot.on_guild_member_update(&data);
-                        bot.on_generic_event(&event, &data);
                     }
                     "GUILD_MEMBER_ADD" | "GUILD_MEMBER_REMOVE"
                     | "CHANNEL_CREATE" | "CHANNEL_UPDATE"
@@ -7052,6 +7054,50 @@ mod tests {
             true,
         );
         assert!(list_field(&guild, "channels").is_empty());
+    }
+
+    // 🧪 スレッドのcategory_idは親チャンネルの所属カテゴリー
+    #[test]
+    fn thread_category_id_is_parent_category() {
+        let guild = obj(vec![
+            ("id", text_value("999")),
+            (
+                "channels",
+                Value::list(vec![
+                    obj(vec![
+                        ("id", text_value("400")),
+                        ("name", text_value("cat")),
+                        ("type", Value::Num(4.0)),
+                    ]),
+                    obj(vec![
+                        ("id", text_value("500")),
+                        ("name", text_value("text")),
+                        ("type", Value::Num(0.0)),
+                        ("parent_id", text_value("400")),
+                    ]),
+                ]),
+            ),
+            ("roles", Value::list(Vec::new())),
+            ("members", Value::list(Vec::new())),
+        ]);
+        let thread = obj(vec![
+            ("id", text_value("600")),
+            ("name", text_value("thread")),
+            ("type", Value::Num(11.0)),
+            ("parent_id", text_value("500")),
+            ("guild_id", text_value("999")),
+            ("owner_id", text_value("111")),
+        ]);
+        let record = channel_record_in(&thread, &guild);
+        assert_eq!(field_text(&record, "category_id"), "400");
+        assert_eq!(
+            field_text(&field(&record, "category"), "id"),
+            "400"
+        );
+        assert_eq!(
+            field_text(&field(&record, "parent"), "id"),
+            "500"
+        );
     }
 
     // 🧪 自動deferの権利取りと取り込み
