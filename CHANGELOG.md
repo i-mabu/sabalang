@@ -17,7 +17,9 @@
   dry-run実行を共通化した。storeはSQLite保存先と
   SABA_SHARED_STORE_PATH共有先に対応する。音声操作と
   Components V2・外部コマンドは、黙って落とさず明示エラーに
-  する。実Discord接続での目視確認は未実施
+  する。添字（欠けたキー・範囲外・None対象）とcatch変数
+  （{message, line, filename}）の意味論も本体実行系へそろえた。
+  実Discord接続での目視確認は未実施
 
 ## v0.35.0 - 2026-12-29
 
