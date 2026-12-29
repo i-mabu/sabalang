@@ -2020,6 +2020,8 @@ struct Bot {
     chunk_requested: std::collections::HashSet<String>,
     // 💡 Gateway送信口（heartbeatスレッドが実送信する）
     gateway_tx: Option<std::sync::mpsc::Sender<String>>,
+    // 💡 Gateway共有状態（heartbeat ACKのレイテンシ公開用）
+    gateway_shared: Option<Arc<GatewayShared>>,
     // 💡 音声状態の取得中ギルド（取得を重ねない）
     voice_refreshing: HashMap<String, Arc<AtomicBool>>,
     // 💡 音声イベントの処理済み連番（再送を捨てる）
@@ -2200,7 +2202,20 @@ impl Bot {
             "bot",
             obj(vec![
                 ("id", text_value(&user_id)),
-                ("ping", Value::Num(0.0)),
+                (
+                    "ping",
+                    Value::Num(
+                        self.gateway_shared
+                            .as_ref()
+                            .map(|shared| {
+                                shared
+                                    .latency_ms
+                                    .load(Ordering::SeqCst)
+                                    .max(0) as f64
+                            })
+                            .unwrap_or(0.0),
+                    ),
+                ),
                 (
                     "uptime",
                     Value::Num(self.started.elapsed().as_secs_f64()),
@@ -4992,6 +5007,19 @@ struct GatewayShared {
     // 💡 最後に受けた連番（-1は未受信）
     sequence: AtomicI64,
     stop: AtomicBool,
+    // 💡 heartbeat送信からACKまでの実測ミリ秒（-1は未計測）
+    latency_ms: AtomicI64,
+}
+
+// 💡 heartbeat ACKでレイテンシを記録する（送信時刻が無ければ何もしない）
+fn record_gateway_latency(
+    shared: &GatewayShared,
+    sent_at: Option<Instant>,
+) -> Option<i64> {
+    let sent_at = sent_at?;
+    let millis = sent_at.elapsed().as_millis() as i64;
+    shared.latency_ms.store(millis, Ordering::SeqCst);
+    Some(millis)
 }
 
 // 💡 heartbeatの本文（連番付き）
@@ -5029,6 +5057,10 @@ fn gateway_io_loop(
     let mut heartbeat_interval: Option<Duration> = None;
     let mut next_heartbeat = Instant::now();
     let mut heartbeat_acked = true;
+    // 💡 heartbeat送信時刻（ACKまでのレイテンシ計測用）
+    let mut heartbeat_sent_at: Option<Instant> = None;
+    // 💡 レイテンシのログ公開は1分に1回まで（監視・ベンチマーク用）
+    let mut latency_logged_at: Option<Instant> = None;
     while !shared.stop.load(Ordering::SeqCst) {
         // 💡 本体からの送信要求（identify・presence・chunk等）を流す
         loop {
@@ -5082,6 +5114,7 @@ fn gateway_io_loop(
                     return;
                 }
                 heartbeat_acked = false;
+                heartbeat_sent_at = Some(Instant::now());
                 next_heartbeat = Instant::now() + interval;
             }
         }
@@ -5177,6 +5210,8 @@ fn gateway_io_loop(
                                 .is_ok()
                             {
                                 heartbeat_acked = false;
+                                heartbeat_sent_at =
+                                    Some(Instant::now());
                                 if let Some(interval) =
                                     heartbeat_interval
                                 {
@@ -5189,6 +5224,27 @@ fn gateway_io_loop(
                         Some(11) => {
                             forward = false;
                             heartbeat_acked = true;
+                            if let Some(millis) =
+                                record_gateway_latency(
+                                    &shared,
+                                    heartbeat_sent_at.take(),
+                                )
+                            {
+                                let due = latency_logged_at
+                                    .map(|at| {
+                                        at.elapsed()
+                                            >= Duration::from_secs(60)
+                                    })
+                                    .unwrap_or(true);
+                                if due {
+                                    latency_logged_at =
+                                        Some(Instant::now());
+                                    eprintln!(
+                                        "Gatewayレイテンシ: {}ms",
+                                        millis
+                                    );
+                                }
+                            }
                         }
                         _ => {}
                     }
@@ -5365,7 +5421,9 @@ fn gateway_once(
     let shared = Arc::new(GatewayShared {
         sequence: AtomicI64::new(session.sequence.unwrap_or(-1)),
         stop: AtomicBool::new(false),
+        latency_ms: AtomicI64::new(-1),
     });
+    bot.gateway_shared = Some(shared.clone());
     let io_shared = shared.clone();
     let io_thread = std::thread::spawn(move || {
         gateway_io_loop(socket, outbound_rx, inbound_tx, io_shared);
@@ -5715,6 +5773,7 @@ fn main() {
         unavailable_guilds: std::collections::HashSet::new(),
         chunk_requested: std::collections::HashSet::new(),
         gateway_tx: None,
+        gateway_shared: None,
         voice_refreshing: HashMap::new(),
         voice_last_seq: 0,
         voice_seq_path,
@@ -7172,6 +7231,31 @@ mod tests {
             "111"
         );
         forget_message_raw("500", "700");
+    }
+
+    // 🧪 heartbeat ACKのレイテンシ記録
+    #[test]
+    fn gateway_latency_recorded_on_ack() {
+        let shared = GatewayShared {
+            sequence: AtomicI64::new(-1),
+            stop: AtomicBool::new(false),
+            latency_ms: AtomicI64::new(-1),
+        };
+        // 💡 送信時刻が無ければ記録しない
+        assert_eq!(record_gateway_latency(&shared, None), None);
+        assert_eq!(
+            shared.latency_ms.load(Ordering::SeqCst),
+            -1
+        );
+        let sent = Instant::now()
+            - Duration::from_millis(42);
+        let millis = record_gateway_latency(&shared, Some(sent))
+            .expect("レイテンシが記録されるはず");
+        assert!(millis >= 42, "millis={}", millis);
+        assert_eq!(
+            shared.latency_ms.load(Ordering::SeqCst),
+            millis
+        );
     }
 
     // 🧪 自動deferの権利取りと取り込み
