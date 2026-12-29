@@ -3593,9 +3593,20 @@ impl Bot {
                         .insert(thread_id, thread.clone());
                 }
             }
+            // 💡 再接続時のGUILD_CREATEは音声状態の正本です。切断中に
+            // 💡 退出した人の古い状態を残さず、ギルド分を入れ替えます
+            // 💡 （残すと空のVCが入室中に見え、逆に人数判定もずれます）
+            if !guild_id_early.is_empty() {
+                let prefix = format!("{}:", guild_id_early);
+                state
+                    .voice_states
+                    .retain(|key, _| !key.starts_with(&prefix));
+            }
             for voice in list_field(data, "voice_states") {
                 let user_id = field_text(&voice, "user_id");
-                if !user_id.is_empty() {
+                if !user_id.is_empty()
+                    && !field_text(&voice, "channel_id").is_empty()
+                {
                     state.voice_states.insert(
                         format!("{}:{}", guild_id_early, user_id),
                         voice.clone(),
