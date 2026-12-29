@@ -1,5 +1,6 @@
 // 📌 Java実行系のコマンド制限テスト
 // 🧪 Discordへ接続せず、制限判定と登録計画だけを確かめる
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -16,6 +17,57 @@ public class SabaVmRestrictionsTest {
     @SuppressWarnings("unchecked")
     private static Map<String, Object> map(Object value) {
         return (Map<String, Object>) value;
+    }
+
+    // 🧪 添字・catchテスト用のIR断片を作る
+    private static String lit(String value) {
+        return "{\"kind\":\"literal\",\"value\":" + value
+            + ",\"line\":3}";
+    }
+
+    private static String listExpr(String... items) {
+        return "{\"kind\":\"list\",\"line\":3,\"items\":["
+            + String.join(",", items) + "]}";
+    }
+
+    private static String recordExpr(String key, String value) {
+        return "{\"kind\":\"record\",\"line\":3,\"items\":[[\""
+            + key + "\"," + value + "]]}";
+    }
+
+    private static String indexExpr(String target, String index) {
+        return "{\"kind\":\"index\",\"line\":3,\"target\":" + target
+            + ",\"index\":" + index + "}";
+    }
+
+    private static String letStmt(String name, String value) {
+        return "{\"op\":\"let\",\"name\":\"" + name
+            + "\",\"line\":3,\"value\":" + value + "}";
+    }
+
+    private static String propertyExpr(String name) {
+        return "{\"kind\":\"property\",\"name\":\"" + name
+            + "\",\"line\":4,\"target\":{\"kind\":\"var\","
+            + "\"name\":\"error\",\"line\":4}}";
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> runBody(
+            SabaVm vm, String bodyJson) {
+        Map<String, Object> scope = new LinkedHashMap<String, Object>();
+        vm.runBody((List<Object>) SabaVm.Json.parse(bodyJson), scope);
+        return scope;
+    }
+
+    // 🧪 try（2行目）で受け、errorの各項目を変数へ写す
+    private static Map<String, Object> runTry(
+            SabaVm vm, String innerStmt) {
+        return runBody(vm, "[{\"op\":\"try\",\"line\":2,\"body\":["
+            + innerStmt + "],\"catch_name\":\"error\",\"has_catch\":true,"
+            + "\"catch_body\":[" + letStmt("msg", propertyExpr("message"))
+            + "," + letStmt("ln", propertyExpr("line"))
+            + "," + letStmt("fn", propertyExpr("filename"))
+            + "],\"finally_body\":[]}]");
     }
 
     private static SabaVm.DiscordRuntime.ActorContext actor() {
@@ -132,6 +184,54 @@ public class SabaVmRestrictionsTest {
             "DATABASE_URLが秘密判定でない");
         check(!SabaVm.isSecretEnvName("SABA_ALLOWED_GUILD_IDS"),
             "通常の名前が秘密判定された");
+        // 🧪 添字・catchの意味論（他実行系とそろえる）
+        Map<String, Object> negative = runBody(vm, "["
+            + letStmt("last", indexExpr(
+                listExpr(lit("10"), lit("20")), lit("-1")))
+            + "," + letStmt("emoji", indexExpr(
+                lit("\"a\\ud83d\\ude00b\""), lit("-2"))) + "]");
+        check(Double.valueOf(20).equals(negative.get("last")),
+            "負添字の巻き戻しが違う");
+        check("\ud83d\ude00".equals(negative.get("emoji")),
+            "文字列の負添字（コードポイント）が違う");
+        Map<String, Object> outOfRange = runTry(vm, letStmt("x",
+            indexExpr(listExpr(lit("10"), lit("20")), lit("5"))));
+        check("添字 5 は範囲外です（2件）。".equals(outOfRange.get("msg")),
+            "範囲外の文面が違う: " + outOfRange.get("msg"));
+        check(Double.valueOf(3).equals(outOfRange.get("ln")),
+            "範囲外のlineが添字式の行でない");
+        check("".equals(outOfRange.get("fn")), "filenameが空でない");
+        Map<String, Object> missingKey = runTry(vm, letStmt("x",
+            indexExpr(recordExpr("a", lit("1")), lit("\"b\""))));
+        check("レコードにキー b がありません。"
+                .equals(missingKey.get("msg")),
+            "欠けたキーの文面が違う: " + missingKey.get("msg"));
+        Map<String, Object> nullTarget = runTry(vm, letStmt("x",
+            indexExpr(lit("null"), lit("0"))));
+        check("添字を使えるのはリスト・文字列・レコードです。"
+                .equals(nullTarget.get("msg")),
+            "null対象の文面が違う: " + nullTarget.get("msg"));
+        Map<String, Object> badKey = runTry(vm, letStmt("x",
+            indexExpr(recordExpr("a", lit("1")), lit("0"))));
+        check("レコードのキーは文字列にしてください。"
+                .equals(badKey.get("msg")),
+            "レコードの非文字列キーの文面が違う");
+        Map<String, Object> boolIndex = runTry(vm, letStmt("x",
+            indexExpr(listExpr(lit("10")), lit("true"))));
+        check("添字は整数にしてください。".equals(boolIndex.get("msg")),
+            "真偽値添字の文面が違う");
+        Map<String, Object> thrown = runTry(vm,
+            "{\"op\":\"throw\",\"line\":3,\"value\":"
+                + lit("\"だめ\"") + "}");
+        check("だめ".equals(thrown.get("msg")),
+            "throw文字列のerror.messageが違う");
+        check(Double.valueOf(3).equals(thrown.get("ln")),
+            "throwのlineがthrow文の行でない");
+        Map<String, Object> thrownRecord = runTry(vm,
+            "{\"op\":\"throw\",\"line\":3,\"value\":"
+                + recordExpr("message", lit("\"記録\"")) + "}");
+        check("記録".equals(thrownRecord.get("msg")),
+            "throwレコードのerror.messageが違う");
         System.out.println("Java restrictions: " + checks + " checks");
     }
 }

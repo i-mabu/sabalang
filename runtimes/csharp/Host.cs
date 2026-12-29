@@ -658,7 +658,8 @@ internal sealed partial class Vm
 
     private static SabaException HttpError(string message, int line)
     {
-        return new SabaException(message + "（" + line + "行目）");
+        return new SabaException(
+            message + "（" + line + "行目）", line);
     }
 
     private bool HostAllowed(string host)

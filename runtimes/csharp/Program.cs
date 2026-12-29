@@ -179,10 +179,15 @@ internal sealed class Value
 }
 
 // 📌 利用者へそのまま見せられる日本語エラー
+// 💡 catchのlineへ渡すため行番号を別に保持する
 internal sealed class SabaException : Exception
 {
-    public SabaException(string message) : base(message)
+    public int? Line { get; }
+
+    public SabaException(string message, int? line = null)
+        : base(message)
     {
+        Line = line;
     }
 }
 
@@ -201,12 +206,15 @@ internal sealed class FlowException : Exception
 {
     public FlowKind Kind { get; }
     public Value FlowValue { get; }
+    public int? Line { get; }
 
-    public FlowException(FlowKind kind, Value? value = null)
+    public FlowException(FlowKind kind, Value? value = null,
+        int? line = null)
         : base("flow: " + kind)
     {
         Kind = kind;
         FlowValue = value ?? Value.Null;
+        Line = line;
     }
 }
 
@@ -629,11 +637,53 @@ internal static class Util
         return 1;
     }
 
+    // 💡 IRの行番号を読む（無ければnull）
+    public static int? LineOrNull(Value? obj)
+    {
+        Value? value = Field(obj, "line");
+        if (value != null && value.Kind == ValueKind.Number)
+        {
+            return (int)Math.Truncate(value.Number);
+        }
+        return null;
+    }
+
     // 💡 行番号付きの日本語エラーを作る
     public static SabaException ErrorAt(string message, Value? node)
     {
         return new SabaException(
-            message + "（" + LineOf(node) + "行目）");
+            message + "（" + LineOf(node) + "行目）", LineOf(node));
+    }
+
+    // 💡 catch変数へ入れるエラーレコード（本体と同じ形）
+    public static Value CatchRecord(Exception error, Value tryStmt)
+    {
+        string message;
+        int? line = null;
+        if (error is FlowException flow &&
+            flow.Kind == FlowKind.Throw)
+        {
+            Value value = flow.FlowValue;
+            // 💡 throwした値もmessageへ寄せる
+            message = value.Kind == ValueKind.Record &&
+                value.Has("message")
+                ? ToText(value.Get("message")) : ToText(value);
+            line = flow.Line;
+        }
+        else
+        {
+            message = error.Message;
+            if (error is SabaException saba)
+            {
+                line = saba.Line;
+            }
+        }
+        Value record = Value.NewRecord();
+        record.Set("message", Value.FromText(message));
+        record.Set("line", Value.FromNumber(
+            line ?? LineOrNull(tryStmt) ?? 1));
+        record.Set("filename", Value.FromText(""));
+        return record;
     }
 }
 
@@ -1821,7 +1871,7 @@ internal sealed partial class Vm
     }
 
     // 💡 本体を実行する（stopで終わる）
-    private void RunBody(List<Value> body, Scope scope)
+    internal void RunBody(List<Value> body, Scope scope)
     {
         try
         {
@@ -2088,7 +2138,8 @@ internal sealed partial class Vm
                 Value valueExpr = Util.Field(stmt, "value")
                     ?? Value.Null;
                 throw new FlowException(
-                    FlowKind.Throw, Expr(valueExpr, scope));
+                    FlowKind.Throw, Expr(valueExpr, scope),
+                    Util.LineOrNull(stmt));
             }
             case "try":
                 StmtTry(stmt, scope);
@@ -2291,9 +2342,8 @@ internal sealed partial class Vm
                 string catchName = Util.StrField(stmt, "catch_name");
                 if (catchName.Length > 0)
                 {
-                    scope.Vars[catchName] = ex is FlowException thrown
-                        ? thrown.FlowValue
-                        : Value.FromText(ex.Message);
+                    scope.Vars[catchName] =
+                        Util.CatchRecord(ex, stmt);
                 }
                 try
                 {
@@ -2685,33 +2735,46 @@ internal sealed partial class Vm
                     ?? Value.Null;
                 Value target = Expr(targetExpr, scope);
                 Value index = Expr(indexExpr, scope);
+                // 💡 添字エラーは本体と同じ文面で、行番号は別に保持する
+                if (target.Kind == ValueKind.Record)
+                {
+                    if (index.Kind != ValueKind.Text)
+                    {
+                        throw new SabaException(
+                            "レコードのキーは文字列にしてください。",
+                            Util.LineOrNull(expr));
+                    }
+                    if (!target.Has(index.Text))
+                    {
+                        throw new SabaException(
+                            "レコードにキー " + index.Text +
+                            " がありません。",
+                            Util.LineOrNull(expr));
+                    }
+                    return target.Get(index.Text) ?? Value.Null;
+                }
                 if (target.Kind == ValueKind.List)
                 {
-                    int position = IndexPosition(
-                        ToNumber(index, expr), target.Items.Count,
-                        expr);
+                    int position = ExprIndexPosition(
+                        index, target.Items.Count, expr);
                     return target.Items[position];
                 }
                 if (target.Kind == ValueKind.Text)
                 {
+                    // 💡 文字列はコードポイント（Rune）単位で数える
                     List<string> chars = new List<string>();
                     foreach (Rune rune in
                         target.Text.EnumerateRunes())
                     {
                         chars.Add(rune.ToString());
                     }
-                    int position = IndexPosition(
-                        ToNumber(index, expr), chars.Count, expr);
+                    int position = ExprIndexPosition(
+                        index, chars.Count, expr);
                     return Value.FromText(chars[position]);
                 }
-                if (target.Kind == ValueKind.Record)
-                {
-                    return target.Get(Util.ToText(index))
-                        ?? Value.Null;
-                }
-                throw Util.ErrorAt(
-                    "取り出せない値です。リストやレコードを" +
-                    "指定してください。", expr);
+                throw new SabaException(
+                    "添字を使えるのはリスト・文字列・レコードです。",
+                    Util.LineOrNull(expr));
             }
             case "call":
                 return Call(expr, scope);
@@ -2721,7 +2784,33 @@ internal sealed partial class Vm
         }
     }
 
-    // 💡 添字の位置（負の値は末尾から数える）
+    // 💡 添字式の位置（整数だけ受け、負の値は末尾から数える）
+    private int ExprIndexPosition(Value index, int count, Value expr)
+    {
+        // 💡 真偽値は添字に使えない（数値型だけ受ける）
+        if (index.Kind != ValueKind.Number ||
+            !double.IsFinite(index.Number) ||
+            index.Number != Math.Truncate(index.Number))
+        {
+            throw new SabaException(
+                "添字は整数にしてください。", Util.LineOrNull(expr));
+        }
+        if (index.Number < -count || index.Number >= count)
+        {
+            throw new SabaException(
+                "添字 " + Util.NumberToText(index.Number) +
+                " は範囲外です（" + count + "件）。",
+                Util.LineOrNull(expr));
+        }
+        int position = (int)index.Number;
+        if (position < 0)
+        {
+            position += count;
+        }
+        return position;
+    }
+
+    // 💡 添字代入の位置（負の値は末尾から数える）
     private int IndexPosition(double index, int count, Value expr)
     {
         int position = (int)Math.Truncate(index);
@@ -2914,6 +3003,9 @@ internal sealed partial class Vm
         {
             switch (args[0].Kind)
             {
+                case ValueKind.Null:
+                    // 💡 nullの長さは0（Python版・他実行系とそろえる）
+                    return Value.FromNumber(0);
                 case ValueKind.Text:
                     return Value.FromNumber(
                         Util.RuneCount(args[0].Text));

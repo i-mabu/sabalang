@@ -160,10 +160,17 @@ public class SabaVm {
         }
     }
 
-    // 📌 日本語エラー
+    // 📌 日本語エラー（catchのlineへ渡すため行番号を別に保持する）
     static class SabaError extends RuntimeException {
+        final Integer line;
+
         SabaError(String message) {
+            this(message, null);
+        }
+
+        SabaError(String message, Integer line) {
             super(message);
+            this.line = line;
         }
     }
 
@@ -171,11 +178,17 @@ public class SabaVm {
     static class Flow extends RuntimeException {
         final String kind;
         final Object value;
+        final Integer line;
 
         Flow(String kind, Object value) {
+            this(kind, value, null);
+        }
+
+        Flow(String kind, Object value, Integer line) {
             super("flow: " + kind);
             this.kind = kind;
             this.value = value;
+            this.line = line;
         }
     }
 
@@ -508,6 +521,44 @@ public class SabaVm {
             return "（" + toText(line) + "行目）";
         }
         return "";
+    }
+
+    // 💡 IRの行番号を読む（無ければnull）
+    private static Integer lineOrNull(Map<String, Object> node) {
+        Object line = node == null ? null : node.get("line");
+        return line instanceof Number
+            ? Integer.valueOf(((Number) line).intValue()) : null;
+    }
+
+    // 💡 catch変数へ入れるエラーレコード（本体と同じ形）
+    private static Map<String, Object> catchRecord(
+            RuntimeException error, Map<String, Object> tryStmt) {
+        String message;
+        Integer line = null;
+        if (error instanceof Flow
+                && "throw".equals(((Flow) error).kind)) {
+            Object value = ((Flow) error).value;
+            Map<String, Object> record = obj(value);
+            // 💡 throwした値もmessageへ寄せる
+            message = record != null && record.containsKey("message")
+                ? toText(record.get("message")) : toText(value);
+            line = ((Flow) error).line;
+        } else {
+            message = error.getMessage() != null
+                ? error.getMessage() : "";
+            if (error instanceof SabaError) {
+                line = ((SabaError) error).line;
+            }
+        }
+        if (line == null) {
+            line = lineOrNull(tryStmt);
+        }
+        Map<String, Object> out = new LinkedHashMap<String, Object>();
+        out.put("message", message);
+        out.put("line", Double.valueOf(
+            line != null ? line.intValue() : 1));
+        out.put("filename", "");
+        return out;
     }
 
     // 📌 store・履歴・リマインダー
@@ -1013,7 +1064,7 @@ public class SabaVm {
         if (steps > MAX_STEPS) {
             throw new SabaError("実行が長すぎるため止めました（命令数上限 "
                 + MAX_STEPS + "）。ループの条件を確認してください。"
-                + lineSuffix(node));
+                + lineSuffix(node), lineOrNull(node));
         }
     }
 
@@ -1183,7 +1234,8 @@ public class SabaVm {
             throw new Flow("return", stmt.get("value") != null
                 ? expr(obj(stmt.get("value")), scope) : null);
         } else if ("throw".equals(op)) {
-            throw new Flow("throw", expr(obj(stmt.get("value")), scope));
+            throw new Flow("throw", expr(obj(stmt.get("value")), scope),
+                lineOrNull(stmt));
         } else if ("try".equals(op)) {
             RuntimeException pending = null;
             try {
@@ -1198,8 +1250,7 @@ public class SabaVm {
                 } else {
                     String catchName = str(stmt, "catch_name");
                     if (!catchName.isEmpty()) {
-                        scope.put(catchName, e instanceof Flow
-                            ? ((Flow) e).value : e.getMessage());
+                        scope.put(catchName, catchRecord(e, stmt));
                     }
                     try {
                         for (Object s : list(stmt, "catch_body")) {
@@ -1303,7 +1354,8 @@ public class SabaVm {
                 }
                 if (i < 0) {
                     throw new SabaError(
-                        "範囲外です: " + toText(index) + lineSuffix(stmt));
+                        "範囲外です: " + toText(index) + lineSuffix(stmt),
+                        lineOrNull(stmt));
                 }
                 while (array.size() <= i) {
                     array.add(null);
@@ -1349,7 +1401,8 @@ public class SabaVm {
             expr(obj(stmt.get("value")), scope);
         } else {
             throw new SabaError(
-                "中間表現の命令に対応していません: " + op + lineSuffix(stmt));
+                "中間表現の命令に対応していません: " + op + lineSuffix(stmt),
+                lineOrNull(stmt));
         }
     }
 
@@ -1393,7 +1446,8 @@ public class SabaVm {
                     }
                 }
                 throw new SabaError("知らない名前です: " + name + "。"
-                    + suggestion(name, names) + lineSuffix(expr));
+                    + suggestion(name, names) + lineSuffix(expr),
+                    lineOrNull(expr));
             }
             return scope.get(name);
         }
@@ -1480,31 +1534,57 @@ public class SabaVm {
         if ("index".equals(kind)) {
             Object target = expr(obj(expr.get("target")), scope);
             Object index = expr(obj(expr.get("index")), scope);
-            List<Object> arr = asList(target);
-            if (arr != null) {
-                int i = (int) asFloat(index);
-                if (i < 0 || i >= arr.size()) {
-                    throw new SabaError(
-                        "範囲外です: " + i + lineSuffix(expr));
-                }
-                return arr.get(i);
-            }
+            // 💡 添字エラーは本体と同じ文面で、行番号は別に保持する
             Map<String, Object> m = obj(target);
             if (m != null) {
-                return m.get(toText(index));
-            }
-            if (target instanceof String) {
-                String s = (String) target;
-                int i = (int) asFloat(index);
-                int count = s.codePointCount(0, s.length());
-                if (i < 0 || i >= count) {
+                if (!(index instanceof String)) {
                     throw new SabaError(
-                        "範囲外です: " + i + lineSuffix(expr));
+                        "レコードのキーは文字列にしてください。",
+                        lineOrNull(expr));
+                }
+                if (!m.containsKey(index)) {
+                    throw new SabaError(
+                        "レコードにキー " + index + " がありません。",
+                        lineOrNull(expr));
+                }
+                return m.get(index);
+            }
+            List<Object> arr = asList(target);
+            if (arr != null || target instanceof String) {
+                // 💡 真偽値は添字に使えない（数値型だけ受ける）
+                if (!(index instanceof Number)) {
+                    throw new SabaError("添字は整数にしてください。",
+                        lineOrNull(expr));
+                }
+                double number = ((Number) index).doubleValue();
+                if (Double.isNaN(number) || Double.isInfinite(number)
+                        || number != Math.rint(number)) {
+                    throw new SabaError("添字は整数にしてください。",
+                        lineOrNull(expr));
+                }
+                // 💡 文字列はコードポイント単位で数える
+                String s = target instanceof String ? (String) target : null;
+                int length = arr != null ? arr.size()
+                    : s.codePointCount(0, s.length());
+                if (number < -length || number >= length) {
+                    throw new SabaError(
+                        "添字 " + toText(index) + " は範囲外です（"
+                            + length + "件）。",
+                        lineOrNull(expr));
+                }
+                int i = (int) number;
+                if (i < 0) {
+                    i += length;
+                }
+                if (arr != null) {
+                    return arr.get(i);
                 }
                 int offset = s.offsetByCodePoints(0, i);
                 return new String(Character.toChars(s.codePointAt(offset)));
             }
-            return null;
+            throw new SabaError(
+                "添字を使えるのはリスト・文字列・レコードです。",
+                lineOrNull(expr));
         }
         if ("binary".equals(kind)) {
             return binary(expr, scope);
@@ -1513,7 +1593,8 @@ public class SabaVm {
             return call(expr, scope);
         }
         throw new SabaError(
-            "中間表現の式に対応していません: " + kind + lineSuffix(expr));
+            "中間表現の式に対応していません: " + kind + lineSuffix(expr),
+            lineOrNull(expr));
     }
 
     private static boolean contains(Object left, Object right) {
@@ -1595,7 +1676,8 @@ public class SabaVm {
             return Boolean.valueOf(contains(right, left));
         }
         throw new SabaError(
-            "中間表現の演算子に対応していません: " + op + lineSuffix(expr));
+            "中間表現の演算子に対応していません: " + op + lineSuffix(expr),
+            lineOrNull(expr));
     }
 
     // 📌 組み込みとユーザー関数
@@ -1611,7 +1693,7 @@ public class SabaVm {
             if (arr == null) {
                 throw new SabaError(
                     name + " の対象はリストにしてください。"
-                    + lineSuffix(expr));
+                    + lineSuffix(expr), lineOrNull(expr));
             }
             arr.add(args.get(1));
             return arr;
@@ -1784,7 +1866,8 @@ public class SabaVm {
         if (fn != null) {
             if (callDepth >= MAX_CALL_DEPTH) {
                 throw new SabaError("関数の呼び出しが深すぎるため止めました。"
-                    + "再帰の条件を確認してください。" + lineSuffix(expr));
+                    + "再帰の条件を確認してください。" + lineSuffix(expr),
+                    lineOrNull(expr));
             }
             Map<String, Object> inner = new LinkedHashMap<String, Object>();
             inner.putAll(scope);
@@ -1843,7 +1926,8 @@ public class SabaVm {
         known.addAll(functions.keySet());
         throw new SabaError("中間表現の組み込みに対応していません: " + name
             + "。" + suggestion(name, known)
-            + "Python版ではそのまま実行できます。" + lineSuffix(expr));
+            + "Python版ではそのまま実行できます。" + lineSuffix(expr),
+            lineOrNull(expr));
     }
 
     // 📌 純粋な組み込み（文字列・数値・レコード・リスト・日時）
@@ -3080,7 +3164,8 @@ public class SabaVm {
     }
 
     private static SabaError errorAt(String message, int line) {
-        return new SabaError(message + "（" + line + "行目）");
+        return new SabaError(message + "（" + line + "行目）",
+            Integer.valueOf(line));
     }
 
     private List<String> botStringList(String key) {

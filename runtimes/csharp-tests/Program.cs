@@ -28,6 +28,75 @@ public static class Program
         }
     }
 
+    // 🧪 添字・catchテスト用のIR断片を作る
+    private static string Lit(string value)
+    {
+        return "{\"kind\":\"literal\",\"value\":" + value +
+            ",\"line\":3}";
+    }
+
+    private static string ListExpr(params string[] items)
+    {
+        return "{\"kind\":\"list\",\"line\":3,\"items\":[" +
+            string.Join(",", items) + "]}";
+    }
+
+    private static string RecordExpr(string key, string value)
+    {
+        return "{\"kind\":\"record\",\"line\":3,\"items\":[[\"" +
+            key + "\"," + value + "]]}";
+    }
+
+    private static string IndexExpr(string target, string index)
+    {
+        return "{\"kind\":\"index\",\"line\":3,\"target\":" +
+            target + ",\"index\":" + index + "}";
+    }
+
+    private static string LetStmt(string name, string value)
+    {
+        return "{\"op\":\"let\",\"name\":\"" + name +
+            "\",\"line\":3,\"value\":" + value + "}";
+    }
+
+    private static string PropertyExpr(string name)
+    {
+        return "{\"kind\":\"property\",\"name\":\"" + name +
+            "\",\"line\":4,\"target\":{\"kind\":\"var\"," +
+            "\"name\":\"error\",\"line\":4}}";
+    }
+
+    private static Dictionary<string, Value> RunBody(
+        Vm vm, string bodyJson)
+    {
+        Scope scope = new Scope(
+            new Dictionary<string, Value>(),
+            new Dictionary<string, Value>());
+        vm.RunBody(Json(bodyJson).Items, scope);
+        return scope.Vars;
+    }
+
+    // 🧪 try（2行目）で受け、errorの各項目を変数へ写す
+    private static Dictionary<string, Value> RunTry(
+        Vm vm, string innerStmt)
+    {
+        return RunBody(vm,
+            "[{\"op\":\"try\",\"line\":2,\"body\":[" + innerStmt +
+            "],\"catch_name\":\"error\",\"has_catch\":true," +
+            "\"catch_body\":[" +
+            LetStmt("msg", PropertyExpr("message")) + "," +
+            LetStmt("ln", PropertyExpr("line")) + "," +
+            LetStmt("fn", PropertyExpr("filename")) +
+            "],\"finally_body\":[]}]");
+    }
+
+    private static string TextOf(
+        Dictionary<string, Value> vars, string name)
+    {
+        return vars.TryGetValue(name, out Value? value)
+            ? Util.ToText(value) : "<なし>";
+    }
+
     // 🧪 制限判定を一通り確かめる
     public static int Main()
     {
@@ -192,6 +261,60 @@ public static class Program
         Check(CommandRestrictions.Notice(ir, slowCommand, actor,
             acCooldowns, null, false) != null,
             "消費後はautocompleteも拒否");
+
+        // 🧪 添字・catchの意味論（他実行系とそろえる）
+        Vm vm = new Vm(Json(
+            "{\"format\":\"sabalang-ir\",\"version\":5," +
+            "\"bot\":{},\"functions\":[]}"));
+        Dictionary<string, Value> negative = RunBody(vm, "[" +
+            LetStmt("last", IndexExpr(
+                ListExpr(Lit("10"), Lit("20")), Lit("-1"))) + "," +
+            LetStmt("emoji", IndexExpr(
+                Lit("\"a\\ud83d\\ude00b\""), Lit("-2"))) + "]");
+        Check(TextOf(negative, "last") == "20", "負添字の巻き戻し");
+        Check(TextOf(negative, "emoji") == "\ud83d\ude00",
+            "文字列の負添字（コードポイント）");
+        Dictionary<string, Value> outOfRange = RunTry(vm,
+            LetStmt("x", IndexExpr(
+                ListExpr(Lit("10"), Lit("20")), Lit("5"))));
+        Check(TextOf(outOfRange, "msg") ==
+            "添字 5 は範囲外です（2件）。", "範囲外の文面");
+        Check(TextOf(outOfRange, "ln") == "3",
+            "範囲外のlineは添字式の行");
+        Check(TextOf(outOfRange, "fn") == "", "filenameは空");
+        Dictionary<string, Value> missingKey = RunTry(vm,
+            LetStmt("x", IndexExpr(
+                RecordExpr("a", Lit("1")), Lit("\"b\""))));
+        Check(TextOf(missingKey, "msg") ==
+            "レコードにキー b がありません。", "欠けたキーの文面");
+        Dictionary<string, Value> nullTarget = RunTry(vm,
+            LetStmt("x", IndexExpr(Lit("null"), Lit("0"))));
+        Check(TextOf(nullTarget, "msg") ==
+            "添字を使えるのはリスト・文字列・レコードです。",
+            "null対象の文面");
+        Dictionary<string, Value> badKey = RunTry(vm,
+            LetStmt("x", IndexExpr(
+                RecordExpr("a", Lit("1")), Lit("0"))));
+        Check(TextOf(badKey, "msg") ==
+            "レコードのキーは文字列にしてください。",
+            "レコードの非文字列キーの文面");
+        Dictionary<string, Value> boolIndex = RunTry(vm,
+            LetStmt("x", IndexExpr(
+                ListExpr(Lit("10")), Lit("true"))));
+        Check(TextOf(boolIndex, "msg") ==
+            "添字は整数にしてください。", "真偽値添字の文面");
+        Dictionary<string, Value> thrown = RunTry(vm,
+            "{\"op\":\"throw\",\"line\":3,\"value\":" +
+            Lit("\"だめ\"") + "}");
+        Check(TextOf(thrown, "msg") == "だめ",
+            "throw文字列のerror.message");
+        Check(TextOf(thrown, "ln") == "3",
+            "throwのlineはthrow文の行");
+        Dictionary<string, Value> thrownRecord = RunTry(vm,
+            "{\"op\":\"throw\",\"line\":3,\"value\":" +
+            RecordExpr("message", Lit("\"記録\"")) + "}");
+        Check(TextOf(thrownRecord, "msg") == "記録",
+            "throwレコードのerror.message");
 
         if (_failures > 0)
         {
