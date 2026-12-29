@@ -38,8 +38,9 @@ class _Continue(Exception):
 
 
 class _Throw(Exception):
-    def __init__(self, value: Any) -> None:
+    def __init__(self, value: Any, line: int = 1) -> None:
         self.value = value
+        self.line = line
 
 
 class _Return(Exception):
@@ -817,7 +818,8 @@ class IrVm:
         elif op == "continue":
             raise _Continue()
         elif op == "throw":
-            raise _Throw(self._expr(stmt["value"], scope))
+            raise _Throw(self._expr(stmt["value"], scope),
+                         stmt.get("line", 1))
         elif op == "try":
             try:
                 for st in stmt["body"]:
@@ -837,7 +839,7 @@ class IrVm:
                             value["message"]
                             if isinstance(value, dict)
                             and "message" in value else value)
-                        line = stmt.get("line", 1)
+                        line = exc.line
                     elif isinstance(exc, SabaError):
                         message = exc.message
                         line = exc.line or stmt.get("line", 1)
