@@ -61,8 +61,17 @@ from .extras import (
     replace_dict as _replace_dict,
     round_number,
     run_external_command,
-    split_speech,
     validate_external_args,
+)
+# 💡 音声の正規形は voice_spec が正本。本体実行系も同じ定義を使う
+from .voice_spec import (
+    AUDIO_EXTENSIONS,
+    SPEECH_LIMIT,
+    VOICE_ACTIONS as _VOICE_ACTION_NAMES,
+    VOICE_QUEUE_LIMIT,
+    clean_speech_text,
+    sanitize_mentions,
+    split_speech,
 )
 from .scheduling import load_timezone
 from .store import SHARED_STORE_ENV, MemoryStore, StoreScopeView
@@ -75,52 +84,8 @@ def _awaitable(value: Any) -> bool:
     return hasattr(value, "__await__")
 
 
-# 📌 メンション無効化
-_ROLE_MENTION = re.compile(r"<@&(\d+)>")
-
 # 📌 音声操作
-VOICE_ACTIONS = {
-    "join_voice", "leave_voice", "play", "speak",
-    "pause_playback", "resume_playback", "stop_playback",
-    "start_recording", "stop_recording",
-}
-AUDIO_EXTENSIONS = {".mp3", ".wav", ".ogg", ".opus", ".m4a", ".flac",
-                    ".webm"}
-VOICE_QUEUE_LIMIT = 20
-SPEECH_LIMIT = 200
-
-_MENTION_MARKUP = re.compile(r"<@[!&]?\d+>|<#\d+>")
-_URL_TEXT = re.compile(r"https?://\S+")
-_CUSTOM_EMOJI = re.compile(r"<a?:([A-Za-z0-9_]+):\d+>")
-
-
-def clean_speech_text(text: str, limit: int | None = SPEECH_LIMIT) -> str:
-    """読み上げ用に文章を整える。メンションやURLはそのまま読まない。"""
-    text = _CUSTOM_EMOJI.sub(r"\1", text)
-    text = _MENTION_MARKUP.sub("メンション", text)
-    text = _URL_TEXT.sub("リンク", text)
-    text = text.replace("@everyone", "全員").replace("@here", "ここにいる人")
-    text = " ".join(text.split())
-    if limit is not None and len(text) > limit:
-        text = text[:limit] + "、以下省略"
-    return text
-
-
-def sanitize_mentions(text: str,
-                      allowed: frozenset | set = frozenset()) -> str:
-    """@everyone / @here / ロールメンションを既定で無効化する。
-
-    allowed に everyone / roles を入れた場合だけ、その種別を
-    そのまま残す（個別許可は AllowedMentions 側で絞る）。
-    """
-    if "@" not in text:
-        return text
-    if "everyone" not in allowed:
-        text = text.replace("@everyone", "@\u200beveryone")
-        text = text.replace("@here", "@\u200bhere")
-    if "roles" not in allowed:
-        text = _ROLE_MENTION.sub("<@\u200b&\\1>", text)
-    return text
+VOICE_ACTIONS = set(_VOICE_ACTION_NAMES)
 
 
 def to_text(value: Any) -> str:

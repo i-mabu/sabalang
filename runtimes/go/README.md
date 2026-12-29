@@ -106,6 +106,28 @@ storeの保存先ファイルは、ホストが環境変数
   RESTへ）、message_effect（send戻り値はdry-runでは
   dry-run-message-N）、payloadのattachments /
   clear_attachmentsに対応します。
+- 音声操作（join_voice / leave_voice / play / speak /
+  pause_playback / resume_playback / stop_playback /
+  start_recording / stop_recording）に対応します。
+  dry-runでは実接続せず、既存action記録の正規形
+  （kind / name / args / options）で記録します。speakはIRの
+  speech_max_chars / speech_on_exceed宣言、録音と
+  join_voice listenはvoice_recording宣言が必須で、無い場合は
+  日本語エラーで止まります。実接続では共通音声サイドカー
+  （VOICEVOX / whisper / DAVE担当）へ委譲します。環境変数
+  SABA_VOICE_SIDECAR_URL（localhostのURLのみ）と
+  SABA_VOICE_SIDECAR_TOKEN（bearerトークン）の両方が必須で、
+  未設定・外部ホスト指定・サイドカーの拒否・接続失敗は
+  すべて明示的な日本語エラーになります。委譲はHTTP JSON POSTで、
+  本文は action / guild_id / channel_id / voice_channel_id /
+  notice_channel_id / args / options / bot（speech・
+  voice_recording宣言）です。録音のconsent_noticeは
+  サイドカーがnotice_channel_idへ告知してから録音を始める
+  前提です。オプションの既定値（volume / rateは1、loop /
+  listen / transcribe / keep_recordingはfalse、
+  max_secondsは60）と、speech宣言のon_exceed truncate /
+  splitの適用はサイドカー側で行います（errorのときの
+  文字数上限だけは実行系でも検査します）。
 - ホスト組み込み（find / fetch / list / search / create系、
   session_*、invite_*、has_role / has_permission
   （メソッド含む実判定）、is_bot_owner / bot_owner_ids、
@@ -170,7 +192,11 @@ Go実行系でもこの前提は変わりません。
   Python版かNode.js実行系を使ってください。
 - モーダルのselect / file_upload項目はIR v5のoptions等を
   反映します。実Discord表示の目視確認は残件です。
-- Components V2レイアウトとボイス接続はIR未対応です。
+- Components V2レイアウトはIR未対応です。音声接続そのものは
+  実行系では持たず、共通音声サイドカーが担当します。
+  サイドカーが無い環境では音声操作はエラーになります
+  （黙って成功にはなりません）。文脈のvoice.connected等の
+  状態反映は未対応です。
 - SQLiteはLinux・cgo・システムlibsqlite3.so.0が必要です。
 - prefixコマンドで実行者権限の判定材料が取れない場合は
   安全側に倒して拒否します。Bot側権限の判定材料が不明な

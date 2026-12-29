@@ -163,6 +163,16 @@ fn channel_record(raw: &Value) -> Value {
             Value::Num(field(raw, "position").as_num().unwrap_or(0.0)),
         ),
         ("topic", text_value(&field_text(raw, "topic"))),
+        (
+            "voice",
+            Value::Bool(matches!(
+                field(raw, "type").as_num().map(|n| n as i64),
+                Some(2) | Some(13)
+            ) || matches!(
+                channel_type_name(&field(raw, "type")).as_str(),
+                "voice" | "stage_voice" | "stage"
+            )),
+        ),
         ("guild_id", text_value(&field_text(raw, "guild_id"))),
         ("overwrites", Value::list(overwrites)),
         ("nsfw", Value::Bool(bool_field(raw, "nsfw"))),
@@ -3916,7 +3926,7 @@ fn live_http(
         );
     }
     let mut headers: Vec<(String, String)> = vec![
-        ("User-Agent".to_string(), "SabaLang/0.36.0".to_string()),
+        ("User-Agent".to_string(), "SabaLang/0.37.0".to_string()),
         (
             "Accept".to_string(),
             "application/json, text/plain, */*".to_string(),
@@ -4333,36 +4343,80 @@ impl Bot {
                     .get(&key)
                     .cloned()
                     .unwrap_or(Value::Null);
-                let before_channel = if before.is_object() {
-                    let id = field_text(&before, "channel_id");
+                // 💡 before/afterは音声状態の形（仕様どおり）
+                let channel_of = |state: &Value| -> Value {
+                    let id = field_text(state, "channel_id");
                     if id.is_empty() {
-                        Value::Null
-                    } else {
-                        channel_record(&obj(vec![
-                            ("id", text_value(&id)),
-                        ]))
+                        return Value::Null;
                     }
-                } else {
-                    Value::Null
-                };
-                let after_id = field_text(data, "channel_id");
-                let after_channel = if after_id.is_empty() {
-                    Value::Null
-                } else {
                     let raw = self
                         .state
                         .borrow()
                         .channel_cache
-                        .get(&after_id)
-                        .cloned()
-                        .unwrap_or_else(|| {
-                            obj(vec![("id", text_value(&after_id))])
-                        });
-                    channel_record(&raw)
+                        .get(&id)
+                        .cloned();
+                    match raw {
+                        Some(raw) => channel_record(&raw),
+                        None => obj(vec![
+                            ("id", text_value(&id)),
+                            ("name", text_value("")),
+                            ("type", text_value("voice")),
+                            ("voice", Value::Bool(true)),
+                            ("members", Value::list(Vec::new())),
+                        ]),
+                    }
                 };
+                let state_of = |state: &Value| -> Value {
+                    obj(vec![
+                        ("channel", channel_of(state)),
+                        (
+                            "self_mute",
+                            Value::Bool(bool_field(state, "self_mute")),
+                        ),
+                        (
+                            "self_deaf",
+                            Value::Bool(bool_field(state, "self_deaf")),
+                        ),
+                        (
+                            "mute",
+                            Value::Bool(bool_field(state, "mute")),
+                        ),
+                        (
+                            "deaf",
+                            Value::Bool(bool_field(state, "deaf")),
+                        ),
+                        (
+                            "streaming",
+                            Value::Bool(bool_field(
+                                state,
+                                "self_stream",
+                            )),
+                        ),
+                        (
+                            "video",
+                            Value::Bool(bool_field(
+                                state,
+                                "self_video",
+                            )),
+                        ),
+                        (
+                            "suppress",
+                            Value::Bool(bool_field(state, "suppress")),
+                        ),
+                        (
+                            "requested_to_speak_at",
+                            text_value(&field_text(
+                                state,
+                                "request_to_speak_timestamp",
+                            )),
+                        ),
+                    ])
+                };
+                let after_state = state_of(data);
+                let after_channel = field(&after_state, "channel");
                 {
                     let mut state = self.state.borrow_mut();
-                    if after_id.is_empty() {
+                    if field_text(data, "channel_id").is_empty() {
                         state.voice_states.remove(&key);
                     } else {
                         state.voice_states.insert(key, data.clone());
@@ -4372,15 +4426,9 @@ impl Bot {
                 let user = field(&member_raw, "user");
                 let member =
                     member_record(&member_raw, &user, &guild_raw);
-                member.set("voice_channel", after_channel.clone());
-                extra.push((
-                    "voice",
-                    obj(vec![
-                        ("channel", after_channel.clone()),
-                        ("before", before_channel),
-                        ("after", after_channel),
-                    ]),
-                ));
+                member.set("voice_channel", after_channel);
+                extra.push(("before", state_of(&before)));
+                extra.push(("after", after_state));
                 extra.push(("member", member.clone()));
                 extra.push(("author", member.clone()));
                 extra.push(("user", member));

@@ -127,6 +127,11 @@ internal sealed partial class DiscordBot : IHost
     private readonly HashSet<string> _readyGuildIds =
         new HashSet<string>();
     private bool _readyReceived;
+    // 💡 音声参加状態（guild:user→直近のVOICE_STATE_UPDATE）
+    private readonly Dictionary<string, JsonElement>
+        _voiceStates = new Dictionary<string, JsonElement>();
+    private bool? _voiceUsed;
+    private bool _voicePolling;
     private EventContext? _currentContext;
     private ActorContext? _currentActor;
     private Connection? _currentConnection;
@@ -969,6 +974,7 @@ internal sealed partial class DiscordBot : IHost
             "Discordへ接続しました" +
             (username.Length > 0 ? ": " + username : "") + "。");
         _readyReceived = true;
+        StartVoiceEventPolling();
         EventContext context = BaseContext(null, null, null);
         context.UserId = _botUserId;
         await FireEventAsync("ready", context);
@@ -1591,6 +1597,7 @@ internal sealed partial class DiscordBot : IHost
             ChannelId = channelId,
         };
         context.Vars["bot"] = BotState(guildId);
+        context.Vars["voice"] = Vm.InitialVoiceStatus();
         context.Vars["guild"] = GuildRecord(guildId);
         JsonElement channelRaw;
         context.Vars["channel"] = channelId != null &&
@@ -1681,6 +1688,12 @@ internal sealed partial class DiscordBot : IHost
         {
             _currentContext = context;
             _currentActor = actor ?? context?.Actor;
+            // 💡 音声を使うBotだけ状態写しを取り直す
+            if (context?.GuildId != null && UsesVoice() &&
+                IsNumericId(context.GuildId))
+            {
+                _vm.TryRefreshVoiceStatus(context.GuildId);
+            }
             _vm.BeginRun();
             try
             {

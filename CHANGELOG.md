@@ -2,6 +2,38 @@
 
 ## [Unreleased]
 
+## v0.37.0 - 2026-12-29
+
+- 音声操作をIRで扱えるようにした。join_voice・leave_voice・
+  play・speak・pause_playback・resume_playback・stop_playback・
+  start_recording・stop_recording を action として保持し、
+  speech・voice_recording等の安全機構宣言も落とさない。
+  dry-runでは正規アクション（フィールド順・既定値・エラー文を
+  VOICE_SIDECAR.md で固定）を記録し、voice状態の遷移、
+  speakの整形・上限・分割、録音告知の前置き、音声イベントの
+  dry-run実行までそろえた。音声系組み込み tts_speakers・
+  transcribe_file・delete_recording もホスト境界で扱う。
+  実接続は各言語実行系から共通の音声サイドカー
+  （`saba voice-sidecar`、localhost限定・bearerトークン必須・
+  操作名ホワイトリスト・サーバー/チャンネル検証）へ委譲する
+  方式とし、既存の VoiceManager・VOICEVOX読み上げ・
+  whisper文字起こしを再利用する。DAVEは discord.py 側で処理する。
+  実Discord接続での目視確認は未実施
+- store集計（store_entries・store_count・store_sum・
+  top_members）の意味論を全7実行系で本体実行系へそろえた。
+  内部領域を混ぜず、guild/member/globalの区別、shared項目、
+  現在サーバーへの絞り込み、top_membersの順位・名前解決まで
+  共通化した
+- 実フィールドを持つ `*_count`（voice.queue_count等）が
+  一覧件数の補完に覆われていた問題、整数値floatの表記ゆれ、
+  C#実行系の乱数手順のずれを直し、全7実行系のdry-run
+  アクション列が一致するようにした
+- 余分な処理を削った。storeビューの再生成を全7実行系で
+  キャッシュ化し、Node.js/TypeScriptの日時フォーマッタを
+  再利用し、JavaのJSON文字列解析を切り出し中心にし、
+  Python実行系の起動時に画像処理モジュールを読み込まない
+  形にした。安全機構は削っていない
+
 ## v0.36.0 - 2026-12-29
 
 - IR v5として、全7言語実行系（Python・Node.js・TypeScript・

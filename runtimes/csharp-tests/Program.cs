@@ -97,6 +97,75 @@ public static class Program
             ? Util.ToText(value) : "<なし>";
     }
 
+    // 🧪 音声操作テスト用のVMを作る
+    private static Vm VoiceVm(string botJson)
+    {
+        return new Vm(Json(
+            "{\"format\":\"sabalang-ir\",\"version\":5," +
+            "\"bot\":{" + botJson + "},\"functions\":[]}"));
+    }
+
+    // 🧪 音声操作を文脈付きで実行する
+    private static void RunVoice(Vm vm, string bodyJson)
+    {
+        Dictionary<string, Value> context =
+            new Dictionary<string, Value>
+            {
+                ["guild"] = Json("{\"id\":\"222\"}"),
+                ["channel"] = Json("{\"id\":\"444\"}"),
+            };
+        Scope scope = new Scope(
+            new Dictionary<string, Value>(), context);
+        vm.RunBody(Json(bodyJson).Items, scope);
+    }
+
+    // 🧪 音声action文のIR断片を作る
+    private static string VoiceAction(string name, string args,
+        string options)
+    {
+        return "{\"op\":\"action\",\"name\":\"" + name +
+            "\",\"line\":3,\"args\":[" + args +
+            "],\"options\":{" + options + "}}";
+    }
+
+    // 🧪 音声操作が日本語エラーになることを確かめる
+    private static string VoiceError(Vm vm, string bodyJson)
+    {
+        try
+        {
+            RunVoice(vm, bodyJson);
+        }
+        catch (SabaException error)
+        {
+            return error.Message;
+        }
+        return "";
+    }
+
+    // 🧪 実接続ホストの代わり（音声はホストへ来ないはず）
+    private sealed class StubHost : IHost
+    {
+        public Value? HostMessage(Value action,
+            Dictionary<string, Value> context)
+        {
+            return null;
+        }
+
+        public Value HostCall(string name, List<Value> args,
+            Dictionary<string, Value> context, int line)
+        {
+            return Value.Null;
+        }
+
+        public void HostAction(string name, List<Value> args,
+            Value options, Value payload,
+            Dictionary<string, Value> context, int line)
+        {
+            throw new InvalidOperationException(
+                "ホストへ来てはいけない: " + name);
+        }
+    }
+
     // 🧪 制限判定を一通り確かめる
     public static int Main()
     {
@@ -315,6 +384,199 @@ public static class Program
             RecordExpr("message", Lit("\"記録\"")) + "}");
         Check(TextOf(thrownRecord, "msg") == "記録",
             "throwレコードのerror.message");
+
+        // 🧪 音声操作のdry-run記録・宣言検査・サイドカー委譲
+        string channelArg = Lit(
+            "{\"id\":\"555\",\"name\":\"vc\",\"type\":\"voice\"," +
+            "\"voice\":true,\"members\":[]}");
+        string voiceBot = "\"intents\":[\"guild_voice_states\"]," +
+            "\"voice_recording\":true," +
+            "\"speech_max_chars\":200," +
+            "\"speech_on_exceed\":\"error\"";
+        string voiceBody = "[" +
+            VoiceAction("join_voice", channelArg,
+                "\"listen\":" + Lit("true")) + "," +
+            VoiceAction("speak", Lit(
+                "\"こんにちは <@123> https://example.com/x" +
+                " @everyone\""), "") + "," +
+            VoiceAction("play", Lit("\"audio/chime.mp3\""), "") +
+            "," +
+            VoiceAction("pause_playback", "", "") + "," +
+            VoiceAction("resume_playback", "", "") + "," +
+            VoiceAction("stop_playback", "", "") + "," +
+            VoiceAction("start_recording", "",
+                "\"consent_notice\":" +
+                    Lit("\"録音を開始します\"") +
+                    ",\"max_seconds\":" + Lit("30")) + "," +
+            VoiceAction("stop_recording", "", "") + "," +
+            VoiceAction("leave_voice", "", "") + "]";
+        Vm voice = VoiceVm(voiceBot);
+        RunVoice(voice, voiceBody);
+        Value recordedList = Value.NewList();
+        foreach (Value action in voice.Actions)
+        {
+            recordedList.Items.Add(action);
+        }
+        string recorded = Util.ToJson(recordedList)
+            ?.ToJsonString(Vm.JsonOptions()) ?? "";
+        // 💡 正規形（kind,name,guild_id,channel_id,args,options）と
+        // 既定値補完・告知send前置きをそのまま確かめる
+        Check(recorded.Contains(
+            "{\"kind\":\"action\",\"name\":\"join_voice\"," +
+            "\"guild_id\":\"222\",\"channel_id\":\"555\"," +
+            "\"args\":[\"555\"],\"options\":{\"listen\":true," +
+            "\"reason\":\"\"}}"),
+            "join_voice正規形が違う: " + recorded);
+        Check(recorded.Contains(
+            "\"name\":\"speak\",\"guild_id\":\"222\"," +
+            "\"channel_id\":null," +
+            "\"args\":[\"こんにちは メンション リンク 全員\"]," +
+            "\"options\":{\"speaker\":null,\"rate\":1," +
+            "\"volume\":1}"),
+            "speak正規形・整形・既定値が違う: " + recorded);
+        Check(recorded.Contains(
+            "\"name\":\"play\",\"guild_id\":\"222\"," +
+            "\"channel_id\":null,\"args\":[\"audio/chime.mp3\"]," +
+            "\"options\":{\"volume\":1,\"loop\":false}"),
+            "play正規形が違う: " + recorded);
+        int noticeAt = recorded.IndexOf(
+            "{\"kind\":\"send\",\"text\":\"録音を開始します\"," +
+            "\"channel\":\"444\"}",
+            StringComparison.Ordinal);
+        int recordAt = recorded.IndexOf(
+            "\"name\":\"start_recording\"",
+            StringComparison.Ordinal);
+        Check(noticeAt >= 0 && recordAt > noticeAt,
+            "告知sendがstart_recordingの前にない: " + recorded);
+        Check(recorded.Contains(
+            "\"options\":{\"consent_notice\":\"録音を開始します\"," +
+            "\"notice_channel_id\":\"444\",\"max_seconds\":30," +
+            "\"language\":\"\",\"transcribe\":false," +
+            "\"keep_recording\":false}"),
+            "start_recording既定値が違う: " + recorded);
+        Check(recorded.Contains(
+            "\"name\":\"stop_recording\",\"guild_id\":\"222\"," +
+            "\"channel_id\":null,\"args\":[]," +
+            "\"options\":{\"transcribe\":false," +
+            "\"keep_recording\":false}"),
+            "stop_recording正規形が違う: " + recorded);
+        // 💡 speech宣言なしは既定200・errorで進む
+        Vm noSpeech = VoiceVm(
+            "\"intents\":[\"guild_voice_states\"]");
+        RunVoice(noSpeech, "[" +
+            VoiceAction("speak", Lit("\"こんにちは\""), "") + "]");
+        Check(noSpeech.Actions.Count == 1,
+            "speech宣言なしでspeakできない");
+        // 💡 stop_recordingは録音宣言なしでも可
+        Vm stopOnly = VoiceVm(
+            "\"intents\":[\"guild_voice_states\"]");
+        RunVoice(stopOnly, "[" +
+            VoiceAction("stop_recording", "", "") + "]");
+        Check(stopOnly.Actions.Count == 1,
+            "宣言なしでstop_recordingできない");
+        // 🔐 intents不足・録音宣言なし・未知オプションは明示エラー
+        Check(VoiceError(
+            VoiceVm("\"intents\":[\"guilds\"]"), "[" +
+            VoiceAction("join_voice", channelArg, "") + "]")
+            .Contains("guild_voice_states"),
+            "intents不足でエラーにならない");
+        Check(VoiceError(VoiceVm(
+            "\"intents\":[\"guild_voice_states\"]"), "[" +
+            VoiceAction("start_recording", "",
+                "\"consent_notice\":" +
+                    Lit("\"録音を開始します\"")) +
+            "]").Contains("voice_recording"),
+            "voice_recording宣言なしでエラーにならない");
+        Check(VoiceError(VoiceVm(voiceBot), "[" +
+            VoiceAction("speak", Lit("\"こんにちは\""),
+                "\"speed\":" + Lit("2")) + "]")
+            .Contains("speak に speed は書けません"),
+            "未知オプションでエラーにならない");
+        Check(VoiceError(VoiceVm(voiceBot), "[" +
+            VoiceAction("join_voice",
+                Lit("{\"id\":\"444\",\"type\":\"text\"}"), "") +
+            "]").Contains("ボイスチャンネルが必要です"),
+            "テキストチャンネルjoinでエラーにならない");
+        // 💡 on_exceed split/truncate
+        Vm split = VoiceVm(
+            "\"intents\":[\"guild_voice_states\"]," +
+            "\"speech_max_chars\":5,\"speech_on_exceed\":\"split\"");
+        RunVoice(split, "[" +
+            VoiceAction("speak", Lit("\"あい。うえおかき\""), "") +
+            "]");
+        Check(split.Actions.Count == 2, "speak分割の記録件数が違う");
+        Vm truncate = VoiceVm(
+            "\"intents\":[\"guild_voice_states\"]," +
+            "\"speech_max_chars\":3," +
+            "\"speech_on_exceed\":\"truncate\"");
+        RunVoice(truncate, "[" +
+            VoiceAction("speak", Lit("\"あいうえお\""), "") + "]");
+        Check(truncate.Actions.Count == 1 &&
+            Util.ToText(truncate.Actions[0].Get("args")
+                ?.Items[0]) == "あいう",
+            "speak切り詰めが違う");
+        // 💡 実接続はlocalhostサイドカーへ正規形で委譲する
+        // 💡 通信は差し替え口で受け、URL・トークン・本文を確かめる
+        List<string> requests = new List<string>();
+        string liveBody = "[" +
+            VoiceAction("join_voice", channelArg, "") + "," +
+            VoiceAction("speak", Lit("\"こんにちは\""), "") + "]";
+        Vm live = VoiceVm(voiceBot);
+        live.Host = new StubHost();
+        live.DryRun = false;
+        live.VoiceTransport = (url, token, json) =>
+        {
+            requests.Add(url + "\n" + token + "\n" + json);
+            bool fail = json.Contains("stop_playback");
+            return new Vm.VoiceSidecarResponse(
+                fail ? 409 : 200,
+                fail
+                    ? "{\"ok\":false,\"error\":" +
+                        "\"まだVCに参加していません。\"}"
+                    : "{\"ok\":true}");
+        };
+        live.Environ["SABA_VOICE_SIDECAR_URL"] =
+            "http://127.0.0.1:8791";
+        live.Environ["SABA_VOICE_SIDECAR_TOKEN"] = "test-token";
+        RunVoice(live, liveBody);
+        Check(live.Actions.Count == 0,
+            "実接続でdry-run記録が残った");
+        string error = VoiceError(live, "[" +
+            VoiceAction("stop_playback", "", "") + "]");
+        Check(error.Contains("まだVCに参加していません。"),
+            "サイドカーエラー文がそのまま出ない: " + error);
+        Check(!error.Contains("test-token"),
+            "エラーにトークンが出た");
+        string joined = string.Join("\n", requests);
+        Check(joined.Contains("http://127.0.0.1:8791/v1/voice"),
+            "委譲先URLが違う: " + joined);
+        Check(joined.Contains("test-token"),
+            "bearerトークンが渡っていない");
+        Check(joined.Contains(
+            "{\"name\":\"join_voice\",\"guild_id\":\"222\"," +
+            "\"channel_id\":\"555\",\"args\":[\"555\"]," +
+            "\"options\":{\"listen\":false,\"reason\":\"\"}}"),
+            "join_voice委譲本文が正規形でない: " + joined);
+        Check(joined.Contains(
+            "{\"name\":\"speak\",\"guild_id\":\"222\"," +
+            "\"channel_id\":null,\"args\":[\"こんにちは\"]," +
+            "\"options\":{\"speaker\":null,\"rate\":1," +
+            "\"volume\":1}}"),
+            "speak委譲本文が正規形でない: " + joined);
+        // 💡 未設定・localhost以外・経路付きは明示エラー
+        live.Environ["SABA_VOICE_SIDECAR_TOKEN"] = "";
+        Check(VoiceError(live, liveBody)
+            .Contains("SABA_VOICE_SIDECAR_TOKEN"),
+            "トークン未設定でエラーにならない");
+        live.Environ["SABA_VOICE_SIDECAR_TOKEN"] = "test-token";
+        live.Environ["SABA_VOICE_SIDECAR_URL"] =
+            "https://example.com";
+        Check(VoiceError(live, liveBody).Contains("localhost"),
+            "localhost以外でエラーにならない");
+        live.Environ["SABA_VOICE_SIDECAR_URL"] =
+            "http://127.0.0.1:8791/voice";
+        Check(VoiceError(live, liveBody).Contains("localhost"),
+            "経路付きURLでエラーにならない");
 
         if (_failures > 0)
         {

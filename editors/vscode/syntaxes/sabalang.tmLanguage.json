@@ -82,7 +82,7 @@
           "name": "keyword.control.sabalang"
         },
         {
-          "match": "\\b(let|reply|send|log|defer|followup|edit_message|show_modal|remind|description|option|required|default|min|max|permission|bot_permission|owner_only|bot_owner_only|guild_only|ephemeral|intents|embed|buttons|button|select|field|content|title|update|disable|pages|page|persistent|style|url|emoji|disabled|placeholder|label|paragraph|short|min_length|max_length|footer|color|thumbnail|image|inline|min_values|max_values|components|limit|reset)\\b",
+          "match": "\\b(let|reply|send|log|defer|followup|edit_message|show_modal|remind|description|option|required|default|min|max|permission|bot_permission|owner_only|bot_owner_only|guild_only|ephemeral|intents|embed|buttons|button|select|field|content|title|update|disable|pages|page|persistent|style|url|emoji|disabled|placeholder|label|paragraph|short|min_length|max_length|footer|color|thumbnail|image|inline|min_values|max_values|components|limit|reset|join_voice|leave_voice|play|speak|pause_playback|resume_playback|stop_playback|start_recording|stop_recording|tts_speakers|transcribe_file|delete_recording|playback_end|recording_end|transcription|voice_recording|speech|consent_notice|max_seconds|notice_channel)\\b",
           "name": "keyword.other.sabalang"
         },
         {

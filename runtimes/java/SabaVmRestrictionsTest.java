@@ -1,5 +1,6 @@
 // 📌 Java実行系のコマンド制限テスト
 // 🧪 Discordへ接続せず、制限判定と登録計画だけを確かめる
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -82,7 +83,55 @@ public class SabaVmRestrictionsTest {
         return actor;
     }
 
-    public static void main(String[] args) {
+    // 🧪 音声操作テスト用のVMを作る
+    private static SabaVm voiceVm(String botJson) {
+        String raw = "{\"format\":\"sabalang-ir\",\"version\":5,"
+            + "\"bot\":{" + botJson + "},\"handlers\":[],"
+            + "\"commands\":[],\"stores\":[],\"schedules\":[],"
+            + "\"modals\":[],\"reminders\":[],\"histories\":[],"
+            + "\"functions\":[],\"command_groups\":[],"
+            + "\"context_menus\":[],\"prefix_commands\":[]}";
+        return new SabaVm(map(SabaVm.Json.parse(raw)), null);
+    }
+
+    // 🧪 音声操作を文脈付きで実行する
+    @SuppressWarnings("unchecked")
+    private static void runVoice(SabaVm vm, String bodyJson) {
+        Map<String, Object> guild =
+            new LinkedHashMap<String, Object>();
+        guild.put("id", "222");
+        Map<String, Object> channel =
+            new LinkedHashMap<String, Object>();
+        channel.put("id", "444");
+        Map<String, Object> context =
+            new LinkedHashMap<String, Object>();
+        context.put("guild", guild);
+        context.put("channel", channel);
+        Map<String, Object> scope =
+            new LinkedHashMap<String, Object>();
+        scope.put("__context__", context);
+        vm.runBody((List<Object>) SabaVm.Json.parse(bodyJson), scope);
+    }
+
+    // 🧪 音声action文のIR断片を作る
+    private static String voiceAction(String name, String args,
+            String options) {
+        return "{\"op\":\"action\",\"name\":\"" + name
+            + "\",\"line\":3,\"args\":[" + args
+            + "],\"options\":{" + options + "}}";
+    }
+
+    // 🧪 音声操作が日本語エラーになることを確かめる
+    private static String voiceError(SabaVm vm, String bodyJson) {
+        try {
+            runVoice(vm, bodyJson);
+        } catch (SabaVm.SabaError e) {
+            return e.getMessage();
+        }
+        throw new AssertionError("音声操作がエラーにならなかった");
+    }
+
+    public static void main(String[] args) throws Exception {
         String raw = "{"
             + "\"format\":\"sabalang-ir\",\"version\":5,"
             + "\"bot\":{\"name\":\"test\",\"intents\":[],"
@@ -232,6 +281,170 @@ public class SabaVmRestrictionsTest {
                 + recordExpr("message", lit("\"記録\"")) + "}");
         check("記録".equals(thrownRecord.get("msg")),
             "throwレコードのerror.messageが違う");
+        // 🧪 音声操作のdry-run記録・宣言検査・サイドカー委譲
+        String channelArg = lit(
+            "{\"id\":\"555\",\"name\":\"vc\",\"type\":\"voice\"}");
+        String voiceBot = "\"intents\":[\"guilds\","
+            + "\"guild_voice_states\"],\"voice_recording\":true,"
+            + "\"speech_max_chars\":200,"
+            + "\"speech_on_exceed\":\"error\"";
+        String voiceBody = "["
+            + voiceAction("join_voice", channelArg,
+                "\"listen\":" + lit("true")) + ","
+            + voiceAction("speak", lit(
+                "\"こんにちは <@123> https://example.com/x"
+                    + " @everyone\""), "") + ","
+            + voiceAction("play", lit("\"audio/chime.mp3\""), "")
+            + ","
+            + voiceAction("pause_playback", "", "") + ","
+            + voiceAction("resume_playback", "", "") + ","
+            + voiceAction("stop_playback", "", "") + ","
+            + voiceAction("start_recording", "",
+                "\"consent_notice\":"
+                    + lit("\"録音を開始します\"")
+                    + ",\"max_seconds\":" + lit("30")) + ","
+            + voiceAction("stop_recording", "", "") + ","
+            + voiceAction("leave_voice", "", "") + "]";
+        SabaVm voice = voiceVm(voiceBot);
+        runVoice(voice, voiceBody);
+        String recorded = SabaVm.Json.write(voice.drainActions());
+        for (String name : new String[] {
+                "join_voice", "speak", "play", "pause_playback",
+                "resume_playback", "stop_playback",
+                "start_recording", "stop_recording",
+                "leave_voice" }) {
+            check(recorded.contains(
+                "\"kind\":\"action\",\"name\":\"" + name + "\""),
+                name + " のdry-run記録がない: " + recorded);
+        }
+        check(recorded.contains("こんにちは メンション リンク 全員"),
+            "speak本文の整形が違う: " + recorded);
+        // 💡 正規形: guild_id・channel_id・既定値補完・告知前置き
+        check(recorded.contains(
+            "\"name\":\"join_voice\",\"guild_id\":\"222\","
+                + "\"channel_id\":\"555\",\"args\":[\"555\"],"
+                + "\"options\":{\"listen\":true,\"reason\":\"\"}"),
+            "join_voice正規形が違う: " + recorded);
+        check(recorded.contains(
+            "\"options\":{\"speaker\":null,\"rate\":1,"
+                + "\"volume\":1}"),
+            "speak既定値が違う: " + recorded);
+        check(recorded.indexOf(
+                "\"kind\":\"send\",\"text\":\"録音を開始します\"")
+                < recorded.indexOf("\"name\":\"start_recording\""),
+            "告知sendが前置きされていない: " + recorded);
+        check(recorded.contains(
+            "\"notice_channel_id\":\"444\""),
+            "告知先が違う: " + recorded);
+        // 💡 speech宣言が無ければ既定200文字で進む
+        SabaVm noSpeech = voiceVm(
+            "\"intents\":[\"guild_voice_states\"]");
+        runVoice(noSpeech, "["
+            + voiceAction("speak", lit("\"こんにちは\""), "")
+            + "]");
+        check(noSpeech.drainActions().size() == 1,
+            "speech宣言なしで進めない");
+        // 💡 intents不足はエラー（黙って成功にしない）
+        check(voiceError(voiceVm("\"intents\":[\"guilds\"]"), "["
+            + voiceAction("speak", lit("\"こんにちは\""), "")
+            + "]").contains("guild_voice_states"),
+            "intents不足でエラーにならない");
+        check(voiceError(voiceVm(
+                "\"intents\":[\"guild_voice_states\"],"
+                    + "\"speech_max_chars\":200"), "["
+            + voiceAction("start_recording", "",
+                "\"consent_notice\":"
+                    + lit("\"録音を開始します\""))
+            + "]").contains("voice_recording"),
+            "voice_recording宣言なしでエラーにならない");
+        // 💡 on_exceed splitは分割して記録する
+        SabaVm split = voiceVm(
+            "\"intents\":[\"guild_voice_states\"],"
+                + "\"speech_max_chars\":5,"
+                + "\"speech_on_exceed\":\"split\"");
+        runVoice(split, "["
+            + voiceAction("speak", lit("\"あい。うえおかき\""), "")
+            + "]");
+        check(split.drainActions().size() == 2,
+            "speak分割の記録件数が違う");
+        // 💡 実接続はlocalhostサイドカーへ委譲する
+        // 💡 通信は差し替え口で受け、URL・トークン・本文を確かめる
+        List<String> requests = new ArrayList<String>();
+        SabaVm.Host stub = new SabaVm.Host() {
+            public Object hostCall(String name,
+                    List<Object> args,
+                    Map<String, Object> context, int line) {
+                return null;
+            }
+
+            public void hostAction(String name,
+                    List<Object> args,
+                    Map<String, Object> options,
+                    Map<String, Object> payload,
+                    Map<String, Object> context, int line) {
+                throw new AssertionError(
+                    "ホストへ来てはいけない: " + name);
+            }
+
+            public Map<String, Object> hostMessage(
+                    Map<String, Object> action,
+                    Map<String, Object> context) {
+                return null;
+            }
+        };
+        String liveBody = "["
+            + voiceAction("join_voice", channelArg, "") + ","
+            + voiceAction("speak", lit("\"こんにちは\""), "")
+            + "]";
+        SabaVm live = voiceVm(voiceBot);
+        live.host = stub;
+        live.dryRun = false;
+        live.voiceTransport = (url, token, json) -> {
+            requests.add(url + "\n" + token + "\n" + json);
+            boolean fail = json.contains("stop_playback");
+            return new SabaVm.VoiceSidecarResponse(
+                fail ? 409 : 200,
+                fail ? "{\"ok\":false,"
+                    + "\"error\":\"まだVCに参加していません。\"}"
+                    : "{\"ok\":true}");
+        };
+        live.environ.put("SABA_VOICE_SIDECAR_URL",
+            "http://127.0.0.1:8791");
+        live.environ.put("SABA_VOICE_SIDECAR_TOKEN", "test-token");
+        runVoice(live, liveBody);
+        check(live.drainActions().isEmpty(),
+            "実接続でdry-run記録が残った");
+        String joined = String.join("\n", requests);
+        check(joined.contains("http://127.0.0.1:8791/v1/voice"),
+            "委譲先URLが違う");
+        check(joined.contains("test-token"),
+            "bearerトークンが渡っていない");
+        // 💡 委譲本文は正規形からkindを除いた形
+        check(joined.contains(
+            "{\"name\":\"join_voice\",\"guild_id\":\"222\","
+                + "\"channel_id\":\"555\",\"args\":[\"555\"]"),
+            "join_voice委譲本文が違う: " + joined);
+        check(!joined.contains("\"kind\":\"action\""),
+            "委譲本文にkindが残っている");
+        check(joined.contains("\"guild_id\":\"222\""),
+            "guild_idがない");
+        // 💡 サイドカーのエラーは日本語エラーでトークンは出ない
+        String error = voiceError(live, "["
+            + voiceAction("stop_playback", "", "") + "]");
+        check(error.contains("まだVCに参加していません。"),
+            "サイドカーエラー文面が違う: " + error);
+        check(!error.contains("test-token"),
+            "エラーにトークンが出た");
+        // 💡 未設定・localhost以外は明示エラー
+        live.environ.put("SABA_VOICE_SIDECAR_TOKEN", "");
+        check(voiceError(live, liveBody)
+            .contains("SABA_VOICE_SIDECAR_TOKEN"),
+            "トークン未設定でエラーにならない");
+        live.environ.put("SABA_VOICE_SIDECAR_TOKEN", "test-token");
+        live.environ.put("SABA_VOICE_SIDECAR_URL",
+            "https://example.com");
+        check(voiceError(live, liveBody).contains("localhost"),
+            "localhost以外でエラーにならない");
         System.out.println("Java restrictions: " + checks + " checks");
     }
 }

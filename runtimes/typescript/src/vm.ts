@@ -26,7 +26,13 @@ export {isSecretEnvName};
 export type HostCallback = (
   name: string,
   args: Value[],
-  extra: {options?: Record<string, Value>; payload?: Value},
+  extra: {
+    options?: Record<string, Value>;
+    payload?: Value;
+    /** 実接続の委譲先判定用（guild_id / channel_id）。 */
+    context?: {guild_id: string | null;
+      channel_id: string | null};
+  },
   line: number,
 ) => Value;
 
@@ -394,6 +400,7 @@ export const HOST_BUILTINS = new Set([
   "invite_leave", "invite_snapshot", "invite_stats",
   "invite_stats_for", "store_entries", "store_sum",
   "store_count", "top_members",
+  "tts_speakers", "transcribe_file", "delete_recording",
 ]);
 
 // 💡 アクションへ載せる安全な要約（秘密値の垂れ流し防止）
@@ -411,6 +418,770 @@ function hostSummary(value) {
   if (value === null || ["string", "number", "boolean"]
       .includes(typeof value)) return value;
   return toText(value);
+}
+
+// 📌 音声操作（共通音声サイドカーへ委譲する）
+// 💡 正規形の正本は VOICE_SIDECAR.md と Python参照実装
+// src/sabalang/voice_spec.py。dry-run記録は
+// {kind,name,guild_id,channel_id,args,options}、実接続の
+// 委譲本文は kind を除いた同じ形を POST /v1/voice へ送る
+export const VOICE_ACTIONS = [
+  "join_voice", "leave_voice", "play", "speak",
+  "pause_playback", "resume_playback", "stop_playback",
+  "start_recording", "stop_recording",
+];
+export const VOICE_BUILTINS = [
+  "tts_speakers", "transcribe_file", "delete_recording",
+];
+const VOICE_OPTION_ORDER = {
+  join_voice: ["listen", "reason"],
+  leave_voice: [],
+  play: ["volume", "loop"],
+  speak: ["speaker", "rate", "volume"],
+  pause_playback: [],
+  resume_playback: [],
+  stop_playback: [],
+  start_recording: [
+    "consent_notice", "notice_channel_id", "max_seconds",
+    "language", "transcribe", "keep_recording"],
+  stop_recording: ["transcribe", "keep_recording"],
+};
+const AUDIO_EXTENSIONS = [
+  ".mp3", ".wav", ".ogg", ".opus", ".m4a", ".flac", ".webm"];
+const BLOCKED_EXTENSIONS = [
+  ".exe", ".dll", ".bat", ".cmd", ".sh", ".ps1", ".msi", ".com",
+  ".scr", ".jar", ".app", ".dmg", ".vbs", ".js", ".html", ".htm"];
+const VOICE_QUEUE_LIMIT = 20;
+
+// 💡 音声操作かどうかを判定する
+export function isVoiceAction(name) {
+  return VOICE_ACTIONS.includes(name);
+}
+
+// 💡 bot宣言のvoice_recordingが有効かどうか
+function voiceRecordingEnabled(bot) {
+  const value = bot?.voice_recording;
+  if (value === true) return true;
+  return Boolean(value && typeof value === "object" &&
+    !Array.isArray(value) && value.enabled === true);
+}
+
+// 💡 文字数（Pythonのlenと同じコードポイント数）
+function charLength(text) {
+  return [...text].length;
+}
+function charSlice(text, start, end = undefined) {
+  return [...text].slice(start, end).join("");
+}
+
+// 💡 チャンネル値からIDを取り出す
+function channelIdOf(value) {
+  if (value && typeof value === "object" &&
+      !Array.isArray(value)) {
+    return toText(value.id ?? "");
+  }
+  if (typeof value === "string") return value;
+  return toText(value?.id ?? "");
+}
+
+// 💡 メンバーの要約（VC参加者一覧用）
+function memberSummary(value) {
+  const row = value && typeof value === "object" ? value : {};
+  return {
+    id: toText(row.id ?? ""),
+    name: toText(row.name || row.display_name || ""),
+    bot: Boolean(row.bot),
+  };
+}
+
+// 💡 チャンネルの要約（状態表示用）
+export function channelSummary(value) {
+  if (value === null || value === undefined) return null;
+  const row = typeof value === "object" ? value : {};
+  return {
+    id: toText(row.id ?? ""),
+    name: toText(row.name ?? ""),
+    type: toText(row.type || "voice"),
+    members: (Array.isArray(row.members) ? row.members : [])
+      .map(memberSummary),
+  };
+}
+
+// 📌 音声状態の初期値（voice.connected 等の正規形）
+export function initialVoiceStatus() {
+  return {
+    connected: false, playing: false, paused: false,
+    channel: null, queue_count: 0, current: "",
+    recording: false, transcribing: false, listening: false,
+  };
+}
+
+// 💡 正規アクション1件を音声状態の写しへ反映する
+export function applyVoiceAction(status, queue, action) {
+  const name = action.name;
+  const options = action.options ?? {};
+  if (name === "join_voice") {
+    const listen = Boolean(options.listen);
+    if (status.connected &&
+        Boolean(status.listening) !== listen) {
+      // 💡 受信有無の切替は入り直しになるため再生は破棄する
+      queue.length = 0;
+      status.current = "";
+      status.paused = false;
+    }
+    status.connected = true;
+    status.listening = listen;
+    if (action._channel !== null &&
+        action._channel !== undefined) {
+      status.channel = channelSummary(action._channel);
+    } else if (!status.channel) {
+      status.channel = {
+        id: toText(action.channel_id ?? ""), name: "",
+        type: "voice", members: []};
+    } else {
+      status.channel.id = toText(action.channel_id ?? "");
+    }
+  } else if (name === "leave_voice") {
+    queue.length = 0;
+    Object.assign(status, initialVoiceStatus());
+  } else if (name === "play" || name === "speak") {
+    const title = toText((action.args ?? [""])[0] ?? "");
+    if (!status.current) status.current = title;
+    else queue.push(title);
+  } else if (name === "pause_playback") {
+    if (status.current) status.paused = true;
+  } else if (name === "resume_playback") {
+    status.paused = false;
+  } else if (name === "stop_playback") {
+    queue.length = 0;
+    status.current = "";
+    status.paused = false;
+  } else if (name === "start_recording") {
+    status.recording = true;
+  } else if (name === "stop_recording") {
+    status.recording = false;
+    status.transcribing = false;
+  }
+  status.queue_count = queue.length;
+  status.playing = Boolean(status.current) &&
+    !Boolean(status.paused);
+}
+
+// 💡 読み上げ用テキスト整形（本体実行系と共通）
+export function cleanSpeechText(text) {
+  return text
+    .replace(/<a?:([A-Za-z0-9_]+):\d+>/g, "$1")
+    .replace(/<@[!&]?\d+>|<#\d+>/g, "メンション")
+    .replace(/https?:\/\/\S+/g, "リンク")
+    .replaceAll("@everyone", "全員")
+    .replaceAll("@here", "ここにいる人")
+    .split(/\s+/u).filter(Boolean).join(" ");
+}
+
+// 💡 メンション無効化（ゼロ幅文字を挿入する）
+export function sanitizeMentions(text) {
+  if (!text.includes("@")) return text;
+  return text
+    .replaceAll("@everyone", "@\u200beveryone")
+    .replaceAll("@here", "@\u200bhere")
+    .replace(/<@&(\d+)>/g, "<@\u200b&$1>");
+}
+
+// 💡 読み上げの分割（句読点・空白の位置を優先する）
+export function splitSpeech(text, limit) {
+  if (charLength(text) <= limit) return text ? [text] : [];
+  const chunks = [];
+  let rest = text;
+  while (charLength(rest) > limit) {
+    const window = charSlice(rest, 0, limit);
+    let cut = -1;
+    for (const mark of ["。", "！", "？", "!", "?", "、", " ",
+        "\n"]) {
+      const found = [...window].lastIndexOf(mark);
+      if (found > cut) cut = found;
+    }
+    if (cut < Math.floor(limit / 3)) cut = limit - 1;
+    chunks.push(charSlice(rest, 0, cut + 1).trim());
+    rest = charSlice(rest, cut + 1).trim();
+  }
+  if (rest) chunks.push(rest);
+  return chunks.filter(Boolean);
+}
+
+// 💡 play のパス検査（本体実行系と同じエラー文）
+function checkAudioPath(text, line) {
+  if (text.includes("://") ||
+      text.startsWith("http:") || text.startsWith("https:")) {
+    throw sabaError(
+      "play ではURLを再生できません。Botフォルダへ置いた" +
+      "音声ファイルの相対パスを指定してください。", line);
+  }
+  if (!text || text.startsWith("/") || text.startsWith("~") ||
+      text.replaceAll("\\", "/").split("/").includes("..")) {
+    throw sabaError(
+      "play のパスはBotフォルダ内の相対パスにしてください" +
+      "（例: audio/chime.mp3）。", line);
+  }
+  const suffix = text.includes(".")
+    ? "." + text.split(".").at(-1).toLowerCase() : "";
+  if (!AUDIO_EXTENSIONS.includes(suffix)) {
+    throw sabaError(
+      "play できるのは mp3、wav、ogg、opus、m4a、flac、" +
+      "webm ファイルです。", line);
+  }
+}
+
+// 💡 speak の上限（bot宣言 speech と SABA_TTS_MAX_CHARS）
+function speechLimit(bot, environ, line) {
+  let limit = bot?.speech_max_chars ?? 200;
+  if (typeof limit !== "number" ||
+      !(1 <= Math.trunc(limit) && Math.trunc(limit) <= 2000)) {
+    limit = 200;
+  }
+  limit = Math.trunc(limit);
+  const raw = String(environ?.SABA_TTS_MAX_CHARS ?? "").trim();
+  if (raw) {
+    if (!/^[+-]?\d+$/.test(raw)) {
+      throw sabaError(
+        "環境変数 SABA_TTS_MAX_CHARS は整数に" +
+        "してください。", line);
+    }
+    const value = Number(raw);
+    if (!(1 <= value && value <= 2000)) {
+      throw sabaError(
+        "環境変数 SABA_TTS_MAX_CHARS は1〜2000に" +
+        "してください。", line);
+    }
+    limit = value;
+  }
+  return limit;
+}
+
+// 💡 言語コードの検査
+function checkLanguage(language, line) {
+  if (language &&
+      !/^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})?$/.test(language)) {
+    throw sabaError(
+      "文字起こしの language は \"ja\" のような" +
+      "言語コードにしてください。", line);
+  }
+}
+
+// 📌 音声操作を正規アクション列へそろえる
+// 💡 speak分割と告知送信は複数アクションへ展開する。
+// 💡 join_voice の _channel は状態更新用で、記録・送信前に除く
+export function normalizeVoiceAction(name, guildId, args, options, {
+  bot = {}, environ = null, noticeChannel = null,
+  queueCount = 0, line = 1,
+} = {}) {
+  const fail = (message) => {
+    throw sabaError(message, line);
+  };
+  const opts = options && typeof options === "object" &&
+      !Array.isArray(options) ? options : {};
+  if (!isVoiceAction(name)) {
+    fail(`音声操作に対応していません: ${name}`);
+  }
+  const allowed = VOICE_OPTION_ORDER[name];
+  const inputAllowed = new Set(allowed);
+  if (name === "start_recording") {
+    inputAllowed.add("notice_channel");
+  }
+  for (const key of Object.keys(opts)) {
+    if (!inputAllowed.has(key)) {
+      fail(`${name} に ${key} は書けません。使えるのは ` +
+        (inputAllowed.size
+          ? [...inputAllowed].sort().join("、") : "なし") +
+        " です。");
+    }
+  }
+  if (!guildId) fail(`${name} はサーバー内だけで使えます。`);
+  const intents = bot?.intents;
+  if (intents !== null && intents !== undefined &&
+      !intents.includes("guild_voice_states")) {
+    fail(`${name} には bot 宣言の intents に ` +
+      "guild_voice_states が必要です。");
+  }
+  const action = (channelId, actionArgs, actionOptions) => ({
+    kind: "action", name, guild_id: guildId,
+    channel_id: channelId, args: actionArgs,
+    options: actionOptions,
+  });
+  if (name === "join_voice") {
+    const channel = args?.length ? args[0] : null;
+    if (channel === null || channel === undefined) {
+      fail("参加先のボイスチャンネルがありません。" +
+        "先にVCへ入ってから実行してください。");
+    }
+    const row = channel && typeof channel === "object" &&
+        !Array.isArray(channel) ? channel : {};
+    const type = toText(row.type ?? "");
+    const isVoice = Boolean(row.voice) ||
+      ["voice", "stage_voice"].includes(type);
+    if (!isVoice) {
+      fail("join_voice にはボイスチャンネルが必要です。" +
+        "member.voice_channel や voice_channel 型の" +
+        "オプションを使ってください。");
+    }
+    const listen = Boolean(opts.listen ?? false);
+    if (listen && !voiceRecordingEnabled(bot)) {
+      fail("join_voice listen には bot 宣言の " +
+        "voice_recording enabled が必要です。" +
+        "音声受信は明示opt-inのときだけ有効になります。");
+    }
+    const result = action(channelIdOf(channel),
+      [channelIdOf(channel)],
+      {listen, reason: toText(opts.reason ?? "")});
+    result._channel = channel;
+    return [result];
+  }
+  if (["leave_voice", "pause_playback", "resume_playback",
+      "stop_playback"].includes(name)) {
+    return [action(null, [], {})];
+  }
+  if (name === "play" || name === "speak") {
+    if (queueCount >= VOICE_QUEUE_LIMIT) {
+      fail(`再生キューがいっぱいです（${VOICE_QUEUE_LIMIT}件まで）。` +
+        "stop_playback で止めるか、終わるまで" +
+        "待ってください。");
+    }
+    const volume = opts.volume ?? 1;
+    if (typeof volume !== "number" || !(0 <= volume && volume <= 2)) {
+      fail("volume は0〜2にしてください。");
+    }
+    if (name === "play") {
+      const text = toText(args?.length ? args[0] : "").trim();
+      checkAudioPath(text, line);
+      return [action(null, [text],
+        {volume: Number(volume), loop: Boolean(opts.loop ?? false)})];
+    }
+    const text = sanitizeMentions(cleanSpeechText(
+      toText(args?.length ? args[0] : "")));
+    if (!text) fail("speak の文章が空です。");
+    const rate = opts.rate ?? 1;
+    if (typeof rate !== "number" || !(0.5 <= rate && rate <= 2)) {
+      fail("rate は0.5〜2にしてください。");
+    }
+    let speaker = opts.speaker ?? null;
+    if (speaker !== null) {
+      if (typeof speaker !== "number" ||
+          !Number.isInteger(speaker) ||
+          !(0 <= speaker && speaker <= 10000)) {
+        fail("speaker は0〜10000の整数にしてください。");
+      }
+      speaker = Math.trunc(speaker);
+    }
+    const limit = speechLimit(bot, environ, line);
+    const onExceed = toText(bot?.speech_on_exceed || "error");
+    if (charLength(text) > limit && onExceed === "error") {
+      fail(`speak の文章は${limit}文字以内にしてください。` +
+        "上限は bot 宣言の speech { max_chars 数値 } か" +
+        "環境変数 SABA_TTS_MAX_CHARS で変えられ、" +
+        "on_exceed split / truncate も選べます。");
+    }
+    const chunks = onExceed === "truncate"
+      ? [charSlice(text, 0, limit)]
+      : onExceed === "split" ? splitSpeech(text, limit) : [text];
+    if (queueCount + chunks.length > VOICE_QUEUE_LIMIT) {
+      fail(`再生キューがいっぱいです（${VOICE_QUEUE_LIMIT}件まで）。` +
+        "stop_playback で止めるか、終わるまで" +
+        "待ってください。");
+    }
+    return chunks.map((chunk) => action(null, [chunk], {
+      speaker, rate: Number(rate), volume: Number(volume)}));
+  }
+  if (name === "start_recording") {
+    if (!voiceRecordingEnabled(bot)) {
+      fail("start_recording には bot 宣言の " +
+        "voice_recording enabled が必要です。" +
+        "録音は既定で無効です。");
+    }
+    if (!Object.hasOwn(opts, "consent_notice")) {
+      fail("start_recording には consent_notice が必要です" +
+        "（例: start_recording consent_notice " +
+        "\"録音を開始します\" max_seconds 60）。" +
+        "参加者への告知なしに録音はできません。");
+    }
+    const notice = sanitizeMentions(
+      toText(opts.consent_notice ?? "").trim());
+    if (!(1 <= charLength(notice) &&
+        charLength(notice) <= 500)) {
+      fail("consent_notice は1〜500文字にしてください。");
+    }
+    const maxSeconds = opts.max_seconds ?? 60;
+    if (typeof maxSeconds !== "number" ||
+        !Number.isInteger(maxSeconds) ||
+        !(1 <= maxSeconds && maxSeconds <= 600)) {
+      fail("max_seconds は1〜600の整数にしてください。");
+    }
+    const language = toText(opts.language ?? "").trim();
+    checkLanguage(language, line);
+    const target = Object.hasOwn(opts, "notice_channel")
+      ? opts.notice_channel : noticeChannel;
+    const targetId = target === null || target === undefined
+      ? toText(opts.notice_channel_id ?? "")
+      : channelIdOf(target);
+    if (!targetId) {
+      fail("録音の告知先チャンネルがありません。" +
+        "notice_channel で指定してください。");
+    }
+    // 💡 告知してから録音を始める。告知は通常送信で送る
+    return [
+      {kind: "send", text: notice, channel: targetId},
+      action(null, [], {
+        consent_notice: notice,
+        notice_channel_id: targetId,
+        max_seconds: Math.trunc(maxSeconds),
+        language,
+        transcribe: Boolean(opts.transcribe ?? false),
+        keep_recording: Boolean(opts.keep_recording ?? false),
+      }),
+    ];
+  }
+  // 💡 stop_recording
+  return [action(null, [], {
+    transcribe: Boolean(opts.transcribe ?? false),
+    keep_recording: Boolean(opts.keep_recording ?? false),
+  })];
+}
+
+// 💡 Botフォルダ内の相対パスだけを受け付ける
+function validateRelativePath(text, what, line) {
+  const cleaned = toText(text ?? "").trim().replaceAll("\\", "/");
+  if (cleaned.includes("://") ||
+      cleaned.startsWith("http:") ||
+      cleaned.startsWith("https:")) {
+    throw sabaError(
+      `${what} ではURLを使えません。Botフォルダへ置いた` +
+      "ファイルの相対パスを指定してください。", line);
+  }
+  const parts = cleaned.split("/")
+    .filter((part) => part !== "" && part !== ".");
+  if (!parts.length || cleaned.startsWith("/") ||
+      cleaned.startsWith("~") || parts.includes("..") ||
+      parts[0].includes(":")) {
+    throw sabaError(
+      `${what} のパスはBotフォルダ内の相対パスにしてください` +
+      "（例: assets/cat.png）。", line);
+  }
+  const normalized = parts.join("/");
+  const base = normalized.split("/").at(-1);
+  const suffix = base.includes(".")
+    ? "." + base.split(".").at(-1).toLowerCase() : "";
+  if (BLOCKED_EXTENSIONS.includes(suffix)) {
+    throw sabaError(
+      `${what} では実行形式のファイル（${suffix}）を` +
+      "扱えません。", line);
+  }
+  if (!AUDIO_EXTENSIONS.includes(suffix)) {
+    throw sabaError(
+      `${what} に使えるのは ` +
+      [...AUDIO_EXTENSIONS].sort().join("、") +
+      " ファイルです。", line);
+  }
+  return normalized;
+}
+
+// 📌 音声系組み込みの引数を正規形へそろえる
+export function normalizeVoiceBuiltin(name, args, {
+  bot = {}, line = 1,
+} = {}) {
+  const fail = (message) => {
+    throw sabaError(message, line);
+  };
+  if (name === "tts_speakers") {
+    if (args.length) {
+      fail("tts_speakers の引数の数が正しくありません。");
+    }
+    return [];
+  }
+  if (name === "transcribe_file") {
+    if (![1, 2].includes(args.length)) {
+      fail("transcribe_file の引数の数が正しくありません。");
+    }
+    const source = args[0];
+    const path = source && typeof source === "object" &&
+        !Array.isArray(source)
+      ? toText(source.path || source.filename || "")
+      : typeof source === "string" ? source
+      : toText(source?.path || source?.filename || "");
+    const normalized = validateRelativePath(
+      path, "transcribe_file", line);
+    let options = args.length > 1 ? args[1] : {};
+    if (options === null || options === undefined) options = {};
+    if (typeof options !== "object" || Array.isArray(options)) {
+      fail("transcribe_file のオプションはレコードに" +
+        "してください。");
+    }
+    for (const key of Object.keys(options)) {
+      if (!["language", "prompt"].includes(key)) {
+        fail(`transcribe_file に ${key} は書けません。` +
+          "使えるのは language、prompt です。");
+      }
+    }
+    const language = toText(options.language ?? "").trim();
+    checkLanguage(language, line);
+    const prompt = toText(options.prompt ?? "");
+    if (charLength(prompt) > 2000) {
+      fail("文字起こしの prompt は2000文字までに" +
+        "してください。");
+    }
+    return [normalized, {language, prompt}];
+  }
+  if (name === "delete_recording") {
+    if (args.length !== 1) {
+      fail("delete_recording の引数の数が正しくありません。");
+    }
+    if (!voiceRecordingEnabled(bot)) {
+      fail("delete_recording には bot 宣言の " +
+        "voice_recording enabled が必要です。");
+    }
+    const source = args[0];
+    const path = source && typeof source === "object" &&
+        !Array.isArray(source)
+      ? toText(source.path ?? "")
+      : typeof source === "string" ? source
+      : toText(source?.path ?? "");
+    const normalized = validateRelativePath(
+      path, "delete_recording", line);
+    if (!normalized.startsWith("recordings/")) {
+      fail("delete_recording できるのは recordings/ 配下の" +
+        "録音だけです。");
+    }
+    return [normalized];
+  }
+  fail(`音声系の組み込みに対応していません: ${name}`);
+}
+
+// 📌 録音・文字起こし結果の正規レコード
+export function recordingRecord(path, {
+  size = 44, durationSeconds = 1, channel = null,
+  guildId = "", guildName = "", memberCount = 0,
+  transcribed = false, deleted = false,
+} = {}) {
+  return {
+    path,
+    filename: path.replaceAll("\\", "/").split("/").at(-1),
+    size,
+    duration_seconds: durationSeconds,
+    channel: channelSummary(channel),
+    guild: guildId ? {id: guildId, name: guildName} : null,
+    member_count: memberCount,
+    transcribed,
+    deleted,
+  };
+}
+export function transcriptRecord(text, {
+  language = "", durationSeconds = 0, channel = null,
+  guildId = "", guildName = "", recording = null,
+} = {}) {
+  return {
+    text,
+    language,
+    duration_seconds: durationSeconds,
+    member: null,
+    channel: channelSummary(channel),
+    guild: guildId ? {id: guildId, name: guildName} : null,
+    recording,
+  };
+}
+
+// 🔐 音声サイドカー設定（localhost限定・トークン必須）
+// 💡 接続先の既定は http://127.0.0.1:8791 で、経路は付けない。
+// 💡 トークンの値とURLそのものはエラー文へ出さない
+export function voiceSidecarConfig(environ, line = 1) {
+  const env = environ ?? {};
+  const urlText = String(
+    env.SABA_VOICE_SIDECAR_URL ?? "http://127.0.0.1:8791")
+    .trim().replace(/\/+$/, "");
+  const token = String(
+    env.SABA_VOICE_SIDECAR_TOKEN ?? "");
+  let url;
+  try {
+    url = new URL(urlText);
+  } catch {
+    url = null;
+  }
+  const hostname = url
+    ? url.hostname.toLowerCase().replace(/^\[(.*)\]$/, "$1")
+    : "";
+  if (!url || url.protocol !== "http:" ||
+      url.username || url.password || url.search || url.hash ||
+      (url.pathname !== "" && url.pathname !== "/") ||
+      !["127.0.0.1", "::1", "localhost"].includes(hostname)) {
+    throw sabaError(
+      "音声サイドカーの接続先は " +
+      "http://127.0.0.1:8791 のようなlocalhostの" +
+      "URLにしてください。", line);
+  }
+  if (!token) {
+    throw sabaError(
+      "環境変数 SABA_VOICE_SIDECAR_TOKEN が" +
+      "設定されていません。", line);
+  }
+  return {url: urlText, token};
+}
+
+// 📌 正規アクションを共通音声サイドカーへ委譲する（実接続時）
+// 💡 本文は正規形から kind を除いた形。失敗はサイドカーの
+// 💡 エラー文をそのまま出し、トークンは出さない
+export async function delegateVoiceAction(action, {
+  environ = process.env, fetchImpl = globalThis.fetch,
+  line = 1,
+} = {}) {
+  const config = voiceSidecarConfig(environ, line);
+  if (typeof fetchImpl !== "function") {
+    throw sabaError(
+      "音声サイドカーへ接続できませんでした。" +
+      "saba voice-sidecar が起動しているか、" +
+      "SABA_VOICE_SIDECAR_URL が正しいか" +
+      "確認してください。", line);
+  }
+  const payload = {
+    name: action.name,
+    guild_id: action.guild_id ?? null,
+    channel_id: action.channel_id ?? null,
+    args: action.args ?? [],
+    options: action.options ?? {},
+  };
+  let response;
+  try {
+    response = await fetchImpl(`${config.url}/v1/voice`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        Authorization: `Bearer ${config.token}`,
+        "User-Agent": "SabaLang/0.37.0",
+      },
+      body: JSON.stringify(payload),
+      redirect: "error",
+      signal: typeof AbortSignal !== "undefined" &&
+          AbortSignal.timeout
+        ? AbortSignal.timeout(30000) : undefined,
+    });
+  } catch {
+    throw sabaError(
+      "音声サイドカーへ接続できませんでした。" +
+      "saba voice-sidecar が起動しているか、" +
+      "SABA_VOICE_SIDECAR_URL が正しいか" +
+      "確認してください。", line);
+  }
+  const text = await response.text().catch(() => "");
+  let data = null;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    data = null;
+  }
+  if (!response.ok || !data || data.ok !== true) {
+    const detail = data && typeof data.error === "string"
+      ? data.error.replaceAll(config.token, "***")
+      : `音声サイドカーでエラーが発生しました` +
+        `（HTTP ${response.status}）。`;
+    throw sabaError(detail, line);
+  }
+  return data;
+}
+
+// 📌 音声イベント取得（playback_end 等のハンドラ起動用）
+export async function fetchVoiceEvents(since = 0, {
+  environ = process.env, fetchImpl = globalThis.fetch,
+  waitSeconds = 0, line = 1,
+} = {}) {
+  const config = voiceSidecarConfig(environ, line);
+  let response;
+  try {
+    response = await fetchImpl(
+      `${config.url}/v1/voice/events?since=${since}` +
+      `&wait_seconds=${waitSeconds}`, {
+        method: "GET",
+        headers: {
+          Accept: "application/json",
+          Authorization: `Bearer ${config.token}`,
+          "User-Agent": "SabaLang/0.37.0",
+        },
+        redirect: "error",
+      });
+  } catch {
+    throw sabaError(
+      "音声サイドカーへ接続できませんでした。" +
+      "saba voice-sidecar が起動しているか、" +
+      "SABA_VOICE_SIDECAR_URL が正しいか" +
+      "確認してください。", line);
+  }
+  const text = await response.text().catch(() => "");
+  let data = null;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    data = null;
+  }
+  if (!response.ok || !data || data.ok !== true) {
+    const detail = data && typeof data.error === "string"
+      ? data.error.replaceAll(config.token, "***")
+      : `音声サイドカーでエラーが発生しました` +
+        `（HTTP ${response.status}）。`;
+    throw sabaError(detail, line);
+  }
+  return data;
+}
+
+// 📌 同期VMからサイドカーへ送る（音声系組み込みの戻り値用）
+// 💡 既存の同期HTTPワーカーを再利用し、リダイレクトは追わない
+export function syncVoiceSidecarRequest(action, environ, line = 1) {
+  const config = voiceSidecarConfig(environ, line);
+  const url = new URL(`${config.url}/v1/voice`);
+  const payload = {
+    name: action.name,
+    guild_id: action.guild_id ?? null,
+    channel_id: action.channel_id ?? null,
+    args: action.args ?? [],
+    options: action.options ?? {},
+  };
+  let result;
+  try {
+    result = httpSendOnce({
+      method: "POST",
+      url: url.toString(),
+      scheme: "http",
+      host: url.hostname.replace(/^\[(.*)\]$/, "$1"),
+      port: url.port === "" ? 80 : Number(url.port),
+      target: "/v1/voice",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        Authorization: `Bearer ${config.token}`,
+        "User-Agent": "SabaLang/0.37.0",
+      },
+      body: JSON.stringify(payload),
+      timeout: 30,
+      maxBytes: 1048576,
+      followRedirects: false,
+      local: true,
+    }, line);
+  } catch {
+    throw sabaError(
+      "音声サイドカーへ接続できませんでした。" +
+      "saba voice-sidecar が起動しているか、" +
+      "SABA_VOICE_SIDECAR_URL が正しいか" +
+      "確認してください。", line);
+  }
+  let data = null;
+  try {
+    data = JSON.parse(result.body.toString("utf-8"));
+  } catch {
+    data = null;
+  }
+  if (result.status < 200 || result.status >= 300 ||
+      !data || data.ok !== true) {
+    const detail = data && typeof data.error === "string"
+      ? data.error.replaceAll(config.token, "***")
+      : "音声サイドカーでエラーが発生しました" +
+        `（HTTP ${result.status}）。`;
+    throw sabaError(detail, line);
+  }
+  return data;
 }
 
 // 📌 環境変数の上書き状態（Python版env_configと同じ形）
@@ -776,7 +1547,7 @@ function prepareHttpRequest(method, url, options, bot, environ, line) {
   }
   const headers = cleanHttpHeaders(opts.headers, line);
   Object.assign(headers, envHttpHeaders(opts, environ, line));
-  headers["User-Agent"] ??= "SabaLang/0.36.0";
+  headers["User-Agent"] ??= "SabaLang/0.37.0";
   headers.Accept ??= "application/json, text/plain, */*";
   let body = null;
   if ("json" in opts && "body" in opts) {
@@ -1574,14 +2345,26 @@ function pureBuiltin(name, args, state) {
 }
 
 
+// 💡 日時フォーマッタはゾーンごとに使い回す（生成が高価）
+const datetimeFormatters = new Map();
+function datetimeFormatter(zone) {
+  let formatter = datetimeFormatters.get(zone);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat("en-CA", {
+      timeZone: zone, year: "numeric", month: "2-digit",
+      day: "2-digit", hour: "2-digit", minute: "2-digit",
+      second: "2-digit", hourCycle: "h23", weekday: "short",
+    });
+    datetimeFormatters.set(zone, formatter);
+  }
+  return formatter;
+}
+
 // 💡 日時レコード（Python版と同じ項目）
 function datetimeRecord(moment, zone) {
   const parts = {};
-  for (const part of new Intl.DateTimeFormat("en-CA", {
-    timeZone: zone, year: "numeric", month: "2-digit",
-    day: "2-digit", hour: "2-digit", minute: "2-digit",
-    second: "2-digit", hourCycle: "h23", weekday: "short",
-  }).formatToParts(moment)) {
+  for (const part of datetimeFormatter(zone)
+      .formatToParts(moment)) {
     parts[part.type] = part.value;
   }
   const weekdayNames = {Mon: "monday", Tue: "tuesday",
@@ -1800,6 +2583,11 @@ export class IrVm {
     this.environ = {...(opts.environ ?? {})};
     this.hostCounter = 0;
     this.messageCounter = 0;
+    // 💡 音声状態はサーバーごとに保持し、voice.* へ反映する
+    this.voiceStatuses = new Map();
+    this.voiceQueues = new Map();
+    // 💡 storeビューは使い回す（毎イベントの再生成を避ける）
+    this.storeViews = new Map();
     this.lastMessage = null;
     // 💡 storeは実行系が保持する。保存先はホスト指定時のみ
     this.storeData = this.storePath &&
@@ -1935,6 +2723,9 @@ export class IrVm {
         "SABA_SHARED_STORE_PATH で、共有するBot全員に" +
         "同じSQLiteファイルを指定してください。", 1);
     }
+    const viewKey = `${scopeName}:${key}`;
+    const cached = this.storeViews.get(viewKey);
+    if (cached) return cached;
     // 💡 項目ごとに振り分けるビュー（代入は実体へ書き戻す）
     const bucket = {};
     for (const f of decl.fields ?? []) {
@@ -1953,7 +2744,44 @@ export class IrVm {
         },
       });
     }
+    this.storeViews.set(viewKey, bucket);
     return bucket;
+  }
+
+  // 💡 サーバーごとの音声状態（voice.connected 等の実体）
+  voiceStatusFor(guildId, provided = null) {
+    let status = this.voiceStatuses.get(guildId);
+    if (status) return status;
+    if (provided && typeof provided === "object" &&
+        "connected" in provided) {
+      // 💡 ホストが渡した実状態の写しを初期値として採用する
+      status = initialVoiceStatus();
+      for (const key of Object.keys(status)) {
+        if (key in provided) status[key] = provided[key];
+      }
+      this.voiceQueues.set(guildId,
+        Array.from({length: Number(status.queue_count) || 0},
+          () => ""));
+    } else {
+      status = initialVoiceStatus();
+      this.voiceQueues.set(guildId, []);
+    }
+    this.voiceStatuses.set(guildId, status);
+    return status;
+  }
+
+  // 💡 サイドカー応答のstatusで写しを更新する
+  updateVoiceStatus(guildId, provided) {
+    if (!provided || typeof provided !== "object") return;
+    const status = this.voiceStatusFor(guildId);
+    for (const key of Object.keys(initialVoiceStatus())) {
+      if (key in provided) status[key] = provided[key];
+    }
+    const queue = this.voiceQueues.get(guildId) ?? [];
+    const wanted = Number(status.queue_count) || 0;
+    while (queue.length > wanted) queue.pop();
+    while (queue.length < wanted) queue.push("");
+    this.voiceQueues.set(guildId, queue);
   }
 
   scope(context) {
@@ -1961,6 +2789,10 @@ export class IrVm {
     for (const st of this.ir.stores ?? []) {
       scope[`${st.scope}_store`] = this.storeFor(st.scope, context);
     }
+    const guild = context.guild;
+    const guildId = guild && typeof guild === "object"
+      ? toText(guild.id ?? "") : "";
+    scope.voice = this.voiceStatusFor(guildId, context.voice);
     return scope;
   }
 
@@ -2544,10 +3376,22 @@ export class IrVm {
     const options = Object.fromEntries(
       Object.entries(stmt.options ?? {})
         .map(([k, v]) => [k, this.expr(v, scope)]));
+    if (isVoiceAction(name)) {
+      this.runVoiceAction(name, args, options, scope, line);
+      return;
+    }
     const payload = stmt.payload
       ? this.payload(stmt.payload, scope) : null;
     if (this.host !== null) {
-      this.host(`action:${name}`, args, {options, payload}, line);
+      const context = scope.__context__ ?? {};
+      this.host(`action:${name}`, args, {
+        options, payload,
+        // 💡 実接続の委譲先判定用。dry-run記録には載せない
+        context: {
+          guild_id: channelIdOf(context.guild),
+          channel_id: channelIdOf(context.channel),
+        },
+      }, line);
       return;
     }
     this.actions.push({
@@ -2555,6 +3399,49 @@ export class IrVm {
       args: hostSummary(args),
       options: hostSummary(options),
     });
+  }
+
+  // 💡 音声操作文。正規形へそろえ、実接続はホスト経由で
+  // 💡 音声サイドカーへ委譲し、dry-runはアクション記録だけにする
+  runVoiceAction(name, args, options, scope, line) {
+    const context = scope.__context__ ?? {};
+    const guild = scope.guild ?? context.guild;
+    const guildId = guild && typeof guild === "object"
+      ? toText(guild.id ?? "") : "";
+    const status = this.voiceStatusFor(guildId, context.voice);
+    const queue = this.voiceQueues.get(guildId) ?? [];
+    this.voiceQueues.set(guildId, queue);
+    const actions = normalizeVoiceAction(
+      name, guildId, args, options, {
+        bot: this.ir.bot ?? {}, environ: this.environ,
+        noticeChannel: scope.channel ?? context.channel ?? null,
+        queueCount: queue.length, line,
+      });
+    for (const action of actions) {
+      if (action.kind === "send") {
+        // 💡 録音告知は通常送信。メンションは無効化済み
+        if (this.host !== null) {
+          this.host("action:send", [action.text], {
+            options: {}, payload: null,
+            channel_id: action.channel,
+            context: {guild_id: guildId,
+              channel_id: action.channel},
+          }, line);
+        } else {
+          this.actions.push(action);
+        }
+        continue;
+      }
+      const publicAction = {...action};
+      delete publicAction._channel;
+      if (this.host !== null) {
+        // 💡 ホストは正規アクションをそのままサイドカーへ送る
+        this.host("voice_action", [publicAction], {}, line);
+      } else {
+        this.actions.push(publicAction);
+      }
+      applyVoiceAction(status, queue, action);
+    }
   }
 
   expr(expr, scope) {
@@ -2612,6 +3499,11 @@ export class IrVm {
         }
         if (target && typeof target === "object" &&
             !Array.isArray(target)) {
+          // 💡 実フィールド（voice.queue_count等）を優先し、
+          // 無いときだけ *_count を一覧の件数として補う
+          if (Object.hasOwn(target, expr.name)) {
+            return getKey(target, expr.name);
+          }
           if (expr.name.endsWith("_count")) {
             const rows = getKey(
               target, `${expr.name.slice(0, -6)}s`);
@@ -2937,9 +3829,173 @@ export class IrVm {
   }
 
   // 📌 ホスト組み込みの共通入口（Python参照実装と同じ順序・戻り値）
+  // 💡 store列挙・集計。Python実接続と同じ意味論で、範囲・項目・
+  // shared振り分け・現在サーバー絞り込みを行う
+  storeAggregate(name, args, ctx, line) {
+    let scopeName;
+    let fieldName;
+    let limit = 0;
+    if (name === "top_members") {
+      scopeName = "member";
+      fieldName = args.length ? toText(args[0]) : "";
+      const rawLimit = args.length > 1 ? args[1] : 0;
+      if (typeof rawLimit !== "number" ||
+          !Number.isInteger(rawLimit) ||
+          rawLimit < 1 || rawLimit > 100) {
+        throw sabaError(
+          "top_members の件数は1〜100にしてください。", line);
+      }
+      limit = rawLimit;
+    } else {
+      scopeName = args.length ? toText(args[0]) : "";
+      fieldName = args.length > 1 ? toText(args[1]) : "";
+    }
+    if (!["guild", "member", "global"].includes(scopeName)) {
+      throw sabaError(
+        "store の範囲は guild、member、global の" +
+        "どれかです。", line);
+    }
+    const decl = (this.ir.stores ?? []).find(
+      (st) => st.scope === scopeName);
+    if (!decl) {
+      throw sabaError(
+        `store ${scopeName} の宣言が必要です。`, line);
+    }
+    const fieldDecl = (decl.fields ?? []).find(
+      (f) => f.name === fieldName);
+    if (!fieldDecl) {
+      throw sabaError(
+        `${scopeName}_store に項目 ${fieldName} が` +
+        "ありません。使えるのは " +
+        (decl.fields ?? []).map((f) => f.name).join("、") +
+        " です。", line);
+    }
+    const data = fieldDecl.shared
+      ? this.sharedData : this.storeData;
+    const guild = ctx.guild ?? {};
+    const guildId = guild && typeof guild === "object"
+      ? toText(guild.id ?? "") : "";
+    const rows = [];
+    for (const [key, bucket] of Object.entries(data)) {
+      if (!bucket || typeof bucket !== "object" ||
+          Array.isArray(bucket) ||
+          !Object.hasOwn(bucket, fieldName)) {
+        continue;
+      }
+      const value = structuredClone(bucket[fieldName]);
+      if (scopeName === "member") {
+        if (!key.startsWith("member:")) continue;
+        const scopeId = key.slice("member:".length);
+        const splitAt = scopeId.indexOf(":");
+        const savedGuild = splitAt >= 0
+          ? scopeId.slice(0, splitAt) : scopeId;
+        const memberId = splitAt >= 0
+          ? scopeId.slice(splitAt + 1) : "";
+        if (guildId && savedGuild !== guildId) continue;
+        rows.push({id: scopeId, guild_id: savedGuild,
+          member_id: memberId, value});
+      } else if (scopeName === "guild") {
+        if (!key.startsWith("guild:")) continue;
+        const scopeId = key.slice("guild:".length);
+        rows.push({id: scopeId, guild_id: scopeId, value});
+      } else {
+        if (key !== "global") continue;
+        rows.push({id: "global", value});
+      }
+    }
+    if (name === "store_count") return rows.length;
+    if (name === "store_sum") {
+      return rows.reduce(
+        (total, row) => total + Number(row.value || 0), 0);
+    }
+    if (name === "store_entries") {
+      rows.sort((a, b) =>
+        String(a.id) < String(b.id) ? -1
+          : String(a.id) > String(b.id) ? 1 : 0);
+      return rows;
+    }
+    // 💡 top_members: 数値の大きい順、同点はメンバーID順
+    if (fieldDecl.type !== "number") {
+      throw sabaError(
+        "top_members は数値の項目だけに使えます。", line);
+    }
+    if (!guildId) {
+      throw sabaError(
+        "top_members はサーバー内だけで使えます。", line);
+    }
+    rows.sort((a, b) =>
+      Number(b.value || 0) - Number(a.value || 0) ||
+      (String(a.member_id) < String(b.member_id) ? -1
+        : String(a.member_id) > String(b.member_id) ? 1 : 0));
+    const members = guild && Array.isArray(guild.members)
+      ? guild.members : [];
+    return rows.slice(0, limit).map((row, index) => {
+      const memberId = String(row.member_id);
+      let member = members.find((m) => m &&
+        typeof m === "object" &&
+        toText(m.id ?? "") === memberId) ?? null;
+      if (!member) {
+        for (const key of ["member", "author"]) {
+          const person = ctx[key];
+          if (person && typeof person === "object" &&
+              toText(person.id ?? "") === memberId) {
+            member = person;
+            break;
+          }
+        }
+      }
+      const display = member
+        ? toText(member.display_name || member.name || "")
+        : "";
+      const mention = member
+        ? toText(member.mention || "") : "";
+      return {
+        rank: index + 1, member_id: memberId,
+        name: display || memberId,
+        mention: mention || `<@${memberId}>`,
+        value: row.value,
+        member: member ? structuredClone(member) : null,
+      };
+    });
+  }
+
   hostBuiltin(name, args, scope, line) {
     const bot = this.ir.bot ?? {};
     const ctx = scope.__context__ ?? {};
+    if (VOICE_BUILTINS.includes(name)) {
+      const normalized = normalizeVoiceBuiltin(
+        name, args, {bot, line});
+      if (this.host !== null) {
+        // 💡 実接続はサイドカーへ委譲し、応答を戻り値にする
+        const guild = ctx.guild;
+        const guildId = name === "tts_speakers" ? null
+          : guild && typeof guild === "object"
+            ? toText(guild.id ?? "") : "";
+        const data = syncVoiceSidecarRequest({
+          name, guild_id: guildId, channel_id: null,
+          args: normalized, options: {},
+        }, this.environ, line);
+        if (name === "tts_speakers") return data.speakers ?? [];
+        if (name === "delete_recording") {
+          return Boolean(data.deleted);
+        }
+        return data.transcript ?? null;
+      }
+      this.actions.push({
+        kind: "host_call", name, args: normalized});
+      // 💡 dry-runの決定的な戻り値（偽Discordとそろえる）
+      if (name === "tts_speakers") return [];
+      if (name === "delete_recording") return true;
+      const guild = ctx.guild ?? {};
+      return transcriptRecord("（偽Discordの文字起こし）", {
+        language: normalized[1].language,
+        channel: ctx.channel ?? null,
+        guildId: guild && typeof guild === "object"
+          ? toText(guild.id ?? "") : "",
+        guildName: guild && typeof guild === "object"
+          ? toText(guild.name ?? "") : "",
+      });
+    }
     if (name === "env" || name === "env_list") {
       const envName = this.envName(name, args, line);
       const fallback = args.length > 1 ? toText(args[1]) : "";
@@ -3202,21 +4258,7 @@ export class IrVm {
     }
     if (["store_entries", "store_sum", "store_count",
          "top_members"].includes(name)) {
-      const rows = [];
-      for (const [key, bucket] of Object.entries(this.storeData)) {
-        if (bucket && typeof bucket === "object" &&
-            !Array.isArray(bucket)) {
-          rows.push({id: key, ...structuredClone(bucket)});
-        }
-      }
-      if (name === "store_count") return rows.length;
-      if (name === "store_sum") {
-        const field = args.length ? toText(args[args.length - 1])
-          : "";
-        return rows.reduce((total, row) =>
-          total + Number(row[field] || 0), 0);
-      }
-      return rows;
+      return this.storeAggregate(name, args, ctx, line);
     }
     // 💡 create_*等の残りホスト効果
     if (this.host !== null) {
@@ -3290,13 +4332,28 @@ export class IrVm {
         "thread_create", "invite_create", "channel_delete",
         "channel_create", "channel_update", "role_create",
         "role_delete", "role_update", "reaction_add",
-        "reaction_remove"]) {
-      this.runHandler(event, ctx);
+        "reaction_remove", "playback_end", "recording_end",
+        "transcription"]) {
+      const eventCtx = {...ctx};
+      if (event === "voice_state") {
+        const voiceState = {
+          channel: null, self_mute: false, self_deaf: false,
+          mute: false, deaf: false, streaming: false,
+          video: false, suppress: false,
+          requested_to_speak_at: ""};
+        eventCtx.before = voiceState;
+        eventCtx.after = {
+          ...voiceState, channel: ctx.voice_channel};
+      }
+      this.runHandler(event, eventCtx);
     }
     for (const cmd of this.ir.commands ?? []) {
       const options = {};
       for (const o of cmd.options ?? []) {
-        if (o.required) options[o.name] = "テスト";
+        if (o.required) {
+          options[o.name] = o.type === "voice_channel"
+            ? ctx.voice_channel : "テスト";
+        }
       }
       this.runCommand((cmd.path ?? [cmd.name]).join(" "),
         options, ctx);
@@ -3307,7 +4364,10 @@ export class IrVm {
     for (const cmd of this.ir.prefix_commands ?? []) {
       const options = {};
       for (const o of cmd.options ?? []) {
-        if (o.required) options[o.name] = "テスト";
+        if (o.required) {
+          options[o.name] = o.type === "voice_channel"
+            ? ctx.voice_channel : "テスト";
+        }
       }
       this.runPrefixCommand(cmd.name, options, ctx);
     }
@@ -3351,13 +4411,22 @@ export function dryRunContext(): IrContext {
     position: 0, topic: "", overwrites: []};
   const role = {id: "dry-run-role", name: "テスト",
     mention: "@テスト", position: 0, color: "#000000"};
+  // 💡 音声の決定的文脈。実行者はVC参加済み、Botは未参加から始める
+  const voiceChannel = {
+    id: "dry-run-voice-channel", name: "テスト",
+    type: "voice", voice: true, parent_id: null,
+    mention: "#テスト", position: 1, topic: "",
+    overwrites: [],
+    members: [{id: "dry-run-member", name: "テスト",
+      display_name: "テスト", mention: "@テスト", bot: false,
+      roles: [], role_ids: [], permissions: []}]};
   const member = {id: "dry-run-member", name: "テスト",
     display_name: "テスト", mention: "@テスト", bot: false,
     roles: [], role_ids: [], permissions: [],
-    voice_channel: null, content: "おはよう"};
+    voice_channel: voiceChannel, content: "おはよう"};
   const guild = {id: "dry-run-guild", name: "テスト",
-    channels: [channel], roles: [role], members: [member],
-    owner_id: "dry-run-member"};
+    channels: [channel, voiceChannel], roles: [role],
+    members: [member], owner_id: "dry-run-member"};
   const message = {id: "dry-run-message", content: "おはよう",
     author: member, channel, channel_id: channel.id,
     guild_id: guild.id, attachments: [], embeds: [], roles: [],
@@ -3374,7 +4443,15 @@ export function dryRunContext(): IrContext {
     before: message, after: message,
     channel, thread: channel,
     invite: {code: "dry-run", uses: 0, channel, inviter: member},
-    voice: {channel: null, before: null, after: null},
+    voice: initialVoiceStatus(),
+    voice_channel: voiceChannel,
+    track: {title: "テスト", kind: "speak"},
+    recording: recordingRecord("recordings/recording-1.wav", {
+      channel: voiceChannel, guildId: guild.id,
+      guildName: guild.name, memberCount: 1}),
+    transcript: transcriptRecord("（偽Discordの文字起こし）", {
+      language: "ja", durationSeconds: 1, channel,
+      guildId: guild.id, guildName: guild.name}),
     target: {id: "dry-run-target", name: "テスト",
       display_name: "テスト", content: "引用元"},
   };

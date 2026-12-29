@@ -13,3 +13,8 @@ venv/
 *.store.db-wal
 *.store.db-shm
 recordings/
+# 💡 各言語実行系の生成物はコミットしない
+node_modules/
+target/
+bin/
+obj/

@@ -67,6 +67,7 @@ var hostBuiltinNames = []string{
 	"invite_join", "invite_leave", "invite_snapshot",
 	"invite_stats", "invite_stats_for", "store_entries",
 	"store_sum", "store_count", "top_members",
+	"tts_speakers", "transcribe_file", "delete_recording",
 }
 
 // 💡 ホスト組み込みかどうかを判定する
@@ -114,16 +115,28 @@ func dryRunContext() map[string]interface{} {
 		"id", "dry-run-role", "name", "テスト",
 		"mention", "@テスト", "position", float64(0),
 		"color", "#000000")
+	// 💡 音声の決定的文脈。実行者はVC参加済み、Botは未参加から始める
+	voiceChannel := newOrdered(
+		"id", "dry-run-voice-channel", "name", "テスト",
+		"type", "voice", "voice", true, "parent_id", nil,
+		"mention", "#テスト", "position", float64(1),
+		"topic", "", "overwrites", []interface{}{},
+		"members", []interface{}{newOrdered(
+			"id", "dry-run-member", "name", "テスト",
+			"display_name", "テスト", "mention", "@テスト",
+			"bot", false, "roles", []interface{}{},
+			"role_ids", []interface{}{},
+			"permissions", []interface{}{})})
 	member := newOrdered(
 		"id", "dry-run-member", "name", "テスト",
 		"display_name", "テスト", "mention", "@テスト",
 		"bot", false, "roles", []interface{}{},
 		"role_ids", []interface{}{},
 		"permissions", []interface{}{},
-		"voice_channel", nil, "content", "おはよう")
+		"voice_channel", voiceChannel, "content", "おはよう")
 	guild := newOrdered(
 		"id", "dry-run-guild", "name", "テスト",
-		"channels", []interface{}{channel},
+		"channels", []interface{}{channel, voiceChannel},
 		"roles", []interface{}{role},
 		"members", []interface{}{member},
 		"owner_id", "dry-run-member")
@@ -159,8 +172,16 @@ func dryRunContext() map[string]interface{} {
 		"invite": newOrdered("code", "dry-run",
 			"uses", float64(0), "channel", channel,
 			"inviter", member),
-		"voice": newOrdered("channel", nil,
-			"before", nil, "after", nil),
+		"voice":         initialVoiceStatus(),
+		"voice_channel": voiceChannel,
+		"track": newOrdered(
+			"title", "テスト", "kind", "speak"),
+		"recording": recordingRecord(
+			"recordings/recording-1.wav", voiceChannel,
+			"dry-run-guild", "テスト"),
+		"transcript": transcriptRecord(
+			"（偽Discordの文字起こし）", "ja", 1, channel,
+			"dry-run-guild", "テスト"),
 		"target": newOrdered("id", "dry-run-target",
 			"name", "テスト", "display_name", "テスト",
 			"content", "引用元"),
@@ -241,6 +262,9 @@ func (vm *VM) runActionStatement(stmt map[string]interface{},
 			options.set(key, v)
 		}
 	}
+	if isVoiceAction(name) {
+		return vm.runVoiceAction(name, args, options.vals, scope)
+	}
 	var payload *ordered
 	if stmt["payload"] != nil {
 		var err error
@@ -261,6 +285,80 @@ func (vm *VM) runActionStatement(stmt map[string]interface{},
 		"kind", "action", "name", name,
 		"args", hostSummary(args),
 		"options", hostSummary(options)))
+	return nil
+}
+
+// 💡 音声操作文。正規形へそろえ、実接続はサイドカーへ委譲し、
+// 💡 dry-runはアクション記録だけにする
+func (vm *VM) runVoiceAction(name string, args []interface{},
+	options map[string]interface{},
+	scope map[string]interface{}) error {
+	context := obj(scope["__context__"])
+	guildID := ""
+	if guild := obj(scope["guild"]); guild != nil {
+		guildID = toText(guild["id"])
+	} else if context != nil {
+		if guild := obj(context["guild"]); guild != nil {
+			guildID = toText(guild["id"])
+		}
+	}
+	var provided interface{}
+	var noticeChannel interface{}
+	if context != nil {
+		provided = context["voice"]
+		noticeChannel = context["channel"]
+	}
+	if scope["channel"] != nil {
+		noticeChannel = scope["channel"]
+	}
+	status := vm.voiceStatusFor(guildID, provided)
+	queue := vm.voiceQueues[guildID]
+	// 🔐 dry-runでは実環境を読まない
+	var environ map[string]string
+	if !vm.dryRun && vm.host != nil {
+		environ = map[string]string{
+			"SABA_TTS_MAX_CHARS": os.Getenv(
+				"SABA_TTS_MAX_CHARS")}
+	}
+	results, err := normalizeVoiceAction(
+		name, guildID, args, options, vm.ir.Bot, environ,
+		noticeChannel, len(queue))
+	if err != nil {
+		return err
+	}
+	for _, result := range results {
+		if toText(result.record.get("kind")) == "send" {
+			// 💡 録音告知は通常送信。メンションは無効化済み
+			if vm.host != nil {
+				if _, err := vm.host.executeMessage(
+					result.record); err != nil {
+					return err
+				}
+			} else {
+				vm.actions = append(vm.actions, result.record)
+			}
+			continue
+		}
+		if vm.host != nil {
+			if err := vm.host.flushActions(); err != nil {
+				return err
+			}
+			data, err := delegateVoiceAction(
+				result.record, nil, nil)
+			if err != nil {
+				return err
+			}
+			applyVoiceAction(status, &queue,
+				result.record, result.channel)
+			vm.updateVoiceStatus(guildID, data["status"])
+			queue = vm.voiceQueues[guildID]
+		} else {
+			vm.actions = append(vm.actions, result.record)
+			applyVoiceAction(status, &queue,
+				result.record, result.channel)
+		}
+	}
+	vm.voiceQueues[guildID] = queue
 	return nil
 }
 
@@ -620,59 +718,217 @@ func (vm *VM) botOwnerIDs() []interface{} {
 	return out
 }
 
-// 💡 store_entries等の行を作る（挿入順を保つ）
-func (vm *VM) storeRows() []interface{} {
-	var rows []interface{}
-	keys := append([]string{}, vm.storeOrder...)
-	seen := map[string]bool{}
-	for _, key := range keys {
-		seen[key] = true
-	}
-	var extra []string
-	for key := range vm.storeData {
-		if !seen[key] {
-			extra = append(extra, key)
+// 💡 store列挙・集計。Python実接続と同じ意味論で、範囲・項目・
+// shared振り分け・現在サーバー絞り込みを行う
+func (vm *VM) storeAggregate(name string, args []interface{},
+	context map[string]interface{}) (interface{}, error) {
+	scopeName := ""
+	fieldName := ""
+	limit := 0
+	if name == "top_members" {
+		scopeName = "member"
+		if len(args) > 0 {
+			fieldName = toText(args[0])
+		}
+		rawLimit := 0.0
+		isNumber := false
+		if len(args) > 1 {
+			rawLimit, isNumber = args[1].(float64)
+		}
+		if !isNumber || rawLimit != float64(int(rawLimit)) ||
+			rawLimit < 1 || rawLimit > 100 {
+			return nil, fmt.Errorf(
+				"top_members の件数は1〜100にしてください。")
+		}
+		limit = int(rawLimit)
+	} else {
+		if len(args) > 0 {
+			scopeName = toText(args[0])
+		}
+		if len(args) > 1 {
+			fieldName = toText(args[1])
 		}
 	}
-	sort.Strings(extra)
-	keys = append(keys, extra...)
-	for _, key := range keys {
-		bucket := obj(vm.storeData[key])
+	if scopeName != "guild" && scopeName != "member" &&
+		scopeName != "global" {
+		return nil, fmt.Errorf(
+			"store の範囲は guild、member、global の" +
+				"どれかです。")
+	}
+	var decl map[string]interface{}
+	for _, st := range vm.ir.Stores {
+		if str(st, "scope") == scopeName {
+			decl = st
+			break
+		}
+	}
+	if decl == nil {
+		return nil, fmt.Errorf(
+			"store %s の宣言が必要です。", scopeName)
+	}
+	var fieldDecl map[string]interface{}
+	var fieldNames []string
+	for _, fv := range list(decl, "fields") {
+		field := obj(fv)
+		fieldNames = append(fieldNames, str(field, "name"))
+		if str(field, "name") == fieldName {
+			fieldDecl = field
+		}
+	}
+	if fieldDecl == nil {
+		return nil, fmt.Errorf(
+			"%s_store に項目 %s がありません。使えるのは %s です。",
+			scopeName, fieldName, strings.Join(fieldNames, "、"))
+	}
+	data := vm.storeData
+	if truthy(fieldDecl["shared"]) {
+		data = vm.sharedData
+	}
+	guild := obj(context["guild"])
+	guildID := ""
+	if guild != nil {
+		guildID = toText(guild["id"])
+	}
+	type row struct {
+		id       string
+		guildID  string
+		memberID string
+		value    interface{}
+	}
+	var rows []row
+	for key, rawBucket := range data {
+		bucket := obj(rawBucket)
 		if bucket == nil {
 			continue
 		}
-		row := newOrdered("id", key)
-		// 💡 宣言順の項目を先に、残りは名前順で並べる
-		var fieldNames []string
-		for _, st := range vm.ir.Stores {
-			for _, fv := range list(st, "fields") {
-				fieldNames = append(fieldNames,
-					str(obj(fv), "name"))
+		value, exists := bucket[fieldName]
+		if !exists {
+			continue
+		}
+		switch scopeName {
+		case "member":
+			if !strings.HasPrefix(key, "member:") {
+				continue
 			}
-		}
-		used := map[string]bool{"id": true}
-		for _, field := range fieldNames {
-			if value, exists := bucket[field]; exists && !used[field] {
-				row.set(field, cloneValue(value))
-				used[field] = true
+			scopeID := strings.TrimPrefix(key, "member:")
+			savedGuild, memberID, _ := strings.Cut(scopeID, ":")
+			if guildID != "" && savedGuild != guildID {
+				continue
 			}
-		}
-		var rest []string
-		for field := range bucket {
-			if !used[field] {
-				rest = append(rest, field)
+			rows = append(rows, row{scopeID, savedGuild,
+				memberID, cloneValue(value)})
+		case "guild":
+			if !strings.HasPrefix(key, "guild:") {
+				continue
 			}
+			scopeID := strings.TrimPrefix(key, "guild:")
+			rows = append(rows, row{scopeID, scopeID, "",
+				cloneValue(value)})
+		default:
+			if key != "global" {
+				continue
+			}
+			rows = append(rows, row{"global", "", "",
+				cloneValue(value)})
 		}
-		sort.Strings(rest)
-		for _, field := range rest {
-			row.set(field, cloneValue(bucket[field]))
-		}
-		rows = append(rows, row)
 	}
-	if rows == nil {
-		rows = []interface{}{}
+	if name == "store_count" {
+		return float64(len(rows)), nil
 	}
-	return rows
+	if name == "store_sum" {
+		total := 0.0
+		for _, r := range rows {
+			total += toNumber(r.value)
+		}
+		return total, nil
+	}
+	if name == "store_entries" {
+		sort.Slice(rows, func(i, j int) bool {
+			return rows[i].id < rows[j].id
+		})
+		items := []interface{}{}
+		for _, r := range rows {
+			record := newOrdered("id", r.id)
+			if scopeName == "member" {
+				record.set("guild_id", r.guildID)
+				record.set("member_id", r.memberID)
+			} else if scopeName == "guild" {
+				record.set("guild_id", r.guildID)
+			}
+			record.set("value", wrapLists(r.value))
+			items = append(items, record)
+		}
+		return &listValue{items: items}, nil
+	}
+	// 💡 top_members: 数値の大きい順、同点はメンバーID順
+	if str(fieldDecl, "type") != "number" {
+		return nil, fmt.Errorf(
+			"top_members は数値の項目だけに使えます。")
+	}
+	if guildID == "" {
+		return nil, fmt.Errorf(
+			"top_members はサーバー内だけで使えます。")
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		left := toNumber(rows[i].value)
+		right := toNumber(rows[j].value)
+		if left != right {
+			return left > right
+		}
+		return rows[i].memberID < rows[j].memberID
+	})
+	if len(rows) > limit {
+		rows = rows[:limit]
+	}
+	items := []interface{}{}
+	for index, r := range rows {
+		var member map[string]interface{}
+		if guild != nil {
+			for _, mv := range list(guild, "members") {
+				candidate := obj(mv)
+				if candidate != nil &&
+					toText(candidate["id"]) == r.memberID {
+					member = candidate
+					break
+				}
+			}
+		}
+		if member == nil {
+			for _, key := range []string{"member", "author"} {
+				candidate := obj(context[key])
+				if candidate != nil &&
+					toText(candidate["id"]) == r.memberID {
+					member = candidate
+					break
+				}
+			}
+		}
+		display := ""
+		mention := ""
+		var memberValue interface{}
+		if member != nil {
+			display = toText(member["display_name"])
+			if display == "" {
+				display = toText(member["name"])
+			}
+			mention = toText(member["mention"])
+			memberValue = wrapLists(cloneValue(member))
+		}
+		if display == "" {
+			display = r.memberID
+		}
+		if mention == "" {
+			mention = "<@" + r.memberID + ">"
+		}
+		items = append(items, newOrdered(
+			"rank", float64(index+1),
+			"member_id", r.memberID,
+			"name", display,
+			"mention", mention,
+			"value", wrapLists(r.value),
+			"member", memberValue))
+	}
+	return &listValue{items: items}, nil
 }
 
 // 💡 添付ファイル名を取り出す（dry-run記述子用）
@@ -705,6 +961,65 @@ func dryAttachment(name string, arg interface{}) *ordered {
 // 📌 ホスト組み込みを実行する（Python版HOST_BUILTINSと同等）
 func (vm *VM) hostBuiltin(name string, args []interface{},
 	context map[string]interface{}) (interface{}, error) {
+	if isVoiceBuiltin(name) {
+		normalized, err := normalizeVoiceBuiltin(
+			name, args, vm.ir.Bot)
+		if err != nil {
+			return nil, err
+		}
+		if vm.host != nil {
+			// 💡 実接続はサイドカーへ委譲し、応答を戻り値にする
+			if err := vm.host.flushActions(); err != nil {
+				return nil, err
+			}
+			var guildID interface{}
+			if name != "tts_speakers" {
+				guildID = ""
+				if guild := obj(context["guild"]); guild != nil {
+					guildID = toText(guild["id"])
+				}
+			}
+			data, err := delegateVoiceAction(newOrdered(
+				"name", name, "guild_id", guildID,
+				"channel_id", nil, "args", normalized,
+				"options", newOrdered()), nil, nil)
+			if err != nil {
+				return nil, err
+			}
+			switch name {
+			case "tts_speakers":
+				return &listValue{
+					items: listOf(wrapLists(data["speakers"]))}, nil
+			case "delete_recording":
+				return data["deleted"] == true, nil
+			default:
+				return wrapLists(data["transcript"]), nil
+			}
+		}
+		vm.actions = append(vm.actions, newOrdered(
+			"kind", "host_call", "name", name,
+			"args", normalized))
+		// 💡 dry-runの決定的な戻り値（偽Discordとそろえる）
+		switch name {
+		case "tts_speakers":
+			return &listValue{items: []interface{}{}}, nil
+		case "delete_recording":
+			return true, nil
+		default:
+			guildID, guildName := "", ""
+			if guild := obj(context["guild"]); guild != nil {
+				guildID = toText(guild["id"])
+				guildName = toText(guild["name"])
+			}
+			language := ""
+			if opts := obj(normalized[1]); opts != nil {
+				language = toText(opts["language"])
+			}
+			return transcriptRecord(
+				"（偽Discordの文字起こし）", language, 0,
+				context["channel"], guildID, guildName), nil
+		}
+	}
 	// 💡 env系は宣言判定を先に行う
 	if strings.HasPrefix(name, "env") {
 		return vm.envBuiltin(name, args)
@@ -838,20 +1153,9 @@ func (vm *VM) hostBuiltin(name string, args []interface{},
 		return false, nil
 	case "bot_owner_ids":
 		return &listValue{items: vm.botOwnerIDs()}, nil
-	case "store_entries", "top_members":
-		return &listValue{items: vm.storeRows()}, nil
-	case "store_count":
-		return float64(len(vm.storeRows())), nil
-	case "store_sum":
-		field := ""
-		if len(args) > 0 {
-			field = toText(args[len(args)-1])
-		}
-		total := 0.0
-		for _, row := range vm.storeRows() {
-			total += toNumber(obj(row)[field])
-		}
-		return total, nil
+	case "store_entries", "top_members", "store_count",
+		"store_sum":
+		return vm.storeAggregate(name, args, context)
 	case "local_file", "spoiler_file", "download_attachment":
 		if vm.host != nil {
 			if err := vm.host.flushActions(); err != nil {

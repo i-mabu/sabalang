@@ -99,10 +99,17 @@ READMEとリリース文に明記します。
   指定時はPython版と同じSQLite表（sabalang_store等）を使う。
   shared項目とenv overrideは `SABA_SHARED_STORE_PATH` の
   共有先へ振り分け、未指定の実接続では黙って分断せず止める
-- Components V2レイアウト、外部コマンド実行、音声操作
-  （join_voice・speak・録音等）はIR未対応で、変換時に原因と
-  次の一手を含む日本語エラーになる。音声は依存方針の決定後に
-  別途対応する
+- 音声操作（join_voice・leave_voice・play・speak・
+  pause_playback・resume_playback・stop_playback・
+  start_recording・stop_recording）は action としてIRへ保持し、
+  speech・voice_recording等の宣言も保持する。dry-runでは
+  正規アクションを記録し、実接続では各実行系が共通の
+  音声サイドカー（localhost限定・bearerトークン必須のHTTP JSON）へ
+  委譲する。音声系組み込み tts_speakers・transcribe_file・
+  delete_recording もホスト境界で扱う。正規形・エラー文・
+  委譲手順の正本は VOICE_SIDECAR.md
+- Components V2レイアウト、外部コマンド実行はIR未対応で、
+  変換時に原因と次の一手を含む日本語エラーになる
 
 ## IR仕様
 
@@ -158,7 +165,7 @@ IRはUTF-8のJSONオブジェクトです。
 | `try` | `body`、`catch_name`、`catch_body`、`finally_body`、`has_catch` | 例外処理 |
 | `throw` | `value` | 例外を投げる |
 | `expr` | `value` | 式文 |
-| `action` | `name`、`args`、`options`、`payload` | Discord操作文（leave_guild等。音声操作は除く） |
+| `action` | `name`、`args`、`options`、`payload` | Discord操作文（leave_guild、音声操作等） |
 
 `payload` は `null` か、`content`（式またはnull）、`embeds`、
 `buttons`、`selects`、`poll`、`reference`、`stickers`、
@@ -201,7 +208,8 @@ dry-runのアクションでは、評価済みpayloadを `payload`、`embeds`、
 | `message_effect` | `stmt` | send/reply等の文を実行し、メッセージ記録を返す |
 
 組み込みはホスト境界（env/http/find/fetch/list/create/session/
-invite/添付/権限判定等）に加え、`append`、`len`、`count`、`text`、`number`、
+invite/添付/権限判定、音声系の tts_speakers・transcribe_file・
+delete_recording 等）に加え、`append`、`len`、`count`、`text`、`number`、
 `integer`、`member_store_for`、`guild_store_for`、
 `append_record`、`recent_records`、`count_records`、
 `reminder_count`、`schedule_reminder`、`cancel_reminder`、
@@ -226,7 +234,8 @@ invite/添付/権限判定等）に加え、`append`、`len`、`count`、`text`�
 2. `message` ハンドラ（本文は「おはよう」）
 3. イベント系ハンドラ（guild_join、member_join/leave/update、
    message_edit/delete/bulk_delete、voice_state、thread_create、
-   invite_create、channel/role系、reaction系の順）
+   invite_create、channel/role系、reaction系、
+   playback_end、recording_end、transcriptionの順）
 4. スラッシュコマンド（必須オプションは「テスト」、任意はnull）
 5. context_menu
 6. prefix_command（必須オプションは「テスト」）
@@ -239,7 +248,17 @@ invite/添付/権限判定等）に加え、`append`、`len`、`count`、`text`�
 dry-runのenvは空、httpは許可ホスト検証だけ行って決定的な
 200応答を返し、ホスト効果は `host_call` / `action`
 アクションとして記録します。実環境・実通信はdry-runでは
-読みません。
+読みません。音声操作は実接続せず正規アクションを記録し、
+安全機構（speech上限、voice_recording宣言、consent_notice、
+パス制限、キュー上限）は検査します。接続状態の前提は
+dry-runでは検査せず、実接続では音声サイドカーが判定します。
+固定文脈にはボイスチャンネル `dry-run-voice-channel` があり、
+実行者は参加済み、Botは未参加から始めます。必須の
+`voice_channel` 型オプションにはこのチャンネルを渡します。
+音声アクションの正規形は
+`{"kind": "action", "name": ..., "guild_id": ...,
+"channel_id": ..., "args": [...], "options": {...}}` で、
+フィールド順・既定値・エラー文は VOICE_SIDECAR.md が正本です。
 
 アクションはJSON配列で、主な `kind` は `reply`、`send`、
 `update`、`followup`、`log`、`show_modal`、`defer`、
@@ -290,6 +309,17 @@ Python本体と全ランタイムで使えます。どの言語でもトーク�
 生成物の dry-run 出力は、元のIRを各実行系で実行した場合と
 一致することをCIで確認します。実Botトークンと実サーバーでの
 目視確認は、生成物についても未実施の場合はその旨を明記します。
+
+## 音声サイドカー
+
+音声は各言語のネイティブライブラリでは実装せず、共通の
+Python製サイドカーへ委譲します。性能・低負担・安全機構・
+DAVE対応を1実装に集約するためです。比較と結論、正規形、
+HTTPプロトコル、環境変数、制限は VOICE_SIDECAR.md にまとめています。
+サイドカーは `saba voice-sidecar` で起動し、localhost限定・
+bearerトークン必須で、操作名ホワイトリストと
+サーバー・チャンネル検証を行います。DAVEは discord.py と
+davey が処理します。
 
 ## 安全機構と初心者向けの方針
 

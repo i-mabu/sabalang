@@ -25,6 +25,28 @@ DISCORD_TOKEN=... node saba-vm.mjs bot.ir.json
 - `action` 文（`leave_guild` は `guild_leave` 宣言必須）、
   `message_effect`（dry-runの戻り値は `dry-run-message-N`）、
   payloadの `attachments` / `clear_attachments` に対応します。
+- 音声操作（`join_voice` / `leave_voice` / `play` / `speak` /
+  `pause_playback` / `resume_playback` / `stop_playback` /
+  `start_recording` / `stop_recording`）に対応します。
+  dry-runでは実接続せず、既存action記録の正規形
+  （`kind` / `name` / `args` / `options`）で記録します。
+  `speak` はIRの `speech_max_chars` / `speech_on_exceed` 宣言、
+  録音と `join_voice listen` は `voice_recording` 宣言が必須で、
+  無い場合は日本語エラーで止まります。実接続では共通音声
+  サイドカー（VOICEVOX / whisper / DAVE担当）へ委譲します。
+  環境変数 `SABA_VOICE_SIDECAR_URL`（localhostのURLのみ）と
+  `SABA_VOICE_SIDECAR_TOKEN`（bearerトークン）の両方が必須で、
+  未設定・外部ホスト指定・サイドカーの拒否・接続失敗は
+  すべて明示的な日本語エラーになります。委譲はHTTP JSON POSTで、
+  本文は `action` / `guild_id` / `channel_id` /
+  `voice_channel_id` / `notice_channel_id` / `args` /
+  `options` / `bot`（speech・voice_recording宣言）です。
+  録音の `consent_notice` はサイドカーが `notice_channel_id`
+  へ告知してから録音を始める前提です。オプションの既定値
+  （volume / rateは1、loop / listen / transcribe /
+  keep_recordingはfalse、max_secondsは60）と、speech宣言の
+  on_exceed truncate / split の適用はサイドカー側で行います
+  （errorのときの文字数上限だけは実行系でも検査します）。
 - ホスト組み込み（find/fetch/list/search/create系、`session_*`、
   `invite_*`、ロール・権限判定、`is_bot_owner`、
   `local_file` / `spoiler_file` / `download_attachment`、
@@ -49,8 +71,10 @@ DISCORD_TOKEN=... node saba-vm.mjs bot.ir.json
 - VMは同期実行のため、実接続で `create_*` や送信の実IDは
   同じハンドラ内の後続文字列へは反映されず、仮IDのままに
   なります。操作対象としての解決は実行器が行います。
-- 音声操作（join_voice / play等）は `@discordjs/voice` が
-  要るため未対応で、実行時にその旨をログへ出します。
+- 音声接続そのものは実行系では持たず、共通音声サイドカーが
+  担当します。サイドカーが無い環境では音声操作はエラーに
+  なります（黙って成功にはなりません）。文脈の
+  `voice.connected` 等の状態反映は未対応です。
 
 ## テスト
 

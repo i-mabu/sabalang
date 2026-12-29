@@ -58,6 +58,8 @@ type discordClient struct {
 	presenceSender func(map[string]interface{}) error
 
 	readyDone      bool
+	voiceUsed      *bool
+	voicePolling   bool
 	schedulesOn    bool
 	reminderTimers map[string]*time.Timer
 	ownerOnly      map[string]string
@@ -810,6 +812,7 @@ func (c *discordClient) onReady(data map[string]interface{}) {
 	c.readyDone = true
 	c.logf("Discordへ接続しました（bot: %s）。", str(c.ir.Bot, "name"))
 	c.registerCommands()
+	c.startVoiceEventPolling()
 	c.startSchedules()
 	c.armPersistedReminders()
 	c.runSimpleHandler("ready", c.baseContext(nil), &execContext{})
@@ -826,6 +829,7 @@ func (c *discordClient) baseContext(
 			"permissions": []interface{}{},
 		},
 		"guild":   map[string]interface{}{"id": "dm"},
+		"voice":   initialVoiceStatus(),
 		"member":  nil,
 		"author":  nil,
 		"channel": nil,
@@ -1057,6 +1061,113 @@ func (c *discordClient) hasHandler(event string) bool {
 	return false
 }
 
+// 💡 音声を使うBotかどうか（IR全体を一度だけ走査する）
+func (c *discordClient) usesVoice() bool {
+	if c.voiceUsed != nil {
+		return *c.voiceUsed
+	}
+	used := false
+	if raw, err := json.Marshal(c.ir); err == nil {
+		text := string(raw)
+		for _, name := range append(
+			append([]string{}, voiceActions...),
+			append(voiceBuiltins,
+				"playback_end", "recording_end",
+				"transcription")...) {
+			if strings.Contains(text, "\""+name+"\"") {
+				used = true
+			}
+		}
+	}
+	c.voiceUsed = &used
+	return used
+}
+
+// 💡 イベント開始時に音声状態を取り直す（取得できない場合は
+// 💡 写しを保ち、音声操作の時点でエラーとして明示する）
+func (c *discordClient) refreshVoiceStatus(guildID string) {
+	if !c.usesVoice() || guildID == "" {
+		return
+	}
+	for _, r := range guildID {
+		if r < '0' || r > '9' {
+			return
+		}
+	}
+	data, err := delegateVoiceAction(newOrdered(
+		"name", "voice_status", "guild_id", guildID,
+		"channel_id", nil, "args", []interface{}{},
+		"options", newOrdered()), nil, nil)
+	if err == nil {
+		c.vm.updateVoiceStatus(guildID, data["status"])
+	}
+}
+
+// 💡 音声イベント取得。再生・録音・文字起こしの完了で
+// 💡 ハンドラを起動する（stop_recording応答では起動しない）
+func (c *discordClient) startVoiceEventPolling() {
+	if c.voicePolling {
+		return
+	}
+	if !c.hasHandler("playback_end") &&
+		!c.hasHandler("recording_end") &&
+		!c.hasHandler("transcription") {
+		return
+	}
+	c.voicePolling = true
+	go func() {
+		since := 0
+		for {
+			select {
+			case <-c.done:
+				return
+			default:
+			}
+			data, err := fetchVoiceEvents(since, 20, nil, nil)
+			if err != nil {
+				c.logf("音声イベント取得エラー: %v", err)
+				select {
+				case <-c.done:
+					return
+				case <-time.After(5 * time.Second):
+				}
+				continue
+			}
+			if next, ok := voiceNumber(data["next_seq"]); ok {
+				since = int(next)
+			}
+			for _, raw := range listOf(data["events"]) {
+				event := obj(raw)
+				name := str(event, "event")
+				if !c.hasHandler(name) {
+					continue
+				}
+				guildID := str(event, "guild_id")
+				channelID := str(event, "channel_id")
+				extra := map[string]interface{}{
+					"guild":   c.guildObject(guildID),
+					"channel": c.channelObject(channelID),
+				}
+				if event["track"] != nil {
+					extra["track"] = wrapLists(event["track"])
+				}
+				if event["recording"] != nil {
+					extra["recording"] = wrapLists(
+						event["recording"])
+				}
+				if event["transcript"] != nil {
+					extra["transcript"] = wrapLists(
+						event["transcript"])
+				}
+				ctx := c.baseContext(extra)
+				c.runSimpleHandler(name, ctx, &execContext{
+					channelID: channelID, guildID: guildID,
+					base: ctx})
+			}
+		}
+	}()
+}
+
 // 📌 VM実行とアクション送信を直列化して行う
 // 💡 命令数上限10000はイベント1件ごとの上限として数え直す
 func (c *discordClient) execute(run func() error, exec *execContext) {
@@ -1066,6 +1177,7 @@ func (c *discordClient) execute(run func() error, exec *execContext) {
 		exec = &execContext{}
 	}
 	c.currentExec = exec
+	c.refreshVoiceStatus(exec.guildID)
 	c.vm.host = c
 	c.vm.actions = nil
 	c.vm.steps = 0
@@ -2695,21 +2807,36 @@ func (c *discordClient) dispatchGenericVoice(
 	guildID := str(data, "guild_id")
 	member := c.memberObjectInGuild(
 		obj(data["member"]), obj(obj(data["member"])["user"]), guildID)
-	voiceOf := func(state map[string]interface{}) interface{} {
-		if state == nil || str(state, "channel_id") == "" {
-			return nil
+	stateOf := func(state map[string]interface{}) *ordered {
+		var channel interface{}
+		if state != nil && str(state, "channel_id") != "" {
+			channel = c.channelObject(str(state, "channel_id"))
 		}
-		return c.channelObject(str(state, "channel_id"))
+		requested := ""
+		if state != nil {
+			requested = str(state, "request_to_speak_timestamp")
+		}
+		return newOrdered(
+			"channel", channel,
+			"self_mute", state != nil && state["self_mute"] == true,
+			"self_deaf", state != nil && state["self_deaf"] == true,
+			"mute", state != nil && state["mute"] == true,
+			"deaf", state != nil && state["deaf"] == true,
+			"streaming",
+			state != nil && state["self_stream"] == true,
+			"video", state != nil && state["self_video"] == true,
+			"suppress",
+			state != nil && state["suppress"] == true,
+			"requested_to_speak_at", requested)
 	}
+	after := stateOf(data)
 	extra := map[string]interface{}{
 		"guild":   c.guildObject(guildID),
-		"channel": voiceOf(data),
+		"channel": after.get("channel"),
 		"member":  member, "author": member, "user": member,
-		"voice": map[string]interface{}{
-			"channel": voiceOf(data),
-			"before":  voiceOf(before),
-			"after":   voiceOf(data)},
-		"event": data,
+		"before": stateOf(before),
+		"after":  after,
+		"event":  data,
 	}
 	ctx := c.baseContext(extra)
 	c.runSimpleHandler("voice_state", ctx, &execContext{

@@ -45,6 +45,22 @@ internal sealed partial class DiscordBot
                 }
             }
         }
+        JsonElement voiceStates;
+        if (data.TryGetProperty("voice_states",
+                out voiceStates) &&
+            voiceStates.ValueKind == JsonValueKind.Array)
+        {
+            foreach (JsonElement state in
+                voiceStates.EnumerateArray())
+            {
+                string userId = GetText(state, "user_id");
+                if (userId.Length > 0)
+                {
+                    _voiceStates[guildId + ":" + userId] =
+                        state.Clone();
+                }
+            }
+        }
         JsonElement members;
         if (data.TryGetProperty("members", out members) &&
             members.ValueKind == JsonValueKind.Array)
@@ -189,6 +205,8 @@ internal sealed partial class DiscordBot
                 "id", Value.FromText(""),
                 "name", Value.FromText(""),
                 "type", Value.FromText("text"),
+                "voice", Value.FromBool(false),
+                "members", Value.NewList(),
                 "kind", Value.FromText("channel"),
                 "overwrites", Value.NewList());
         }
@@ -226,10 +244,17 @@ internal sealed partial class DiscordBot
             }
         }
         string parentId = GetText(channel, "parent_id");
+        string typeName = ChannelTypeName(channel);
+        bool isVoice = typeName == "voice" ||
+            typeName == "stage";
         Value record = Rec(
             "id", Value.FromText(id),
             "name", Value.FromText(GetText(channel, "name")),
-            "type", Value.FromText(ChannelTypeName(channel)),
+            "type", Value.FromText(typeName),
+            "voice", Value.FromBool(isVoice),
+            "members", isVoice
+                ? VoiceMembers(id, guildId)
+                : Value.NewList(),
             "kind", Value.FromText("channel"),
             "guild_id", TextOrNull(
                 GetText(channel, "guild_id").Length > 0
@@ -389,7 +414,9 @@ internal sealed partial class DiscordBot
         {
             record.Set("display_name", Value.FromText(nick));
         }
-        record.Set("voice_channel", Value.Null);
+        record.Set("voice_channel",
+            VoiceChannelOf(guildId,
+                Util.ToText(record.Get("id"))));
         return record;
     }
 
@@ -4521,6 +4548,309 @@ internal sealed partial class DiscordBot
         }
     }
 
+    // 📌 音声サイドカー連携（状態取得・イベント取得・順序保証）
+
+    // 💡 数字だけのDiscord IDか確かめる
+    private static bool IsNumericId(string text)
+    {
+        if (text.Length == 0)
+        {
+            return false;
+        }
+        foreach (char c in text)
+        {
+            if (c < '0' || c > '9')
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // 💡 音声操作・組み込みを使うBotかIRを一度だけ走査する
+    private bool UsesVoice()
+    {
+        if (_voiceUsed != null)
+        {
+            return _voiceUsed.Value;
+        }
+        HashSet<string> names = new HashSet<string>
+        {
+            "join_voice", "leave_voice", "play", "speak",
+            "pause_playback", "resume_playback",
+            "stop_playback", "start_recording",
+            "stop_recording", "tts_speakers",
+            "transcribe_file", "delete_recording",
+        };
+        bool found = false;
+        Stack<Value> stack = new Stack<Value>();
+        stack.Push(_vm.Ir);
+        while (stack.Count > 0 && !found)
+        {
+            Value current = stack.Pop();
+            if (current.Kind == ValueKind.Record)
+            {
+                string op = Util.StrField(current, "op");
+                string kind = Util.StrField(current, "kind");
+                string name = Util.StrField(current, "name");
+                if ((op == "action" || kind == "call") &&
+                    names.Contains(name))
+                {
+                    found = true;
+                    break;
+                }
+                foreach (KeyValuePair<string, Value> field in
+                    current.Fields)
+                {
+                    stack.Push(field.Value);
+                }
+            }
+            else if (current.Kind == ValueKind.List)
+            {
+                foreach (Value item in current.Items)
+                {
+                    stack.Push(item);
+                }
+            }
+        }
+        _voiceUsed = found;
+        return found;
+    }
+
+    // 💡 音声イベントハンドラがあるか確かめる
+    private bool HasHandler(string eventName)
+    {
+        foreach (Value handler in Util.ArrField(_vm.Ir,
+            "handlers"))
+        {
+            if (Util.StrField(handler, "event") == eventName)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // 💡 VC参加者の要約（id・name・bot）を作る
+    private Value VoiceMembers(string channelId,
+        string? guildId)
+    {
+        Value members = Value.NewList();
+        foreach (KeyValuePair<string, JsonElement> entry in
+            _voiceStates)
+        {
+            if (GetText(entry.Value, "channel_id") != channelId)
+            {
+                continue;
+            }
+            string userId = GetText(entry.Value, "user_id");
+            string name = "";
+            bool bot = false;
+            JsonElement member;
+            if (guildId != null && _memberCache.TryGetValue(
+                    guildId + ":" + userId, out member))
+            {
+                JsonElement user;
+                if (member.TryGetProperty("user", out user))
+                {
+                    name = GetText(user, "username");
+                    bot = GetBool(user, "bot");
+                }
+            }
+            members.Items.Add(Rec(
+                "id", Value.FromText(userId),
+                "name", Value.FromText(name),
+                "bot", Value.FromBool(bot)));
+        }
+        return members;
+    }
+
+    // 💡 参加中VCのレコード（無ければnull）を作る
+    private Value VoiceChannelOf(string? guildId, string userId)
+    {
+        JsonElement state;
+        if (guildId == null || userId.Length == 0 ||
+            !_voiceStates.TryGetValue(
+                guildId + ":" + userId, out state))
+        {
+            return Value.Null;
+        }
+        string channelId = GetText(state, "channel_id");
+        if (channelId.Length == 0)
+        {
+            return Value.Null;
+        }
+        JsonElement raw;
+        if (_channelCache.TryGetValue(channelId, out raw))
+        {
+            return ChannelRecord(raw, guildId);
+        }
+        return Rec(
+            "id", Value.FromText(channelId),
+            "name", Value.FromText(""),
+            "type", Value.FromText("voice"),
+            "voice", Value.FromBool(true),
+            "members", VoiceMembers(channelId, guildId),
+            "kind", Value.FromText("channel"),
+            "guild_id", Value.FromText(guildId));
+    }
+
+    // 💡 VOICE_STATE_UPDATEを仕様形の音声状態にする
+    private Value VoiceStateRecord(JsonElement? data,
+        string? guildId)
+    {
+        Value channel = Value.Null;
+        bool selfMute = false;
+        bool selfDeaf = false;
+        bool mute = false;
+        bool deaf = false;
+        bool streaming = false;
+        bool video = false;
+        bool suppress = false;
+        string requested = "";
+        if (data != null)
+        {
+            JsonElement state = data.Value;
+            string channelId = GetText(state, "channel_id");
+            if (channelId.Length > 0)
+            {
+                JsonElement raw;
+                channel = _channelCache.TryGetValue(
+                        channelId, out raw)
+                    ? ChannelRecord(raw, guildId)
+                    : Rec(
+                        "id", Value.FromText(channelId),
+                        "name", Value.FromText(""),
+                        "type", Value.FromText("voice"),
+                        "voice", Value.FromBool(true),
+                        "members", VoiceMembers(
+                            channelId, guildId),
+                        "kind", Value.FromText("channel"),
+                        "guild_id",
+                            Value.FromText(guildId ?? ""));
+            }
+            selfMute = GetBool(state, "self_mute");
+            selfDeaf = GetBool(state, "self_deaf");
+            mute = GetBool(state, "mute");
+            deaf = GetBool(state, "deaf");
+            streaming = GetBool(state, "self_stream");
+            video = GetBool(state, "self_video");
+            suppress = GetBool(state, "suppress");
+            requested = GetText(state,
+                "request_to_speak_timestamp");
+        }
+        return Rec(
+            "channel", channel,
+            "self_mute", Value.FromBool(selfMute),
+            "self_deaf", Value.FromBool(selfDeaf),
+            "mute", Value.FromBool(mute),
+            "deaf", Value.FromBool(deaf),
+            "streaming", Value.FromBool(streaming),
+            "video", Value.FromBool(video),
+            "suppress", Value.FromBool(suppress),
+            "requested_to_speak_at", Value.FromText(requested));
+    }
+
+    // 💡 溜まったアクションを音声委譲より先に送る
+    public void FlushActions()
+    {
+        EventContext? holder = _currentContext;
+        if (holder == null || _vm.Actions.Count == 0)
+        {
+            return;
+        }
+        List<Value> pending = new List<Value>(_vm.Actions);
+        _vm.Actions.Clear();
+        ExecuteActionsAsync(pending, holder)
+            .GetAwaiter().GetResult();
+    }
+
+    // 💡 再生・録音・文字起こしイベントを長ポーリングで受ける
+    private void StartVoiceEventPolling()
+    {
+        if (_voicePolling)
+        {
+            return;
+        }
+        if (!HasHandler("playback_end") &&
+            !HasHandler("recording_end") &&
+            !HasHandler("transcription"))
+        {
+            return;
+        }
+        _voicePolling = true;
+        _ = Task.Run(async () =>
+        {
+            long since = 0;
+            while (!_shutdown.IsCancellationRequested)
+            {
+                try
+                {
+                    Value data = _vm.FetchVoiceEvents(since, 20);
+                    Value? next = Util.Field(data, "next_seq");
+                    if (next != null &&
+                        next.Kind == ValueKind.Number)
+                    {
+                        since = (long)next.Number;
+                    }
+                    Value? events = Util.Field(data, "events");
+                    if (events != null &&
+                        events.Kind == ValueKind.List)
+                    {
+                        foreach (Value item in events.Items)
+                        {
+                            await FireVoiceEventAsync(item);
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine(
+                        "音声イベント取得に失敗しました: " +
+                        ex.Message);
+                    try
+                    {
+                        await Task.Delay(5000, _shutdown.Token);
+                    }
+                    catch (TaskCanceledException)
+                    {
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    // 💡 音声イベント1件をハンドラへ渡す
+    private async Task FireVoiceEventAsync(Value item)
+    {
+        string eventName = Util.StrField(item, "event");
+        string guildId = Util.StrField(item, "guild_id");
+        string channelId = Util.StrField(item, "channel_id");
+        Dictionary<string, Value> state = WithBot(NewState(),
+            guildId.Length > 0 ? guildId : null);
+        state["guild"] = GuildRecord(
+            guildId.Length > 0 ? guildId : null);
+        JsonElement raw;
+        state["channel"] = channelId.Length > 0 &&
+            _channelCache.TryGetValue(channelId, out raw)
+            ? ChannelRecord(raw, guildId)
+            : ChannelRecord(null, guildId);
+        foreach (string key in new string[]
+            { "track", "recording", "transcript" })
+        {
+            Value? payload = Util.Field(item, key);
+            if (payload != null)
+            {
+                state[key] = payload;
+            }
+        }
+        await FireEventAsync(eventName, EventHolder(
+            guildId.Length > 0 ? guildId : null,
+            channelId.Length > 0 ? channelId : null,
+            null, state));
+    }
+
     // 📌 ハンドラ制限とイベント発火
     private string? HandlerNotice(Value decl, EventContext holder)
     {
@@ -4614,6 +4944,10 @@ internal sealed partial class DiscordBot
         Dictionary<string, Value> state, string? guildId)
     {
         state["bot"] = BotState(guildId);
+        if (!state.ContainsKey("voice"))
+        {
+            state["voice"] = Vm.InitialVoiceStatus();
+        }
         return state;
     }
 
@@ -4872,40 +5206,35 @@ internal sealed partial class DiscordBot
                 string guildId = GetText(data, "guild_id");
                 string userId = GetText(data, "user_id");
                 string channelId = GetText(data, "channel_id");
+                string key = guildId + ":" + userId;
+                JsonElement previous;
+                Value before = _voiceStates.TryGetValue(
+                        key, out previous)
+                    ? VoiceStateRecord(previous, guildId)
+                    : VoiceStateRecord(null, guildId);
+                _voiceStates[key] = data.Clone();
+                Value after = VoiceStateRecord(data, guildId);
                 JsonElement member;
                 Value memberRecord = data.TryGetProperty(
                         "member", out member)
                     ? MemberRecord(guildId, member, null)
                     : MemberRecord(guildId, null, null);
                 memberRecord.Set("id", Value.FromText(userId));
-                JsonElement channelRaw;
-                Value after = channelId.Length > 0 &&
-                    _channelCache.TryGetValue(channelId,
-                        out channelRaw)
-                    ? ChannelRecord(channelRaw, guildId)
-                    : Value.Null;
-                memberRecord.Set("voice_channel", after);
-                Dictionary<string, Value> state = WithBot(NewState(), guildId);
+                memberRecord.Set("voice_channel",
+                    after.Get("channel") ?? Value.Null);
+                Dictionary<string, Value> state =
+                    WithBot(NewState(), guildId);
                 state["guild"] = GuildRecord(guildId);
                 state["member"] = memberRecord;
                 state["user"] = memberRecord;
                 state["author"] = memberRecord;
-                state["channel"] = after.Kind ==
+                Value afterChannel =
+                    after.Get("channel") ?? Value.Null;
+                state["channel"] = afterChannel.Kind ==
                         ValueKind.Record
-                    ? after
+                    ? afterChannel
                     : ChannelRecord(null, guildId);
-                Value voice = Rec(
-                    "channel", after,
-                    "before", Value.Null,
-                    "after", after,
-                    "self_mute",
-                        Value.FromBool(GetBool(data, "self_mute")),
-                    "self_deaf",
-                        Value.FromBool(GetBool(data, "self_deaf")),
-                    "mute", Value.FromBool(GetBool(data, "mute")),
-                    "deaf", Value.FromBool(GetBool(data, "deaf")));
-                state["voice"] = voice;
-                state["before"] = Value.Null;
+                state["before"] = before;
                 state["after"] = after;
                 await FireEventAsync("voice_state",
                     EventHolder(guildId,

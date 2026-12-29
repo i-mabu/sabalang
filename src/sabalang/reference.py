@@ -137,6 +137,10 @@ _CLI = (
      "saba format bot.saba --check"),
     ("lsp", "エディタ向け言語サーバーを起動します（stdio）。",
      "saba lsp"),
+    ("voice-sidecar",
+     "音声サイドカーを起動します（localhost限定）。"
+     "各言語の実行系は音声操作をここへ委譲します。",
+     "saba voice-sidecar"),
 )
 
 

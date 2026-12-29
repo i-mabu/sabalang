@@ -107,16 +107,27 @@ class IrV5Test(unittest.TestCase):
                 "throw: だめでした",
             ])
 
-    def test_voice_action_is_explicit_error(self):
+    def test_voice_action_compiles_to_action_op(self):
+        # 💡 音声操作は action として保持し、実接続は
+        # 💡 音声サイドカーへ委譲する（VOICE_SIDECAR.md）
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "voice.saba"
             src.write_text(
                 'bot "x" {\n  intents guilds, guild_voice_states\n}\n'
                 'command join {\n  description "入る"\n'
-                '  guild_only\n  join_voice channel\n}\n',
+                '  guild_only\n'
+                '  option channel: voice_channel {\n'
+                '    description "接続先"\n    required\n  }\n'
+                '  join_voice channel\n}\n',
                 encoding="utf-8")
-            with self.assertRaises(SabaError):
-                compile_program(load_program(str(src)))
+            ir = compile_program(load_program(str(src)))
+            stmt = ir["commands"][0]["body"][0]
+            self.assertEqual(stmt["op"], "action")
+            self.assertEqual(stmt["name"], "join_voice")
+            actions = IrVm(ir).run_dry_run()
+            self.assertEqual(actions[0]["name"], "join_voice")
+            self.assertEqual(actions[0]["channel_id"],
+                             "dry-run-voice-channel")
 
 
 if __name__ == "__main__":

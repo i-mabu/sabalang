@@ -193,6 +193,7 @@ jobs:
         run: |
           PYTHONPATH=src python -m sabalang.cli compile examples/ir-bot.saba --out /tmp/ir-bot.ir.json
           PYTHONPATH=src python -m sabalang.cli compile examples/ir-v5-bot.saba --out /tmp/ir-v5-bot.ir.json
+          PYTHONPATH=src python -m sabalang.cli compile examples/voice.saba --out /tmp/voice.ir.json
           PYTHONPATH=src python -m sabalang.cli compile examples/ping.saba --out /tmp/ping.ir.json
       # 💡 外部依存なし（標準ライブラリのみ）でvetを通す
       - name: Vet Go runtime
@@ -208,6 +209,10 @@ jobs:
           (cd runtimes/go && go run . /tmp/ir-v5-bot.ir.json --dry-run) > /tmp/go-v5.json
           node runtimes/node/saba-vm.mjs /tmp/ir-v5-bot.ir.json --dry-run > /tmp/node-v5.json
           diff /tmp/node-v5.json /tmp/go-v5.json
+          # 💡 音声サンプルの正規アクションもNode.js実行系と一致すること
+          (cd runtimes/go && go run . /tmp/voice.ir.json --dry-run) > /tmp/go-voice.json
+          node runtimes/node/saba-vm.mjs /tmp/voice.ir.json --dry-run > /tmp/node-voice.json
+          diff /tmp/node-voice.json /tmp/go-voice.json
       # 💡 再コンパイル生成物のdry-runが一致すること
       - name: Run recompiled Go project
         run: |
@@ -244,6 +249,7 @@ jobs:
         run: |
           PYTHONPATH=src python -m sabalang.cli compile examples/ir-bot.saba --out /tmp/ir-bot.ir.json
           PYTHONPATH=src python -m sabalang.cli compile examples/ir-v5-bot.saba --out /tmp/ir-v5-bot.ir.json
+          PYTHONPATH=src python -m sabalang.cli compile examples/voice.saba --out /tmp/voice.ir.json
       - name: Run TypeScript runtime
         working-directory: runtimes/typescript
         run: |
@@ -253,6 +259,10 @@ jobs:
           node dist/cli.js /tmp/ir-v5-bot.ir.json --dry-run > /tmp/ts-v5.json
           node ../node/saba-vm.mjs /tmp/ir-v5-bot.ir.json --dry-run > /tmp/node-v5.json
           diff /tmp/node-v5.json /tmp/ts-v5.json
+          # 💡 音声サンプルの正規アクションもNode.js実行系と一致すること
+          node dist/cli.js /tmp/voice.ir.json --dry-run > /tmp/ts-voice.json
+          node ../node/saba-vm.mjs /tmp/voice.ir.json --dry-run > /tmp/node-voice.json
+          diff /tmp/node-voice.json /tmp/ts-voice.json
       # 💡 再コンパイル生成物のdry-runが一致すること
       - name: Run recompiled TypeScript project
         run: |
@@ -284,6 +294,7 @@ jobs:
         run: |
           PYTHONPATH=src python -m sabalang.cli compile examples/ir-bot.saba --out /tmp/ir-bot.ir.json
           PYTHONPATH=src python -m sabalang.cli compile examples/ir-v5-bot.saba --out /tmp/ir-v5-bot.ir.json
+          PYTHONPATH=src python -m sabalang.cli compile examples/voice.saba --out /tmp/voice.ir.json
       # 💡 外部依存なし（標準ライブラリのみ）でビルドできること
       - name: Build C# runtime
         run: dotnet build runtimes/csharp -c Release
@@ -299,6 +310,10 @@ jobs:
           dotnet run --project runtimes/csharp -c Release --no-build -- /tmp/ir-v5-bot.ir.json --dry-run > /tmp/csharp-v5.json
           node runtimes/node/saba-vm.mjs /tmp/ir-v5-bot.ir.json --dry-run > /tmp/node-v5.json
           diff /tmp/node-v5.json /tmp/csharp-v5.json
+          # 💡 音声サンプルの正規アクションもNode.js実行系と一致すること
+          dotnet run --project runtimes/csharp -c Release --no-build -- /tmp/voice.ir.json --dry-run > /tmp/csharp-voice.json
+          node runtimes/node/saba-vm.mjs /tmp/voice.ir.json --dry-run > /tmp/node-voice.json
+          diff /tmp/node-voice.json /tmp/csharp-voice.json
       # 💡 再コンパイル生成物のdry-runが一致すること
       - name: Run recompiled C# project
         run: |
@@ -338,6 +353,7 @@ jobs:
         run: |
           PYTHONPATH=src python -m sabalang.cli compile examples/ir-bot.saba --out /tmp/ir-bot.ir.json
           PYTHONPATH=src python -m sabalang.cli compile examples/ir-v5-bot.saba --out /tmp/ir-v5-bot.ir.json
+          PYTHONPATH=src python -m sabalang.cli compile examples/voice.saba --out /tmp/voice.ir.json
       # 💡 外部依存なし（JDK標準ライブラリのみ）でコンパイルできること
       - name: Compile Java runtime
         run: javac -encoding UTF-8 -d /tmp/saba-java runtimes/java/SabaVm.java runtimes/java/SabaVmRestrictionsTest.java
@@ -353,6 +369,10 @@ jobs:
           java -cp /tmp/saba-java SabaVm /tmp/ir-v5-bot.ir.json --dry-run > /tmp/java-v5.json
           node runtimes/node/saba-vm.mjs /tmp/ir-v5-bot.ir.json --dry-run > /tmp/node-v5.json
           diff /tmp/node-v5.json /tmp/java-v5.json
+          # 💡 音声サンプルの正規アクションもNode.js実行系と一致すること
+          java -cp /tmp/saba-java SabaVm /tmp/voice.ir.json --dry-run > /tmp/java-voice.json
+          node runtimes/node/saba-vm.mjs /tmp/voice.ir.json --dry-run > /tmp/node-voice.json
+          diff /tmp/node-voice.json /tmp/java-voice.json
       # 💡 再コンパイル生成物のdry-runが一致すること
       - name: Run recompiled Java project
         run: |
@@ -389,6 +409,7 @@ jobs:
         run: |
           PYTHONPATH=src python -m sabalang.cli compile examples/ir-bot.saba --out /tmp/ir-bot.ir.json
           PYTHONPATH=src python -m sabalang.cli compile examples/ir-v5-bot.saba --out /tmp/ir-v5-bot.ir.json
+          PYTHONPATH=src python -m sabalang.cli compile examples/voice.saba --out /tmp/voice.ir.json
       # 💡 dry-run単体は外部クレートなしでビルドできること
       - name: Build Rust dry-run runtime
         run: rustc --edition=2021 -D warnings -O -o /tmp/saba-vm-rust runtimes/rust/main.rs
@@ -401,6 +422,10 @@ jobs:
           /tmp/saba-vm-rust /tmp/ir-v5-bot.ir.json --dry-run > /tmp/rust-v5.json
           node runtimes/node/saba-vm.mjs /tmp/ir-v5-bot.ir.json --dry-run > /tmp/node-v5.json
           diff /tmp/node-v5.json /tmp/rust-v5.json
+          # 💡 音声サンプルの正規アクションもNode.js実行系と一致すること
+          /tmp/saba-vm-rust /tmp/voice.ir.json --dry-run > /tmp/rust-voice.json
+          node runtimes/node/saba-vm.mjs /tmp/voice.ir.json --dry-run > /tmp/node-voice.json
+          diff /tmp/node-voice.json /tmp/rust-voice.json
       # 💡 実接続Cargoプロジェクトは依存固定のままビルドできること
       - name: Build Rust Discord runtime
         working-directory: runtimes/rust/discord

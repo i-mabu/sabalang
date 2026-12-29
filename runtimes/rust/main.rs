@@ -9,6 +9,8 @@
 // 🔐 安全機構: 任意コード実行・無制限ファイル/ネットワーク・プロセス起動・
 // 🔐 環境変数やトークンの読み取りへの逃げ道は用意しない
 // 🔐 トークンは読まない。保存先ファイルはホストが指定した場合だけ書く
+// 🔐 音声操作の実接続時だけ、localhost限定の共通音声サイドカーへ
+// 🔐 SABA_VOICE_SIDECAR_URL／SABA_VOICE_SIDECAR_TOKENで委譲する
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::env;
@@ -882,6 +884,7 @@ trait HostBoundary {
 // 💡 shared項目と通常項目の対応（代入時に即時反映する）
 #[derive(Clone)]
 struct StoreBucketInfo {
+    key: String,
     bucket: Value,
     targets: Vec<(String, Value)>,
 }
@@ -904,6 +907,9 @@ struct Vm {
     message_counter: usize,
     last_message: Value,
     rng_state: u32,
+    // 💡 サーバーごとのvoice状態と再生キュー（写し）
+    voice_statuses: Rc<RefCell<HashMap<String, Value>>>,
+    voice_queues: Rc<RefCell<HashMap<String, Vec<String>>>>,
 }
 
 impl Vm {
@@ -969,6 +975,8 @@ impl Vm {
             message_counter: 0,
             last_message: Value::Null,
             rng_state: if seed == 0 { 42 } else { seed },
+            voice_statuses: Rc::new(RefCell::new(HashMap::new())),
+            voice_queues: Rc::new(RefCell::new(HashMap::new())),
         };
         // 💡 履歴と未実行リマインダーもホスト指定ファイルへ残す
         vm.histories();
@@ -1060,6 +1068,17 @@ impl Vm {
         } else {
             format!("member:{}:{}", guild_text, member_text)
         };
+        // 💡 storeビューは使い回す（毎イベントの再生成と
+        // バケット一覧の際限ない増加を避ける）
+        let view_key = format!("{}:{}", scope_name, key);
+        if let Some(info) = self
+            .buckets
+            .borrow()
+            .iter()
+            .find(|info| info.key == view_key)
+        {
+            return Ok(info.bucket.clone());
+        }
         let bucket = Value::empty_object();
         let mut targets: Vec<(String, Value)> = Vec::new();
         for field_decl in list_field(&decl, "fields") {
@@ -1102,10 +1121,57 @@ impl Vm {
             targets.push((name, target));
         }
         self.buckets.borrow_mut().push(StoreBucketInfo {
+            key: view_key,
             bucket: bucket.clone(),
             targets,
         });
         Ok(bucket)
+    }
+
+    // 💡 サーバーのvoice状態を取り出す（ホスト提供分を採用）
+    fn voice_status_for(
+        &self,
+        guild_id: &str,
+        provided: &Value,
+    ) -> Value {
+        let mut statuses = self.voice_statuses.borrow_mut();
+        if let Some(status) = statuses.get(guild_id) {
+            return status.clone();
+        }
+        let status = initial_voice_status();
+        if provided.is_object()
+            && provided.get("connected").is_some()
+        {
+            for (key, value) in provided.entries() {
+                status.set(&key, value);
+            }
+            let count =
+                field(&status, "queue_count").as_num().unwrap_or(0.0);
+            if count > 0.0 {
+                self.voice_queues.borrow_mut().insert(
+                    guild_id.to_string(),
+                    vec![String::new(); count as usize],
+                );
+            }
+        }
+        statuses.insert(guild_id.to_string(), status.clone());
+        status
+    }
+
+    // 💡 サイドカー応答の状態で写しを更新する
+    fn update_voice_status(&self, guild_id: &str, provided: &Value) {
+        if !provided.is_object() {
+            return;
+        }
+        let status = self.voice_status_for(guild_id, &Value::Null);
+        for (key, value) in provided.entries() {
+            status.set(&key, value);
+        }
+        let count =
+            field(&status, "queue_count").as_num().unwrap_or(0.0);
+        let mut queues = self.voice_queues.borrow_mut();
+        let queue = queues.entry(guild_id.to_string()).or_default();
+        queue.resize(count.max(0.0) as usize, String::new());
     }
 
     // 💡 文脈とstoreを変数の置き場にする
@@ -1114,6 +1180,11 @@ impl Vm {
         for (name, value) in context.entries() {
             scope_set(&mut scope, &name, value);
         }
+        // 💡 voice状態の写しを差し込む
+        let guild_id = str_field(&field(context, "guild"), "id");
+        let provided = context.get("voice").unwrap_or(Value::Null);
+        let status = self.voice_status_for(&guild_id, &provided);
+        scope_set(&mut scope, "voice", status);
         scope_set(&mut scope, "__context__", context.clone());
         for store in self.section("stores") {
             let scope_name = str_field(&store, "scope");
@@ -2637,6 +2708,11 @@ impl Vm {
                     }
                 }
                 if target.is_object() {
+                    // 💡 実フィールド（voice.queue_count等）を優先し、
+                    // 無いときだけ *_count を一覧の件数として補う
+                    if let Some(value) = target.get(&name) {
+                        return Ok(value);
+                    }
                     if let Some(base) = name.strip_suffix("_count") {
                         let list_name = format!("{}s", base);
                         let count = target
@@ -3247,6 +3323,7 @@ const HOST_BUILTIN_NAMES: &[&str] = &[
     "invite_join", "invite_leave", "invite_snapshot",
     "invite_stats", "invite_stats_for", "store_entries",
     "store_sum", "store_count", "top_members",
+    "tts_speakers", "transcribe_file", "delete_recording",
 ];
 
 // 💡 ホスト組み込みかどうかを判定する
@@ -3283,6 +3360,1438 @@ fn host_summary(value: &Value) -> Value {
         }
         other => other.clone(),
     }
+}
+
+// 📌 音声操作（共通音声サイドカーへ委譲する）
+// 💡 正規形はVOICE_SIDECAR.mdとPython版voice_spec.pyが正本。
+// 💡 dry-run記録はkind,name,guild_id,channel_id,args,optionsの順で、
+// 💡 optionsの省略項目も既定値で必ず出す。実接続の委譲本文は
+// 💡 正規形からkindを除いた形をPOST /v1/voiceへ送る
+const VOICE_ACTIONS: [&str; 9] = [
+    "join_voice", "leave_voice", "play", "speak",
+    "pause_playback", "resume_playback", "stop_playback",
+    "start_recording", "stop_recording",
+];
+
+// 💡 音声系のホスト境界組み込み
+const VOICE_BUILTINS: [&str; 3] = [
+    "tts_speakers", "transcribe_file", "delete_recording",
+];
+
+// 💡 音声操作かどうか
+fn is_voice_action(name: &str) -> bool {
+    VOICE_ACTIONS.contains(&name)
+}
+
+// 💡 音声系組み込みかどうか
+fn is_voice_builtin(name: &str) -> bool {
+    VOICE_BUILTINS.contains(&name)
+}
+
+// 💡 宣言値が有効かどうか（真偽・enabled付きレコード・文字列）
+fn decl_enabled(value: &Value) -> bool {
+    match value {
+        Value::Bool(flag) => *flag,
+        Value::Str(text) => matches!(
+            text.trim().to_ascii_lowercase().as_str(),
+            "enabled" | "true" | "on" | "yes"
+        ),
+        Value::Object(_) => match value.get("enabled") {
+            Some(enabled) => enabled.truthy(),
+            None => true,
+        },
+        _ => false,
+    }
+}
+
+// 💡 voice_recording宣言が有効かどうか
+fn voice_recording_declared(bot: &Value) -> bool {
+    match bot.get("voice_recording") {
+        Some(value) => decl_enabled(&value),
+        None => false,
+    }
+}
+
+// 💡 メンバー要約（id、name、botの順）
+fn member_summary(member: &Value) -> Value {
+    if !member.is_object() {
+        return Value::Null;
+    }
+    Value::object(vec![
+        ("id".to_string(), Value::Str(str_field(member, "id"))),
+        (
+            "name".to_string(),
+            Value::Str(str_field(member, "name")),
+        ),
+        (
+            "bot".to_string(),
+            Value::Bool(bool_field(member, "bot")),
+        ),
+    ])
+}
+
+// 💡 チャンネル要約（id、name、type、membersの順）
+fn channel_summary(channel: &Value) -> Value {
+    if !channel.is_object() {
+        return Value::Null;
+    }
+    let members: Vec<Value> = list_field(channel, "members")
+        .iter()
+        .map(member_summary)
+        .filter(|member| !matches!(member, Value::Null))
+        .collect();
+    Value::object(vec![
+        ("id".to_string(), Value::Str(str_field(channel, "id"))),
+        (
+            "name".to_string(),
+            Value::Str(str_field(channel, "name")),
+        ),
+        (
+            "type".to_string(),
+            Value::Str(str_field(channel, "type")),
+        ),
+        ("members".to_string(), Value::list(members)),
+    ])
+}
+
+// 💡 voice状態の初期値（項目順は仕様どおり）
+fn initial_voice_status() -> Value {
+    Value::object(vec![
+        ("connected".to_string(), Value::Bool(false)),
+        ("playing".to_string(), Value::Bool(false)),
+        ("paused".to_string(), Value::Bool(false)),
+        ("channel".to_string(), Value::Null),
+        ("queue_count".to_string(), Value::Num(0.0)),
+        ("current".to_string(), Value::Str(String::new())),
+        ("recording".to_string(), Value::Bool(false)),
+        ("transcribing".to_string(), Value::Bool(false)),
+        ("listening".to_string(), Value::Bool(false)),
+    ])
+}
+
+// 💡 正規アクションをvoice状態へ反映する
+fn apply_voice_action(
+    status: &Value,
+    queue: &mut Vec<String>,
+    action: &Value,
+    channel: &Value,
+) {
+    let name = str_field(action, "name");
+    let options = field(action, "options");
+    let args = list_field(action, "args");
+    match name.as_str() {
+        "join_voice" => {
+            let listen = bool_field(&options, "listen");
+            if bool_field(status, "connected")
+                && bool_field(status, "listening") != listen
+            {
+                queue.clear();
+                status.set("current", Value::Str(String::new()));
+                status.set("paused", Value::Bool(false));
+            }
+            status.set("connected", Value::Bool(true));
+            status.set("listening", Value::Bool(listen));
+            if channel.is_object() {
+                status.set("channel", channel_summary(channel));
+            }
+        }
+        "leave_voice" => {
+            queue.clear();
+            for (key, value) in initial_voice_status().entries() {
+                status.set(&key, value);
+            }
+        }
+        "play" | "speak" => {
+            let current = to_text(args.first().unwrap_or(&Value::Null));
+            if str_field(status, "current").is_empty() {
+                status.set("current", Value::Str(current));
+            } else {
+                queue.push(current);
+            }
+        }
+        "pause_playback" => {
+            if !str_field(status, "current").is_empty() {
+                status.set("paused", Value::Bool(true));
+            }
+        }
+        "resume_playback" => {
+            status.set("paused", Value::Bool(false));
+        }
+        "stop_playback" => {
+            queue.clear();
+            status.set("current", Value::Str(String::new()));
+            status.set("paused", Value::Bool(false));
+        }
+        "start_recording" => {
+            status.set("recording", Value::Bool(true));
+        }
+        "stop_recording" => {
+            status.set("recording", Value::Bool(false));
+            status.set("transcribing", Value::Bool(false));
+        }
+        _ => {}
+    }
+    status.set(
+        "queue_count",
+        Value::Num(queue.len() as f64),
+    );
+    let playing = !str_field(status, "current").is_empty()
+        && !bool_field(status, "paused");
+    status.set("playing", Value::Bool(playing));
+}
+
+// 💡 読み上げ用に文章を整える（Python版clean_speech_textと同等）
+fn clean_speech_text(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut index = 0;
+    while index < chars.len() {
+        let rest: String = chars[index..].iter().collect();
+        if chars[index] == '<' {
+            if let Some((replacement, consumed)) =
+                speech_markup(&chars[index..])
+            {
+                out.push_str(&replacement);
+                index += consumed;
+                continue;
+            }
+        }
+        if rest.starts_with("http://")
+            || rest.starts_with("https://")
+        {
+            while index < chars.len()
+                && !chars[index].is_whitespace()
+            {
+                index += 1;
+            }
+            out.push_str("リンク");
+            continue;
+        }
+        if rest.starts_with("@everyone") {
+            out.push_str("全員");
+            index += "@everyone".chars().count();
+            continue;
+        }
+        if rest.starts_with("@here") {
+            out.push_str("ここにいる人");
+            index += "@here".chars().count();
+            continue;
+        }
+        out.push(chars[index]);
+        index += 1;
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+// 💡 メンション・カスタム絵文字の置き換え（消費文字数付き）
+fn speech_markup(chars: &[char]) -> Option<(String, usize)> {
+    let text: String = chars.iter().collect();
+    let end = text.find('>')?;
+    let inner: Vec<char> = text[1..end].chars().collect();
+    let consumed = text[..=end].chars().count();
+    // 💡 カスタム絵文字 <:name:id> / <a:name:id> は名前だけ読む
+    let body: String = inner.iter().collect();
+    let emoji = body.strip_prefix("a:").unwrap_or(&body);
+    if let Some(rest) = emoji.strip_prefix(':') {
+        if let Some((name, id)) = rest.rsplit_once(':') {
+            if !name.is_empty()
+                && name.chars().all(|ch| {
+                    ch.is_ascii_alphanumeric() || ch == '_'
+                })
+                && !id.is_empty()
+                && id.chars().all(|ch| ch.is_ascii_digit())
+            {
+                return Some((name.to_string(), consumed));
+            }
+        }
+    }
+    // 💡 メンション <@id> / <@!id> / <@&id> / <#id>
+    let digits = if inner.len() >= 2
+        && inner[0] == '@'
+        && (inner[1] == '!' || inner[1] == '&')
+    {
+        &inner[2..]
+    } else if !inner.is_empty()
+        && (inner[0] == '@' || inner[0] == '#')
+    {
+        &inner[1..]
+    } else {
+        return None;
+    };
+    if !digits.is_empty()
+        && digits.iter().all(|ch| ch.is_ascii_digit())
+    {
+        return Some(("メンション".to_string(), consumed));
+    }
+    None
+}
+
+// 💡 文章を上限以内へ分ける（Python版split_speechと同等）
+fn split_speech(text: &str, limit: usize) -> Vec<String> {
+    let mut rest: Vec<char> = text.chars().collect();
+    if rest.len() <= limit {
+        return if rest.is_empty() {
+            Vec::new()
+        } else {
+            vec![text.to_string()]
+        };
+    }
+    let mut chunks = Vec::new();
+    while rest.len() > limit {
+        let window = &rest[..limit];
+        let mut cut: i64 = -1;
+        for mark in ['。', '！', '？', '!', '?', '、', ' ', '\n'] {
+            if let Some(found) =
+                window.iter().rposition(|ch| *ch == mark)
+            {
+                if found as i64 > cut {
+                    cut = found as i64;
+                }
+            }
+        }
+        if cut < (limit / 3) as i64 {
+            cut = limit as i64 - 1;
+        }
+        let cut = cut as usize;
+        let chunk: String =
+            rest[..=cut].iter().collect::<String>().trim().to_string();
+        let tail: String =
+            rest[cut + 1..].iter().collect::<String>().trim().to_string();
+        if !chunk.is_empty() {
+            chunks.push(chunk);
+        }
+        rest = tail.chars().collect();
+    }
+    if !rest.is_empty() {
+        chunks.push(rest.iter().collect());
+    }
+    chunks.into_iter().filter(|chunk| !chunk.is_empty()).collect()
+}
+
+// 💡 メンション無効化（Python版sanitize_mentionsと同等）
+fn sanitize_mentions_text(text: &str) -> String {
+    let out = text
+        .replace("@everyone", "@\u{200b}everyone")
+        .replace("@here", "@\u{200b}here");
+    // 💡 ロールメンション <@&id> にもゼロ幅空白を入れる
+    let chars: Vec<char> = out.chars().collect();
+    let mut result = String::new();
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] == '<'
+            && index + 2 < chars.len()
+            && chars[index + 1] == '@'
+            && chars[index + 2] == '&'
+        {
+            result.push_str("<@\u{200b}&");
+            index += 3;
+            continue;
+        }
+        result.push(chars[index]);
+        index += 1;
+    }
+    result
+}
+
+// 💡 数値として読む（数値文字列・真偽もPython版と同じく受ける）
+fn voice_number(value: &Value) -> Option<f64> {
+    match value {
+        Value::Num(number) => Some(*number),
+        Value::Bool(flag) => Some(if *flag { 1.0 } else { 0.0 }),
+        Value::Str(text) => text.trim().parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
+// 💡 音声ファイルの相対パスを検査する
+fn check_audio_path(text: &str, line: usize) -> VmResult<String> {
+    let path = text.trim().to_string();
+    if path.contains("://")
+        || path.starts_with("http:")
+        || path.starts_with("https:")
+    {
+        return fail_at(
+            "play ではURLを再生できません。\
+             Botフォルダへ置いた音声ファイルの\
+             相対パスを指定してください。"
+                .to_string(),
+            Some(line),
+        );
+    }
+    let normalized = path.replace('\\', "/");
+    if normalized.is_empty()
+        || normalized.starts_with('/')
+        || normalized.starts_with('~')
+        || normalized.split('/').any(|part| part == "..")
+    {
+        return fail_at(
+            "play のパスはBotフォルダ内の相対パスに\
+             してください（例: audio/chime.mp3）。"
+                .to_string(),
+            Some(line),
+        );
+    }
+    let suffix = match normalized.rsplit_once('.') {
+        Some((_, ext)) => format!(".{}", ext.to_ascii_lowercase()),
+        None => String::new(),
+    };
+    if !matches!(
+        suffix.as_str(),
+        ".mp3" | ".wav" | ".ogg" | ".opus" | ".m4a" | ".flac"
+            | ".webm"
+    ) {
+        return fail_at(
+            "play できるのは mp3、wav、ogg、opus、\
+             m4a、flac、webm ファイルです。"
+                .to_string(),
+            Some(line),
+        );
+    }
+    Ok(normalized)
+}
+
+// 💡 読み上げ上限と超過時の扱い（宣言なしは既定200文字・error）
+fn speech_limit(
+    bot: &Value,
+    environ: Option<&HashMap<String, String>>,
+) -> (usize, String) {
+    let mut max_chars = field(bot, "speech_max_chars")
+        .as_num()
+        .map(|value| value as i64);
+    let mut on_exceed = str_field(bot, "speech_on_exceed");
+    if let Some(speech) = bot.get("speech") {
+        if speech.is_object() {
+            if let Some(value) = speech
+                .get("max_chars")
+                .or_else(|| speech.get("speech_max_chars"))
+                .and_then(|value| value.as_num())
+            {
+                max_chars = Some(value as i64);
+            }
+            let text = str_field(&speech, "on_exceed");
+            if !text.is_empty() {
+                on_exceed = text;
+            }
+        }
+    }
+    let mut limit = max_chars
+        .filter(|value| *value >= 1 && *value <= 2000)
+        .map(|value| value as usize)
+        .unwrap_or(200);
+    // 💡 実接続では環境変数が優先する（dry-runでは読まない）
+    if let Some(environ) = environ {
+        if let Some(raw) = environ.get("SABA_TTS_MAX_CHARS") {
+            if let Ok(value) = raw.trim().parse::<i64>() {
+                if (1..=2000).contains(&value) {
+                    limit = value as usize;
+                }
+            }
+        }
+    }
+    let on_exceed = if matches!(
+        on_exceed.as_str(),
+        "error" | "truncate" | "split"
+    ) {
+        on_exceed
+    } else {
+        "error".to_string()
+    };
+    (limit, on_exceed)
+}
+
+// 💡 言語コードを検査する（空文字は自動判定）
+fn check_language(text: &str, line: usize) -> VmResult<String> {
+    let language = text.trim().to_string();
+    if language.is_empty() {
+        return Ok(language);
+    }
+    let (head, tail) = match language.split_once('-') {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (language.as_str(), None),
+    };
+    let valid = (2..=3).contains(&head.len())
+        && head.chars().all(|ch| ch.is_ascii_alphabetic())
+        && match tail {
+            None => true,
+            Some(tail) => {
+                (2..=8).contains(&tail.len())
+                    && tail
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric())
+            }
+        };
+    if !valid {
+        return fail_at(
+            "文字起こしの language は \"ja\" のような\
+             言語コードにしてください。"
+                .to_string(),
+            Some(line),
+        );
+    }
+    Ok(language)
+}
+
+// 💡 正規アクション1件を作る（フィールド順は仕様どおり）
+fn voice_record(
+    name: &str,
+    guild_id: &str,
+    channel_id: Value,
+    args: Vec<Value>,
+    options: Value,
+) -> Value {
+    Value::object(vec![
+        ("kind".to_string(), Value::Str("action".to_string())),
+        ("name".to_string(), Value::Str(name.to_string())),
+        (
+            "guild_id".to_string(),
+            Value::Str(guild_id.to_string()),
+        ),
+        ("channel_id".to_string(), channel_id),
+        ("args".to_string(), Value::list(args)),
+        ("options".to_string(), options),
+    ])
+}
+
+// 📌 音声操作を正規形へそろえる
+// 💡 戻り値は（記録、参加先チャンネル）の列。告知sendが先頭に入る
+#[allow(clippy::too_many_arguments)]
+fn normalize_voice_action(
+    bot: &Value,
+    name: &str,
+    guild_id: &str,
+    args: &[Value],
+    options: &Value,
+    notice_channel: &Value,
+    queue_count: usize,
+    environ: Option<&HashMap<String, String>>,
+    line: usize,
+) -> VmResult<Vec<(Value, Value)>> {
+    if guild_id.is_empty() || guild_id == "dm" {
+        return fail_at(
+            format!("{} はサーバー内だけで使えます。", name),
+            Some(line),
+        );
+    }
+    if let Some(intents) = bot.get("intents") {
+        let has = intents
+            .items()
+            .iter()
+            .any(|item| to_text(item) == "guild_voice_states");
+        if !has {
+            return fail_at(
+                format!(
+                    "{} には bot 宣言の intents に \
+                     guild_voice_states が必要です。",
+                    name
+                ),
+                Some(line),
+            );
+        }
+    }
+    let allowed: &[&str] = match name {
+        "join_voice" => &["listen", "reason"],
+        "play" => &["volume", "loop"],
+        "speak" => &["speaker", "rate", "volume"],
+        "start_recording" => &[
+            "consent_notice", "notice_channel", "max_seconds",
+            "language", "transcribe", "keep_recording",
+        ],
+        "stop_recording" => &["transcribe", "keep_recording"],
+        _ => &[],
+    };
+    for (key, _) in options.entries() {
+        if !allowed.contains(&key.as_str()) {
+            let mut names: Vec<&str> = allowed.to_vec();
+            names.sort();
+            let usable = if names.is_empty() {
+                "なし".to_string()
+            } else {
+                names.join("、")
+            };
+            return fail_at(
+                format!(
+                    "{} に {} は書けません。使えるのは {} です。",
+                    name, key, usable
+                ),
+                Some(line),
+            );
+        }
+    }
+    let arg0 = args.first().cloned().unwrap_or(Value::Null);
+    let opt = |key: &str| options.get(key);
+    match name {
+        "join_voice" => {
+            let channel = arg0.clone();
+            let channel_id = if channel.is_object() {
+                str_field(&channel, "id")
+            } else {
+                String::new()
+            };
+            if channel_id.is_empty() {
+                return fail_at(
+                    "参加先のボイスチャンネルがありません。\
+                     先にVCへ入ってから実行してください。"
+                        .to_string(),
+                    Some(line),
+                );
+            }
+            let kind = str_field(&channel, "type");
+            if !bool_field(&channel, "voice")
+                && !matches!(kind.as_str(), "voice" | "stage_voice")
+            {
+                return fail_at(
+                    "join_voice にはボイスチャンネルが必要です。\
+                     member.voice_channel や voice_channel 型の\
+                     オプションを使ってください。"
+                        .to_string(),
+                    Some(line),
+                );
+            }
+            let listen = opt("listen")
+                .map(|value| value.truthy())
+                .unwrap_or(false);
+            if listen && !voice_recording_declared(bot) {
+                return fail_at(
+                    "join_voice listen には bot 宣言の \
+                     voice_recording enabled が必要です。\
+                     音声受信は明示opt-inのときだけ有効になります。"
+                        .to_string(),
+                    Some(line),
+                );
+            }
+            let reason = opt("reason")
+                .map(|value| to_text(&value))
+                .unwrap_or_default();
+            Ok(vec![(
+                voice_record(
+                    name,
+                    guild_id,
+                    Value::Str(channel_id.clone()),
+                    vec![Value::Str(channel_id)],
+                    Value::object(vec![
+                        ("listen".to_string(), Value::Bool(listen)),
+                        ("reason".to_string(), Value::Str(reason)),
+                    ]),
+                ),
+                channel,
+            )])
+        }
+        "play" | "speak" => {
+            if queue_count >= 20 {
+                return fail_at(
+                    "再生キューがいっぱいです（20件まで）。\
+                     stop_playback で止めるか、終わるまで\
+                     待ってください。"
+                        .to_string(),
+                    Some(line),
+                );
+            }
+            let volume = match opt("volume") {
+                Some(value) => {
+                    let number =
+                        voice_number(&value).unwrap_or(f64::NAN);
+                    if !(0.0..=2.0).contains(&number) {
+                        return fail_at(
+                            "volume は0〜2にしてください。"
+                                .to_string(),
+                            Some(line),
+                        );
+                    }
+                    number
+                }
+                None => 1.0,
+            };
+            if name == "play" {
+                let path = check_audio_path(&to_text(&arg0), line)?;
+                let loop_flag = opt("loop")
+                    .map(|value| value.truthy())
+                    .unwrap_or(false);
+                return Ok(vec![(
+                    voice_record(
+                        name,
+                        guild_id,
+                        Value::Null,
+                        vec![Value::Str(path)],
+                        Value::object(vec![
+                            (
+                                "volume".to_string(),
+                                Value::Num(volume),
+                            ),
+                            (
+                                "loop".to_string(),
+                                Value::Bool(loop_flag),
+                            ),
+                        ]),
+                    ),
+                    Value::Null,
+                )]);
+            }
+            let rate = match opt("rate") {
+                Some(value) => {
+                    let number =
+                        voice_number(&value).unwrap_or(f64::NAN);
+                    if !(0.5..=2.0).contains(&number) {
+                        return fail_at(
+                            "rate は0.5〜2にしてください。"
+                                .to_string(),
+                            Some(line),
+                        );
+                    }
+                    number
+                }
+                None => 1.0,
+            };
+            let speaker = match opt("speaker") {
+                Some(value) if !matches!(value, Value::Null) => {
+                    let number =
+                        voice_number(&value).unwrap_or(f64::NAN);
+                    if number.fract() != 0.0
+                        || !(0.0..=10000.0).contains(&number)
+                    {
+                        return fail_at(
+                            "speaker は0〜10000の整数に\
+                             してください。"
+                                .to_string(),
+                            Some(line),
+                        );
+                    }
+                    Value::Num(number)
+                }
+                _ => Value::Null,
+            };
+            let text = sanitize_mentions_text(
+                &clean_speech_text(&to_text(&arg0)),
+            );
+            if text.is_empty() {
+                return fail_at(
+                    "speak の文章が空です。".to_string(),
+                    Some(line),
+                );
+            }
+            let (limit, on_exceed) = speech_limit(bot, environ);
+            let chunks = if text.chars().count() > limit
+                && on_exceed == "error"
+            {
+                return fail_at(
+                    format!(
+                        "speak の文章は{}文字以内にしてください。\
+                         上限は bot 宣言の speech \
+                         {{ max_chars 数値 }} か環境変数 \
+                         SABA_TTS_MAX_CHARS で変えられ、\
+                         on_exceed split / truncate も選べます。",
+                        limit
+                    ),
+                    Some(line),
+                );
+            } else if on_exceed == "truncate" {
+                vec![text.chars().take(limit).collect::<String>()]
+            } else if on_exceed == "split" {
+                split_speech(&text, limit)
+            } else {
+                vec![text]
+            };
+            if queue_count + chunks.len() > 20 {
+                return fail_at(
+                    "再生キューがいっぱいです（20件まで）。\
+                     stop_playback で止めるか、終わるまで\
+                     待ってください。"
+                        .to_string(),
+                    Some(line),
+                );
+            }
+            Ok(chunks
+                .into_iter()
+                .map(|chunk| {
+                    (
+                        voice_record(
+                            name,
+                            guild_id,
+                            Value::Null,
+                            vec![Value::Str(chunk)],
+                            Value::object(vec![
+                                ("speaker".to_string(), speaker.clone()),
+                                ("rate".to_string(), Value::Num(rate)),
+                                (
+                                    "volume".to_string(),
+                                    Value::Num(volume),
+                                ),
+                            ]),
+                        ),
+                        Value::Null,
+                    )
+                })
+                .collect())
+        }
+        "start_recording" => {
+            if !voice_recording_declared(bot) {
+                return fail_at(
+                    "start_recording には bot 宣言の \
+                     voice_recording enabled が必要です。\
+                     録音は既定で無効です。"
+                        .to_string(),
+                    Some(line),
+                );
+            }
+            let raw_notice = opt("consent_notice")
+                .map(|value| to_text(&value))
+                .unwrap_or_default();
+            if raw_notice.trim().is_empty() {
+                return fail_at(
+                    "start_recording には consent_notice が\
+                     必要です（例: start_recording \
+                     consent_notice \"録音を開始します\" \
+                     max_seconds 60）。参加者への告知なしに\
+                     録音はできません。"
+                        .to_string(),
+                    Some(line),
+                );
+            }
+            let notice =
+                sanitize_mentions_text(raw_notice.trim());
+            if !(1..=500).contains(&notice.chars().count()) {
+                return fail_at(
+                    "consent_notice は1〜500文字にしてください。"
+                        .to_string(),
+                    Some(line),
+                );
+            }
+            let notice_id = match opt("notice_channel") {
+                Some(value) if value.is_object() => {
+                    str_field(&value, "id")
+                }
+                Some(value) => to_text(&value).trim().to_string(),
+                None => {
+                    if notice_channel.is_object() {
+                        str_field(notice_channel, "id")
+                    } else {
+                        String::new()
+                    }
+                }
+            };
+            if notice_id.is_empty() {
+                return fail_at(
+                    "録音の告知先チャンネルがありません。\
+                     notice_channel で指定してください。"
+                        .to_string(),
+                    Some(line),
+                );
+            }
+            let max_seconds = match opt("max_seconds") {
+                Some(value) => {
+                    let number =
+                        voice_number(&value).unwrap_or(f64::NAN);
+                    if number.fract() != 0.0
+                        || !(1.0..=600.0).contains(&number)
+                    {
+                        return fail_at(
+                            "max_seconds は1〜600の整数に\
+                             してください。"
+                                .to_string(),
+                            Some(line),
+                        );
+                    }
+                    number
+                }
+                None => 60.0,
+            };
+            let language = check_language(
+                &opt("language")
+                    .map(|value| to_text(&value))
+                    .unwrap_or_default(),
+                line,
+            )?;
+            let transcribe = opt("transcribe")
+                .map(|value| value.truthy())
+                .unwrap_or(false);
+            let keep = opt("keep_recording")
+                .map(|value| value.truthy())
+                .unwrap_or(false);
+            Ok(vec![
+                (
+                    Value::object(vec![
+                        (
+                            "kind".to_string(),
+                            Value::Str("send".to_string()),
+                        ),
+                        ("text".to_string(), Value::Str(notice.clone())),
+                        (
+                            "channel".to_string(),
+                            Value::Str(notice_id.clone()),
+                        ),
+                    ]),
+                    Value::Null,
+                ),
+                (
+                    voice_record(
+                        name,
+                        guild_id,
+                        Value::Null,
+                        Vec::new(),
+                        Value::object(vec![
+                            (
+                                "consent_notice".to_string(),
+                                Value::Str(notice),
+                            ),
+                            (
+                                "notice_channel_id".to_string(),
+                                Value::Str(notice_id),
+                            ),
+                            (
+                                "max_seconds".to_string(),
+                                Value::Num(max_seconds),
+                            ),
+                            (
+                                "language".to_string(),
+                                Value::Str(language),
+                            ),
+                            (
+                                "transcribe".to_string(),
+                                Value::Bool(transcribe),
+                            ),
+                            (
+                                "keep_recording".to_string(),
+                                Value::Bool(keep),
+                            ),
+                        ]),
+                    ),
+                    Value::Null,
+                ),
+            ])
+        }
+        "stop_recording" => {
+            // 💡 止める操作は宣言が無くても許可する
+            let transcribe = opt("transcribe")
+                .map(|value| value.truthy())
+                .unwrap_or(false);
+            let keep = opt("keep_recording")
+                .map(|value| value.truthy())
+                .unwrap_or(false);
+            Ok(vec![(
+                voice_record(
+                    name,
+                    guild_id,
+                    Value::Null,
+                    Vec::new(),
+                    Value::object(vec![
+                        (
+                            "transcribe".to_string(),
+                            Value::Bool(transcribe),
+                        ),
+                        (
+                            "keep_recording".to_string(),
+                            Value::Bool(keep),
+                        ),
+                    ]),
+                ),
+                Value::Null,
+            )])
+        }
+        _ => Ok(vec![(
+            voice_record(
+                name,
+                guild_id,
+                Value::Null,
+                Vec::new(),
+                Value::empty_object(),
+            ),
+            Value::Null,
+        )]),
+    }
+}
+
+// 💡 Botフォルダ内相対パスを検査する（Python版mediaと同等）
+fn validate_relative_path(
+    text: &str,
+    what: &str,
+    line: usize,
+) -> VmResult<String> {
+    let raw = text.trim().replace('\\', "/");
+    if raw.contains("://")
+        || raw.starts_with("http:")
+        || raw.starts_with("https:")
+    {
+        return fail_at(
+            format!(
+                "{} ではURLを使えません。Botフォルダへ置いた\
+                 ファイルの相対パスを指定してください。",
+                what
+            ),
+            Some(line),
+        );
+    }
+    let parts: Vec<&str> = raw
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    let invalid = || {
+        fail_at::<String>(
+            format!(
+                "{} のパスはBotフォルダ内の相対パスに\
+                 してください（例: assets/cat.png）。",
+                what
+            ),
+            Some(line),
+        )
+    };
+    if parts.is_empty()
+        || raw.starts_with('/')
+        || raw.starts_with('~')
+        || parts.iter().any(|part| *part == "..")
+        || parts[0].contains(':')
+    {
+        return invalid();
+    }
+    let path = parts.join("/");
+    let suffix = match path.rsplit_once('.') {
+        Some((_, ext)) => format!(".{}", ext.to_ascii_lowercase()),
+        None => String::new(),
+    };
+    if matches!(
+        suffix.as_str(),
+        ".exe" | ".dll" | ".bat" | ".cmd" | ".sh" | ".ps1"
+            | ".msi" | ".com" | ".scr" | ".jar" | ".app" | ".dmg"
+            | ".vbs" | ".js" | ".html" | ".htm"
+    ) {
+        return fail_at(
+            format!(
+                "{} では実行形式のファイル（{}）を扱えません。",
+                what, suffix
+            ),
+            Some(line),
+        );
+    }
+    if !matches!(
+        suffix.as_str(),
+        ".flac" | ".m4a" | ".mp3" | ".ogg" | ".opus" | ".wav"
+            | ".webm"
+    ) {
+        return fail_at(
+            format!(
+                "{} に使えるのは.flac、.m4a、.mp3、.ogg、\
+                 .opus、.wav、.webm ファイルです。",
+                what
+            ),
+            Some(line),
+        );
+    }
+    Ok(path)
+}
+
+// 📌 音声系組み込みを正規化する（host_callの引数列を返す）
+fn normalize_voice_builtin(
+    bot: &Value,
+    name: &str,
+    args: &[Value],
+    line: usize,
+) -> VmResult<Vec<Value>> {
+    match name {
+        "tts_speakers" => Ok(Vec::new()),
+        "transcribe_file" => {
+            let first =
+                args.first().cloned().unwrap_or(Value::Null);
+            let raw = if first.is_object() {
+                let path = str_field(&first, "path");
+                if !path.is_empty() {
+                    path
+                } else {
+                    str_field(&first, "filename")
+                }
+            } else {
+                to_text(&first)
+            };
+            let path =
+                validate_relative_path(&raw, "transcribe_file", line)?;
+            let options =
+                args.get(1).cloned().unwrap_or(Value::Null);
+            let language = check_language(
+                &if options.is_object() {
+                    str_field(&options, "language")
+                } else {
+                    String::new()
+                },
+                line,
+            )?;
+            let prompt = if options.is_object() {
+                str_field(&options, "prompt")
+            } else {
+                String::new()
+            };
+            if prompt.chars().count() > 2000 {
+                return fail_at(
+                    "文字起こしの prompt は2000文字までに\
+                     してください。"
+                        .to_string(),
+                    Some(line),
+                );
+            }
+            Ok(vec![
+                Value::Str(path),
+                Value::object(vec![
+                    ("language".to_string(), Value::Str(language)),
+                    ("prompt".to_string(), Value::Str(prompt)),
+                ]),
+            ])
+        }
+        _ => {
+            // 💡 delete_recording
+            if !voice_recording_declared(bot) {
+                return fail_at(
+                    "delete_recording には bot 宣言の \
+                     voice_recording enabled が必要です。"
+                        .to_string(),
+                    Some(line),
+                );
+            }
+            let first =
+                args.first().cloned().unwrap_or(Value::Null);
+            let raw = if first.is_object() {
+                let path = str_field(&first, "path");
+                if !path.is_empty() {
+                    path
+                } else {
+                    str_field(&first, "filename")
+                }
+            } else {
+                to_text(&first)
+            };
+            let path =
+                validate_relative_path(&raw, "delete_recording", line)?;
+            if !path.starts_with("recordings/") {
+                return fail_at(
+                    "delete_recording できるのは recordings/ 配下の\
+                     録音だけです。"
+                        .to_string(),
+                    Some(line),
+                );
+            }
+            Ok(vec![Value::Str(path)])
+        }
+    }
+}
+
+// 💡 録音レコード（項目順は仕様どおり）
+fn recording_record(
+    path: &str,
+    channel: &Value,
+    guild_id: &str,
+    guild_name: &str,
+    member_count: usize,
+) -> Value {
+    let filename = path
+        .rsplit('/')
+        .next()
+        .unwrap_or(path)
+        .to_string();
+    Value::object(vec![
+        ("path".to_string(), Value::Str(path.to_string())),
+        ("filename".to_string(), Value::Str(filename)),
+        ("size".to_string(), Value::Num(44.0)),
+        ("duration_seconds".to_string(), Value::Num(1.0)),
+        ("channel".to_string(), channel_summary(channel)),
+        (
+            "guild".to_string(),
+            Value::object(vec![
+                ("id".to_string(), Value::Str(guild_id.to_string())),
+                (
+                    "name".to_string(),
+                    Value::Str(guild_name.to_string()),
+                ),
+            ]),
+        ),
+        (
+            "member_count".to_string(),
+            Value::Num(member_count as f64),
+        ),
+        ("transcribed".to_string(), Value::Bool(false)),
+        ("deleted".to_string(), Value::Bool(false)),
+    ])
+}
+
+// 💡 文字起こしレコード（項目順は仕様どおり）
+fn transcript_record(
+    text: &str,
+    language: &str,
+    duration_seconds: f64,
+    channel: &Value,
+    guild_id: &str,
+    guild_name: &str,
+) -> Value {
+    Value::object(vec![
+        ("text".to_string(), Value::Str(text.to_string())),
+        (
+            "language".to_string(),
+            Value::Str(language.to_string()),
+        ),
+        (
+            "duration_seconds".to_string(),
+            Value::Num(duration_seconds),
+        ),
+        ("member".to_string(), Value::Null),
+        ("channel".to_string(), channel_summary(channel)),
+        (
+            "guild".to_string(),
+            Value::object(vec![
+                ("id".to_string(), Value::Str(guild_id.to_string())),
+                (
+                    "name".to_string(),
+                    Value::Str(guild_name.to_string()),
+                ),
+            ]),
+        ),
+        ("recording".to_string(), Value::Null),
+    ])
+}
+
+// 🔐 サイドカー接続先（localhostのhttpだけを許す）
+struct SidecarTarget {
+    connect_host: String,
+    port: u16,
+    host_header: String,
+}
+
+// 🔐 サイドカー接続先とトークンを環境変数から読む
+// 💡 接続先の既定は http://127.0.0.1:8791（経路は付けない）
+fn voice_sidecar_config(
+    environ: Option<&HashMap<String, String>>,
+) -> Result<(SidecarTarget, String), String> {
+    let read = |name: &str| -> String {
+        match environ {
+            Some(map) => map.get(name).cloned().unwrap_or_default(),
+            None => env::var(name).unwrap_or_default(),
+        }
+    };
+    let raw_url = read("SABA_VOICE_SIDECAR_URL");
+    let url = if raw_url.trim().is_empty() {
+        "http://127.0.0.1:8791".to_string()
+    } else {
+        raw_url.trim().to_string()
+    };
+    let invalid = || {
+        "音声サイドカーの接続先は http://127.0.0.1:8791 のような\
+         localhostのURLにしてください。"
+            .to_string()
+    };
+    let rest = url.strip_prefix("http://").ok_or_else(invalid)?;
+    if rest.contains('@')
+        || rest.contains('#')
+        || rest.contains('?')
+        || rest.contains('/')
+    {
+        return Err(invalid());
+    }
+    let (host, port) = if let Some(stripped) = rest.strip_prefix('[')
+    {
+        let (host, tail) =
+            stripped.split_once(']').ok_or_else(invalid)?;
+        let port = if tail.is_empty() {
+            80
+        } else {
+            tail.strip_prefix(':')
+                .and_then(|text| text.parse::<u16>().ok())
+                .ok_or_else(invalid)?
+        };
+        (host.to_string(), port)
+    } else {
+        match rest.rsplit_once(':') {
+            Some((host, text)) => (
+                host.to_string(),
+                text.parse::<u16>().map_err(|_| invalid())?,
+            ),
+            None => (rest.to_string(), 80),
+        }
+    };
+    let lower = host.to_ascii_lowercase();
+    if !matches!(lower.as_str(), "localhost" | "127.0.0.1" | "::1") {
+        return Err(invalid());
+    }
+    let token = read("SABA_VOICE_SIDECAR_TOKEN");
+    if token.trim().is_empty() {
+        return Err(
+            "環境変数 SABA_VOICE_SIDECAR_TOKEN が設定されて\
+             いません。"
+                .to_string(),
+        );
+    }
+    let connect_host = if lower == "localhost" {
+        "127.0.0.1".to_string()
+    } else {
+        lower.clone()
+    };
+    let host_header = if lower.contains(':') {
+        format!("[{}]:{}", lower, port)
+    } else {
+        format!("{}:{}", lower, port)
+    };
+    Ok((
+        SidecarTarget {
+            connect_host,
+            port,
+            host_header,
+        },
+        token.trim().to_string(),
+    ))
+}
+
+// 💡 chunked転送の本文をほどく
+fn decode_chunked(body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut rest = body;
+    loop {
+        let Some(pos) = rest
+            .windows(2)
+            .position(|pair| pair == b"\r\n")
+        else {
+            break;
+        };
+        let size_text =
+            String::from_utf8_lossy(&rest[..pos]).to_string();
+        let size = usize::from_str_radix(
+            size_text.split(';').next().unwrap_or("").trim(),
+            16,
+        )
+        .unwrap_or(0);
+        if size == 0 {
+            break;
+        }
+        let start = pos + 2;
+        let end = (start + size).min(rest.len());
+        out.extend_from_slice(&rest[start..end]);
+        if end + 2 > rest.len() {
+            break;
+        }
+        rest = &rest[end + 2..];
+    }
+    out
+}
+
+// 🔐 音声サイドカーへ要求を送る（bearerトークン必須・localhost限定）
+// 💡 エラー応答はサイドカーの日本語文をそのまま返す
+fn voice_sidecar_request(
+    method: &str,
+    path: &str,
+    payload: Option<&Value>,
+    environ: Option<&HashMap<String, String>>,
+) -> Result<Value, String> {
+    use std::io::{Read as _, Write as _};
+    let (target, token) = voice_sidecar_config(environ)?;
+    let body = match payload {
+        Some(payload) => to_json(payload).map_err(|_| {
+            "音声操作をJSONにできませんでした。".to_string()
+        })?,
+        None => String::new(),
+    };
+    let connect_error = || {
+        "音声サイドカーへ接続できませんでした。\
+         saba voice-sidecar が起動しているか、\
+         SABA_VOICE_SIDECAR_URL が正しいか確認してください。"
+            .to_string()
+    };
+    let address = if target.connect_host.contains(':') {
+        format!("[{}]:{}", target.connect_host, target.port)
+    } else {
+        format!("{}:{}", target.connect_host, target.port)
+    };
+    let socket: std::net::SocketAddr =
+        address.parse().map_err(|_| connect_error())?;
+    let mut stream = std::net::TcpStream::connect_timeout(
+        &socket,
+        std::time::Duration::from_secs(5),
+    )
+    .map_err(|_| connect_error())?;
+    let timeout = Some(std::time::Duration::from_secs(120));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+    let request = format!(
+        "{} {} HTTP/1.1\r\nHost: {}\r\n\
+         Authorization: Bearer {}\r\n\
+         User-Agent: SabaLang/0.37.0\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+        method,
+        path,
+        target.host_header,
+        token,
+        body.len(),
+        body
+    );
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|_| connect_error())?;
+    let mut raw = Vec::new();
+    let mut buffer = [0u8; 8192];
+    loop {
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => {
+                raw.extend_from_slice(&buffer[..count]);
+                if raw.len() > 1024 * 1024 {
+                    return Err(connect_error());
+                }
+            }
+            Err(_) => return Err(connect_error()),
+        }
+    }
+    let split = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or_else(connect_error)?;
+    let head = String::from_utf8_lossy(&raw[..split]).to_string();
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|text| text.parse().ok())
+        .ok_or_else(connect_error)?;
+    let mut response_body = raw[split + 4..].to_vec();
+    if head.to_ascii_lowercase().contains("transfer-encoding: chunked")
+    {
+        response_body = decode_chunked(&response_body);
+    }
+    let response_text =
+        String::from_utf8_lossy(&response_body).to_string();
+    let value = JsonParser::parse(&response_text)
+        .unwrap_or(Value::empty_object());
+    let ok = matches!(value.get("ok"), Some(Value::Bool(true)));
+    if !(200..300).contains(&status) || !ok {
+        let detail = str_field(&value, "error");
+        if !detail.trim().is_empty() {
+            return Err(detail.replace(&token, "***"));
+        }
+        return Err(format!(
+            "音声サイドカーがエラーを返しました（HTTP {}）。",
+            status
+        ));
+    }
+    Ok(value)
+}
+
+// 🔐 正規アクションをサイドカーへ委譲する（kindを除いた本文）
+fn delegate_voice_action(
+    record: &Value,
+    environ: Option<&HashMap<String, String>>,
+) -> Result<Value, String> {
+    let payload = Value::object(vec![
+        ("name".to_string(), field(record, "name")),
+        ("guild_id".to_string(), field(record, "guild_id")),
+        ("channel_id".to_string(), field(record, "channel_id")),
+        ("args".to_string(), field(record, "args")),
+        ("options".to_string(), field(record, "options")),
+    ]);
+    voice_sidecar_request("POST", "/v1/voice", Some(&payload), environ)
+}
+
+// 💡 音声イベントを取得する（長ポーリング、実接続側から使う）
+#[allow(dead_code)]
+fn fetch_voice_events(
+    since: i64,
+    wait_seconds: f64,
+    environ: Option<&HashMap<String, String>>,
+) -> Result<Value, String> {
+    let path = format!(
+        "/v1/voice/events?since={}&wait_seconds={}",
+        since, wait_seconds
+    );
+    voice_sidecar_request("GET", &path, None, environ)
 }
 
 // 🔐 秘密らしい環境変数名かどうか（Python版env_configと同等）
@@ -3485,6 +4994,11 @@ impl Vm {
             options.set(&key, value);
         }
         let payload = self.payload(&field(stmt, "payload"), scope)?;
+        if is_voice_action(&name) {
+            return self.run_voice_action(
+                stmt, &name, &args, &options, scope,
+            );
+        }
         if let Some(host) = self.host.clone() {
             self.flush_host()?;
             let context = scope_get(scope, "__context__")
@@ -3507,6 +5021,107 @@ impl Vm {
             ),
             ("options".to_string(), host_summary(&options)),
         ]));
+        Ok(())
+    }
+
+    // 📌 音声操作を実行する（dry-runは記録、実接続はサイドカー委譲）
+    fn run_voice_action(
+        &mut self,
+        stmt: &Value,
+        name: &str,
+        args: &[Value],
+        options: &Value,
+        scope: &mut Scope,
+    ) -> VmResult<()> {
+        let line = line_of(stmt);
+        let bot = field(&self.ir, "bot");
+        let context = scope_get(scope, "__context__")
+            .unwrap_or_else(Value::empty_object);
+        let guild_id = str_field(&field(&context, "guild"), "id");
+        let notice_channel = field(&context, "channel");
+        let status = self.voice_status_for(
+            &guild_id,
+            &context.get("voice").unwrap_or(Value::Null),
+        );
+        let queue_count = self
+            .voice_queues
+            .borrow()
+            .get(&guild_id)
+            .map(|queue| queue.len())
+            .unwrap_or(0);
+        let live = self.host.is_some() && !self.dry_run;
+        // 💡 dry-runでは実環境を読まない
+        let environ = if live {
+            let mut map = HashMap::new();
+            if let Ok(value) = env::var("SABA_TTS_MAX_CHARS") {
+                map.insert("SABA_TTS_MAX_CHARS".to_string(), value);
+            }
+            Some(map)
+        } else {
+            None
+        };
+        let results = normalize_voice_action(
+            &bot,
+            name,
+            &guild_id,
+            args,
+            options,
+            &notice_channel,
+            queue_count,
+            environ.as_ref(),
+            line,
+        )?;
+        for (record, channel) in results {
+            if str_field(&record, "kind") == "send" {
+                // 💡 録音の告知は開始前に通常送信する
+                if live {
+                    if let Some(host) = self.host.clone() {
+                        host.borrow_mut()
+                            .execute_message(self, &record)?;
+                    }
+                } else {
+                    self.actions.push(record);
+                }
+                continue;
+            }
+            if live {
+                self.flush_host()?;
+                let data = delegate_voice_action(&record, None)
+                    .map_err(|message| Flow::Error {
+                        message,
+                        line: Some(line),
+                    })?;
+                let mut queue = self
+                    .voice_queues
+                    .borrow_mut()
+                    .entry(guild_id.clone())
+                    .or_default()
+                    .clone();
+                apply_voice_action(
+                    &status, &mut queue, &record, &channel,
+                );
+                self.voice_queues
+                    .borrow_mut()
+                    .insert(guild_id.clone(), queue);
+                if let Some(provided) = data.get("status") {
+                    self.update_voice_status(&guild_id, &provided);
+                }
+            } else {
+                self.actions.push(record.clone());
+                let mut queue = self
+                    .voice_queues
+                    .borrow_mut()
+                    .entry(guild_id.clone())
+                    .or_default()
+                    .clone();
+                apply_voice_action(
+                    &status, &mut queue, &record, &channel,
+                );
+                self.voice_queues
+                    .borrow_mut()
+                    .insert(guild_id.clone(), queue);
+            }
+        }
         Ok(())
     }
 
@@ -3789,23 +5404,292 @@ impl Vm {
         out
     }
 
-    // 💡 store_entries等の行を作る（挿入順を保つ）
-    fn store_rows(&self) -> Vec<Value> {
-        let mut rows: Vec<Value> = Vec::new();
-        for (key, bucket) in self.store_data.entries() {
+    // 💡 store列挙・集計。Python実接続と同じ意味論で、範囲・項目・
+    // shared振り分け・現在サーバー絞り込みを行う
+    fn store_aggregate(
+        &self,
+        name: &str,
+        args: &[Value],
+        context: &Value,
+    ) -> VmResult<Value> {
+        let (scope_name, field_name, limit) =
+            if name == "top_members" {
+                let field_name = args
+                    .first()
+                    .map(|value| to_text(value))
+                    .unwrap_or_default();
+                let raw_limit = args
+                    .get(1)
+                    .and_then(|value| value.as_num());
+                match raw_limit {
+                    Some(value)
+                        if value.fract() == 0.0
+                            && (1.0..=100.0).contains(&value) =>
+                    {
+                        ("member".to_string(), field_name,
+                         value as usize)
+                    }
+                    _ => {
+                        return Err(flow_error(
+                            "top_members の件数は1〜100に\
+                             してください。"
+                                .to_string(),
+                        ));
+                    }
+                }
+            } else {
+                (
+                    args.first()
+                        .map(|value| to_text(value))
+                        .unwrap_or_default(),
+                    args.get(1)
+                        .map(|value| to_text(value))
+                        .unwrap_or_default(),
+                    0,
+                )
+            };
+        if !matches!(scope_name.as_str(),
+                     "guild" | "member" | "global") {
+            return Err(flow_error(
+                "store の範囲は guild、member、global の\
+                 どれかです。"
+                    .to_string(),
+            ));
+        }
+        let decl = field(&self.ir, "stores")
+            .items()
+            .into_iter()
+            .find(|st| str_field(st, "scope") == scope_name);
+        let Some(decl) = decl else {
+            return Err(flow_error(format!(
+                "store {} の宣言が必要です。",
+                scope_name
+            )));
+        };
+        let fields = field(&decl, "fields").items();
+        let field_decl = fields
+            .iter()
+            .find(|f| str_field(f, "name") == field_name)
+            .cloned();
+        let Some(field_decl) = field_decl else {
+            let names = fields
+                .iter()
+                .map(|f| str_field(f, "name"))
+                .collect::<Vec<_>>()
+                .join("、");
+            return Err(flow_error(format!(
+                "{}_store に項目 {} がありません。\
+                 使えるのは {} です。",
+                scope_name, field_name, names
+            )));
+        };
+        let data = if bool_field(&field_decl, "shared") {
+            &self.shared_data
+        } else {
+            &self.store_data
+        };
+        let guild = field(context, "guild");
+        let guild_id = str_field(&guild, "id");
+        struct Row {
+            id: String,
+            guild_id: String,
+            member_id: String,
+            value: Value,
+        }
+        let mut rows: Vec<Row> = Vec::new();
+        for (key, bucket) in data.entries() {
             if !bucket.is_object() {
                 continue;
             }
-            let row = Value::empty_object();
-            row.set("id", Value::Str(key));
-            for (field_name, value) in bucket.entries() {
-                if field_name != "id" {
-                    row.set(&field_name, value.deep_clone());
+            let Some(value) = bucket.get(&field_name) else {
+                continue;
+            };
+            match scope_name.as_str() {
+                "member" => {
+                    let Some(scope_id) =
+                        key.strip_prefix("member:")
+                    else {
+                        continue;
+                    };
+                    let (saved_guild, member_id) =
+                        match scope_id.split_once(':') {
+                            Some((g, m)) =>
+                                (g.to_string(), m.to_string()),
+                            None => (scope_id.to_string(),
+                                     String::new()),
+                        };
+                    if !guild_id.is_empty()
+                        && saved_guild != guild_id
+                    {
+                        continue;
+                    }
+                    rows.push(Row {
+                        id: scope_id.to_string(),
+                        guild_id: saved_guild,
+                        member_id,
+                        value: value.deep_clone(),
+                    });
+                }
+                "guild" => {
+                    let Some(scope_id) =
+                        key.strip_prefix("guild:")
+                    else {
+                        continue;
+                    };
+                    rows.push(Row {
+                        id: scope_id.to_string(),
+                        guild_id: scope_id.to_string(),
+                        member_id: String::new(),
+                        value: value.deep_clone(),
+                    });
+                }
+                _ => {
+                    if key != "global" {
+                        continue;
+                    }
+                    rows.push(Row {
+                        id: "global".to_string(),
+                        guild_id: String::new(),
+                        member_id: String::new(),
+                        value: value.deep_clone(),
+                    });
                 }
             }
-            rows.push(row);
         }
-        rows
+        if name == "store_count" {
+            return Ok(Value::Num(rows.len() as f64));
+        }
+        if name == "store_sum" {
+            let total: f64 = rows
+                .iter()
+                .map(|row| row.value.as_num().unwrap_or(0.0))
+                .sum();
+            return Ok(Value::Num(total));
+        }
+        if name == "store_entries" {
+            rows.sort_by(|a, b| a.id.cmp(&b.id));
+            let items = rows
+                .into_iter()
+                .map(|row| {
+                    let record = Value::empty_object();
+                    record.set("id", Value::Str(row.id));
+                    if scope_name == "member" {
+                        record.set(
+                            "guild_id",
+                            Value::Str(row.guild_id),
+                        );
+                        record.set(
+                            "member_id",
+                            Value::Str(row.member_id),
+                        );
+                    } else if scope_name == "guild" {
+                        record.set(
+                            "guild_id",
+                            Value::Str(row.guild_id),
+                        );
+                    }
+                    record.set("value", row.value);
+                    record
+                })
+                .collect();
+            return Ok(Value::list(items));
+        }
+        // 💡 top_members: 数値の大きい順、同点はメンバーID順
+        if str_field(&field_decl, "type") != "number" {
+            return Err(flow_error(
+                "top_members は数値の項目だけに使えます。"
+                    .to_string(),
+            ));
+        }
+        if guild_id.is_empty() {
+            return Err(flow_error(
+                "top_members はサーバー内だけで使えます。"
+                    .to_string(),
+            ));
+        }
+        rows.sort_by(|a, b| {
+            let left = a.value.as_num().unwrap_or(0.0);
+            let right = b.value.as_num().unwrap_or(0.0);
+            right
+                .partial_cmp(&left)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.member_id.cmp(&b.member_id))
+        });
+        rows.truncate(limit);
+        let members = field(&guild, "members").items();
+        let items = rows
+            .into_iter()
+            .enumerate()
+            .map(|(index, row)| {
+                let mut member = members
+                    .iter()
+                    .find(|m| {
+                        m.is_object()
+                            && str_field(m, "id")
+                                == row.member_id
+                    })
+                    .cloned();
+                if member.is_none() {
+                    for key in ["member", "author"] {
+                        let person = field(context, key);
+                        if person.is_object()
+                            && str_field(&person, "id")
+                                == row.member_id
+                        {
+                            member = Some(person);
+                            break;
+                        }
+                    }
+                }
+                let (display, mention, member_value) =
+                    match &member {
+                        Some(person) => {
+                            let mut display =
+                                str_field(person, "display_name");
+                            if display.is_empty() {
+                                display =
+                                    str_field(person, "name");
+                            }
+                            (
+                                display,
+                                str_field(person, "mention"),
+                                person.deep_clone(),
+                            )
+                        }
+                        None => (String::new(), String::new(),
+                                 Value::Null),
+                    };
+                let record = Value::empty_object();
+                record.set(
+                    "rank",
+                    Value::Num((index + 1) as f64),
+                );
+                record.set(
+                    "member_id",
+                    Value::Str(row.member_id.clone()),
+                );
+                record.set(
+                    "name",
+                    Value::Str(if display.is_empty() {
+                        row.member_id.clone()
+                    } else {
+                        display
+                    }),
+                );
+                record.set(
+                    "mention",
+                    Value::Str(if mention.is_empty() {
+                        format!("<@{}>", row.member_id)
+                    } else {
+                        mention
+                    }),
+                );
+                record.set("value", row.value);
+                record.set("member", member_value);
+                record
+            })
+            .collect();
+        Ok(Value::list(items))
     }
 
     // 💡 find系を文脈のギルド情報から探す
@@ -3870,6 +5754,79 @@ impl Vm {
         }
     }
 
+    // 📌 音声系組み込みを実行する
+    // 💡 dry-runはhost_call記録と決定的な戻り値、実接続は委譲
+    fn voice_builtin(
+        &mut self,
+        name: &str,
+        args: &[Value],
+        context: &Value,
+    ) -> VmResult<Value> {
+        let bot = field(&self.ir, "bot");
+        let normalized =
+            normalize_voice_builtin(&bot, name, args, 0)?;
+        let guild = field(context, "guild");
+        let guild_id = str_field(&guild, "id");
+        if self.host.is_some() && !self.dry_run {
+            self.flush_host()?;
+            let record = Value::object(vec![
+                ("name".to_string(), Value::Str(name.to_string())),
+                (
+                    "guild_id".to_string(),
+                    if name == "tts_speakers" || guild_id.is_empty() {
+                        Value::Null
+                    } else {
+                        Value::Str(guild_id.clone())
+                    },
+                ),
+                ("channel_id".to_string(), Value::Null),
+                (
+                    "args".to_string(),
+                    Value::list(normalized.clone()),
+                ),
+                ("options".to_string(), Value::empty_object()),
+            ]);
+            let data = voice_sidecar_request(
+                "POST",
+                "/v1/voice",
+                Some(&record),
+                None,
+            )
+            .map_err(flow_error)?;
+            return Ok(match name {
+                "tts_speakers" => field(&data, "speakers"),
+                "delete_recording" => {
+                    Value::Bool(bool_field(&data, "deleted"))
+                }
+                _ => field(&data, "transcript"),
+            });
+        }
+        self.actions.push(Value::object(vec![
+            (
+                "kind".to_string(),
+                Value::Str("host_call".to_string()),
+            ),
+            ("name".to_string(), Value::Str(name.to_string())),
+            ("args".to_string(), Value::list(normalized.clone())),
+        ]));
+        Ok(match name {
+            "tts_speakers" => Value::list(Vec::new()),
+            "delete_recording" => Value::Bool(true),
+            _ => {
+                let options =
+                    normalized.get(1).cloned().unwrap_or(Value::Null);
+                transcript_record(
+                    "（偽Discordの文字起こし）",
+                    &str_field(&options, "language"),
+                    0.0,
+                    &field(context, "channel"),
+                    &guild_id,
+                    &str_field(&guild, "name"),
+                )
+            }
+        })
+    }
+
     // 📌 ホスト組み込みを実行する（Python版HOST_BUILTINSと同等）
     fn host_builtin(
         &mut self,
@@ -3877,6 +5834,9 @@ impl Vm {
         args: &[Value],
         context: &Value,
     ) -> VmResult<Value> {
+        if is_voice_builtin(name) {
+            return self.voice_builtin(name, args, context);
+        }
         if name.starts_with("env") {
             return self.env_builtin(name, args);
         }
@@ -4034,27 +5994,9 @@ impl Vm {
             "bot_owner_ids" => {
                 return Ok(Value::list(self.bot_owner_ids()));
             }
-            "store_entries" | "top_members" => {
-                return Ok(Value::list(self.store_rows()));
-            }
-            "store_count" => {
-                return Ok(Value::Num(self.store_rows().len() as f64));
-            }
-            "store_sum" => {
-                let field_name = args
-                    .last()
-                    .map(|value| to_text(value))
-                    .unwrap_or_default();
-                let total: f64 = self
-                    .store_rows()
-                    .iter()
-                    .map(|row| {
-                        field(row, &field_name)
-                            .as_num()
-                            .unwrap_or(0.0)
-                    })
-                    .sum();
-                return Ok(Value::Num(total));
+            "store_entries" | "top_members" | "store_count"
+            | "store_sum" => {
+                return self.store_aggregate(name, args, context);
             }
             "local_file" | "spoiler_file" | "download_attachment" => {
                 if let Some(host) = self.host.clone() {
@@ -4580,6 +6522,8 @@ fn pure_builtin(name: &str, args: &[Value]) -> VmResult<Option<Value>> {
         message_counter: 0,
         last_message: Value::Null,
         rng_state: 42,
+        voice_statuses: Rc::new(RefCell::new(HashMap::new())),
+        voice_queues: Rc::new(RefCell::new(HashMap::new())),
     };
     vm.pure_builtin(name, args)
 }
@@ -6508,6 +8452,46 @@ fn dry_run_context() -> Value {
         ("position".to_string(), Value::Num(0.0)),
         ("color".to_string(), Value::Str("#000000".to_string())),
     ]);
+    // 💡 音声の決定的文脈。実行者はVC参加済み、Botは未参加
+    let voice_channel = Value::object(vec![
+        (
+            "id".to_string(),
+            Value::Str("dry-run-voice-channel".to_string()),
+        ),
+        ("name".to_string(), Value::Str("テスト".to_string())),
+        ("type".to_string(), Value::Str("voice".to_string())),
+        ("voice".to_string(), Value::Bool(true)),
+        ("parent_id".to_string(), Value::Null),
+        ("mention".to_string(), Value::Str("#テスト".to_string())),
+        ("position".to_string(), Value::Num(1.0)),
+        ("topic".to_string(), Value::Str(String::new())),
+        ("overwrites".to_string(), Value::list(Vec::new())),
+        (
+            "members".to_string(),
+            Value::list(vec![Value::object(vec![
+                (
+                    "id".to_string(),
+                    Value::Str("dry-run-member".to_string()),
+                ),
+                ("name".to_string(), Value::Str("テスト".to_string())),
+                (
+                    "display_name".to_string(),
+                    Value::Str("テスト".to_string()),
+                ),
+                (
+                    "mention".to_string(),
+                    Value::Str("@テスト".to_string()),
+                ),
+                ("bot".to_string(), Value::Bool(false)),
+                ("roles".to_string(), Value::list(Vec::new())),
+                ("role_ids".to_string(), Value::list(Vec::new())),
+                (
+                    "permissions".to_string(),
+                    Value::list(Vec::new()),
+                ),
+            ])]),
+        ),
+    ]);
     let member = Value::object(vec![
         ("id".to_string(), Value::Str("dry-run-member".to_string())),
         ("name".to_string(), Value::Str("テスト".to_string())),
@@ -6517,7 +8501,7 @@ fn dry_run_context() -> Value {
         ("roles".to_string(), Value::list(Vec::new())),
         ("role_ids".to_string(), Value::list(Vec::new())),
         ("permissions".to_string(), Value::list(Vec::new())),
-        ("voice_channel".to_string(), Value::Null),
+        ("voice_channel".to_string(), voice_channel.clone()),
         ("content".to_string(), Value::Str("おはよう".to_string())),
     ]);
     let guild = Value::object(vec![
@@ -6525,7 +8509,7 @@ fn dry_run_context() -> Value {
         ("name".to_string(), Value::Str("テスト".to_string())),
         (
             "channels".to_string(),
-            Value::list(vec![channel.clone()]),
+            Value::list(vec![channel.clone(), voice_channel.clone()]),
         ),
         ("roles".to_string(), Value::list(vec![role])),
         (
@@ -6611,15 +8595,36 @@ fn dry_run_context() -> Value {
         ("before".to_string(), message.clone()),
         ("after".to_string(), message),
         ("channel".to_string(), channel.clone()),
-        ("thread".to_string(), channel),
+        ("thread".to_string(), channel.clone()),
         ("invite".to_string(), invite),
+        ("voice".to_string(), initial_voice_status()),
         (
-            "voice".to_string(),
+            "track".to_string(),
             Value::object(vec![
-                ("channel".to_string(), Value::Null),
-                ("before".to_string(), Value::Null),
-                ("after".to_string(), Value::Null),
+                ("title".to_string(), Value::Str("テスト".to_string())),
+                ("kind".to_string(), Value::Str("speak".to_string())),
             ]),
+        ),
+        (
+            "recording".to_string(),
+            recording_record(
+                "recordings/recording-1.wav",
+                &voice_channel,
+                "dry-run-guild",
+                "テスト",
+                1,
+            ),
+        ),
+        (
+            "transcript".to_string(),
+            transcript_record(
+                "（偽Discordの文字起こし）",
+                "ja",
+                1.0,
+                &channel,
+                "dry-run-guild",
+                "テスト",
+            ),
         ),
         (
             "target".to_string(),
@@ -6637,14 +8642,17 @@ fn dry_run_context() -> Value {
 }
 
 // 💡 必須オプションへdry-run用の値を入れる
-fn dry_run_options(command: &Value) -> Value {
+fn dry_run_options(command: &Value, context: &Value) -> Value {
     let options = Value::empty_object();
     for option in list_field(command, "options") {
         if bool_field(&option, "required") {
-            options.set(
-                &str_field(&option, "name"),
-                Value::Str("テスト".to_string()),
-            );
+            let value =
+                if str_field(&option, "type") == "voice_channel" {
+                    field(&field(context, "member"), "voice_channel")
+                } else {
+                    Value::Str("テスト".to_string())
+                };
+            options.set(&str_field(&option, "name"), value);
         }
     }
     options
@@ -6679,8 +8687,44 @@ fn run_dry_run(vm: &mut Vm) -> VmResult<()> {
         "role_update",
         "reaction_add",
         "reaction_remove",
+        "playback_end",
+        "recording_end",
+        "transcription",
     ] {
-        vm.run_handler(event, &context, None)?;
+        let event_context = if event == "voice_state" {
+            let copied = Value::empty_object();
+            for (name, value) in context.entries() {
+                copied.set(&name, value);
+            }
+            let state = |channel: Value| {
+                Value::object(vec![
+                    ("channel".to_string(), channel),
+                    ("self_mute".to_string(), Value::Bool(false)),
+                    ("self_deaf".to_string(), Value::Bool(false)),
+                    ("mute".to_string(), Value::Bool(false)),
+                    ("deaf".to_string(), Value::Bool(false)),
+                    ("streaming".to_string(), Value::Bool(false)),
+                    ("video".to_string(), Value::Bool(false)),
+                    ("suppress".to_string(), Value::Bool(false)),
+                    (
+                        "requested_to_speak_at".to_string(),
+                        Value::Str(String::new()),
+                    ),
+                ])
+            };
+            copied.set("before", state(Value::Null));
+            copied.set(
+                "after",
+                state(field(
+                    &field(&context, "member"),
+                    "voice_channel",
+                )),
+            );
+            copied
+        } else {
+            context.clone()
+        };
+        vm.run_handler(event, &event_context, None)?;
     }
     for command in vm.section("commands") {
         let mut path: Vec<String> = list_field(&command, "path")
@@ -6690,7 +8734,7 @@ fn run_dry_run(vm: &mut Vm) -> VmResult<()> {
         if path.is_empty() {
             path.push(str_field(&command, "name"));
         }
-        let options = dry_run_options(&command);
+        let options = dry_run_options(&command, &context);
         vm.run_command(&path.join(" "), &options, &context)?;
     }
     for menu in vm.section("context_menus") {
@@ -6706,7 +8750,7 @@ fn run_dry_run(vm: &mut Vm) -> VmResult<()> {
         )?;
     }
     for command in vm.section("prefix_commands") {
-        let options = dry_run_options(&command);
+        let options = dry_run_options(&command, &context);
         vm.run_prefix_command(
             &str_field(&command, "name"),
             &options,

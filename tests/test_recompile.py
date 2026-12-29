@@ -61,10 +61,15 @@ class RecompileTest(unittest.TestCase):
         # 💡 IR未対応の構文は黙って落とさず日本語エラーで止める
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "bot.saba"
+            # 💡 音声操作はIR対応済みのため、未対応の外部コマンドで確かめる
             source.write_text(
-                'bot "x" {\n  intents guilds, guild_voice_states\n}\n'
-                'command join {\n  description "x"\n'
-                '  guild_only\n  join_voice channel\n}\n',
+                'bot "x" {\n  intents guilds\n'
+                '  external_commands {\n'
+                '    allow "frame" command "/bin/echo" timeout 5\n'
+                '  }\n}\n'
+                'command c {\n  description "c"\n'
+                '  let result = run_external("frame", ["hi"])\n'
+                '  reply "{result.exit_code}"\n}\n',
                 encoding="utf-8")
             program = load_program(str(source))
             with self.assertRaises(SabaError) as ctx:

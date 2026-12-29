@@ -8,7 +8,10 @@
 // @ts-nocheck
 import {mkdirSync, statSync, writeFileSync} from 'node:fs';
 import {dirname, resolve, sep} from 'node:path';
-import {IrVm, sabaError, toText} from './vm.js';
+import {
+  IrVm, delegateVoiceAction, fetchVoiceEvents, initialVoiceStatus,
+  isVoiceAction, sabaError, toText, voiceSidecarConfig,
+} from './vm.js';
 import {commandNotice, registrationPlan} from './restrictions.js';
 import type {IrVmOptions} from './vm.js';
 import type {
@@ -26,6 +29,8 @@ export interface RunDiscordOptions extends IrVmOptions {
   log?: {log?: (...args: unknown[]) => void;
     error?: (...args: unknown[]) => void};
   discord?: unknown;
+  /** 音声サイドカー委譲の検証用fetch。既定はglobalThis.fetch。 */
+  fetchImpl?: typeof fetch;
 }
 
 // 🔕 送信flagsを合成する（silentは通知抑制4096、編集では付けない）
@@ -183,8 +188,12 @@ export function memberRecordOf(member, user = null) {
     role_ids: roles.map((role) => role.id),
     permissions: permissionNames(
       member?.permissions?.bitfield ?? member?.permissions),
-    voice_channel: member?.voice?.channelId
-      ? {id: String(member.voice.channelId)} : null,
+    voice_channel: member?.voice?.channel
+      ? channelRecordOf(member.voice.channel)
+      : member?.voice?.channelId
+        ? {id: String(member.voice.channelId), name: "",
+            type: "voice", voice: true, members: []}
+        : null,
     content: "",
     nickname: member?.nickname ?? null,
     joined_at: member?.joinedAt?.toISOString?.() ?? null,
@@ -528,10 +537,24 @@ export function createDiscordHost({client, vm, state, baseDir}) {
   return (name, args, extra = {}) => {
     // 🌐 HTTPはVM自身の実通信へ任せる
     if (name.startsWith("http_")) return undefined;
+    if (name === "voice_action") {
+      // 🔐 音声操作はサイドカー未設定なら文の時点で止める
+      voiceSidecarConfig(vm.environ);
+      vm.actions.push({...args[0]});
+      return null;
+    }
     if (name.startsWith("action:")) {
+      const actionName = name.slice("action:".length);
+      if (actionName === "send" && extra.channel_id) {
+        // 💡 録音告知は通常送信として先に実行する
+        vm.actions.push({kind: "send", text: args[0],
+          channel: extra.channel_id});
+        return null;
+      }
       vm.actions.push({kind: "action",
-        name: name.slice("action:".length), args,
-        options: extra.options ?? {}, payload: extra.payload});
+        name: actionName, args,
+        options: extra.options ?? {}, payload: extra.payload,
+        context: extra.context ?? null});
       return null;
     }
     if (name === "local_file" || name === "spoiler_file") {
@@ -689,6 +712,7 @@ export async function executeDiscordActions({
   client, vm, actions, base = {}, objects = {},
   interaction = null, message = null, state, baseDir = null,
   showModal = null, log = console,
+  environ = process.env, fetchImpl = globalThis.fetch,
 }) {
   const idMap = state.idMap;
   const resolveId = (value) => {
@@ -1237,11 +1261,15 @@ export async function executeDiscordActions({
       case "resume_playback":
       case "stop_playback":
       case "start_recording":
-      case "stop_recording":
-        // 💡 音声接続は@discordjs/voiceが要るため未対応を明示する
-        log.error?.(
-          `音声操作はNode.js実行系では未対応です: ${name}`);
+      case "stop_recording": {
+        // 💡 音声接続は共通音声サイドカーへ委譲する
+        const data = await delegateVoiceAction(action, {
+          environ, fetchImpl});
+        // 💡 応答のstatusで音声状態の写しを更新する
+        vm.updateVoiceStatus?.(
+          toText(action.guild_id ?? ""), data.status);
         break;
+      }
       default:
         log.error?.(`対応していない操作です: ${name}`);
     }
@@ -1309,6 +1337,11 @@ export async function executeDiscordActions({
       log.error?.(
         `アクション ${action.kind} の実行に失敗しました: ` +
         `${error.message}`);
+      // 🔐 音声操作の失敗後は成功前提の後続を実行しない
+      if (action.kind === "action" &&
+          isVoiceAction(action.name)) {
+        break;
+      }
     }
   }
 }
@@ -1447,7 +1480,7 @@ export async function runDiscord(
       reaction: {emoji: "", count: 0},
       before: message, after: message,
       invite: null,
-      voice: {channel: null, before: null, after: null},
+      voice: initialVoiceStatus(),
       target: null,
       ...extra,
     };
@@ -1495,8 +1528,28 @@ export async function runDiscord(
       timer.unref?.();
     }
   };
+  // 💡 音声を使うBotだけ、イベント開始時に状態を取り直す
+  const usesVoice = /"(join_voice|leave_voice|play|speak|pause_playback|resume_playback|stop_playback|start_recording|stop_recording|tts_speakers|transcribe_file|delete_recording|playback_end|recording_end|transcription)"/.test(
+    JSON.stringify(ir));
+  const refreshVoiceStatus = async (base) => {
+    if (!usesVoice) return;
+    const guildId = base.guild?.id;
+    if (!guildId || !/^\d+$/.test(String(guildId))) return;
+    try {
+      const data = await delegateVoiceAction({
+        name: "voice_status", guild_id: String(guildId),
+        channel_id: null, args: [], options: {},
+      }, {environ: deps.environ ?? process.env,
+        fetchImpl: deps.fetchImpl ?? globalThis.fetch});
+      vm.updateVoiceStatus(String(guildId), data.status);
+    } catch {
+      // 💡 取得できない場合は写しを保つ。音声操作の時点で
+      // 💡 サイドカーのエラーとして明示する
+    }
+  };
   const execute = async (base, objects, run,
       interaction = null, message = null) => {
+    await refreshVoiceStatus(base);
     vm.actions = [];
     state.current = {...objects, base};
     try {
@@ -1507,6 +1560,8 @@ export async function runDiscord(
     await executeDiscordActions({
       client, vm, actions: vm.actions, base, objects,
       interaction, message, state, baseDir, showModal, log,
+      environ: deps.environ ?? process.env,
+      fetchImpl: deps.fetchImpl ?? globalThis.fetch,
     });
     armReminders(base, objects);
   };
@@ -1558,6 +1613,51 @@ export async function runDiscord(
           `サーバー ${guildId} へのコマンド登録に` +
           `失敗しました: ${error.message}`);
       }
+    }
+    // 💡 音声イベント取得。再生・録音・文字起こしの完了で
+    // 💡 ハンドラを起動する（stop_recording応答では起動しない）
+    if (["playback_end", "recording_end", "transcription"]
+        .some((event) => hasHandler(event))) {
+      let since = 0;
+      const poll = async () => {
+        try {
+          const data = await fetchVoiceEvents(since, {
+            environ: deps.environ ?? process.env,
+            fetchImpl: deps.fetchImpl ?? globalThis.fetch,
+            waitSeconds: 20,
+          });
+          since = data.next_seq ?? since;
+          for (const event of data.events ?? []) {
+            if (!hasHandler(event.event)) continue;
+            const guildObject = client.guilds?.cache?.get?.(
+              String(event.guild_id)) ?? null;
+            const channelObject = event.channel_id
+              ? client.channels?.cache?.get?.(
+                  String(event.channel_id)) ?? null
+              : null;
+            const extra = {};
+            if (event.track) extra.track = event.track;
+            if (event.recording) {
+              extra.recording = event.recording;
+            }
+            if (event.transcript) {
+              extra.transcript = event.transcript;
+            }
+            const ctx = baseContext(
+              {guildObject, channelObject, extra});
+            await execute(ctx, {guildObject, channelObject},
+              () => vm.runHandler(event.event, ctx));
+          }
+        } catch (error) {
+          log.error?.(error.message);
+          await new Promise((resolve) =>
+            setTimeout(resolve, 5000));
+        }
+        const timer = setTimeout(poll, 0);
+        timer.unref?.();
+      };
+      const timer = setTimeout(poll, 0);
+      timer.unref?.();
     }
     // 💡 定時実行。per_guildは参加サーバーごとに文脈を作る
     for (const sc of ir.schedules ?? []) {
@@ -1704,12 +1804,25 @@ export async function runDiscord(
       }, channel);
     });
   onEvent("voiceStateUpdate", "voice_state", (before, after) => {
-    const voiceOf = (stateRow) => stateRow?.channel
-      ? channelRecordOf(stateRow.channel) : null;
+    const stateOf = (stateRow) => ({
+      channel: stateRow?.channel
+        ? channelRecordOf(stateRow.channel) : null,
+      self_mute: Boolean(stateRow?.selfMute),
+      self_deaf: Boolean(stateRow?.selfDeaf),
+      mute: Boolean(stateRow?.mute),
+      deaf: Boolean(stateRow?.deaf),
+      streaming: Boolean(stateRow?.streaming),
+      video: Boolean(stateRow?.selfVideo),
+      suppress: Boolean(stateRow?.suppress),
+      requested_to_speak_at:
+        stateRow?.requestToSpeakTimestamp
+          ? new Date(stateRow.requestToSpeakTimestamp)
+            .toISOString() : "",
+    });
     return eventContext(after.guild, {
-      voice: {channel: voiceOf(after), before: voiceOf(before),
-        after: voiceOf(after)},
-      channel: voiceOf(after),
+      before: stateOf(before),
+      after: stateOf(after),
+      channel: stateOf(after).channel,
     }, after.channel ?? before.channel, after.member,
     after.member?.user);
   });

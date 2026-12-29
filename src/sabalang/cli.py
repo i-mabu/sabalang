@@ -22,6 +22,7 @@ TARGETS = ("python", "node", "typescript", "go", "csharp", "java",
 SUBCOMMANDS = (
     "check", "compile", "recompile", "new", "test", "doctor",
     "sync", "import-store", "reference", "format", "lsp", "run",
+    "voice-sidecar",
 )
 
 
@@ -800,6 +801,20 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser(
         "lsp", help="エディタ向け言語サーバーを起動する（stdio）")
 
+    sidecar = sub.add_parser(
+        "voice-sidecar",
+        help="音声サイドカーを起動する（localhost限定・"
+             "各言語実行系からの音声委譲先）")
+    sidecar.add_argument(
+        "--host", default=None,
+        help="待ち受け先（127.0.0.1、::1、localhost のどれか。"
+             "既定: 環境変数 SABA_VOICE_SIDECAR_HOST か "
+             "127.0.0.1）")
+    sidecar.add_argument(
+        "--port", type=int, default=None,
+        help="待ち受けポート（既定: 環境変数 "
+             "SABA_VOICE_SIDECAR_PORT か 8791）")
+
     run = sub.add_parser("run", help="Botを実行する")
     run.add_argument("file", help=".saba ファイル")
     run.add_argument(
@@ -931,6 +946,11 @@ def main(argv: list[str] | None = None) -> int:
             from .lsp import run_lsp
 
             return run_lsp()
+        if args.subcommand == "voice-sidecar":
+            from .voice_sidecar import run_sidecar_from_env
+
+            return run_sidecar_from_env(
+                host=args.host, port=args.port)
         if args.subcommand == "run":
             return _cmd_run(args)
     except SabaError as exc:
