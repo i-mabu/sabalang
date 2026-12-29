@@ -1417,21 +1417,42 @@ fn channel_record_state(
         }
     }
     // 💡 VC参加者をvoice_statesから寄せる（一時VC誤削除・人数判定用）
-    if copied.get("members").is_none() && !channel_id.is_empty() {
+    // 🔐 membersが空リストで残っていても補います（空のまま人数判定へ
+    // 🔐 渡すと、入室中のVCが空に見えて誤削除の原因になります。
+    // 🔐 既存分は消さず、voice_states分を足すだけの安全側の合流です）
+    let is_voice_channel = matches!(
+        channel_type_name(&field(&copied, "type")).as_str(),
+        "voice" | "stage_voice"
+    );
+    if (copied.get("members").is_none() || is_voice_channel)
+        && !channel_id.is_empty()
+    {
         let guild_raw = state
             .guild_cache
             .get(guild_id)
             .cloned()
             .unwrap_or(Value::Null);
-        let mut members = Vec::new();
+        let mut members = list_field(&copied, "members");
+        let mut known_ids: Vec<String> = members
+            .iter()
+            .map(|member| {
+                let user_id = field_text(&field(member, "user"), "id");
+                if user_id.is_empty() {
+                    field_text(member, "id")
+                } else {
+                    user_id
+                }
+            })
+            .collect();
         for (key, voice) in &state.voice_states {
             if field_text(voice, "channel_id") != channel_id {
                 continue;
             }
             let user_id = field_text(voice, "user_id");
-            if user_id.is_empty() {
+            if user_id.is_empty() || known_ids.contains(&user_id) {
                 continue;
             }
+            known_ids.push(user_id.clone());
             // 💡 キーはギルド:ユーザー。別ギルドの同名VCは混ぜない
             if !guild_id.is_empty()
                 && !key.starts_with(&format!("{}:", guild_id))
