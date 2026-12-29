@@ -2,33 +2,24 @@
 
 ## [Unreleased]
 
-- IR実行系の安全機構を全ネイティブ実行系へそろえた。
-  Java・C#・TypeScript実行系でもコマンド実行制限
-  （guild_ids・contexts・guild_only・installs・
-  channel_ids/channel_env・permissions・bot_owner_only・
-  クールダウン）を判定し、Go・Rust・Node.jsを含む全実行系で
-  bot_permissions（Bot側権限）もPython版と同じ意味論・
-  同じ案内文で判定するようにした。登録時はcontexts・
-  integration_types・default_member_permissions
-  （permissionsのみ。bot_permissionsは出さない）を反映し、
-  guild_ids指定は指定サーバーへだけ登録する。IRの
-  command_groupsへ登録用制限メタデータを追加した。
-  TypeScript実行系はdiscord.jsを実接続時だけ読み込む形にし、
-  dry-run起動の中央値は約100ms（Node.js約94ms、同一IRで
-  各7回実測）。制限なしコマンドの高速経路とメンション抑制
-  （allowed_mentions parse:[]）は維持した。実Discord接続での
-  目視確認は未実施
-
 ## v0.35.0 - 2026-12-29
 
-- IR実行系の安全機構を補完した。Go・Rust・Node.js実行系の
-  実接続で、コマンド実行制限（guild_ids・contexts・
-  guild_only・channel_ids/channel_env・permissions・
+- IR実行系の安全機構を全ネイティブ実行系へそろえた。
+  Python・Node.js・TypeScript・Go・C#・Java・Rustの全実行系で
+  コマンド実行制限（guild_ids・contexts・guild_only・installs・
+  channel_ids/channel_env・permissions・bot_permissions・
   bot_owner_only・クールダウン）をPython版と同じ意味論・
   同じ案内文で判定するようにした。制限なしコマンドは
   判定を省略する高速経路を通る。IRのbotへowner_ids・
-  owner_envを追加した（環境変数の値そのものは含まない）。
-  Java・C#・TypeScript実行系の制限判定は未対応のまま
+  owner_envを追加し（環境変数の値そのものは含まない）、
+  command_groupsへ登録用制限メタデータを追加した。登録時は
+  contexts・integration_types・default_member_permissions
+  （permissionsのみ。bot_permissionsは出さない）を反映し、
+  guild_ids指定は指定サーバーへだけ登録する。
+  TypeScript実行系はdiscord.jsを実接続時だけ読み込む形にし、
+  dry-run起動の中央値は約100ms（Node.js約94ms、同一IRで
+  各7回実測）。メンション抑制（allowed_mentions parse:[]）は
+  維持した。実Discord接続での目視確認は未実施
 - Go実行系でコマンドとハンドラを索引化し、毎回の線形走査を
   避けた。/ping相当の実行は約5.1μs、制限なし判定は
   約23ns（go test -bench実測）
