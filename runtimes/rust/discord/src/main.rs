@@ -4018,6 +4018,10 @@ impl Bot {
                 }
             }
         }
+        // 💡 Bot自身・他Botの投稿も削除・編集ログで投稿者を引けるよう
+        // 💡 ハンドラを止める前に覚える（再起動直後やWebhook経由の
+        // 💡 投稿が「名前不明」になる穴を塞ぐ）
+        cache_message_raw(data);
         if bool_field(&author, "bot") {
             return;
         }
@@ -7098,6 +7102,76 @@ mod tests {
             field_text(&field(&record, "parent"), "id"),
             "500"
         );
+        // 💡 所有者はメンバーキャッシュに無くてもIDで引ける
+        assert_eq!(
+            field_text(&field(&record, "owner"), "id"),
+            "111"
+        );
+        assert_eq!(
+            field_text(&field(&record, "owner"), "mention"),
+            "<@111>"
+        );
+    }
+
+    // 🧪 スレッド所有者とIDだけの投稿者はギルドメンバーから名前を補う
+    #[test]
+    fn thread_owner_and_author_resolved_from_guild() {
+        let guild = obj(vec![
+            ("id", text_value("999")),
+            ("channels", Value::list(Vec::new())),
+            ("roles", Value::list(Vec::new())),
+            (
+                "members",
+                Value::list(vec![obj(vec![
+                    (
+                        "user",
+                        obj(vec![
+                            ("id", text_value("111")),
+                            ("username", text_value("kagenui")),
+                            ("bot", Value::Bool(true)),
+                        ]),
+                    ),
+                    ("roles", Value::list(Vec::new())),
+                ])]),
+            ),
+        ]);
+        let thread = obj(vec![
+            ("id", text_value("600")),
+            ("name", text_value("thread")),
+            ("type", Value::Num(11.0)),
+            ("parent_id", text_value("500")),
+            ("guild_id", text_value("999")),
+            ("owner_id", text_value("111")),
+        ]);
+        let record = channel_record_in(&thread, &guild);
+        assert_eq!(
+            field_text(&field(&record, "owner"), "name"),
+            "kagenui"
+        );
+        assert!(bool_field(&field(&record, "owner"), "bot"));
+        // 💡 Bot自身の投稿（authorがIDだけ）も名前不明にならない
+        let message = obj(vec![
+            ("id", text_value("700")),
+            ("channel_id", text_value("500")),
+            ("guild_id", text_value("999")),
+            ("content", text_value("hello")),
+            (
+                "author",
+                obj(vec![("id", text_value("111"))]),
+            ),
+        ]);
+        let record = message_record_in(&message, &guild);
+        assert_eq!(
+            field_text(&field(&record, "author"), "name"),
+            "kagenui"
+        );
+        // 💡 Bot投稿も削除ログ用キャッシュへ入る
+        let cached = cached_message_raw("500", "700");
+        assert_eq!(
+            field_text(&field(&cached, "author"), "id"),
+            "111"
+        );
+        forget_message_raw("500", "700");
     }
 
     // 🧪 自動deferの権利取りと取り込み
