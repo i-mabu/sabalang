@@ -130,8 +130,8 @@ dry-runで記録するものと同じ正規形を送ってください。
   `{"path", "filename", "size", "duration_seconds", "channel",
   "guild", "member_count", "transcribed", "deleted"}` です。
 - チャンネル要約のフィールド順は
-  `{"id", "name", "type", "members"}`、メンバー要約は
-  `{"id", "name", "bot"}` です。
+  `{"id", "name", "type", "members", "member_count"}`、
+  メンバー要約は `{"id", "name", "bot"}` です。
 
 ### voice 状態と遷移
 
@@ -152,7 +152,12 @@ dry-runと実接続の状態表示は、次の決定的な遷移でそろえま�
   入り直しとなり、再生中・待機中は破棄します
   （`current=""`、`queue_count=0`、`paused=false`）。
   受信有無が同じでチャンネルだけ変わる場合は移動として扱い、
-  キューは保ちます。
+  キューは保ちます。実接続で同じVCの受信有無だけを変える場合は、
+  受信対応クライアントで参加していれば入り直さず
+  `self_deaf` の切替だけを行い、キューを保ちます。
+  録音停止後も通常参加（`self_deaf=true`）へ戻します。
+  録音中に退出した場合は録音を破棄し、ファイルも
+  `recording_end` イベントも残しません。
 - `leave_voice`: 状態を初期値へ戻します。
 - `play` / `speak`: `current` が空なら `current` へ入れ、
   そうでなければキューへ積みます。`queue_count` は待機件数で、
@@ -288,6 +293,10 @@ dry-runでは実環境を読まないため、環境変数の上書きはあり�
 - 要求本文は64KiBまでです。応答はUTF-8 JSONで、
   成功時は `{"ok": true, ...}`、失敗時は
   `{"ok": false, "error": "日本語の理由"}` です。
+- クライアントとサイドカーの待ち時間は、通常操作120秒、
+  文字起こしを含む `transcribe_file` / `stop_recording` は
+  660秒です（最長600秒の録音と `SABA_STT_TIMEOUT` 上限600秒に
+  余裕を持たせた値です）。
 
 ### POST /v1/voice
 

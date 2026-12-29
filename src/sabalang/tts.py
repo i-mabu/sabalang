@@ -112,6 +112,11 @@ class TextToSpeech:
             with urllib.request.urlopen(
                     request, timeout=_TIMEOUT_SECONDS) as response:
                 body = response.read(_MAX_AUDIO_BYTES + 1)
+        except urllib.error.HTTPError as exc:
+            raise SabaError(
+                "読み上げエンジンがエラーを返しました"
+                f"（HTTP {exc.code}）。話者IDと文章、"
+                "SABA_TTS_URL を確認してください。") from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise SabaError(
                 "読み上げエンジンへ接続できませんでした。"
@@ -171,6 +176,11 @@ class TextToSpeech:
             with urllib.request.urlopen(
                     request, timeout=_TIMEOUT_SECONDS) as response:
                 body = response.read(_MAX_AUDIO_BYTES + 1)
+        except urllib.error.HTTPError as exc:
+            raise SabaError(
+                "読み上げエンジンがエラーを返しました"
+                f"（HTTP {exc.code}）。話者IDと文章、"
+                "SABA_TTS_URL を確認してください。") from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise SabaError(
                 "読み上げエンジンへ接続できませんでした。"

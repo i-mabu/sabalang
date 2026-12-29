@@ -1336,9 +1336,13 @@ export async function delegateVoiceAction(action, {
       },
       body: JSON.stringify(payload),
       redirect: "error",
+      // 💡 文字起こしは最長録音でも終わるまで待つ
       signal: typeof AbortSignal !== "undefined" &&
           AbortSignal.timeout
-        ? AbortSignal.timeout(30000) : undefined,
+        ? AbortSignal.timeout(
+            ["transcribe_file", "stop_recording"]
+              .includes(action.name) ? 660000 : 120000)
+        : undefined,
     });
   } catch {
     throw sabaError(
@@ -1435,7 +1439,9 @@ export function syncVoiceSidecarRequest(action, environ, line = 1) {
         "User-Agent": "SabaLang/0.37.0",
       },
       body: JSON.stringify(payload),
-      timeout: 30,
+      // 💡 文字起こしは最長録音でも終わるまで待つ
+      timeout: ["transcribe_file", "stop_recording"]
+        .includes(action.name) ? 660 : 120,
       maxBytes: 1048576,
       followRedirects: false,
       local: true,

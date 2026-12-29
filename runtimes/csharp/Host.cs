@@ -1187,7 +1187,13 @@ internal sealed partial class Vm
                             TimeSpan.FromSeconds(5),
                     };
                 using HttpClient client = new HttpClient(handler);
-                client.Timeout = TimeSpan.FromSeconds(120);
+                // 💡 文字起こしは最長録音でも終わるまで待つ
+                string actionName = payload == null
+                    ? "" : Util.StrField(payload, "name");
+                client.Timeout = TimeSpan.FromSeconds(
+                    actionName == "transcribe_file"
+                    || actionName == "stop_recording"
+                    ? 660 : 120);
                 using HttpRequestMessage request =
                     new HttpRequestMessage(
                         method == "POST"

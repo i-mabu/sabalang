@@ -959,12 +959,13 @@ func voiceSidecarResponse(response *http.Response,
 	return data, nil
 }
 
-func voiceHTTPClient(client *http.Client) *http.Client {
+func voiceHTTPClient(client *http.Client,
+	timeout time.Duration) *http.Client {
 	if client != nil {
 		return client
 	}
 	return &http.Client{
-		Timeout: 30 * time.Second,
+		Timeout: timeout,
 		// 🔐 リダイレクトでトークンを漏らさない
 		CheckRedirect: func(
 			_ *http.Request, _ []*http.Request) error {
@@ -1008,7 +1009,13 @@ func delegateVoiceAction(action *ordered,
 	request.Header.Set("Accept", "application/json")
 	request.Header.Set("Authorization", "Bearer "+token)
 	request.Header.Set("User-Agent", "SabaLang/0.37.0")
-	response, err := voiceHTTPClient(client).Do(request)
+	// 💡 文字起こしは最長録音でも終わるまで待つ
+	timeout := 120 * time.Second
+	if name := toText(action.get("name")); name ==
+		"transcribe_file" || name == "stop_recording" {
+		timeout = 660 * time.Second
+	}
+	response, err := voiceHTTPClient(client, timeout).Do(request)
 	if err != nil {
 		return nil, voiceConnectionError
 	}
@@ -1034,7 +1041,8 @@ func fetchVoiceEvents(since int, waitSeconds float64,
 	request.Header.Set("Accept", "application/json")
 	request.Header.Set("Authorization", "Bearer "+token)
 	request.Header.Set("User-Agent", "SabaLang/0.37.0")
-	response, err := voiceHTTPClient(client).Do(request)
+	response, err := voiceHTTPClient(client,
+		time.Duration(waitSeconds+30)*time.Second).Do(request)
 	if err != nil {
 		return nil, voiceConnectionError
 	}

@@ -47,7 +47,7 @@ LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
 MAX_BODY_BYTES = 65536
 MAX_EVENTS = 100
 # 💡 文字起こし待ちを含む上限。無限には待たない
-EXECUTE_TIMEOUT_SECONDS = 180.0
+EXECUTE_TIMEOUT_SECONDS = 660.0
 
 
 # 💡 状態の競合は409、未設定・未接続は503へ寄せる
@@ -698,7 +698,13 @@ class VoiceSidecarClient:
         return result
 
     def execute(self, request: dict[str, Any]) -> dict[str, Any]:
-        return self._request("POST", "/v1/voice", request)
+        # 💡 文字起こしは最長録音でも終わるまで待つ
+        long_running = request.get("name") in {
+            "transcribe_file", "stop_recording"}
+        return self._request(
+            "POST", "/v1/voice", request,
+            timeout=max(self.timeout,
+                        660.0 if long_running else 120.0))
 
     # 💡 正規アクション（kind付き）をそのまま送る
     def action(self, action: dict[str, Any]) -> dict[str, Any]:
