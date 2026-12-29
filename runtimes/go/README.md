@@ -1,12 +1,16 @@
 # 📌 SabaLang Go実行系
 
 `.saba` をコンパイルした中間表現（IR、形式 `sabalang-ir`、対応版
-1・2・3・4）を読み、dry-run実行とDiscordへの実接続を行う
+1・2・3・4・5）を読み、dry-run実行とDiscordへの実接続を行う
 Go実行系です。未知の版・形式は日本語エラーで拒否します。
 
-外部依存は使いません。Discord Gateway（WebSocket over TLS、
-RFC6455クライアントを自前実装）とREST APIへの接続も含めて
-標準ライブラリだけで完結し、`go.mod` に依存はありません。
+Goモジュール依存は追加しません（`go.mod` に依存なし）。
+Discord Gateway（WebSocket over TLS、RFC6455クライアントを
+自前実装）とREST APIは標準ライブラリで完結します。
+SQLite storeだけは、Linux・cgo有効時にシステムの
+libsqlite3.so.0をcgoで使います（新規モジュール依存なし）。
+cgo無効・非Linux・libsqlite3不在ではSQLite指定時に明示
+エラーとなり、JSONへ黙って切り替えません。
 
 ## 💡 使い方
 
@@ -15,7 +19,7 @@ RFC6455クライアントを自前実装）とREST APIへの接続も含めて
 PYTHONPATH=src python3 -m sabalang.cli compile examples/ir-bot.saba \
   --out /tmp/ir-bot.ir.json
 
-# dry-run実行（標準出力はUTF-8のJSON1行、Node.js実行系と一致）
+# dry-run実行（標準出力はUTF-8のJSON1行、Python版と一致）
 cd runtimes/go
 go run . /tmp/ir-bot.ir.json --dry-run
 
@@ -27,12 +31,12 @@ go build -o saba-vm-go .
 DISCORD_TOKEN=... ./saba-vm-go /tmp/ir-bot.ir.json
 ```
 
-dry-runは ready / message ハンドラ、commands、context_menus、
-prefix_commands、modals、schedules、reminders の順に実行し、
+dry-runはPython版run_dry_runと同じ順序（ready、message、
+イベント系、commands、context、prefix、button/select、
+modal、schedule、reminder）で実行し、
 アクション（reply / log / send / show_modal / remind /
 edit_message / typing 等）のJSON配列を1行で出します。
-キー順も含めてNode.js実行系（`runtimes/node/saba-vm.mjs`）と
-そろえています。
+キー順も含めてPython版run_dry_runとそろえています。
 
 storeの保存先ファイルは、ホストが環境変数
 `SABA_IR_STORE_PATH` で指定した場合だけ読み書きします。
@@ -70,7 +74,7 @@ storeの保存先ファイルは、ホストが環境変数
 
 ## 💡 IRの対応範囲
 
-- IR版1・2・3・4。payloadの selects / poll / reference /
+- IR版1・2・3・4・5。payloadの selects / poll / reference /
   stickers / media_urls / pages、文の edit_message /
   typing / assign_index を含みます。
 - ハンドラ、スラッシュコマンド、context_menu、
@@ -83,6 +87,43 @@ storeの保存先ファイルは、ホストが環境変数
 - IRへ変換できない構文（Components V2レイアウト、添付
   ファイル、Discord操作の文など）はコンパイル時に
   日本語エラーになります。Python版ではそのまま実行できます。
+
+## 💡 IR v5ホスト境界
+
+- bot宣言の env_allow / env_override / http_allow_hosts /
+  http_allow_local / http_allow_http / http_timeout /
+  http_max_bytes / guild_leave を保持・判定します。
+  env / env_list は許可名だけ読み、TOKEN・SECRET・KEY等の
+  秘密らしい名前と許可外はエラーです。dry-runでは実環境を
+  読まず、env overrideは共有store状態へ入ります。
+- http_* はdry-runでも許可ホストを検証し、決定的200応答と
+  host_callアクションを出します。実接続では実通信し、
+  bearer_envの値は出しません。timeout・max_bytes・
+  プライベートIP拒否（SSRF対策）を効かせます。https既定で、
+  IP直接指定は拒否します（allow_localの正確な
+  host:portだけ例外）。
+- action文（leave_guildはguild_leave必須、その他は実接続で
+  RESTへ）、message_effect（send戻り値はdry-runでは
+  dry-run-message-N）、payloadのattachments /
+  clear_attachmentsに対応します。
+- ホスト組み込み（find / fetch / list / search / create系、
+  session_*、invite_*、has_role / has_permission
+  （メソッド含む実判定）、is_bot_owner / bot_owner_ids、
+  local_file / spoiler_file / download_attachment、
+  store_entries等）はPython版HOST_BUILTINSとdry-run
+  戻り値をそろえます。local_fileは実行時の作業フォルダ
+  配下の相対パスだけ受けます。
+- per_guild schedule、autocomplete関数評価、Gateway
+  イベント（member / message_edit / delete / bulk_delete /
+  voice_state / thread / invite / channel系 / role系 /
+  reaction系）を実接続側へ配線しています。guild_joinは
+  初期GUILD_CREATEと新規参加を区別します。
+- store保存先が .db / .sqlite / .sqlite3 のときはPython版と
+  同じSQLite表 sabalang_store（scope / scope_id / field /
+  value JSON）へ保存します。shared項目とenv overrideは
+  SABA_SHARED_STORE_PATHへ分けます。JSON保存先は従来互換
+  です。SQLiteが使えない環境では黙ってJSONへ切り替えず
+  明示エラーにします。
 
 ## 🔐 安全機構
 
@@ -127,12 +168,10 @@ Go実行系でもこの前提は変わりません。
   WebSocketサーバー）で確認しています。
 - シャーディングは未対応です。大規模Botでは
   Python版かNode.js実行系を使ってください。
-- モーダルの選択肢（select型項目のoptions）はIRに
-  含まれないため、その項目はテキスト入力で受けます。
-  user / role / channel選択とファイルアップロードは
-  そのまま表示します。
-- 添付ファイルのアップロード、Components V2レイアウト、
-  ボイス接続はIR未対応です。
+- モーダルのselect / file_upload項目はIR v5のoptions等を
+  反映します。実Discord表示の目視確認は残件です。
+- Components V2レイアウトとボイス接続はIR未対応です。
+- SQLiteはLinux・cgo・システムlibsqlite3.so.0が必要です。
 - prefixコマンドで実行者権限の判定材料が取れない場合は
   安全側に倒して拒否します。Bot側権限の判定材料が不明な
   場合はPython版と同じく通します。

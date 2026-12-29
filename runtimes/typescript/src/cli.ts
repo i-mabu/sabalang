@@ -16,12 +16,14 @@ export async function main(argv: string[]): Promise<void> {
   }
   const ir = parseIr(JSON.parse(readFileSync(irPath, 'utf-8')) as unknown);
   const storePath = process.env['SABA_IR_STORE_PATH'] || null;
+  const sharedStorePath =
+    process.env['SABA_SHARED_STORE_PATH'] || null;
   if (argv.includes('--dry-run')) {
-    const actions = runDryRun(ir, {storePath});
+    const actions = runDryRun(ir, {storePath, sharedStorePath});
     // 💡 標準出力はUTF-8のJSON1行に固定する
     process.stdout.write(`${JSON.stringify(actions)}\n`, 'utf-8');
   } else {
-    await runDiscord(ir, {storePath});
+    await runDiscord(ir, {storePath, sharedStorePath});
   }
 }
 

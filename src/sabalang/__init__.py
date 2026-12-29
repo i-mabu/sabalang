@@ -3,7 +3,7 @@
 
 from typing import Any
 
-__version__ = "0.35.0"
+__version__ = "0.36.0"
 
 # 💡 公開名と読み込み先。import sabalang だけでは重い部品を
 # 読まず、名前を使ったときに初めて読み込む（起動を軽くするため）

@@ -32,8 +32,14 @@ store・history・未実行リマインダーをファイルへ残す場合は�
 
 ```bash
 SABA_IR_STORE_PATH=/path/to/store.json \
+SABA_SHARED_STORE_PATH=/path/to/shared.db \
   node dist/cli.js /tmp/ir-bot.ir.json --dry-run
 ```
+
+保存先が `.db` / `.sqlite` / `.sqlite3` の場合は
+`node:sqlite` でPython版と同じ `sabalang_store` 表へ保存します
+（新しいNode.jsが必要です）。それ以外は従来互換のJSON保存です。
+共有項目とenv上書きは `SABA_SHARED_STORE_PATH` へ振り分けます。
 
 ### ライブラリとして使う
 
@@ -57,12 +63,19 @@ await runDiscord(ir);
 
 ## 対応範囲
 
-- IRの版1・2・3・4。未知の版と違う形式は日本語エラーで
+- IRの版1・2・3・4・5。未知の版と違う形式は日本語エラーで
   拒否します。
-- dry-runは ready / message、commands、context_menus、
-  prefix_commands、modals、schedules、reminders の順で実行し、
-  UTF-8 JSONを1行で出します。`examples/ir-bot.saba` と
-  `examples/ping.saba` ではNode.js実行系と出力が一致します。
+- dry-runは ready → message → イベント系（guild_join /
+  member_join / leave / update、message_edit / delete /
+  bulk_delete、voice_state、thread_create、invite_create、
+  channel系、role系、reaction系）→ commands（任意オプションは
+  null）→ context → prefix → button/select（selectedは
+  「テスト」）→ modal（capacity等で終わる項目は「1」）→
+  schedule → reminder の順で実行し、UTF-8 JSONを1行で
+  出します。`examples/ir-v5-bot.saba`、`examples/ir-bot.saba`、
+  `examples/ping.saba` を含む全exampleで、Python参照実装と
+  Node.js実行系のdry-runアクション列が一致します
+  （Python版が失敗するexampleは同じく失敗します）。
 - bot宣言（intents）、`on ready` / `on message` / `on modal` /
   `on button` 等のハンドラ、スラッシュコマンドとオプション、
   command_group（サブコマンド）、関数、reply / send / update /
@@ -76,10 +89,32 @@ await runDiscord(ir);
 - Embed・ボタン付きpayload、modal（宣言・show_modal・送信）、
   context_menu、prefix_command、schedule（daily / interval）。
 - discord.js実接続の入口（`runDiscord`）を用意しています。
-  ready / messageCreate / interactionCreate、スラッシュコマンドと
-  コンテキストメニューの登録、モーダル表示、定時実行、
-  リマインダーの遅延実行を含みます。discord.jsは実接続時
-  だけ読み込み、dry-runとライブラリ読み込みでは読みません。
+  ready / messageCreate / interactionCreateに加え、member・
+  message_edit / delete / bulk・voice_state・thread・invite・
+  channel・role・reaction等のGatewayイベント、スラッシュ
+  コマンドとコンテキストメニューの登録（autocomplete・
+  min/max含む）、オートコンプリート関数評価、per_guild
+  schedule、モーダル表示、定時実行、リマインダーの遅延実行、
+  action / host_call実行、添付送信を含みます。discord.jsは
+  実接続時だけ読み込み、dry-runとライブラリ読み込みでは
+  読みません。
+- IR v5のホスト境界: bot宣言の `env_allow` / `env_override` /
+  `http_allow_hosts` / `http_allow_local` / `http_allow_http` /
+  `http_timeout` / `http_max_bytes` / `guild_leave` を判定します。
+  `env` / `env_list` は許可外と秘密らしい名前を拒否し、
+  dry-runでは実環境を読みません。`env_set` 等は共有storeへ
+  保存します。`http_*` は許可ホスト検証（https既定、IP直接
+  指定拒否、allow_localのループバック例外）をdry-runでも
+  行い、決定的な200応答と `host_call` アクションを返します。
+  実接続では実際に通信し、`bearer_env` の値は出しません。
+- `action` 文（`leave_guild` は `guild_leave` 宣言必須）、
+  `message_effect`（dry-runの戻り値は `dry-run-message-N`）、
+  payloadの `attachments` / `clear_attachments`、ホスト
+  組み込み（find/fetch/list/search/create系、`session_*`、
+  `invite_*`、ロール・権限判定、`is_bot_owner`、
+  `local_file` / `spoiler_file` / `download_attachment`、
+  `store_entries` 等）はPython参照実装と同じdry-run
+  戻り値です。
 - コマンド実行制限（guild_ids・contexts・guild_only・
   installs・channel_ids/channel_env・permissions・
   bot_permissions・bot_owner_only・クールダウン）は
@@ -95,9 +130,12 @@ sabalangは安全機構の上で動作する初心者向け言語であり、
 TypeScript実行系でもこの前提は変わりません。
 
 - 逃げ道を用意しません。任意コード実行、ファイルや
-  ネットワークへの無制限アクセス、プロセス起動、環境変数や
-  トークンの読み取りは、IRの命令にも実行系の機能にも
-  入れていません。トークンは実接続時にランタイムだけが
+  ネットワークへの無制限アクセス、プロセス起動は、IRの
+  命令にも実行系の機能にも入れていません。環境変数は
+  bot宣言で許可された名前だけを読み、秘密らしい名前は
+  拒否します。外部HTTPは許可ホストだけへ、timeoutと
+  応答上限付きで通信します。添付はBotフォルダ内の
+  相対パスとDiscord CDNだけに限ります。トークンは実接続時にランタイムだけが
   環境変数 `DISCORD_TOKEN` から読み、プログラムからは
   見えません。storeの保存先もホスト指定時のみで、
   プログラムからは場所が見えません。制限判定では
@@ -123,9 +161,15 @@ TypeScript実行系でもこの前提は変わりません。
 - 依存の脆弱性監査（`npm audit`）は、作業環境の
   レジストリ制限で実行できませんでした。CIへ入れる場合は
   監査ジョブの追加を検討してください。
-- IRへ変換できない構文（セレクト・投票・添付等を含む
-  payload、Discord操作の文など）は変換時に日本語エラーに
-  なります。Python版ではそのまま実行できます。
+- VMは同期実行のため、実接続で `create_*` や送信の実IDは
+  同じハンドラ内の後続文字列へは反映されず、仮IDのままに
+  なります。操作対象としての解決は実行器が行います。
+- 音声操作（join_voice / play等）は `@discordjs/voice` が
+  要るため未対応で、実行時にその旨をログへ出します。
+- 内部実装（`src/vm.ts` / `src/discord.ts`）はNode.js実行系と
+  意味論を同一に保つため、IRのJSON動的値を扱う部分の
+  型検査を止めています（`@ts-nocheck`）。公開APIの型は
+  `src/types.ts` と各export署名で示します。
 
 ## 開発
 

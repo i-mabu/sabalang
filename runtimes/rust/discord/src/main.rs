@@ -177,26 +177,6 @@ fn is_user_id(value: &str) -> bool {
         && value.chars().all(|ch| ch.is_ascii_digit())
 }
 
-// 💡 カンマ・空白区切りの環境変数値をリストにする
-fn parse_env_list(raw: &str) -> Vec<String> {
-    raw.split(|ch: char| ch == ',' || ch.is_whitespace())
-        .filter(|part| !part.is_empty())
-        .map(|part| part.to_string())
-        .collect()
-}
-
-// 🔐 トークン・鍵らしい環境変数名か（Python版 env_config と同じ部品）
-fn is_secret_env_name(name: &str) -> bool {
-    const PARTS: [&str; 15] = [
-        "TOKEN", "SECRET", "PASSWORD", "PASSWD", "PRIVATE",
-        "CREDENTIAL", "CREDENTIALS", "KEY", "AUTH", "SESSION",
-        "COOKIE", "BEARER", "DSN", "OAUTH", "JWT",
-    ];
-    name.to_ascii_uppercase()
-        .split('_')
-        .any(|part| PARTS.contains(&part))
-}
-
 // 💡 BotオーナーのID集合（直書きと環境変数値の合併、形の悪い値は捨てる）
 // 🔐 未設定なら誰もオーナーにならない（安全側）
 fn owner_ids_from(
@@ -568,6 +548,8 @@ const API_BASE: &str = "https://discord.com/api/v10";
 struct Rest {
     token: String,
     agent: ureq::Agent,
+    // 💡 テストで差し替えるための接続先（既定はDiscord）
+    base: String,
 }
 
 impl Rest {
@@ -580,6 +562,7 @@ impl Rest {
         Rest {
             token,
             agent: ureq::Agent::new_with_config(config),
+            base: API_BASE.to_string(),
         }
     }
 
@@ -590,7 +573,7 @@ impl Rest {
         path: &str,
         body: Option<&Value>,
     ) -> Result<Value, String> {
-        let url = format!("{}{}", API_BASE, path);
+        let url = format!("{}{}", self.base, path);
         let payload = body.map(|value| to_serde(value).to_string());
         for attempt in 0..3 {
             // 💡 ureqはボディ有無で型が分かれるため分岐する
@@ -1267,6 +1250,32 @@ fn message_body(action: &Value) -> Value {
         mentions.set("replied_user", Value::Bool(true));
     }
     body.set("allowed_mentions", mentions);
+    // 💡 添付メタデータ（実ファイルはmultipart側で送る）
+    let attachments = list_field(&payload, "attachments");
+    if bool_field(&payload, "clear_attachments") {
+        body.set("attachments", Value::list(Vec::new()));
+    } else if !attachments.is_empty() {
+        let metas: Vec<Value> = attachments
+            .iter()
+            .enumerate()
+            .map(|(index, attachment)| {
+                let meta = obj(vec![
+                    ("id", Value::Num(index as f64)),
+                    (
+                        "filename",
+                        text_value(&attachment_filename(attachment)),
+                    ),
+                ]);
+                let description =
+                    field_text(attachment, "description");
+                if !description.is_empty() {
+                    meta.set("description", text_value(&description));
+                }
+                meta
+            })
+            .collect();
+        body.set("attachments", Value::list(metas));
+    }
     // 🔕 silent送信は通知抑制フラグを立てる（編集時は外す）
     if bool_field(&payload, "silent") {
         add_flags(&body, 4096);
@@ -1297,6 +1306,98 @@ fn modal_body(action: &Value) -> Value {
     let mut rows: Vec<Value> = Vec::new();
     for modal_field in list_field(action, "fields") {
         let name = field_text(&modal_field, "name");
+        let kind = field_text(&modal_field, "kind");
+        if kind == "select" || kind == "file_upload" {
+            let label = {
+                let label = field_text(&modal_field, "label");
+                if label.is_empty() { name.clone() } else { label }
+            };
+            let component = if kind == "file_upload" {
+                let comp = obj(vec![
+                    ("type", Value::Num(19.0)),
+                    ("custom_id", text_value(&name)),
+                    (
+                        "required",
+                        Value::Bool(bool_field(
+                            &modal_field, "required",
+                        )),
+                    ),
+                ]);
+                if let Some(max) =
+                    field(&modal_field, "max_values").as_num()
+                {
+                    comp.set("max_values", Value::Num(max));
+                }
+                comp
+            } else {
+                let options: Vec<Value> =
+                    list_field(&modal_field, "options")
+                        .iter()
+                        .map(|option| {
+                            if option.is_object() {
+                                obj(vec![
+                                    (
+                                        "label",
+                                        text_value(&field_text(
+                                            option, "label",
+                                        )),
+                                    ),
+                                    (
+                                        "value",
+                                        text_value(&field_text(
+                                            option, "value",
+                                        )),
+                                    ),
+                                ])
+                            } else {
+                                obj(vec![
+                                    (
+                                        "label",
+                                        text_value(&to_text(option)),
+                                    ),
+                                    (
+                                        "value",
+                                        text_value(&to_text(option)),
+                                    ),
+                                ])
+                            }
+                        })
+                        .collect();
+                let comp = obj(vec![
+                    ("type", Value::Num(3.0)),
+                    ("custom_id", text_value(&name)),
+                    ("options", Value::list(options)),
+                    (
+                        "required",
+                        Value::Bool(bool_field(
+                            &modal_field, "required",
+                        )),
+                    ),
+                ]);
+                for key in ["min_values", "max_values"] {
+                    if let Some(value) =
+                        field(&modal_field, key).as_num()
+                    {
+                        comp.set(key, Value::Num(value));
+                    }
+                }
+                let placeholder =
+                    field_text(&modal_field, "placeholder");
+                if !placeholder.is_empty() {
+                    comp.set(
+                        "placeholder",
+                        text_value(&placeholder),
+                    );
+                }
+                comp
+            };
+            rows.push(obj(vec![
+                ("type", Value::Num(18.0)),
+                ("label", text_value(&label)),
+                ("component", component),
+            ]));
+            continue;
+        }
         let input = obj(vec![
             ("type", Value::Num(4.0)),
             ("custom_id", text_value(&name)),
@@ -1430,8 +1531,17 @@ fn option_json(option: &Value) -> Value {
     if !choices.is_empty() {
         out.set("choices", Value::list(choices));
     }
-    if bool_field(option, "autocomplete") {
+    // 💡 autocompleteは関数名（文字列）で宣言される
+    if bool_field(option, "autocomplete")
+        || !field_text(option, "autocomplete").is_empty()
+    {
         out.set("autocomplete", Value::Bool(true));
+    }
+    for key in ["name_localizations", "description_localizations"] {
+        let value = field(option, key);
+        if value.is_object() && !value.entries().is_empty() {
+            out.set(key, value);
+        }
     }
     for (from, to) in [
         ("minimum", "min_value"),
@@ -1771,6 +1881,7 @@ struct ScheduleState {
     zone: String,
     interval_seconds: f64,
     next_epoch: f64,
+    per_guild: bool,
 }
 
 // 💡 遅延実行中のリマインダー
@@ -1782,10 +1893,8 @@ struct ArmedReminder {
 
 struct Bot {
     vm: Vm,
-    rest: Rest,
-    app_id: String,
-    user_id: String,
-    channels_by_name: HashMap<String, String>,
+    // 💡 実接続の共有状態（ホスト境界と分け合う）
+    state: Rc<RefCell<LiveState>>,
     schedules: Vec<ScheduleState>,
     armed: HashMap<String, ArmedReminder>,
     started: Instant,
@@ -1802,18 +1911,43 @@ struct Bot {
 impl Bot {
     // 💡 文脈の土台（bot情報）
     fn base_context(&self, extra: Vec<(&str, Value)>) -> Value {
+        let (user_id, guild_cache) = {
+            let state = self.state.borrow();
+            (state.user_id.clone(), state.guild_cache.clone())
+        };
         let context = obj(vec![(
             "bot",
             obj(vec![
+                ("id", text_value(&user_id)),
                 ("ping", Value::Num(0.0)),
                 (
                     "uptime",
                     Value::Num(self.started.elapsed().as_secs_f64()),
                 ),
+                ("permissions", Value::list(Vec::new())),
             ]),
         )]);
         for (key, value) in extra {
             context.set(key, value);
+        }
+        // 💡 ギルド文脈はキャッシュの全情報で補う
+        let guild = field(&context, "guild");
+        let guild_id = field_text(&guild, "id");
+        if let Some(cached) = guild_cache.get(&guild_id) {
+            if guild.entries().len() <= 1 {
+                context.set("guild", guild_record(cached));
+            }
+            let permissions =
+                bot_permission_names(cached, &user_id);
+            field(&context, "bot").set(
+                "permissions",
+                Value::list(
+                    permissions
+                        .iter()
+                        .map(|name| text_value(name))
+                        .collect(),
+                ),
+            );
         }
         context
     }
@@ -1828,7 +1962,7 @@ impl Bot {
             return Some(label.to_string());
         }
         if !label.is_empty() {
-            if let Some(id) = self.channels_by_name.get(label) {
+            if let Some(id) = self.state.borrow().channels_by_name.get(label) {
                 return Some(id.clone());
             }
         }
@@ -1850,6 +1984,26 @@ impl Bot {
         }
     }
 
+    // 💡 届け先を共有状態へ置いてVMを実行する（ホスト境界用）
+    fn run_with_target<F>(
+        &mut self,
+        target: Target,
+        run: F,
+    ) -> (Vec<Value>, Target)
+    where
+        F: FnOnce(&mut Vm) -> VmResult<()>,
+    {
+        self.state.borrow_mut().current = Some(target);
+        let actions = self.run_vm(run);
+        let target = self
+            .state
+            .borrow_mut()
+            .current
+            .take()
+            .unwrap_or_else(|| Target::none(Value::empty_object()));
+        (actions, target)
+    }
+
     // 💡 インタラクションへ応答する（callback / followup / 編集）
     fn interaction_reply(
         &self,
@@ -1865,7 +2019,7 @@ impl Bot {
                 ("type", Value::Num(7.0)),
                 ("data", body),
             ]);
-            self.rest.request(
+            self.state.borrow().rest.request(
                 "POST",
                 &format!(
                     "/interactions/{}/{}/callback",
@@ -1886,7 +2040,7 @@ impl Bot {
                 ("type", Value::Num(4.0)),
                 ("data", data),
             ]);
-            self.rest.request(
+            self.state.borrow().rest.request(
                 "POST",
                 &format!(
                     "/interactions/{}/{}/callback",
@@ -1900,11 +2054,11 @@ impl Bot {
         if update {
             // 🔕 更新は編集なので通知抑制フラグは付けない
             remove_flags(&body, 4096);
-            self.rest.request(
+            self.state.borrow().rest.request(
                 "PATCH",
                 &format!(
                     "/webhooks/{}/{}/messages/@original",
-                    self.app_id, interaction.token
+                    self.state.borrow().app_id.clone(), interaction.token
                 ),
                 Some(&body),
             )?;
@@ -1915,11 +2069,11 @@ impl Bot {
             // 💡 ephemeralはsilentの通知抑制と合成する
             add_flags(&data, 64);
         }
-        self.rest.request(
+        self.state.borrow().rest.request(
             "POST",
             &format!(
                 "/webhooks/{}/{}",
-                self.app_id, interaction.token
+                self.state.borrow().app_id.clone(), interaction.token
             ),
             Some(&data),
         )?;
@@ -1944,11 +2098,12 @@ impl Bot {
                         if let Some(interaction) =
                             target.interaction.as_mut()
                         {
-                            return self.interaction_reply(
+                            return self.interaction_reply_files(
                                 interaction,
                                 body,
                                 ephemeral,
                                 kind == "update",
+                                &action,
                             );
                         }
                         let channel = match &target.channel_id {
@@ -1986,21 +2141,24 @@ impl Bot {
                             {
                                 // 🔕 更新は編集なので通知抑制は外す
                                 remove_flags(&body, 4096);
-                                self.rest.request(
+                                send_message_files_method(
+                                    &self.state.borrow().rest,
                                     "PATCH",
                                     &format!(
                                         "/channels/{}/messages/{}",
                                         channel, message_id
                                     ),
-                                    Some(&body),
+                                    &body,
+                                    &action,
                                 )?;
                                 return Ok(());
                             }
                         }
-                        self.rest.request(
-                            "POST",
+                        send_message_files(
+                            &self.state.borrow().rest,
                             &format!("/channels/{}/messages", channel),
-                            Some(&body),
+                            &body,
+                            &action,
                         )?;
                         Ok(())
                     }
@@ -2012,13 +2170,14 @@ impl Bot {
                         );
                         match channel {
                             Some(channel) => {
-                                self.rest.request(
-                                    "POST",
+                                send_message_files(
+                                    &self.state.borrow().rest,
                                     &format!(
                                         "/channels/{}/messages",
                                         channel
                                     ),
-                                    Some(&message_body(&action)),
+                                    &message_body(&action),
+                                    &action,
                                 )?;
                                 Ok(())
                             }
@@ -2047,13 +2206,15 @@ impl Bot {
                         let body = message_body(&action);
                         // 🔕 編集では通知抑制フラグは付けない
                         remove_flags(&body, 4096);
-                        self.rest.request(
+                        send_message_files_method(
+                            &self.state.borrow().rest,
                             "PATCH",
                             &format!(
                                 "/channels/{}/messages/{}",
                                 channel, message_id
                             ),
-                            Some(&body),
+                            &body,
+                            &action,
                         )?;
                         Ok(())
                     }
@@ -2065,7 +2226,7 @@ impl Bot {
                         );
                         match channel {
                             Some(channel) => {
-                                self.rest.request(
+                                self.state.borrow().rest.request(
                                     "POST",
                                     &format!(
                                         "/channels/{}/typing",
@@ -2100,7 +2261,7 @@ impl Bot {
                                     ("type", Value::Num(5.0)),
                                     ("data", data),
                                 ]);
-                                self.rest.request(
+                                self.state.borrow().rest.request(
                                     "POST",
                                     &format!(
                                         "/interactions/{}/{}/callback",
@@ -2127,7 +2288,7 @@ impl Bot {
                                         modal_body(&action),
                                     ),
                                 ]);
-                                self.rest.request(
+                                self.state.borrow().rest.request(
                                     "POST",
                                     &format!(
                                         "/interactions/{}/{}/callback",
@@ -2162,7 +2323,7 @@ impl Bot {
                             &target.channel_id,
                             &target.message_id,
                         ) {
-                            self.rest.request(
+                            self.state.borrow().rest.request(
                                 "PATCH",
                                 &format!(
                                     "/channels/{}/messages/{}",
@@ -2173,13 +2334,11 @@ impl Bot {
                         }
                         Ok(())
                     }
-                    _ => {
-                        let text = field_text(&action, "text");
-                        if !text.is_empty() {
-                            println!("{}", text);
-                        }
-                        Ok(())
-                    }
+                    _ => Err(format!(
+                        "アクション {} はこの実行系の実接続では\
+                         未対応です。Python版ではそのまま実行できます。",
+                        kind
+                    )),
                 }
             })();
             if let Err(message) = result {
@@ -2254,11 +2413,12 @@ impl Bot {
             let name = field_text(&record, "name");
             let args = list_field(&record, "args");
             let context = armed.base_context.clone();
-            let actions = self.run_vm(|vm| {
-                vm.run_reminder(&name, &args, &context)
-            });
             let mut target = Target::none(armed.base_context);
             target.channel_id = armed.channel_id;
+            let (actions, mut target) =
+                self.run_with_target(target, |vm| {
+                    vm.run_reminder(&name, &args, &context)
+                });
             self.execute(actions, &mut target);
         }
     }
@@ -2307,6 +2467,7 @@ impl Bot {
                     zone,
                     interval_seconds: interval,
                     next_epoch: next,
+                    per_guild: bool_field(schedule, "per_guild"),
                 }
             })
             .collect();
@@ -2315,10 +2476,10 @@ impl Bot {
     // 💡 期限が来た定時実行を回す
     fn fire_schedules(&mut self) {
         let now = now_seconds();
-        let mut due: Vec<String> = Vec::new();
+        let mut due: Vec<(String, bool)> = Vec::new();
         for schedule in self.schedules.iter_mut() {
             if schedule.next_epoch <= now {
-                due.push(schedule.name.clone());
+                due.push((schedule.name.clone(), schedule.per_guild));
                 schedule.next_epoch = if schedule.kind == "daily" {
                     next_daily(&schedule.time, &schedule.zone, now)
                 } else if schedule.interval_seconds > 0.0 {
@@ -2328,12 +2489,30 @@ impl Bot {
                 };
             }
         }
-        for name in due {
+        for (name, per_guild) in due {
             let context = self.base_context(Vec::new());
-            let actions = self.run_vm(|vm| {
-                vm.run_schedule(&name, &context)
-            });
-            let mut target = Target::none(context);
+            let target = Target::none(context.clone());
+            let guilds: Vec<Value> = if per_guild {
+                self.state
+                    .borrow()
+                    .guild_cache
+                    .values()
+                    .map(|guild| guild_record(guild))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let (actions, mut target) =
+                self.run_with_target(target, |vm| {
+                    if per_guild {
+                        vm.run_schedule_per_guild(
+                            &name, &guilds, &context,
+                        )
+                        .map(|_| ())
+                    } else {
+                        vm.run_schedule(&name, &context)
+                    }
+                });
             self.execute(actions, &mut target);
         }
     }
@@ -2379,6 +2558,10 @@ impl Bot {
             ("display_name", text_value(&display)),
             ("mention", text_value(&format!("<@{}>", id))),
             ("bot", Value::Bool(bool_field(user, "bot"))),
+            ("roles", Value::list(Vec::new())),
+            ("role_ids", Value::list(Vec::new())),
+            ("permissions", Value::list(Vec::new())),
+            ("voice_channel", Value::Null),
         ])
     }
 
@@ -2485,25 +2668,43 @@ impl Bot {
 
     // 💡 ready: ハンドラ・コマンド登録・定時実行・残リマインダー
     fn on_ready(&mut self, data: &Value) {
-        self.user_id = field_text(&field(data, "user"), "id");
-        let app_id = field_text(&field(data, "application"), "id");
-        if !app_id.is_empty() {
-            self.app_id = app_id;
-        }
-        if self.app_id.is_empty() {
-            self.app_id = self.user_id.clone();
+        {
+            let mut state = self.state.borrow_mut();
+            state.user_id =
+                field_text(&field(data, "user"), "id");
+            let app_id =
+                field_text(&field(data, "application"), "id");
+            if !app_id.is_empty() {
+                state.app_id = app_id;
+            }
+            if state.app_id.is_empty() {
+                state.app_id = state.user_id.clone();
+            }
+            // 💡 READYのギルド一覧は初期参加として覚える
+            for guild in list_field(data, "guilds") {
+                let id = field_text(&guild, "id");
+                if !id.is_empty() {
+                    state.known_guilds.insert(id);
+                }
+            }
         }
         let context = self.base_context(Vec::new());
-        let actions =
-            self.run_vm(|vm| vm.run_handler("ready", &context, None));
-        let mut target = Target::none(context);
+        let target = Target::none(context.clone());
+        let (actions, mut target) =
+            self.run_with_target(target, |vm| {
+                vm.run_handler("ready", &context, None)
+            });
         self.execute(actions, &mut target);
+        self.state.borrow_mut().ready_done = true;
         // 💡 コマンド登録（全体を置き換える）
         let (commands, guild_commands) =
             commands_json(&self.vm.ir.clone());
-        match self.rest.request(
+        match self.state.borrow().rest.request(
             "PUT",
-            &format!("/applications/{}/commands", self.app_id),
+            &format!(
+                "/applications/{}/commands",
+                self.state.borrow().app_id.clone()
+            ),
             Some(&commands),
         ) {
             Ok(_) => println!("コマンドを登録しました。"),
@@ -2513,11 +2714,12 @@ impl Bot {
         }
         // 💡 サーバー限定コマンドは指定サーバーへだけ登録する
         for (guild_id, commands) in guild_commands {
-            match self.rest.request(
+            match self.state.borrow().rest.request(
                 "PUT",
                 &format!(
                     "/applications/{}/guilds/{}/commands",
-                    self.app_id, guild_id
+                    self.state.borrow().app_id.clone(),
+                    guild_id
                 ),
                 Some(&commands),
             ) {
@@ -2542,13 +2744,52 @@ impl Bot {
     // 💡 チャンネル名を覚える（sendの名前解決用）
     // 💡 ロール権限表も覚える（prefixコマンドの権限判定用）
     fn on_guild_create(&mut self, data: &Value) {
-        for channel in list_field(data, "channels") {
-            let name = field_text(&channel, "name");
-            let id = field_text(&channel, "id");
-            if !name.is_empty() && is_id(&id) {
-                self.channels_by_name.insert(name, id);
+        let guild_id_early = field_text(data, "id");
+        let is_new = {
+            let mut state = self.state.borrow_mut();
+            for channel in list_field(data, "channels") {
+                let name = field_text(&channel, "name");
+                let id = field_text(&channel, "id");
+                if !name.is_empty() && is_id(&id) {
+                    state.channels_by_name.insert(name, id);
+                }
+                let channel_id = field_text(&channel, "id");
+                if !channel_id.is_empty() {
+                    state
+                        .channel_cache
+                        .insert(channel_id, channel.clone());
+                }
             }
-        }
+            for thread in list_field(data, "threads") {
+                let thread_id = field_text(&thread, "id");
+                if !thread_id.is_empty() {
+                    state
+                        .channel_cache
+                        .insert(thread_id, thread.clone());
+                }
+            }
+            for voice in list_field(data, "voice_states") {
+                let user_id = field_text(&voice, "user_id");
+                if !user_id.is_empty() {
+                    state.voice_states.insert(
+                        format!("{}:{}", guild_id_early, user_id),
+                        voice.clone(),
+                    );
+                }
+            }
+            if !guild_id_early.is_empty() {
+                state.guild_cache.insert(
+                    guild_id_early.clone(),
+                    data.clone(),
+                );
+            }
+            let known =
+                state.known_guilds.contains(&guild_id_early);
+            if !guild_id_early.is_empty() {
+                state.known_guilds.insert(guild_id_early.clone());
+            }
+            state.ready_done && !known
+        };
         let guild_id = field_text(data, "id");
         if guild_id.is_empty() {
             return;
@@ -2567,8 +2808,9 @@ impl Bot {
         self.guild_roles.insert(guild_id.clone(), roles);
         for member in list_field(data, "members") {
             let user = field(&member, "user");
-            if field_text(&user, "id") == self.user_id
-                && !self.user_id.is_empty()
+            if field_text(&user, "id")
+                == self.state.borrow().user_id
+                && !self.state.borrow().user_id.is_empty()
             {
                 self.bot_roles.insert(
                     guild_id.clone(),
@@ -2579,6 +2821,42 @@ impl Bot {
                 );
             }
         }
+        if is_new {
+            let context = self.base_context(vec![
+                ("guild", guild_record(data)),
+                (
+                    "channel",
+                    obj(vec![("id", text_value(""))]),
+                ),
+            ]);
+            let mut target = Target::none(context.clone());
+            target.guild_id = Some(guild_id_early);
+            let (actions, mut target) =
+                self.run_with_target(target, |vm| {
+                    vm.run_handler("guild_join", &context, None)
+                });
+            self.execute(actions, &mut target);
+        }
+    }
+
+    // 💡 汎用Gatewayイベントをハンドラへ流す
+    fn dispatch_event(
+        &mut self,
+        event: &str,
+        context: Value,
+        channel_id: Option<String>,
+        guild_id: Option<String>,
+        message_id: Option<String>,
+    ) {
+        let mut target = Target::none(context.clone());
+        target.channel_id = channel_id;
+        target.guild_id = guild_id;
+        target.message_id = message_id;
+        let (actions, mut target) =
+            self.run_with_target(target, |vm| {
+                vm.run_handler(event, &context, None)
+            });
+        self.execute(actions, &mut target);
     }
 
     // 💡 Botメンバーの変更を権限キャッシュへ反映する
@@ -2586,8 +2864,9 @@ impl Bot {
         let guild_id = field_text(data, "guild_id");
         let user = field(data, "user");
         if guild_id.is_empty()
-            || self.user_id.is_empty()
-            || field_text(&user, "id") != self.user_id
+            || self.state.borrow().user_id.is_empty()
+            || field_text(&user, "id")
+                != self.state.borrow().user_id
         {
             return;
         }
@@ -2643,43 +2922,33 @@ impl Bot {
         }
         let channel_id = field_text(data, "channel_id");
         let guild_id = field_text(data, "guild_id");
-        let user = Self::user_context(&author);
-        let embeds = embed_list(data);
-        let embed_count = embeds.len() as f64;
+        let guild_raw = self
+            .state
+            .borrow()
+            .guild_cache
+            .get(&guild_id)
+            .cloned()
+            .unwrap_or(Value::Null);
+        let user = member_record(
+            &field(data, "member"),
+            &author,
+            &guild_raw,
+        );
+        let channel_raw = self
+            .state
+            .borrow()
+            .channel_cache
+            .get(&channel_id)
+            .cloned()
+            .unwrap_or_else(|| {
+                obj(vec![("id", text_value(&channel_id))])
+            });
+        let message = message_record(data);
+        message.set("author", user.clone());
+        message.set("channel", channel_record(&channel_raw));
         let context = self.base_context(vec![
-            (
-                "message",
-                obj(vec![
-                    ("id", text_value(&field_text(data, "id"))),
-                    (
-                        "content",
-                        text_value(&field_text(data, "content")),
-                    ),
-                    ("embeds", Value::list(embeds)),
-                    ("embed_count", Value::Num(embed_count)),
-                    (
-                        "author",
-                        obj(vec![
-                            (
-                                "id",
-                                text_value(&field_text(
-                                    &author, "id",
-                                )),
-                            ),
-                            (
-                                "bot",
-                                Value::Bool(bool_field(
-                                    &author, "bot",
-                                )),
-                            ),
-                        ]),
-                    ),
-                ]),
-            ),
-            (
-                "channel",
-                obj(vec![("id", text_value(&channel_id))]),
-            ),
+            ("message", message),
+            ("channel", channel_record(&channel_raw)),
             (
                 "guild",
                 obj(vec![(
@@ -2692,7 +2961,8 @@ impl Bot {
                 )]),
             ),
             ("member", user.clone()),
-            ("author", user),
+            ("author", user.clone()),
+            ("user", user),
         ]);
         let content = field_text(data, "content");
         let prefix_commands = self.vm.section("prefix_commands");
@@ -2734,6 +3004,15 @@ impl Bot {
             break;
         }
         let context_for_run = context.clone();
+        let mut target = Target::none(context.clone());
+        target.channel_id = Some(channel_id.clone());
+        target.message_id = Some(field_text(data, "id"));
+        target.guild_id = if guild_id.is_empty() {
+            None
+        } else {
+            Some(guild_id.clone())
+        };
+        self.state.borrow_mut().current = Some(target);
         let actions = match matched {
             Some((command, prefix, name, rest_parts)) => {
                 let member = field(data, "member");
@@ -2809,14 +3088,12 @@ impl Bot {
                 vm.run_handler("message", &context_for_run, None)
             }),
         };
-        let mut target = Target::none(context);
-        target.channel_id = Some(channel_id);
-        target.message_id = Some(field_text(data, "id"));
-        target.guild_id = if guild_id.is_empty() {
-            None
-        } else {
-            Some(guild_id)
-        };
+        let mut target = self
+            .state
+            .borrow_mut()
+            .current
+            .take()
+            .unwrap_or_else(|| Target::none(context));
         self.execute(actions, &mut target);
     }
 
@@ -2835,7 +3112,18 @@ impl Bot {
                 field(data, "user")
             }
         };
-        let user = Self::user_context(&user_raw);
+        let guild_raw = self
+            .state
+            .borrow()
+            .guild_cache
+            .get(&guild_id)
+            .cloned()
+            .unwrap_or(Value::Null);
+        let user = member_record(
+            &field(data, "member"),
+            &user_raw,
+            &guild_raw,
+        );
         // 💡 制限判定の材料（文脈・インストール・権限ビット列）
         let actor = {
             let member = field(data, "member");
@@ -2883,11 +3171,25 @@ impl Bot {
                 .ok(),
             }
         };
+        let channel_raw = {
+            let cached = self
+                .state
+                .borrow()
+                .channel_cache
+                .get(&channel_id)
+                .cloned();
+            cached.unwrap_or_else(|| {
+                let channel = field(data, "channel");
+                if channel.is_object() {
+                    channel
+                } else {
+                    obj(vec![("id", text_value(&channel_id))])
+                }
+            })
+        };
+        let message_raw = field(data, "message");
         let context = self.base_context(vec![
-            (
-                "channel",
-                obj(vec![("id", text_value(&channel_id))]),
-            ),
+            ("channel", channel_record(&channel_raw)),
             (
                 "guild",
                 obj(vec![(
@@ -2900,7 +3202,16 @@ impl Bot {
                 )]),
             ),
             ("member", user.clone()),
-            ("author", user),
+            ("author", user.clone()),
+            ("user", user),
+            (
+                "message",
+                if message_raw.is_object() {
+                    message_record(&message_raw)
+                } else {
+                    Value::Null
+                },
+            ),
         ]);
         let mut target = Target::none(context.clone());
         target.channel_id = if channel_id.is_empty() {
@@ -2919,15 +3230,20 @@ impl Bot {
             responded: false,
             deferred: false,
         });
+        let message_id = field_text(&field(data, "message"), "id");
+        if !message_id.is_empty() {
+            target.message_id = Some(message_id);
+        }
+        self.state.borrow_mut().current = Some(target);
         let inner = field(data, "data");
         let actions: Vec<Value> = match interaction_type {
             // 💡 pingにはpongを返す
             1 => {
-                if let Some(interaction) = target.interaction.as_mut()
+                if let Some(interaction) = self.state.borrow_mut().current.as_mut().and_then(|t| t.interaction.as_mut())
                 {
                     let callback =
                         obj(vec![("type", Value::Num(1.0))]);
-                    let _ = self.rest.request(
+                    let _ = self.state.borrow().rest.request(
                         "POST",
                         &format!(
                             "/interactions/{}/{}/callback",
@@ -2975,7 +3291,11 @@ impl Bot {
                         ])
                     };
                     context.set("target", target_value);
-                    target.base_context = context.clone();
+                    if let Some(current) =
+                        self.state.borrow_mut().current.as_mut()
+                    {
+                        current.base_context = context.clone();
+                    }
                     let name = field_text(&inner, "name");
                     let kind = if data_type == 2 {
                         "context_user"
@@ -3052,7 +3372,15 @@ impl Bot {
                     } else {
                         Value::list(Vec::new())
                     };
-                    context.set("selected", selected.clone());
+                    context.set(
+                        "selected",
+                        selected
+                            .items()
+                            .first()
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                    );
+                    context.set("values", selected.clone());
                     context.set(
                         "value",
                         selected
@@ -3061,7 +3389,20 @@ impl Bot {
                             .cloned()
                             .unwrap_or(Value::Null),
                     );
-                    target.base_context = context.clone();
+                    if let Some(current) =
+                        self.state.borrow_mut().current.as_mut()
+                    {
+                        current.base_context = context.clone();
+                    }
+                    context.set(
+                        "selected",
+                        selected
+                            .items()
+                            .first()
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                    );
+                    context.set("values", selected.clone());
                     self.run_vm(|vm| {
                         vm.run_handler(
                             "select",
@@ -3071,9 +3412,130 @@ impl Bot {
                     })
                 }
             }
-            // 💡 オートコンプリートは空の候補で応答する
+            // 💡 オートコンプリート関数を評価して候補を返す
             4 => {
-                if let Some(interaction) = target.interaction.as_mut()
+                let mut path = vec![field_text(&inner, "name")];
+                let options = Value::empty_object();
+                let focused = collect_options_focused(
+                    &list_field(&inner, "options"),
+                    &field(&inner, "resolved"),
+                    &mut path,
+                    &options,
+                );
+                let mut choices: Vec<Value> = Vec::new();
+                if let Some(focused) = focused {
+                    let qualified = path.join(" ");
+                    let mut fn_name = String::new();
+                    let mut option_type = String::new();
+                    if let Some(command) =
+                        self.find_slash_command(&qualified)
+                    {
+                        for option in list_field(&command, "options")
+                        {
+                            if field_text(&option, "name")
+                                == field_text(&focused, "name")
+                            {
+                                fn_name =
+                                    field_text(&option, "autocomplete");
+                                option_type =
+                                    field_text(&option, "type");
+                            }
+                        }
+                    }
+                    if !fn_name.is_empty() {
+                        self.vm.reset_for_event();
+                        let current = field(&focused, "value");
+                        match self.vm.run_autocomplete(
+                            &fn_name,
+                            &[current],
+                            &context,
+                        ) {
+                            Ok(items) => {
+                                let pending =
+                                    self.vm.actions.clone();
+                                self.vm.actions.clear();
+                                let taken = self
+                                    .state
+                                    .borrow_mut()
+                                    .current
+                                    .take();
+                                if let Some(mut current_target) =
+                                    taken
+                                {
+                                    self.execute(
+                                        pending,
+                                        &mut current_target,
+                                    );
+                                    self.state
+                                        .borrow_mut()
+                                        .current =
+                                        Some(current_target);
+                                }
+                                for item in items {
+                                    if choices.len() >= 25 {
+                                        break;
+                                    }
+                                    let (name, value) =
+                                        if item.is_object() {
+                                            let mut name =
+                                                field_text(&item, "name");
+                                            if name.is_empty() {
+                                                name = field_text(
+                                                    &item, "label",
+                                                );
+                                            }
+                                            let value =
+                                                match item.get("value") {
+                                                    Some(v) => v,
+                                                    None => {
+                                                        text_value(&name)
+                                                    }
+                                                };
+                                            (name, value)
+                                        } else {
+                                            (to_text(&item), item.clone())
+                                        };
+                                    if name.trim().is_empty() {
+                                        continue;
+                                    }
+                                    if (option_type == "number"
+                                        || option_type == "integer")
+                                        && value.as_num().is_none()
+                                    {
+                                        continue;
+                                    }
+                                    if option_type != "number"
+                                        && option_type != "integer"
+                                        && !matches!(
+                                            value,
+                                            Value::Str(_)
+                                        )
+                                    {
+                                        continue;
+                                    }
+                                    let shown: String =
+                                        name.chars().take(100).collect();
+                                    choices.push(obj(vec![
+                                        ("name", text_value(&shown)),
+                                        ("value", value),
+                                    ]));
+                                }
+                            }
+                            Err(flow) => {
+                                eprintln!(
+                                    "エラー: {}",
+                                    flow_message(&flow)
+                                );
+                            }
+                        }
+                    }
+                }
+                if let Some(interaction) = self
+                    .state
+                    .borrow_mut()
+                    .current
+                    .as_mut()
+                    .and_then(|t| t.interaction.as_mut())
                 {
                     let callback = obj(vec![
                         ("type", Value::Num(8.0)),
@@ -3081,11 +3543,11 @@ impl Bot {
                             "data",
                             obj(vec![(
                                 "choices",
-                                Value::list(Vec::new()),
+                                Value::list(choices),
                             )]),
                         ),
                     ]);
-                    let _ = self.rest.request(
+                    let _ = self.state.borrow().rest.request(
                         "POST",
                         &format!(
                             "/interactions/{}/{}/callback",
@@ -3101,17 +3563,47 @@ impl Bot {
             5 => {
                 let custom_id = field_text(&inner, "custom_id");
                 let values = Value::empty_object();
-                for row in list_field(&inner, "components") {
-                    for component in
-                        list_field(&row, "components")
-                    {
-                        values.set(
-                            &field_text(&component, "custom_id"),
-                            text_value(&field_text(
-                                &component, "value",
-                            )),
-                        );
+                fn collect_modal_values(
+                    component: &Value,
+                    values: &Value,
+                ) {
+                    let custom_id =
+                        field_text(component, "custom_id");
+                    if !custom_id.is_empty() {
+                        let listed = field(component, "values");
+                        if listed.is_list() {
+                            let items = listed.items();
+                            values.set(
+                                &custom_id,
+                                items
+                                    .first()
+                                    .cloned()
+                                    .unwrap_or(Value::Null),
+                            );
+                            values.set(
+                                &format!("{}_values", custom_id),
+                                listed,
+                            );
+                        } else if component.get("value").is_some() {
+                            values.set(
+                                &custom_id,
+                                text_value(&field_text(
+                                    component, "value",
+                                )),
+                            );
+                        }
                     }
+                    for child in list_field(component, "components") {
+                        collect_modal_values(&child, values);
+                    }
+                    let inner_component =
+                        field(component, "component");
+                    if inner_component.is_object() {
+                        collect_modal_values(&inner_component, values);
+                    }
+                }
+                for row in list_field(&inner, "components") {
+                    collect_modal_values(&row, &values);
                 }
                 self.run_vm(|vm| {
                     vm.run_modal(&custom_id, &values, &context)
@@ -3119,8 +3611,45 @@ impl Bot {
             }
             _ => Vec::new(),
         };
+        let mut target = self
+            .state
+            .borrow_mut()
+            .current
+            .take()
+            .unwrap_or_else(|| Target::none(context));
         self.execute(actions, &mut target);
     }
+}
+
+// 💡 focused付きでオプションを集める
+fn collect_options_focused(
+    options: &[Value],
+    resolved: &Value,
+    path: &mut Vec<String>,
+    out: &Value,
+) -> Option<Value> {
+    for option in options {
+        if bool_field(option, "focused") {
+            collect_options(options, resolved, path, out);
+            return Some(option.clone());
+        }
+        let nested = list_field(option, "options");
+        if !nested.is_empty() {
+            let mut nested_path = path.clone();
+            nested_path.push(field_text(option, "name"));
+            if let Some(found) = collect_options_focused(
+                &nested,
+                resolved,
+                &mut nested_path,
+                out,
+            ) {
+                *path = nested_path;
+                return Some(found);
+            }
+        }
+    }
+    collect_options(options, resolved, path, out);
+    None
 }
 
 // 💡 コマンドオプションを平らに集める（サブコマンド経路付き）
@@ -3314,7 +3843,7 @@ fn gateway_once(
     token: &str,
     session: &mut Session,
 ) -> Result<bool, String> {
-    let gateway = bot.rest.request("GET", "/gateway/bot", None)?;
+    let gateway = bot.state.borrow().rest.request("GET", "/gateway/bot", None)?;
     let base_url = match &session.resume_url {
         Some(url) if session.id.is_some() => url.clone(),
         _ => field_text(&gateway, "url"),
@@ -3343,6 +3872,9 @@ fn gateway_once(
         }
         _ => {}
     }
+    let (presence_tx, presence_rx) =
+        std::sync::mpsc::channel::<String>();
+    bot.state.borrow_mut().presence_tx = Some(presence_tx);
     let mut heartbeat_interval = Duration::from_secs(40);
     let mut next_heartbeat = Instant::now() + heartbeat_interval;
     let mut heartbeat_acked = true;
@@ -3351,6 +3883,11 @@ fn gateway_once(
         // 💡 定時実行とリマインダーは接続中も回す
         bot.fire_schedules();
         bot.fire_reminders();
+        // 💡 set_presenceの送信要求をGatewayへ流す
+        while let Ok(payload) = presence_rx.try_recv() {
+            let _ = socket
+                .send(tungstenite::Message::Text(payload.into()));
+        }
         if identified && Instant::now() >= next_heartbeat {
             if !heartbeat_acked {
                 // 💡 ackが無い接続は切ってresumeする
@@ -3658,15 +4195,36 @@ fn gateway_once(
                             | "GUILD_ROLE_UPDATE"
                             | "GUILD_ROLE_DELETE" => {
                                 bot.on_guild_role(&event, &data);
+                                bot.on_generic_event(&event, &data);
                             }
                             "GUILD_MEMBER_UPDATE" => {
                                 bot.on_guild_member_update(&data);
+                                bot.on_generic_event(&event, &data);
                             }
                             "MESSAGE_CREATE" => {
                                 bot.on_message(&data);
                             }
                             "INTERACTION_CREATE" => {
                                 bot.on_interaction(&data);
+                            }
+                            "GUILD_DELETE"
+                            | "GUILD_MEMBER_ADD"
+                            | "GUILD_MEMBER_REMOVE"
+                            | "MESSAGE_UPDATE"
+                            | "MESSAGE_DELETE"
+                            | "MESSAGE_DELETE_BULK"
+                            | "VOICE_STATE_UPDATE"
+                            | "THREAD_CREATE"
+                            | "THREAD_UPDATE"
+                            | "THREAD_DELETE"
+                            | "INVITE_CREATE"
+                            | "INVITE_DELETE"
+                            | "CHANNEL_CREATE"
+                            | "CHANNEL_UPDATE"
+                            | "CHANNEL_DELETE"
+                            | "MESSAGE_REACTION_ADD"
+                            | "MESSAGE_REACTION_REMOVE" => {
+                                bot.on_generic_event(&event, &data);
                             }
                             _ => {}
                         }
@@ -3744,7 +4302,14 @@ fn main() {
     let store_path = env::var_os("SABA_IR_STORE_PATH")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from);
-    let mut vm = match Vm::new(ir, store_path) {
+    let shared_store_path = env::var_os("SABA_SHARED_STORE_PATH")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
+    let mut vm = match Vm::new_with_shared(
+        ir,
+        store_path,
+        shared_store_path,
+    ) {
         Ok(vm) => vm,
         Err(message) => exit_with_error(&message),
     };
@@ -3774,12 +4339,15 @@ fn main() {
     };
     // 🔐 Botオーナーは起動時に一度だけ解決する（値は表示しない）
     let owner_ids = resolve_owner_ids(&vm.ir);
+    let state = Rc::new(RefCell::new(LiveState::new(
+        Rest::new(token.clone()),
+    )));
+    vm.host = Some(Rc::new(RefCell::new(LiveHost {
+        state: state.clone(),
+    })));
     let mut bot = Bot {
         vm,
-        rest: Rest::new(token.clone()),
-        app_id: String::new(),
-        user_id: String::new(),
-        channels_by_name: HashMap::new(),
+        state,
         schedules: Vec::new(),
         armed: HashMap::new(),
         started: Instant::now(),
@@ -3809,6 +4377,9 @@ fn main() {
         }
     }
 }
+
+// 📌 IR v5ホスト境界の実接続実装
+include!("host.rs");
 
 // 🧪 silent送信のflags確認
 #[cfg(test)]
@@ -4355,5 +4926,263 @@ mod tests {
             ),
             "32"
         );
+    }
+    // 💡 IR v5テスト用VMを作る
+    fn host_vm(bot: &str, body: &str, stores: &str) -> Vm {
+        let bot_json = if bot.is_empty() {
+            "\"name\":\"t\",\"intents\":[\"guilds\"]".to_string()
+        } else {
+            format!("\"name\":\"t\",\"intents\":[\"guilds\"],{}", bot)
+        };
+        let ir = JsonParser::parse(&format!(
+            "{{\"format\":\"sabalang-ir\",\"version\":5,\
+             \"bot\":{{{}}},\"handlers\":[],\
+             \"commands\":[{{\"name\":\"test\",\"path\":[\"test\"],\
+             \"options\":[],\"body\":{}}}],\"stores\":{},\
+             \"command_groups\":[],\"schedules\":[],\"modals\":[],\
+             \"context_menus\":[],\"prefix_commands\":[],\
+             \"reminders\":[],\"histories\":[],\"functions\":[]}}",
+            bot_json, body, stores
+        ))
+        .expect("テストIRを読める");
+        Vm::new(ir, None).expect("VMを作れる")
+    }
+
+    // 💡 アクション列をJSON文字列にする
+    fn actions_json(vm: &Vm) -> String {
+        to_json(&Value::list(vm.actions.clone()))
+            .expect("JSON化できる")
+    }
+
+    #[test]
+    fn env_secret_and_allow_fail_closed() {
+        assert!(is_secret_env_name("DISCORD_TOKEN"));
+        assert!(is_secret_env_name("DATABASE_URL"));
+        assert!(!is_secret_env_name("SABA_ALLOWED_GUILD_IDS"));
+        let bot = "\"env_allow\":[\"SABA_IDS\"],\
+                   \"env_override\":[\"SABA_IDS\"]";
+        for name in ["DISCORD_TOKEN", "OTHER_NAME"] {
+            let body = format!(
+                "[{{\"op\":\"log\",\"value\":{{\"kind\":\"call\",\
+                 \"name\":\"env\",\"args\":[{{\"kind\":\"literal\",\
+                 \"value\":\"{}\"}}]}}}}]",
+                name
+            );
+            let mut vm = host_vm(bot, &body, "[]");
+            assert!(vm
+                .run_command("test", &obj(vec![]), &dry_run_context())
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn http_dry_run_validates_and_returns_200() {
+        let bot = "\"http_allow_hosts\":[\"api.example.com\"],\
+                   \"http_timeout\":5,\"http_max_bytes\":262144";
+        let body = "[{\"op\":\"log\",\"value\":{\"kind\":\"template\",\
+            \"parts\":[{\"kind\":\"property\",\"name\":\"status\",\
+            \"target\":{\"kind\":\"call\",\"name\":\"http_get\",\
+            \"args\":[{\"kind\":\"literal\",\"value\":\
+            \"https://api.example.com/status\"}]}}]}}]";
+        let mut vm = host_vm(bot, body, "[]");
+        run_dry_run(&mut vm).expect("dry-runできる");
+        let out = actions_json(&vm);
+        assert!(out.contains("\"kind\":\"host_call\""));
+        assert!(out.contains("\"text\":\"200\""));
+        for url in [
+            "https://evil.example.net/x",
+            "http://api.example.com/x",
+            "https://127.0.0.1/x",
+        ] {
+            let body = format!(
+                "[{{\"op\":\"expr\",\"value\":{{\"kind\":\"call\",\
+                 \"name\":\"http_get\",\"args\":[{{\"kind\":\"literal\",\
+                 \"value\":\"{}\"}}]}}}}]",
+                url
+            );
+            let mut vm = host_vm(bot, &body, "[]");
+            vm.dry_run = true;
+            assert!(vm
+                .run_command("test", &obj(vec![]), &dry_run_context())
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn leave_guild_requires_declaration() {
+        let body = "[{\"op\":\"action\",\"name\":\"leave_guild\",\
+            \"args\":[{\"kind\":\"var\",\"name\":\"guild\"}],\
+            \"options\":{}}]";
+        let mut vm = host_vm("", body, "[]");
+        assert!(vm
+            .run_command("test", &obj(vec![]), &dry_run_context())
+            .is_err());
+        let mut vm = host_vm("\"guild_leave\":true", body, "[]");
+        run_dry_run(&mut vm).expect("dry-runできる");
+        assert!(actions_json(&vm)
+            .contains("\"kind\":\"action\",\"name\":\"leave_guild\""));
+    }
+
+    #[test]
+    fn role_permission_and_message_effect() {
+        let body = "[{\"op\":\"let\",\"name\":\"sent\",\"value\":\
+            {\"kind\":\"message_effect\",\"stmt\":{\"op\":\"send\",\
+            \"channel\":{\"kind\":\"var\",\"name\":\"channel\"},\
+            \"value\":{\"kind\":\"literal\",\"value\":\"hi\"}}}},\
+            {\"op\":\"log\",\"value\":{\"kind\":\"template\",\"parts\":\
+            [{\"kind\":\"property\",\"name\":\"id\",\"target\":\
+            {\"kind\":\"var\",\"name\":\"sent\"}}]}}]";
+        let mut vm = host_vm("", body, "[]");
+        run_dry_run(&mut vm).expect("dry-runできる");
+        assert!(actions_json(&vm)
+            .contains("\"text\":\"dry-run-message-1\""));
+        assert!(is_host_builtin("has_role"));
+        assert!(is_host_builtin("http_get"));
+        assert!(!is_host_builtin("not_a_builtin"));
+    }
+
+    #[test]
+    fn sqlite_store_round_trip() {
+        let dir = std::env::temp_dir().join(format!(
+            "saba-rust-sqlite-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("一時dirを作れる");
+        let main = dir.join("store.db");
+        let shared = dir.join("shared.db");
+        let stores = "[{\"scope\":\"guild\",\"fields\":[\
+            {\"name\":\"counter\",\"has_default\":true,\"default\":0},\
+            {\"name\":\"shared_note\",\"has_default\":true,\
+            \"default\":\"\",\"shared\":true}]}]";
+        let body = "[{\"op\":\"assign_property\",\"target\":\
+            {\"kind\":\"var\",\"name\":\"guild_store\"},\
+            \"name\":\"counter\",\"assign_op\":\"+=\",\"value\":\
+            {\"kind\":\"literal\",\"value\":1}},\
+            {\"op\":\"log\",\"value\":{\"kind\":\"template\",\"parts\":\
+            [{\"kind\":\"property\",\"name\":\"counter\",\"target\":\
+            {\"kind\":\"var\",\"name\":\"guild_store\"}}]}}]";
+        for want in ["\"text\":\"1\"", "\"text\":\"2\""] {
+            let bot_json = "\"name\":\"t\",\"intents\":[\"guilds\"]";
+            let ir = JsonParser::parse(&format!(
+                "{{\"format\":\"sabalang-ir\",\"version\":5,\
+                 \"bot\":{{{}}},\"handlers\":[],\
+                 \"commands\":[{{\"name\":\"test\",\"path\":[\"test\"],\
+                 \"options\":[],\"body\":{}}}],\"stores\":{},\
+                 \"command_groups\":[],\"schedules\":[],\"modals\":[],\
+                 \"context_menus\":[],\"prefix_commands\":[],\
+                 \"reminders\":[],\"histories\":[],\"functions\":[]}}",
+                bot_json, body, stores
+            ))
+            .expect("テストIRを読める");
+            let mut vm = Vm::new_with_shared(
+                ir,
+                Some(main.clone()),
+                Some(shared.clone()),
+            )
+            .expect("VMを作れる");
+            vm.run_command("test", &obj(vec![]), &dry_run_context())
+                .expect("実行できる");
+            assert!(actions_json(&vm).contains(want), "{}", actions_json(&vm));
+        }
+        let raw = std::fs::read(&main).expect("SQLiteを読める");
+        assert!(raw.starts_with(b"SQLite format 3"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    // 🧪 添字とcatchの意味論（本体・Python参照実装とそろえる）
+    #[test]
+    fn index_and_catch_semantics() {
+        let caught = |body: &str| {
+            format!(
+                r#"{{"op":"try","line":1,"has_catch":true,
+                "catch_name":"error","body":[{}],
+                "catch_body":[{{"op":"log","value":
+                {{"kind":"template","parts":[
+                {{"kind":"property","name":"message","target":
+                {{"kind":"var","name":"error"}}}},"/",
+                {{"kind":"property","name":"line","target":
+                {{"kind":"var","name":"error"}}}}]}}}}],
+                "finally_body":[]}}"#,
+                body
+            )
+        };
+        let idx = |target: &str, index: &str, line: u32| {
+            format!(
+                r#"{{"kind":"index","line":{},"target":{},
+                "index":{}}}"#,
+                line, target, index
+            )
+        };
+        let lit = |value: &str| {
+            format!(r#"{{"kind":"literal","value":{}}}"#, value)
+        };
+        let expr = |value: String, line: u32| {
+            format!(
+                r#"{{"op":"expr","line":{},"value":{}}}"#,
+                line, value
+            )
+        };
+        let list = format!(
+            r#"{{"kind":"list","items":[{},{}]}}"#,
+            lit("10"),
+            lit("20")
+        );
+        let record = format!(
+            r#"{{"kind":"record","items":[["a",{}]]}}"#,
+            lit("1")
+        );
+        let stmts = vec![
+            // 💡 範囲外・欠けたキー・null対象は日本語エラーで受けられる
+            caught(&expr(idx(&list, &lit("5"), 11), 11)),
+            caught(&expr(idx(&record, &lit("\"b\""), 12), 12)),
+            caught(&expr(idx(&lit("null"), &lit("0"), 13), 13)),
+            // 💡 throw文字列・throwレコードはerror.messageへ入る
+            caught(&format!(
+                r#"{{"op":"throw","line":14,"value":{}}}"#,
+                lit("\"やばい\"")
+            )),
+            caught(&format!(
+                r#"{{"op":"throw","line":15,"value":
+                {{"kind":"record","items":[["message",{}]]}}}}"#,
+                lit("\"内側\"")
+            )),
+            caught(&expr(idx(&list, &lit("0.5"), 16), 16)),
+            caught(&expr(idx(&record, &lit("0"), 17), 17)),
+            caught(&expr(idx(&lit("\"あい\""), &lit("-3"), 18), 18)),
+            // 💡 負の添字は巻き戻し、文字列はコードポイント単位
+            format!(
+                r#"{{"op":"log","value":{}}}"#,
+                idx(&list, &lit("-1"), 1)
+            ),
+            format!(
+                r#"{{"op":"log","value":{}}}"#,
+                idx(&lit("\"あ𐮷い\""), &lit("1"), 1)
+            ),
+        ];
+        let body = format!("[{}]", stmts.join(","));
+        let mut vm = host_vm("", &body, "[]");
+        run_dry_run(&mut vm).expect("dry-runできる");
+        let out = actions_json(&vm);
+        for want in [
+            "\"text\":\"添字 5 は範囲外です（2件）。/11\"",
+            "\"text\":\"レコードにキー b がありません。/12\"",
+            "\"text\":\"添字を使えるのはリスト・文字列・レコードです。/13\"",
+            "\"text\":\"やばい/14\"",
+            "\"text\":\"内側/15\"",
+            "\"text\":\"添字は整数にしてください。/16\"",
+            "\"text\":\"レコードのキーは文字列にしてください。/17\"",
+            "\"text\":\"添字 -3 は範囲外です（2件）。/18\"",
+            "\"text\":\"20\"",
+            "\"text\":\"𐮷\"",
+        ] {
+            assert!(
+                out.contains(want),
+                "{} がありません: {}",
+                want,
+                out
+            );
+        }
     }
 }

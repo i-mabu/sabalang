@@ -1,7 +1,7 @@
 // 📌 中間表現のRust実行系
 // 💡 Java方式: .sabaを一度IR（JSON）へコンパイルし、この実行系が同じIRを読む
 // 💡 外部クレートなしでrustcだけで動く形にし、JSONの読み書きも自前で行う
-// 💡 このファイル単体はdry-run専用で、トークンは読まない
+// 💡 このファイル単体はdry-run専用で、トークンは読まない（IR v5対応）
 // 💡 実Discord接続は discord/ のCargoプロジェクトがこのファイルを
 // 💡 include! してVMを再利用する（README.md参照）
 // 💡 使い方: rustc --edition=2021 -O -o saba-vm-rust main.rs
@@ -13,13 +13,14 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::process;
 use std::rc::Rc;
 
 const IR_FORMAT: &str = "sabalang-ir";
 // 💡 対応するIRの版。未知の版は日本語エラーで拒否する
-const SUPPORTED_IR_VERSIONS: [i64; 4] = [1, 2, 3, 4];
+const SUPPORTED_IR_VERSIONS: [i64; 5] = [1, 2, 3, 4, 5];
 // 💡 安全機構: 命令数上限は全実行系で共通
 const MAX_STEPS: usize = 10000;
 // 💡 式とJSONの入れ子の上限（深すぎる入力で落ちないため）
@@ -695,25 +696,45 @@ fn write_json_string(text: &str, out: &mut String) {
 // 📌 制御の流れとエラー
 #[derive(Debug)]
 enum Flow {
-    Error(String),
+    // 💡 行番号はcatchのlineへ渡す（文面には付けない）
+    Error {
+        message: String,
+        line: Option<usize>,
+    },
     Stop,
     Break,
     Continue,
     Return(Value),
-    Throw(Value),
+    Throw {
+        value: Value,
+        line: Option<usize>,
+    },
+}
+
+// 💡 行番号なしの実行時エラーを作る
+fn flow_error(message: String) -> Flow {
+    Flow::Error {
+        message,
+        line: None,
+    }
 }
 
 type VmResult<T> = Result<T, Flow>;
 
 // 💡 日本語エラーで止める
 fn fail<T>(message: String) -> VmResult<T> {
-    Err(Flow::Error(message))
+    Err(flow_error(message))
+}
+
+// 💡 行番号付きの日本語エラーで止める（catchのline用）
+fn fail_at<T>(message: String, line: Option<usize>) -> VmResult<T> {
+    Err(Flow::Error { message, line })
 }
 
 // 💡 終了時に表示する文にする
 fn flow_message(flow: &Flow) -> String {
     match flow {
-        Flow::Error(message) => message.clone(),
+        Flow::Error { message, .. } => message.clone(),
         Flow::Stop => "stopで止まりました。".to_string(),
         Flow::Break => "breakはループの中で使ってください。".to_string(),
         Flow::Continue => {
@@ -722,10 +743,32 @@ fn flow_message(flow: &Flow) -> String {
         Flow::Return(_) => {
             "returnは関数の中で使ってください。".to_string()
         }
-        Flow::Throw(value) => {
+        Flow::Throw { value, .. } => {
             format!("throwされた値です: {}", to_text(value))
         }
     }
+}
+
+// 💡 catch変数へ入れるエラーレコード（本体と同じ形）
+fn catch_record(flow: &Flow, try_line: usize) -> Value {
+    let (message, line) = match flow {
+        Flow::Throw { value, line } => {
+            let message = match value.get("message") {
+                Some(inner) if value.is_object() => to_text(&inner),
+                _ => to_text(value),
+            };
+            (message, line.unwrap_or(try_line))
+        }
+        Flow::Error { message, line } => {
+            (message.clone(), line.unwrap_or(try_line))
+        }
+        _ => (flow_message(flow), try_line),
+    };
+    Value::object(vec![
+        ("message".to_string(), Value::Str(message)),
+        ("line".to_string(), Value::Num(line as f64)),
+        ("filename".to_string(), Value::Str(String::new())),
+    ])
 }
 
 // 📌 IRの項目を読む補助
@@ -754,6 +797,14 @@ fn line_of(value: &Value) -> usize {
     match field(value, "line").as_num() {
         Some(line) if line >= 1.0 => line as usize,
         _ => 1,
+    }
+}
+
+// 💡 行番号を読む（無ければNone。catchでtry文の行へ落とす）
+fn raw_line_of(value: &Value) -> Option<usize> {
+    match field(value, "line").as_num() {
+        Some(line) if line >= 1.0 => Some(line as usize),
+        _ => None,
     }
 }
 
@@ -795,6 +846,46 @@ fn scope_set(scope: &mut Scope, name: &str, value: Value) {
     scope.push((name.to_string(), value));
 }
 
+// 💡 実接続側が実装するホスト境界（dry-runでは未設定）
+trait HostBoundary {
+    fn flush_actions(&mut self, vm: &mut Vm) -> VmResult<()>;
+    fn execute_message(
+        &mut self,
+        vm: &mut Vm,
+        action: &Value,
+    ) -> VmResult<Value>;
+    fn host_call(
+        &mut self,
+        vm: &mut Vm,
+        name: &str,
+        args: &[Value],
+        context: &Value,
+    ) -> VmResult<Option<Value>>;
+    fn action_call(
+        &mut self,
+        vm: &mut Vm,
+        name: &str,
+        args: &[Value],
+        options: &Value,
+        payload: Option<&Value>,
+        context: &Value,
+    ) -> VmResult<()>;
+    fn http_call(
+        &mut self,
+        vm: &mut Vm,
+        method: &str,
+        url: &str,
+        options: &Value,
+    ) -> VmResult<Value>;
+}
+
+// 💡 shared項目と通常項目の対応（代入時に即時反映する）
+#[derive(Clone)]
+struct StoreBucketInfo {
+    bucket: Value,
+    targets: Vec<(String, Value)>,
+}
+
 // 📌 実行系（VM）
 struct Vm {
     ir: Value,
@@ -804,11 +895,30 @@ struct Vm {
     functions: HashMap<String, Value>,
     store_data: Value,
     store_path: Option<PathBuf>,
+    shared_data: Value,
+    shared_store_path: Option<PathBuf>,
+    buckets: Rc<RefCell<Vec<StoreBucketInfo>>>,
+    dry_run: bool,
+    host: Option<Rc<RefCell<dyn HostBoundary>>>,
+    host_counter: usize,
+    message_counter: usize,
+    last_message: Value,
+    rng_state: u32,
 }
 
 impl Vm {
     // 💡 IRを確かめて実行系を作る（未知の版は拒否する）
+    #[allow(dead_code)]
     fn new(ir: Value, store_path: Option<PathBuf>) -> Result<Vm, String> {
+        Self::new_with_shared(ir, store_path, None)
+    }
+
+    // 💡 共有store保存先付きで実行系を作る
+    fn new_with_shared(
+        ir: Value,
+        store_path: Option<PathBuf>,
+        shared_store_path: Option<PathBuf>,
+    ) -> Result<Vm, String> {
         let format = str_field(&ir, "format");
         if format != IR_FORMAT {
             return Err(format!(
@@ -825,7 +935,7 @@ impl Vm {
         };
         if !supported {
             return Err(format!(
-                "中間表現の版に対応していません: {}（対応: 1, 2, 3, 4）。\
+                "中間表現の版に対応していません: {}（対応: 1, 2, 3, 4, 5）。\
                  saba compile で作り直してください。",
                 to_text(&version)
             ));
@@ -835,36 +945,13 @@ impl Vm {
             functions.insert(str_field(&function, "name"), function);
         }
         // 💡 storeは実行系が保持する。保存先はホスト指定時のみ
-        let mut store_data = Value::empty_object();
-        if let Some(path) = &store_path {
-            if path.exists() {
-                let raw = fs::read(path).map_err(|_| {
-                    "storeの保存ファイルを読めません。\
-                     壊れている場合は退避してから再実行してください。"
-                        .to_string()
-                })?;
-                let text = String::from_utf8(raw).map_err(|_| {
-                    "storeの保存ファイルを読めません。\
-                     壊れている場合は退避してから再実行してください。"
-                        .to_string()
-                })?;
-                let parsed =
-                    JsonParser::parse(text.trim_start_matches('\u{feff}'))
-                        .map_err(|_| {
-                            "storeの保存ファイルを読めません。\
-                             壊れている場合は退避してから再実行してください。"
-                                .to_string()
-                        })?;
-                if !parsed.is_object() {
-                    return Err(
-                        "storeの保存ファイルを読めません。\
-                         壊れている場合は退避してから再実行してください。"
-                            .to_string(),
-                    );
-                }
-                store_data = parsed;
-            }
-        }
+        let store_data = load_store_path(&ir, &store_path)?;
+        let shared_data = load_store_path(&ir, &shared_store_path)?;
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u32)
+            .unwrap_or(42)
+            ^ std::process::id();
         let vm = Vm {
             ir,
             actions: Vec::new(),
@@ -873,6 +960,15 @@ impl Vm {
             functions,
             store_data,
             store_path,
+            shared_data,
+            shared_store_path,
+            buckets: Rc::new(RefCell::new(Vec::new())),
+            dry_run: false,
+            host: None,
+            host_counter: 0,
+            message_counter: 0,
+            last_message: Value::Null,
+            rng_state: if seed == 0 { 42 } else { seed },
         };
         // 💡 履歴と未実行リマインダーもホスト指定ファイルへ残す
         vm.histories();
@@ -964,25 +1060,51 @@ impl Vm {
         } else {
             format!("member:{}:{}", guild_text, member_text)
         };
-        let bucket = match self.store_data.get(&key) {
-            Some(value) if value.is_object() => value,
-            _ => {
-                let value = Value::empty_object();
-                self.store_data.set(&key, value.clone());
-                value
-            }
-        };
+        let bucket = Value::empty_object();
+        let mut targets: Vec<(String, Value)> = Vec::new();
         for field_decl in list_field(&decl, "fields") {
             let name = str_field(&field_decl, "name");
-            if bucket.get(&name).is_none() {
+            let shared = bool_field(&field_decl, "shared");
+            if shared && self.host.is_some()
+                && self.shared_store_path.is_none()
+            {
+                return fail(
+                    "共有store項目には SABA_SHARED_STORE_PATH の\
+                     指定が必要です。"
+                        .to_string(),
+                );
+            }
+            let data = if shared {
+                &self.shared_data
+            } else {
+                &self.store_data
+            };
+            let target = match data.get(&key) {
+                Some(value) if value.is_object() => value,
+                _ => {
+                    let value = Value::empty_object();
+                    data.set(&key, value.clone());
+                    value
+                }
+            };
+            if target.get(&name).is_none() {
                 let default = if bool_field(&field_decl, "has_default") {
                     field(&field_decl, "default").deep_clone()
                 } else {
                     Value::Null
                 };
-                bucket.set(&name, default);
+                target.set(&name, default);
             }
+            bucket.set(
+                &name,
+                target.get(&name).unwrap_or(Value::Null),
+            );
+            targets.push((name, target));
         }
+        self.buckets.borrow_mut().push(StoreBucketInfo {
+            bucket: bucket.clone(),
+            targets,
+        });
         Ok(bucket)
     }
 
@@ -1008,35 +1130,33 @@ impl Vm {
 
     // 🔐 保存先はホストが指定した場合だけ書く（プログラムからは見えない）
     fn save_store(&self) -> VmResult<()> {
-        let path = match &self.store_path {
-            Some(path) => path.clone(),
-            None => return Ok(()),
-        };
-        let text = match to_json(&self.store_data) {
-            Ok(text) => text,
-            Err(message) => return fail(message),
-        };
-        #[cfg(unix)]
-        let result = {
-            use std::io::Write as _;
-            use std::os::unix::fs::OpenOptionsExt as _;
-            fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&path)
-                .and_then(|mut file| file.write_all(text.as_bytes()))
-        };
-        #[cfg(not(unix))]
-        let result = fs::write(&path, text.as_bytes());
-        match result {
-            Ok(()) => Ok(()),
-            Err(_) => fail(
-                "storeの保存ファイルへ書けません。\
-                 保存先の権限を確認してください。"
-                    .to_string(),
-            ),
+        if let Some(path) = &self.store_path {
+            save_store_path(&self.ir, path, &self.store_data, false)?;
+        }
+        if let Some(path) = &self.shared_store_path {
+            save_store_path(&self.ir, path, &self.shared_data, true)?;
+        }
+        Ok(())
+    }
+
+    // 💡 storeバケットへの代入を通常・共有先へ即時反映する
+    fn sync_bucket_field(&self, bucket: &Value, name: &str) {
+        let buckets = self.buckets.borrow().clone();
+        for info in buckets.iter().rev() {
+            if !same_object(&info.bucket, bucket) {
+                continue;
+            }
+            for (field_name, target) in &info.targets {
+                if field_name == name {
+                    match bucket.get(name) {
+                        Some(value) => target.set(name, value),
+                        None => {
+                            target.remove(name);
+                        }
+                    }
+                }
+            }
+            return;
         }
     }
 
@@ -1121,12 +1241,25 @@ impl Vm {
         options: &Value,
         scope: &mut Scope,
     ) {
+        self.apply_options_mode(command, options, scope, false)
+    }
+
+    // 💡 スラッシュは任意オプションをnullで埋める（Python版と同等）
+    fn apply_options_mode(
+        &self,
+        command: &Value,
+        options: &Value,
+        scope: &mut Scope,
+        fill_null: bool,
+    ) {
         for option in list_field(command, "options") {
             let name = str_field(&option, "name");
             if let Some(value) = options.get(&name) {
                 scope_set(scope, &name, value);
             } else if bool_field(&option, "has_default") {
                 scope_set(scope, &name, field(&option, "default"));
+            } else if fill_null {
+                scope_set(scope, &name, Value::Null);
             }
         }
     }
@@ -1154,7 +1287,7 @@ impl Vm {
                 continue;
             }
             let mut scope = self.scope(context)?;
-            self.apply_options(&command, options, &mut scope);
+            self.apply_options_mode(&command, options, &mut scope, true);
             self.run_body(&list_field(&command, "body"), &mut scope)?;
             return self.save_store();
         }
@@ -1264,6 +1397,67 @@ impl Vm {
             name,
             suggestion(name, &names)
         ))
+    }
+
+    // 💡 autocomplete関数を評価して候補リストを返す
+    #[allow(dead_code)]
+    fn run_autocomplete(
+        &mut self,
+        function_name: &str,
+        args: &[Value],
+        context: &Value,
+    ) -> VmResult<Vec<Value>> {
+        let function = match self.functions.get(function_name) {
+            Some(function) => function.clone(),
+            None => return Ok(Vec::new()),
+        };
+        let mut scope = self.scope(context)?;
+        for (index, param) in
+            list_field(&function, "params").iter().enumerate()
+        {
+            scope_set(
+                &mut scope,
+                &to_text(param),
+                args.get(index).cloned().unwrap_or(Value::Null),
+            );
+        }
+        let body = list_field(&function, "body");
+        match self.run_stmts(&body, &mut scope) {
+            Ok(()) => Ok(Vec::new()),
+            Err(Flow::Return(value)) => Ok(value.items()),
+            Err(Flow::Stop) => Ok(Vec::new()),
+            Err(flow) => Err(flow),
+        }
+    }
+
+    // 💡 per_guild scheduleをギルドごとに実行する
+    #[allow(dead_code)]
+    fn run_schedule_per_guild(
+        &mut self,
+        name: &str,
+        guilds: &[Value],
+        base_context: &Value,
+    ) -> VmResult<()> {
+        let decl = self
+            .section("schedules")
+            .into_iter()
+            .find(|schedule| str_field(schedule, "name") == name);
+        let per_guild = decl
+            .as_ref()
+            .map(|schedule| bool_field(schedule, "per_guild"))
+            .unwrap_or(false);
+        if !per_guild {
+            return self.run_schedule(name, base_context);
+        }
+        for guild in guilds {
+            let context = Value::empty_object();
+            for (key, value) in base_context.entries() {
+                context.set(&key, value);
+            }
+            context.set("guild", guild.clone());
+            self.run_schedule(name, &context)?;
+        }
+        self.save_store()
     }
 
     // 💡 本体を実行する（stopで終わる）
@@ -1635,6 +1829,10 @@ impl Vm {
         for target in list_field(raw, "allow_targets") {
             targets.push(self.expr(&target, scope)?);
         }
+        let mut attachments: Vec<Value> = Vec::new();
+        for attachment in list_field(raw, "attachments") {
+            attachments.push(host_summary(&self.expr(&attachment, scope)?));
+        }
         Ok(Some(Value::object(vec![
             ("content".to_string(), content),
             ("embeds".to_string(), Value::list(embeds)),
@@ -1657,6 +1855,11 @@ impl Vm {
             ),
             ("allow_mentions".to_string(), Value::list(allow)),
             ("allow_targets".to_string(), Value::list(targets)),
+            ("attachments".to_string(), Value::list(attachments)),
+            (
+                "clear_attachments".to_string(),
+                Value::Bool(bool_field(raw, "clear_attachments")),
+            ),
         ])))
     }
 
@@ -1766,6 +1969,39 @@ impl Vm {
         right: &Value,
         op: &str,
     ) -> VmResult<Value> {
+        // 💡 Python版と同じく文字列・リストの繰り返しも受ける
+        if op == "*" {
+            let repeated = match (left, right) {
+                (Value::Str(text), Value::Num(count)) => {
+                    Some(Value::Str(
+                        text.repeat((*count).max(0.0) as usize),
+                    ))
+                }
+                (Value::Num(count), Value::Str(text)) => {
+                    Some(Value::Str(
+                        text.repeat((*count).max(0.0) as usize),
+                    ))
+                }
+                (Value::List(_), Value::Num(count)) => {
+                    let mut items: Vec<Value> = Vec::new();
+                    for _ in 0..((*count).max(0.0) as usize) {
+                        items.extend(left.items());
+                    }
+                    Some(Value::list(items))
+                }
+                (Value::Num(count), Value::List(_)) => {
+                    let mut items: Vec<Value> = Vec::new();
+                    for _ in 0..((*count).max(0.0) as usize) {
+                        items.extend(right.items());
+                    }
+                    Some(Value::list(items))
+                }
+                _ => None,
+            };
+            if let Some(value) = repeated {
+                return Ok(value);
+            }
+        }
         let a = match left.as_num() {
             Some(value) => value,
             None => {
@@ -1824,8 +2060,7 @@ impl Vm {
                     "ephemeral",
                     Value::Bool(bool_field(stmt, "ephemeral")),
                 );
-                self.actions.push(action);
-                Ok(())
+                self.emit_message(action)
             }
             "log" => {
                 let value = self
@@ -1852,9 +2087,9 @@ impl Vm {
                     .unwrap_or(Value::Null);
                 let action = self.message_action("send", stmt, scope)?;
                 action.set("channel", target_label(&channel));
-                self.actions.push(action);
-                Ok(())
+                self.emit_message(action)
             }
+            "action" => self.run_action_statement(stmt, scope),
             "edit_message" => {
                 let target = self
                     .eval_field(stmt, "target", scope)?
@@ -2038,6 +2273,7 @@ impl Vm {
                     &str_field(stmt, "assign_op"),
                 )?;
                 target.set(&name, value);
+                self.sync_bucket_field(&target, &name);
                 Ok(())
             }
             "assign_index" => {
@@ -2083,6 +2319,7 @@ impl Vm {
                 )?;
                 if target.is_object() {
                     target.set(&to_text(&index), value);
+                    self.sync_bucket_field(&target, &to_text(&index));
                 } else if let Value::List(items) = &target {
                     // 💡 範囲外の正の添字は穴（null）で伸ばす。
                     // 💡 負・非整数・文字列の添字は要素に触れない
@@ -2125,6 +2362,7 @@ impl Vm {
                 }
                 if target.is_object() {
                     target.set(&name, fallback);
+                    self.sync_bucket_field(&target, &name);
                 }
                 Ok(())
             }
@@ -2141,34 +2379,30 @@ impl Vm {
                 let value = self
                     .eval_field(stmt, "value", scope)?
                     .unwrap_or(Value::Null);
-                Err(Flow::Throw(value))
+                Err(Flow::Throw {
+                    value,
+                    line: raw_line_of(stmt),
+                })
             }
             "try" => {
                 let body = list_field(stmt, "body");
                 let mut pending: VmResult<()> =
                     self.run_stmts(&body, scope);
                 if let Err(flow) = &pending {
-                    let flow = match flow {
+                    let caught = match flow {
                         Flow::Stop
                         | Flow::Return(_)
                         | Flow::Break
                         | Flow::Continue => None,
-                        Flow::Throw(value) => Some(Ok(value.clone())),
-                        Flow::Error(message) => {
-                            Some(Err(message.clone()))
+                        Flow::Throw { .. } | Flow::Error { .. } => {
+                            Some(catch_record(flow, line_of(stmt)))
                         }
                     };
-                    if let Some(caught) = flow {
+                    if let Some(value) = caught {
                         if bool_field(stmt, "has_catch") {
                             let catch_name =
                                 str_field(stmt, "catch_name");
                             if !catch_name.is_empty() {
-                                let value = match caught {
-                                    Ok(value) => value,
-                                    Err(message) => {
-                                        Value::Str(message)
-                                    }
-                                };
                                 scope_set(scope, &catch_name, value);
                             }
                             let catch_body =
@@ -2339,14 +2573,34 @@ impl Vm {
                 }
                 Ok(result)
             }
+            "message_effect" => {
+                let stmt = field(expr, "stmt");
+                self.stmt(&stmt, scope)?;
+                Ok(self.last_message.clone())
+            }
             "method" => {
-                // 💡 guild.channel("名前") 等はdry-runでは名前を保持する
-                let _ = self.eval_field(expr, "target", scope)?;
+                let target = self
+                    .eval_field(expr, "target", scope)?
+                    .unwrap_or(Value::Null);
                 let mut args: Vec<Value> = Vec::new();
                 for arg in list_field(expr, "args") {
                     args.push(self.expr(&arg, scope)?);
                 }
                 let name = str_field(expr, "name");
+                match name.as_str() {
+                    "has_role" | "has_any_role" | "has_all_roles"
+                    | "has_permission" | "has_any_permission"
+                    | "has_all_permissions" => {
+                        let context = scope_get(scope, "__context__")
+                            .unwrap_or_else(Value::empty_object);
+                        let mut all = vec![target];
+                        all.extend(args);
+                        return self.role_permission_builtin(
+                            &name, &all, &context,
+                        );
+                    }
+                    _ => {}
+                }
                 let label = match args.first() {
                     Some(value) => to_text(value),
                     None => name.clone(),
@@ -2362,12 +2616,7 @@ impl Vm {
                     .eval_field(expr, "target", scope)?
                     .unwrap_or(Value::Null);
                 let name = str_field(expr, "name");
-                if target.is_object() {
-                    return Ok(target
-                        .get(&name)
-                        .unwrap_or(Value::Null));
-                }
-                if name == "length" {
+                if name == "length" || name == "count" || name == "size" {
                     match &target {
                         Value::List(_) => {
                             return Ok(Value::Num(
@@ -2379,8 +2628,26 @@ impl Vm {
                                 text.chars().count() as f64,
                             ))
                         }
+                        Value::Object(_) => {
+                            return Ok(Value::Num(
+                                target.entries().len() as f64,
+                            ))
+                        }
                         _ => {}
                     }
+                }
+                if target.is_object() {
+                    if let Some(base) = name.strip_suffix("_count") {
+                        let list_name = format!("{}s", base);
+                        let count = target
+                            .get(&list_name)
+                            .map(|value| value.items().len())
+                            .unwrap_or(0);
+                        return Ok(Value::Num(count as f64));
+                    }
+                    return Ok(target
+                        .get(&name)
+                        .unwrap_or(Value::Null));
                 }
                 Ok(Value::Null)
             }
@@ -2421,49 +2688,95 @@ impl Vm {
                 let index = self
                     .eval_field(expr, "index", scope)?
                     .unwrap_or(Value::Null);
+                // 💡 添字エラーは本体と同じ文面で、行番号は別に保持する
+                let line = raw_line_of(expr);
                 match &target {
-                    Value::List(_) => {
+                    Value::Object(_) => {
+                        let Value::Str(key) = &index else {
+                            return fail_at(
+                                "レコードのキーは文字列に\
+                                 してください。"
+                                    .to_string(),
+                                line,
+                            );
+                        };
+                        match target.get(key) {
+                            Some(value) => Ok(value),
+                            None => fail_at(
+                                format!(
+                                    "レコードにキー {} が\
+                                     ありません。",
+                                    key
+                                ),
+                                line,
+                            ),
+                        }
+                    }
+                    Value::List(_) | Value::Str(_) => {
+                        // 💡 真偽値は添字に使えない（数値だけ受ける）
+                        let raw = match index.as_num() {
+                            Some(number)
+                                if number.is_finite()
+                                    && number.fract() == 0.0 =>
+                            {
+                                number
+                            }
+                            _ => {
+                                return fail_at(
+                                    "添字は整数にしてください。"
+                                        .to_string(),
+                                    line,
+                                )
+                            }
+                        };
+                        // 💡 文字列はコードポイント（chars）単位
+                        let chars: Vec<char> = match &target {
+                            Value::Str(text) => {
+                                text.chars().collect()
+                            }
+                            _ => Vec::new(),
+                        };
                         let items = target.items();
-                        let raw = index.as_num().unwrap_or(0.0) as i64;
-                        let position = if raw < 0 {
-                            items.len() as i64 + raw
+                        let length = if matches!(
+                            target,
+                            Value::Str(_)
+                        ) {
+                            chars.len()
                         } else {
-                            raw
+                            items.len()
                         };
-                        if position < 0
-                            || position >= items.len() as i64
+                        if raw < -(length as f64)
+                            || raw >= length as f64
                         {
-                            return fail(format!(
-                                "範囲外です: {}",
-                                raw
-                            ));
+                            return fail_at(
+                                format!(
+                                    "添字 {} は範囲外です\
+                                     （{}件）。",
+                                    format_number(raw),
+                                    length
+                                ),
+                                line,
+                            );
                         }
-                        Ok(items[position as usize].clone())
-                    }
-                    Value::Str(text) => {
-                        let chars: Vec<char> = text.chars().collect();
-                        let raw = index.as_num().unwrap_or(0.0) as i64;
-                        let position = if raw < 0 {
-                            chars.len() as i64 + raw
+                        let mut position = raw as i64;
+                        if position < 0 {
+                            position += length as i64;
+                        }
+                        if matches!(target, Value::Str(_)) {
+                            Ok(Value::Str(
+                                chars[position as usize]
+                                    .to_string(),
+                            ))
                         } else {
-                            raw
-                        };
-                        if position < 0
-                            || position >= chars.len() as i64
-                        {
-                            return fail(format!(
-                                "範囲外です: {}",
-                                raw
-                            ));
+                            Ok(items[position as usize].clone())
                         }
-                        Ok(Value::Str(
-                            chars[position as usize].to_string(),
-                        ))
                     }
-                    Value::Object(_) => Ok(target
-                        .get(&to_text(&index))
-                        .unwrap_or(Value::Null)),
-                    _ => Ok(Value::Null),
+                    _ => fail_at(
+                        "添字を使えるのはリスト・文字列・\
+                         レコードです。"
+                            .to_string(),
+                        line,
+                    ),
                 }
             }
             "binary" => self.binary(expr, scope),
@@ -2569,6 +2882,7 @@ impl Vm {
                 }
             }
             "len" | "count" if args.len() == 1 => match &args[0] {
+                Value::Null => Ok(Value::Num(0.0)),
                 Value::Str(text) => {
                     Ok(Value::Num(text.chars().count() as f64))
                 }
@@ -2801,7 +3115,12 @@ impl Vm {
                 Ok(self.pending_reminders().deep_clone())
             }
             _ => {
-                if let Some(value) = pure_builtin(&name, &args)? {
+                if is_host_builtin(&name) {
+                    let context = scope_get(scope, "__context__")
+                        .unwrap_or_else(Value::empty_object);
+                    return self.host_builtin(&name, &args, &context);
+                }
+                if let Some(value) = self.pure_builtin(&name, &args)? {
                     return Ok(value);
                 }
                 if let Some(function) =
@@ -2878,6 +3197,8 @@ impl Vm {
                 let mut function_names: Vec<String> =
                     self.functions.keys().cloned().collect();
                 function_names.sort();
+                known.extend(HOST_BUILTIN_NAMES.iter().map(|n| n.to_string()));
+                known.extend(["random_int","random_number","chance","choice","random_choice","shuffle"].iter().map(|n| n.to_string()));
                 known.extend(function_names);
                 fail(format!(
                     "中間表現の組み込みに対応していません: {}。{}\
@@ -2887,6 +3208,1293 @@ impl Vm {
                 ))
             }
         }
+    }
+}
+
+// 📌 IR v5ホスト境界（env・http検証・Discord参照・session等）
+// 💡 Python版HOST_BUILTINSと同じ名前一覧
+const HOST_BUILTIN_NAMES: &[&str] = &[
+    "env", "env_list", "env_set", "env_clear", "env_list_add",
+    "env_list_remove", "env_list_reset",
+    "http_get", "http_post", "http_put", "http_patch",
+    "http_delete", "http_head", "http_request",
+    "find_channel", "find_role", "find_member", "fetch_member",
+    "search_members", "list_members", "role_members",
+    "list_roles", "search_roles", "list_channels",
+    "search_channels", "list_categories", "fetch_message",
+    "fetch_messages", "search_messages", "purge_messages",
+    "create_channel", "create_role", "create_dm", "open_dm",
+    "create_invite", "list_invites", "create_webhook",
+    "list_webhooks", "create_thread", "create_forum_post",
+    "list_threads", "find_thread", "create_forum_tag",
+    "list_forum_tags", "start_stage", "stage_instance",
+    "create_scheduled_event", "list_scheduled_events",
+    "find_scheduled_event", "fetch_audit_logs",
+    "create_automod_rule", "list_automod_rules",
+    "create_emoji", "list_emojis", "find_emoji",
+    "create_sticker", "list_stickers", "find_sticker",
+    "create_soundboard_sound", "list_soundboard_sounds",
+    "find_soundboard_sound", "local_file", "spoiler_file",
+    "download_attachment", "first_attachment",
+    "reaction_users", "list_reaction_users", "guild_emoji",
+    "emoji_mention", "has_permission", "has_any_permission",
+    "has_all_permissions", "member_permissions",
+    "bot_permissions", "has_role", "has_any_role",
+    "has_all_roles", "is_owner", "is_administrator",
+    "is_bot_owner", "bot_owner_ids", "list_channel_overwrites",
+    "channel_overwrite", "session_set", "session_get",
+    "session_exists", "session_delete", "session_keys",
+    "invite_join", "invite_leave", "invite_snapshot",
+    "invite_stats", "invite_stats_for", "store_entries",
+    "store_sum", "store_count", "top_members",
+];
+
+// 💡 ホスト組み込みかどうかを判定する
+fn is_host_builtin(name: &str) -> bool {
+    HOST_BUILTIN_NAMES.contains(&name)
+}
+
+// 💡 同じレコード実体かどうか
+fn same_object(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Object(x), Value::Object(y)) => Rc::ptr_eq(x, y),
+        _ => false,
+    }
+}
+
+// 💡 秘密らしいキー名を落として複製する（Python版_host_summary）
+fn host_summary(value: &Value) -> Value {
+    match value {
+        Value::List(_) => Value::list(
+            value.items().iter().map(host_summary).collect(),
+        ),
+        Value::Object(_) => {
+            let out = Value::empty_object();
+            for (key, item) in value.entries() {
+                if matches!(
+                    key.as_str(),
+                    "token" | "authorization" | "bearer" | "secret"
+                ) {
+                    continue;
+                }
+                out.set(&key, host_summary(&item));
+            }
+            out
+        }
+        other => other.clone(),
+    }
+}
+
+// 🔐 秘密らしい環境変数名かどうか（Python版env_configと同等）
+fn is_secret_env_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "DATABASE_URL" | "REDIS_URL" | "AMQP_URL" | "MONGODB_URI"
+            | "MONGO_URL" | "MYSQL_URL" | "POSTGRES_URL"
+            | "POSTGRESQL_URL"
+    ) {
+        return true;
+    }
+    upper.split('_').any(|part| {
+        matches!(
+            part,
+            "TOKEN" | "SECRET" | "PASSWORD" | "PASSWD" | "PRIVATE"
+                | "CREDENTIAL" | "CREDENTIALS" | "KEY" | "AUTH"
+                | "SESSION" | "COOKIE" | "BEARER" | "DSN" | "OAUTH"
+                | "JWT"
+        )
+    })
+}
+
+// 💡 カンマ・空白区切りのリストを重複なしで読む
+fn parse_env_list(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in text.split(|ch: char| {
+        ch == ',' || ch.is_whitespace()
+    }) {
+        if !part.is_empty() && !out.iter().any(|v| v == part) {
+            out.push(part.to_string());
+        }
+    }
+    out
+}
+
+// 💡 env上書き状態の正規化（上限・重複除去）
+fn normalize_env_state(raw: &Value) -> Value {
+    let state = Value::object(vec![
+        ("has_set".to_string(), Value::Bool(false)),
+        ("set".to_string(), Value::Str(String::new())),
+        ("add".to_string(), Value::list(Vec::new())),
+        ("remove".to_string(), Value::list(Vec::new())),
+    ]);
+    if !raw.is_object() {
+        return state;
+    }
+    if bool_field(raw, "has_set") {
+        state.set("has_set", Value::Bool(true));
+        let text: String =
+            to_text(&field(raw, "set")).chars().take(4000).collect();
+        state.set("set", Value::Str(text));
+    }
+    let clean = |value: &Value| -> Vec<Value> {
+        let mut out: Vec<Value> = Vec::new();
+        for item in value.items() {
+            let text = to_text(&item);
+            if text.is_empty()
+                || text.chars().count() > 200
+                || out.iter().any(|v| to_text(v) == text)
+            {
+                continue;
+            }
+            out.push(Value::Str(text));
+            if out.len() >= 1000 {
+                break;
+            }
+        }
+        out
+    };
+    let add = clean(&field(raw, "add"));
+    let remove = clean(&field(raw, "remove"));
+    let kept: Vec<Value> = remove
+        .into_iter()
+        .filter(|item| {
+            !add.iter().any(|v| to_text(v) == to_text(item))
+        })
+        .collect();
+    state.set("add", Value::list(add));
+    state.set("remove", Value::list(kept));
+    state
+}
+
+// 💡 添付ファイル名を取り出す（dry-run記述子用）
+fn attachment_label(arg: &Value) -> String {
+    if arg.is_object() {
+        for key in ["name", "filename", "url"] {
+            let value = field(arg, key);
+            if !matches!(value, Value::Null)
+                && !to_text(&value).is_empty()
+            {
+                return to_text(&value);
+            }
+        }
+        return String::new();
+    }
+    to_text(arg)
+}
+
+// 💡 dry-run添付記述子（Python版と同等）
+fn dry_attachment(name: &str, arg: &Value) -> Value {
+    let label = attachment_label(arg);
+    let normalized = label.replace('\\', "/");
+    let filename = normalized
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|part| !part.is_empty())
+        .unwrap_or("file")
+        .to_string();
+    Value::object(vec![
+        ("id".to_string(), Value::Str("dry-run-attachment".to_string())),
+        ("name".to_string(), Value::Str(filename.clone())),
+        ("filename".to_string(), Value::Str(filename)),
+        ("url".to_string(), Value::Str(label)),
+        ("size".to_string(), Value::Num(0.0)),
+        (
+            "spoiler".to_string(),
+            Value::Bool(name == "spoiler_file"),
+        ),
+    ])
+}
+
+impl Vm {
+    // 💡 bot宣言の文字列リストを読む
+    fn bot_string_list(&self, key: &str) -> Vec<String> {
+        list_field(&field(&self.ir, "bot"), key)
+            .iter()
+            .map(|value| to_text(value))
+            .collect()
+    }
+
+    // 💡 メッセージ系アクションを記録し、戻り値レコードを作る
+    fn emit_message(&mut self, action: Value) -> VmResult<()> {
+        self.message_counter += 1;
+        let channel_id = action
+            .get("channel")
+            .unwrap_or(Value::Null);
+        let embeds = action
+            .get("embeds")
+            .unwrap_or_else(|| Value::list(Vec::new()));
+        let attachments = field(&action, "payload")
+            .get("attachments")
+            .unwrap_or_else(|| Value::list(Vec::new()));
+        let record = Value::object(vec![
+            (
+                "id".to_string(),
+                Value::Str(format!(
+                    "dry-run-message-{}",
+                    self.message_counter
+                )),
+            ),
+            ("content".to_string(), field(&action, "text")),
+            ("channel_id".to_string(), channel_id),
+            ("embeds".to_string(), embeds),
+            ("attachments".to_string(), attachments),
+        ]);
+        if let Some(host) = self.host.clone() {
+            let sent = host.borrow_mut().execute_message(self, &action)?;
+            self.last_message = sent;
+            return Ok(());
+        }
+        self.actions.push(action);
+        self.last_message = record;
+        Ok(())
+    }
+
+    // 💡 溜まったアクションを実接続へ流す
+    fn flush_host(&mut self) -> VmResult<()> {
+        if let Some(host) = self.host.clone() {
+            host.borrow_mut().flush_actions(self)?;
+        }
+        Ok(())
+    }
+
+    // 💡 action文を実行する（leave_guildは宣言必須）
+    fn run_action_statement(
+        &mut self,
+        stmt: &Value,
+        scope: &mut Scope,
+    ) -> VmResult<()> {
+        let name = str_field(stmt, "name");
+        if name == "leave_guild"
+            && !bool_field(&field(&self.ir, "bot"), "guild_leave")
+        {
+            return fail(
+                "leave_guild には bot 宣言の guild_leave enabled が\\
+                 必要です。"
+                    .to_string(),
+            );
+        }
+        let mut args: Vec<Value> = Vec::new();
+        for arg in list_field(stmt, "args") {
+            args.push(self.expr(&arg, scope)?);
+        }
+        let options = Value::empty_object();
+        for (key, expr) in field(stmt, "options").entries() {
+            let value = self.expr(&expr, scope)?;
+            options.set(&key, value);
+        }
+        let payload = self.payload(&field(stmt, "payload"), scope)?;
+        if let Some(host) = self.host.clone() {
+            self.flush_host()?;
+            let context = scope_get(scope, "__context__")
+                .unwrap_or_else(Value::empty_object);
+            return host.borrow_mut().action_call(
+                self,
+                &name,
+                &args,
+                &options,
+                payload.as_ref(),
+                &context,
+            );
+        }
+        self.actions.push(Value::object(vec![
+            ("kind".to_string(), Value::Str("action".to_string())),
+            ("name".to_string(), Value::Str(name)),
+            (
+                "args".to_string(),
+                host_summary(&Value::list(args)),
+            ),
+            ("options".to_string(), host_summary(&options)),
+        ]));
+        Ok(())
+    }
+
+    // 💡 env組み込みの引数名を検査する
+    fn env_name(&self, args: &[Value]) -> VmResult<String> {
+        let name = match args.first() {
+            Some(Value::Str(text)) if !text.is_empty() => text.clone(),
+            _ => {
+                return fail(
+                    "env の1番目は環境変数名にしてください。".to_string(),
+                )
+            }
+        };
+        if is_secret_env_name(&name) {
+            return fail(format!(
+                "環境変数 {} は秘密情報らしい名前のため読めません。",
+                name
+            ));
+        }
+        if self
+            .bot_string_list("env_allow")
+            .iter()
+            .any(|allowed| allowed == &name)
+        {
+            return Ok(name);
+        }
+        fail(format!(
+            "環境変数 {} は bot 宣言の env allow にありません。",
+            name
+        ))
+    }
+
+    // 💡 env上書き状態を読む（無ければ空状態）
+    fn env_state(&self, name: &str) -> Value {
+        let overrides = field(&self.shared_data, "__env_override__");
+        normalize_env_state(&field(&overrides, name))
+    }
+
+    // 💡 env上書き状態を共有storeへ書く
+    fn set_env_state(
+        &mut self,
+        name: &str,
+        state: &Value,
+    ) -> VmResult<()> {
+        if !self
+            .bot_string_list("env_override")
+            .iter()
+            .any(|allowed| allowed == name)
+        {
+            return fail(format!(
+                "環境変数 {} は上書きが許可されていません。",
+                name
+            ));
+        }
+        if self.host.is_some() && self.shared_store_path.is_none() {
+            return fail(
+                "環境変数の上書きには SABA_SHARED_STORE_PATH の\\
+                 指定が必要です。"
+                    .to_string(),
+            );
+        }
+        let overrides =
+            match self.shared_data.get("__env_override__") {
+                Some(value) if value.is_object() => value,
+                _ => {
+                    let value = Value::empty_object();
+                    self.shared_data
+                        .set("__env_override__", value.clone());
+                    value
+                }
+            };
+        overrides.set(name, normalize_env_state(state));
+        Ok(())
+    }
+
+    // 💡 env系組み込みを実行する
+    fn env_builtin(
+        &mut self,
+        name: &str,
+        args: &[Value],
+    ) -> VmResult<Value> {
+        let env_name = self.env_name(args)?;
+        match name {
+            "env" => {
+                let fallback = if args.len() > 1 {
+                    to_text(&args[1])
+                } else {
+                    String::new()
+                };
+                let state = self.env_state(&env_name);
+                if bool_field(&state, "has_set") {
+                    return Ok(Value::Str(to_text(&field(
+                        &state, "set",
+                    ))));
+                }
+                if self.dry_run {
+                    return Ok(Value::Str(fallback));
+                }
+                return Ok(Value::Str(
+                    env::var(&env_name).unwrap_or(fallback),
+                ));
+            }
+            "env_list" => {
+                let state = self.env_state(&env_name);
+                let base = if bool_field(&state, "has_set") {
+                    parse_env_list(&to_text(&field(&state, "set")))
+                } else if self.dry_run {
+                    Vec::new()
+                } else {
+                    parse_env_list(&env::var(&env_name).unwrap_or_default())
+                };
+                let remove: Vec<String> = field(&state, "remove")
+                    .items()
+                    .iter()
+                    .map(|value| to_text(value))
+                    .collect();
+                let mut out: Vec<Value> = Vec::new();
+                for item in base {
+                    if !remove.contains(&item)
+                        && !out.iter().any(|v| to_text(v) == item)
+                    {
+                        out.push(Value::Str(item));
+                    }
+                }
+                for item in field(&state, "add").items() {
+                    let text = to_text(&item);
+                    if !out.iter().any(|v| to_text(v) == text) {
+                        out.push(Value::Str(text));
+                    }
+                }
+                return Ok(Value::list(out));
+            }
+            _ => {}
+        }
+        let mut state = self.env_state(&env_name);
+        match name {
+            "env_set" => {
+                if args.len() < 2 {
+                    return fail(
+                        "env_set の2番目は値にしてください。".to_string(),
+                    );
+                }
+                state.set("has_set", Value::Bool(true));
+                state.set("set", Value::Str(to_text(&args[1])));
+            }
+            "env_clear" | "env_list_reset" => {
+                state = normalize_env_state(&Value::Null);
+            }
+            "env_list_add" | "env_list_remove" => {
+                if args.len() < 2 {
+                    return fail(format!(
+                        "{} の2番目は値にしてください。",
+                        name
+                    ));
+                }
+                let value = to_text(&args[1]);
+                let (add_key, remove_key) =
+                    if name == "env_list_add" {
+                        ("add", "remove")
+                    } else {
+                        ("remove", "add")
+                    };
+                let kept: Vec<Value> = field(&state, remove_key)
+                    .items()
+                    .into_iter()
+                    .filter(|item| to_text(item) != value)
+                    .collect();
+                state.set(remove_key, Value::list(kept));
+                let mut added = field(&state, add_key).items();
+                if !added.iter().any(|item| to_text(item) == value) {
+                    added.push(Value::Str(value));
+                }
+                state.set(add_key, Value::list(added));
+            }
+            _ => {}
+        }
+        self.set_env_state(&env_name, &state)?;
+        Ok(Value::Null)
+    }
+
+    // 💡 session入れ物を読む
+    fn sessions(&self) -> Value {
+        match self.store_data.get("__sessions__") {
+            Some(value) if value.is_object() => value,
+            _ => {
+                let value = Value::empty_object();
+                self.store_data.set("__sessions__", value.clone());
+                value
+            }
+        }
+    }
+
+    // 💡 invite記録入れ物を読む
+    fn invites(&self) -> Value {
+        match self.store_data.get("__invites__") {
+            Some(value) if value.is_object() => value,
+            _ => {
+                let value = Value::empty_object();
+                self.store_data.set("__invites__", value.clone());
+                value
+            }
+        }
+    }
+
+    // 💡 権限・ロールの保有判定（Python版と同等）
+    fn role_permission_builtin(
+        &self,
+        name: &str,
+        args: &[Value],
+        _context: &Value,
+    ) -> VmResult<Value> {
+        if args.is_empty() || !args[0].is_object() {
+            return Ok(Value::Bool(false));
+        }
+        let target = &args[0];
+        if name.contains("permission") {
+            let held: Vec<String> = field(target, "permissions")
+                .items()
+                .iter()
+                .map(|value| to_text(value))
+                .collect();
+            let check = |want: &str| {
+                held.iter()
+                    .any(|have| have == "administrator" || have == want)
+            };
+            if name == "has_permission"
+                || name == "has_any_permission"
+            {
+                return Ok(Value::Bool(
+                    args[1..].iter().any(|want| check(&to_text(want))),
+                ));
+            }
+            return Ok(Value::Bool(
+                args[1..].iter().all(|want| check(&to_text(want))),
+            ));
+        }
+        let mut held: Vec<String> = Vec::new();
+        for role in field(target, "roles").items() {
+            if role.is_object() {
+                held.push(to_text(&field(&role, "id")));
+            } else {
+                held.push(to_text(&role));
+            }
+        }
+        for role_id in field(target, "role_ids").items() {
+            held.push(to_text(&role_id));
+        }
+        let check = |want: &Value| {
+            let id = if want.is_object() {
+                to_text(&field(want, "id"))
+            } else {
+                to_text(want)
+            };
+            held.contains(&id)
+        };
+        if name == "has_role" || name == "has_any_role" {
+            return Ok(Value::Bool(args[1..].iter().any(check)));
+        }
+        Ok(Value::Bool(args[1..].iter().all(check)))
+    }
+
+    // 💡 Bot所有者ID一覧（宣言＋owner_env、dry-runでは実環境を読まない）
+    fn bot_owner_ids(&self) -> Vec<Value> {
+        let bot = field(&self.ir, "bot");
+        let mut out: Vec<Value> = list_field(&bot, "owner_ids")
+            .iter()
+            .map(|value| Value::Str(to_text(value)))
+            .collect();
+        let owner_env = str_field(&bot, "owner_env");
+        if !owner_env.is_empty()
+            && !is_secret_env_name(&owner_env)
+            && !self.dry_run
+        {
+            for item in
+                parse_env_list(&env::var(&owner_env).unwrap_or_default())
+            {
+                out.push(Value::Str(item));
+            }
+        }
+        out
+    }
+
+    // 💡 store_entries等の行を作る（挿入順を保つ）
+    fn store_rows(&self) -> Vec<Value> {
+        let mut rows: Vec<Value> = Vec::new();
+        for (key, bucket) in self.store_data.entries() {
+            if !bucket.is_object() {
+                continue;
+            }
+            let row = Value::empty_object();
+            row.set("id", Value::Str(key));
+            for (field_name, value) in bucket.entries() {
+                if field_name != "id" {
+                    row.set(&field_name, value.deep_clone());
+                }
+            }
+            rows.push(row);
+        }
+        rows
+    }
+
+    // 💡 find系を文脈のギルド情報から探す
+    fn find_in_context(
+        &self,
+        name: &str,
+        args: &[Value],
+        context: &Value,
+    ) -> Option<Value> {
+        let mut guild = field(context, "guild");
+        let mut wanted_index = 0;
+        if !args.is_empty() && args[0].is_object() {
+            guild = args[0].clone();
+            wanted_index = 1;
+        }
+        if !guild.is_object() || args.len() <= wanted_index {
+            return None;
+        }
+        let wanted = to_text(&args[wanted_index]);
+        if wanted.is_empty() {
+            return None;
+        }
+        let key = match name {
+            "find_role" => "roles",
+            "find_member" | "fetch_member" => "members",
+            "find_thread" => "threads",
+            _ => "channels",
+        };
+        for item in field(&guild, key).items() {
+            if to_text(&field(&item, "id")) == wanted
+                || to_text(&field(&item, "name")) == wanted
+            {
+                return Some(item);
+            }
+        }
+        None
+    }
+
+    // 💡 list/search系のdry-run戻り値を文脈から作る
+    fn list_from_context(
+        &self,
+        name: &str,
+        context: &Value,
+    ) -> Vec<Value> {
+        let guild = field(context, "guild");
+        if !guild.is_object() {
+            return Vec::new();
+        }
+        match name {
+            "list_channels" | "search_channels" | "list_categories" => {
+                field(&guild, "channels").items()
+            }
+            "list_roles" | "search_roles" => {
+                field(&guild, "roles").items()
+            }
+            "list_members" | "search_members" => {
+                field(&guild, "members").items()
+            }
+            "list_invites" => field(&guild, "invites").items(),
+            "list_threads" => field(&guild, "threads").items(),
+            _ => Vec::new(),
+        }
+    }
+
+    // 📌 ホスト組み込みを実行する（Python版HOST_BUILTINSと同等）
+    fn host_builtin(
+        &mut self,
+        name: &str,
+        args: &[Value],
+        context: &Value,
+    ) -> VmResult<Value> {
+        if name.starts_with("env") {
+            return self.env_builtin(name, args);
+        }
+        if name.starts_with("http_") {
+            return self.http_builtin(name, args);
+        }
+        match name {
+            "session_set" => {
+                if args.len() < 2 {
+                    return fail(
+                        "session_set にはキーと値が必要です。".to_string(),
+                    );
+                }
+                self.sessions()
+                    .set(&to_text(&args[0]), args[1].deep_clone());
+                return Ok(Value::Null);
+            }
+            "session_get" => {
+                if args.is_empty() {
+                    return fail(
+                        "session_get にはキーが必要です。".to_string(),
+                    );
+                }
+                if let Some(value) =
+                    self.sessions().get(&to_text(&args[0]))
+                {
+                    return Ok(value.deep_clone());
+                }
+                if args.len() > 1 {
+                    return Ok(args[1].deep_clone());
+                }
+                return Ok(Value::Null);
+            }
+            "session_exists" => {
+                if args.is_empty() {
+                    return Ok(Value::Bool(false));
+                }
+                return Ok(Value::Bool(
+                    self.sessions().get(&to_text(&args[0])).is_some(),
+                ));
+            }
+            "session_delete" => {
+                if args.is_empty() {
+                    return Ok(Value::Bool(false));
+                }
+                return Ok(Value::Bool(
+                    self.sessions().remove(&to_text(&args[0])).is_some(),
+                ));
+            }
+            "session_keys" => {
+                let mut keys: Vec<String> = self
+                    .sessions()
+                    .entries()
+                    .into_iter()
+                    .map(|(key, _)| key)
+                    .collect();
+                keys.sort();
+                return Ok(Value::list(
+                    keys.into_iter().map(Value::Str).collect(),
+                ));
+            }
+            "invite_snapshot" => {
+                let mut guild = field(context, "guild");
+                if !args.is_empty() && args[0].is_object() {
+                    guild = args[0].clone();
+                }
+                let rows = field(&guild, "invites").items();
+                let guild_id = to_text(&field(&guild, "id"));
+                self.invites()
+                    .set(&guild_id, Value::list(rows.clone()));
+                return Ok(Value::list(rows));
+            }
+            "invite_join" | "invite_leave" => {
+                let member = args.first().cloned().unwrap_or(Value::Null);
+                let invite = args.get(1).cloned().unwrap_or(Value::Null);
+                let record = Value::object(vec![
+                    ("member".to_string(), host_summary(&member)),
+                    ("invite".to_string(), host_summary(&invite)),
+                ]);
+                let mut records =
+                    field(&self.invites(), name).items();
+                records.push(record.clone());
+                self.invites().set(name, Value::list(records));
+                return Ok(record);
+            }
+            "invite_stats" | "invite_stats_for" => {
+                let joins = field(&self.invites(), "invite_join").items();
+                let leaves =
+                    field(&self.invites(), "invite_leave").items();
+                return Ok(Value::object(vec![
+                    (
+                        "joins".to_string(),
+                        Value::Num(joins.len() as f64),
+                    ),
+                    (
+                        "leaves".to_string(),
+                        Value::Num(leaves.len() as f64),
+                    ),
+                    ("records".to_string(), Value::list(joins)),
+                ]));
+            }
+            "has_permission" | "has_any_permission"
+            | "has_all_permissions" | "has_role" | "has_any_role"
+            | "has_all_roles" => {
+                return self.role_permission_builtin(name, args, context);
+            }
+            "member_permissions" => {
+                if !args.is_empty() && args[0].is_object() {
+                    return Ok(Value::list(
+                        field(&args[0], "permissions").items(),
+                    ));
+                }
+                return Ok(Value::list(Vec::new()));
+            }
+            "bot_permissions" => {
+                return Ok(Value::list(
+                    field(&field(context, "bot"), "permissions").items(),
+                ));
+            }
+            "is_owner" | "is_administrator" | "is_bot_owner" => {
+                let target = if args.is_empty() {
+                    field(context, "author")
+                } else {
+                    args[0].clone()
+                };
+                if name == "is_administrator" {
+                    return self.role_permission_builtin(
+                        "has_permission",
+                        &[
+                            target,
+                            Value::Str("administrator".to_string()),
+                        ],
+                        context,
+                    );
+                }
+                let target_id = if target.is_object() {
+                    to_text(&field(&target, "id"))
+                } else {
+                    to_text(&target)
+                };
+                if name == "is_owner" {
+                    return Ok(Value::Bool(
+                        to_text(&field(
+                            &field(context, "guild"),
+                            "owner_id",
+                        )) == target_id,
+                    ));
+                }
+                return Ok(Value::Bool(
+                    self.bot_owner_ids()
+                        .iter()
+                        .any(|id| to_text(id) == target_id),
+                ));
+            }
+            "bot_owner_ids" => {
+                return Ok(Value::list(self.bot_owner_ids()));
+            }
+            "store_entries" | "top_members" => {
+                return Ok(Value::list(self.store_rows()));
+            }
+            "store_count" => {
+                return Ok(Value::Num(self.store_rows().len() as f64));
+            }
+            "store_sum" => {
+                let field_name = args
+                    .last()
+                    .map(|value| to_text(value))
+                    .unwrap_or_default();
+                let total: f64 = self
+                    .store_rows()
+                    .iter()
+                    .map(|row| {
+                        field(row, &field_name)
+                            .as_num()
+                            .unwrap_or(0.0)
+                    })
+                    .sum();
+                return Ok(Value::Num(total));
+            }
+            "local_file" | "spoiler_file" | "download_attachment" => {
+                if let Some(host) = self.host.clone() {
+                    self.flush_host()?;
+                    if let Some(value) =
+                        host.borrow_mut().host_call(
+                            self, name, args, context,
+                        )?
+                    {
+                        return Ok(value);
+                    }
+                }
+                let arg = args.first().cloned().unwrap_or(Value::Null);
+                return Ok(dry_attachment(name, &arg));
+            }
+            "first_attachment" => {
+                let attachments =
+                    field(&field(context, "message"), "attachments")
+                        .items();
+                return Ok(attachments
+                    .first()
+                    .cloned()
+                    .unwrap_or(Value::Null));
+            }
+            "list_channel_overwrites" => {
+                if !args.is_empty() && args[0].is_object() {
+                    return Ok(Value::list(
+                        field(&args[0], "overwrites").items(),
+                    ));
+                }
+                return Ok(Value::list(Vec::new()));
+            }
+            "channel_overwrite" => {
+                if args.len() >= 2 && args[0].is_object() {
+                    for item in field(&args[0], "overwrites").items() {
+                        if to_text(&field(&item, "id"))
+                            == to_text(&args[1])
+                        {
+                            return Ok(item);
+                        }
+                    }
+                }
+                return Ok(Value::Null);
+            }
+            _ => {}
+        }
+        if name.starts_with("find_") || name == "fetch_member" {
+            if let Some(found) =
+                self.find_in_context(name, args, context)
+            {
+                return Ok(found);
+            }
+            if let Some(host) = self.host.clone() {
+                self.flush_host()?;
+                if let Some(value) =
+                    host.borrow_mut().host_call(self, name, args, context)?
+                {
+                    return Ok(value);
+                }
+            }
+            return Ok(Value::Null);
+        }
+        if name.starts_with("list_")
+            || name.starts_with("search_")
+            || name == "role_members"
+            || name == "reaction_users"
+        {
+            if let Some(host) = self.host.clone() {
+                self.flush_host()?;
+                if let Some(value) =
+                    host.borrow_mut().host_call(self, name, args, context)?
+                {
+                    return Ok(value);
+                }
+            }
+            return Ok(Value::list(
+                self.list_from_context(name, context),
+            ));
+        }
+        if name == "fetch_message" {
+            if let Some(host) = self.host.clone() {
+                self.flush_host()?;
+                if let Some(value) =
+                    host.borrow_mut().host_call(self, name, args, context)?
+                {
+                    return Ok(value);
+                }
+            }
+            return Ok(field(context, "message"));
+        }
+        if name == "fetch_messages" || name == "search_messages" {
+            if let Some(host) = self.host.clone() {
+                self.flush_host()?;
+                if let Some(value) =
+                    host.borrow_mut().host_call(self, name, args, context)?
+                {
+                    return Ok(value);
+                }
+            }
+            return Ok(Value::list(vec![field(context, "message")]));
+        }
+        if let Some(host) = self.host.clone() {
+            self.flush_host()?;
+            if let Some(value) =
+                host.borrow_mut().host_call(self, name, args, context)?
+            {
+                return Ok(value);
+            }
+            return fail(format!(
+                "{} はこの実行系の実接続では未対応です。\\
+                 Python版ではそのまま実行できます。",
+                name
+            ));
+        }
+        self.host_counter += 1;
+        let label = args
+            .last()
+            .map(|value| to_text(value))
+            .unwrap_or_else(|| name.to_string());
+        self.actions.push(Value::object(vec![
+            ("kind".to_string(), Value::Str("host_call".to_string())),
+            ("name".to_string(), Value::Str(name.to_string())),
+            (
+                "args".to_string(),
+                host_summary(&Value::list(args.to_vec())),
+            ),
+        ]));
+        Ok(Value::object(vec![
+            (
+                "id".to_string(),
+                Value::Str(format!(
+                    "dry-run-{}-{}",
+                    name, self.host_counter
+                )),
+            ),
+            ("name".to_string(), Value::Str(label)),
+            (
+                "code".to_string(),
+                Value::Str(format!("dry-run-{}", self.host_counter)),
+            ),
+            (
+                "url".to_string(),
+                Value::Str(format!(
+                    "https://discord.com/dry-run/{}",
+                    name
+                )),
+            ),
+        ]))
+    }
+}
+
+// 📌 IR v5 HTTP検証（許可ホスト・SSRF対策、Python版http_clientと同等）
+// 💡 接続先を表す解析済みURL（実接続側で使う）
+#[derive(Clone)]
+#[allow(dead_code)]
+struct ParsedHttpUrl {
+    scheme: String,
+    host: String,
+    port: Option<u16>,
+    local: bool,
+}
+
+// 💡 ローカルホストかどうか
+fn is_local_http_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") {
+        return true;
+    }
+    match lower.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip.is_loopback(),
+        Err(_) => false,
+    }
+}
+
+// 💡 http_allow_localの完全一致かどうか
+fn local_http_allowed(
+    entries: &[String],
+    host: &str,
+    port: u16,
+) -> bool {
+    let lower = host.to_ascii_lowercase();
+    for entry in entries {
+        let text = entry.trim();
+        let (entry_host, entry_port) =
+            if let Some(rest) = text.strip_prefix('[') {
+                match rest.split_once(']') {
+                    Some((h, tail)) => (
+                        h.to_string(),
+                        tail.strip_prefix(':')
+                            .and_then(|p| p.parse::<u16>().ok()),
+                    ),
+                    None => continue,
+                }
+            } else {
+                match text.rsplit_once(':') {
+                    Some((h, p)) => {
+                        (h.to_string(), p.parse::<u16>().ok())
+                    }
+                    None => continue,
+                }
+            };
+        if entry_port != Some(port) {
+            continue;
+        }
+        if !is_local_http_host(&entry_host) {
+            continue;
+        }
+        if entry_host.to_ascii_lowercase() == lower {
+            return true;
+        }
+    }
+    false
+}
+
+// 💡 公開ホスト名として妥当かどうか
+fn valid_public_hostname(host: &str) -> bool {
+    if host.len() > 253 || !host.contains('.') {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.chars().all(|ch| {
+                ch.is_ascii_alphanumeric() || ch == '-'
+            })
+    })
+}
+
+// 🔐 URLを検証する（dry-runでも行う）
+fn validate_http_url(
+    raw: &str,
+    allow_hosts: &[String],
+    allow_local: &[String],
+    allow_http: bool,
+) -> VmResult<ParsedHttpUrl> {
+    if raw.is_empty()
+        || raw.chars().count() > 2048
+        || raw.chars().any(|ch| (ch as u32) < 0x20)
+    {
+        return fail("http のURLが不正です。".to_string());
+    }
+    let (scheme, rest) = match raw.split_once("://") {
+        Some((scheme, rest)) => (scheme.to_ascii_lowercase(), rest),
+        None => return fail("http のURLが不正です。".to_string()),
+    };
+    if scheme != "https" && scheme != "http" {
+        return fail(
+            "http は https（許可時のみhttp）だけを使えます。".to_string(),
+        );
+    }
+    let authority =
+        rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return fail("http のURLに認証情報を含められません。".to_string());
+    }
+    let (host, port) = if let Some(inner) =
+        authority.strip_prefix('[')
+    {
+        match inner.split_once(']') {
+            Some((host, tail)) => {
+                if tail.is_empty() {
+                    (host.to_string(), None)
+                } else if let Some(port) = tail.strip_prefix(':') {
+                    match port.parse::<u16>() {
+                        Ok(port) if port > 0 => {
+                            (host.to_string(), Some(port))
+                        }
+                        _ => {
+                            return fail(
+                                "http のポートが不正です。".to_string(),
+                            )
+                        }
+                    }
+                } else {
+                    return fail("http のURLが不正です。".to_string());
+                }
+            }
+            None => return fail("http のURLが不正です。".to_string()),
+        }
+    } else if authority.matches(':').count() == 1 {
+        let (host, port) = authority.rsplit_once(':').unwrap();
+        match port.parse::<u16>() {
+            Ok(port) if port > 0 => (host.to_string(), Some(port)),
+            _ => return fail("http のポートが不正です。".to_string()),
+        }
+    } else if authority.contains(':') {
+        return fail("http のURLが不正です。".to_string());
+    } else {
+        (authority.to_string(), None)
+    };
+    if host.is_empty() {
+        return fail("http のホストがありません。".to_string());
+    }
+    let effective_port = port.unwrap_or(if scheme == "https" {
+        443
+    } else {
+        80
+    });
+    let local = is_local_http_host(&host);
+    if local {
+        if local_http_allowed(allow_local, &host, effective_port) {
+            return Ok(ParsedHttpUrl {
+                scheme,
+                host,
+                port,
+                local: true,
+            });
+        }
+        return fail(
+            "ローカルへのhttpは bot 宣言の http allow_local に\\
+             完全一致する宛先だけ許可されます。"
+                .to_string(),
+        );
+    }
+    if scheme == "http" && !allow_http {
+        return fail(
+            "http（平文）は bot 宣言の http allow_http が必要です。"
+                .to_string(),
+        );
+    }
+    let lower = host.to_ascii_lowercase();
+    if [".local", ".internal", ".home", ".lan"]
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
+    {
+        return fail("内部向けホストへのhttpは使えません。".to_string());
+    }
+    if lower.parse::<std::net::IpAddr>().is_ok() {
+        return fail("IP直接指定のhttpは使えません。".to_string());
+    }
+    if !valid_public_hostname(&lower) {
+        return fail("http のホスト名が不正です。".to_string());
+    }
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    if effective_port != default_port {
+        return fail(
+            "公開ホストへのhttpは標準ポートだけ使えます。".to_string(),
+        );
+    }
+    let allowed = allow_hosts.iter().any(|pattern| {
+        let pattern = pattern.trim().to_ascii_lowercase();
+        if let Some(suffix) = pattern.strip_prefix("*.") {
+            lower.len() > suffix.len() + 1
+                && lower.ends_with(&format!(".{}", suffix))
+        } else {
+            lower == pattern
+        }
+    });
+    if !allowed {
+        return fail(format!(
+            "ホスト {} は bot 宣言の http allow にありません。",
+            lower
+        ));
+    }
+    Ok(ParsedHttpUrl {
+        scheme,
+        host: lower,
+        port,
+        local: false,
+    })
+}
+
+impl Vm {
+    // 💡 bot宣言からhttp検証条件を読む
+    fn http_policy(&self) -> (Vec<String>, Vec<String>, bool) {
+        let bot = field(&self.ir, "bot");
+        (
+            self.bot_string_list("http_allow_hosts"),
+            self.bot_string_list("http_allow_local"),
+            bool_field(&bot, "http_allow_http"),
+        )
+    }
+
+    // 💡 http組み込みを実行する（検証はdry-runでも行う）
+    fn http_builtin(
+        &mut self,
+        name: &str,
+        args: &[Value],
+    ) -> VmResult<Value> {
+        let (method, url_index) = if name == "http_request" {
+            let method = args
+                .first()
+                .map(|value| to_text(value).to_ascii_uppercase())
+                .unwrap_or_default();
+            (method, 1)
+        } else {
+            (name[5..].to_ascii_uppercase(), 0)
+        };
+        if !matches!(
+            method.as_str(),
+            "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD"
+        ) {
+            return fail(format!(
+                "http のメソッド {} は使えません。",
+                method
+            ));
+        }
+        let url = match args.get(url_index) {
+            Some(Value::Str(text)) => text.clone(),
+            _ => {
+                return fail(
+                    "http のURLは文字列にしてください。".to_string(),
+                )
+            }
+        };
+        let options = args
+            .get(url_index + 1)
+            .cloned()
+            .unwrap_or_else(Value::empty_object);
+        let (allow_hosts, allow_local, allow_http) =
+            self.http_policy();
+        validate_http_url(&url, &allow_hosts, &allow_local, allow_http)?;
+        if self.dry_run || self.host.is_none() {
+            self.actions.push(Value::object(vec![
+                ("kind".to_string(), Value::Str("host_call".to_string())),
+                ("name".to_string(), Value::Str(name.to_string())),
+                (
+                    "args".to_string(),
+                    Value::list(vec![
+                        Value::Str(url.clone()),
+                        host_summary(&options),
+                    ]),
+                ),
+            ]));
+            return Ok(Value::object(vec![
+                ("ok".to_string(), Value::Bool(true)),
+                ("status".to_string(), Value::Num(200.0)),
+                ("json".to_string(), Value::empty_object()),
+                ("text".to_string(), Value::Str(String::new())),
+                ("headers".to_string(), Value::empty_object()),
+                ("url".to_string(), Value::Str(url)),
+                ("bytes".to_string(), Value::Num(0.0)),
+            ]));
+        }
+        self.flush_host()?;
+        let host = self.host.clone().unwrap();
+        let result = host.borrow_mut().http_call(self, &method, &url, &options);
+        result
     }
 }
 
@@ -2952,7 +4560,61 @@ fn index_get(target: &Value, key: &str) -> Option<Value> {
 }
 
 // 💡 純粋な組み込みの本体
+// 💡 テスト等から使う純粋な組み込み（乱数は決定的に初期化する）
+#[allow(dead_code)]
 fn pure_builtin(name: &str, args: &[Value]) -> VmResult<Option<Value>> {
+    let mut vm = Vm {
+        ir: Value::empty_object(),
+        actions: Vec::new(),
+        steps: 0,
+        depth: 0,
+        functions: HashMap::new(),
+        store_data: Value::empty_object(),
+        store_path: None,
+        shared_data: Value::empty_object(),
+        shared_store_path: None,
+        buckets: Rc::new(RefCell::new(Vec::new())),
+        dry_run: false,
+        host: None,
+        host_counter: 0,
+        message_counter: 0,
+        last_message: Value::Null,
+        rng_state: 42,
+    };
+    vm.pure_builtin(name, args)
+}
+
+impl Vm {
+    // 💡 Python版と同じ乱数列を1つ進める
+    fn next_random(&mut self) -> f64 {
+        if self.rng_state == 0 {
+            self.rng_state = 42;
+        }
+        self.rng_state = self.rng_state.wrapping_add(0x6D2B79F5);
+        let mut value = self.rng_state;
+        value = (value ^ (value >> 15)).wrapping_mul(value | 1);
+        value ^= value.wrapping_add(
+            (value ^ (value >> 7)).wrapping_mul(value | 61),
+        );
+        ((value ^ (value >> 14)) as f64) / 4294967296.0
+    }
+
+    // 💡 dry-runでは固定時刻、それ以外は現在時刻を返す
+    fn now_seconds(&self) -> f64 {
+        if self.dry_run {
+            // 💡 2026-01-01T00:00:00Z
+            1767225600.0
+        } else {
+            now_seconds()
+        }
+    }
+
+    // 📌 純粋な組み込みの本体
+    fn pure_builtin(
+        &mut self,
+        name: &str,
+        args: &[Value],
+    ) -> VmResult<Option<Value>> {
     let t = |value: &Value| to_text(value);
     let n = |value: &Value| js_number(value);
     let text_list = |items: Vec<String>| {
@@ -3363,13 +5025,17 @@ fn pure_builtin(name: &str, args: &[Value]) -> VmResult<Option<Value>> {
         "dict_set" | "set_value" if args.len() == 3 => {
             if args[0].is_object() {
                 args[0].set(&t(&args[1]), args[2].clone());
+                self.sync_bucket_field(&args[0], &t(&args[1]));
             }
             args[0].clone()
         }
         "dict_remove" | "remove_key" | "delete_key"
             if args.len() == 2 =>
         {
-            args[0].remove(&t(&args[1])).unwrap_or(Value::Null)
+            let removed =
+                args[0].remove(&t(&args[1])).unwrap_or(Value::Null);
+            self.sync_bucket_field(&args[0], &t(&args[1]));
+            removed
         }
         "dict_has" | "has_key" if args.len() == 2 => {
             Value::Bool(index_get(&args[0], &t(&args[1])).is_some())
@@ -3525,6 +5191,45 @@ fn pure_builtin(name: &str, args: &[Value]) -> VmResult<Option<Value>> {
                 total
             })
         }
+        "random_int" if args.len() == 2 => {
+            let mut low = n(&args[0]).ceil();
+            let mut high = n(&args[1]).floor();
+            if high < low {
+                std::mem::swap(&mut low, &mut high);
+            }
+            Value::Num(
+                low + (self.next_random() * (high - low + 1.0)).floor(),
+            )
+        }
+        "random_number" if args.is_empty() => {
+            Value::Num(self.next_random())
+        }
+        "random_number" if args.len() == 2 => Value::Num(
+            n(&args[0])
+                + self.next_random() * (n(&args[1]) - n(&args[0])),
+        ),
+        "chance" if args.len() == 1 => {
+            Value::Bool(self.next_random() * 100.0 < n(&args[0]))
+        }
+        "choice" | "random_choice" if args.len() == 1 => {
+            let items = args[0].items();
+            if items.is_empty() {
+                Value::Null
+            } else {
+                let pos = (self.next_random() * items.len() as f64)
+                    as usize
+                    % items.len();
+                items[pos].clone()
+            }
+        }
+        "shuffle" if args.len() == 1 => {
+            let mut items = args[0].items();
+            for i in (1..items.len()).rev() {
+                let j = (self.next_random() * (i + 1) as f64) as usize;
+                items.swap(i, j);
+            }
+            Value::list(items)
+        }
         // 📌 日時組み込み
         "now" | "now_text" | "today" | "current_time"
             if args.len() <= 1 =>
@@ -3534,7 +5239,7 @@ fn pure_builtin(name: &str, args: &[Value]) -> VmResult<Option<Value>> {
             } else {
                 t(&args[0])
             };
-            let record = datetime_record(now_seconds(), &zone);
+            let record = datetime_record(self.now_seconds(), &zone);
             match name {
                 "now" => record,
                 "now_text" => field(&record, "iso"),
@@ -3544,7 +5249,7 @@ fn pure_builtin(name: &str, args: &[Value]) -> VmResult<Option<Value>> {
         }
         "timestamp" if args.len() <= 1 => {
             if args.is_empty() {
-                Value::Num(now_seconds().floor())
+                Value::Num(self.now_seconds().floor())
             } else {
                 Value::Num(
                     parse_moment(&args[0], "Asia/Tokyo")?.floor(),
@@ -3646,14 +5351,14 @@ fn pure_builtin(name: &str, args: &[Value]) -> VmResult<Option<Value>> {
                 _ => Value::Bool(
                     to_text(&field(&record, "date"))
                         == to_text(&field(
-                            &datetime_record(now_seconds(), &zone),
+                            &datetime_record(self.now_seconds(), &zone),
                             "date",
                         )),
                 ),
             }
         }
         "time_until" if args.len() == 1 => Value::Num(
-            (parse_moment(&args[0], "Asia/Tokyo")? - now_seconds())
+            (parse_moment(&args[0], "Asia/Tokyo")? - self.now_seconds())
                 .trunc(),
         ),
         "duration_text" if args.len() == 1 => {
@@ -3687,6 +5392,8 @@ fn pure_builtin(name: &str, args: &[Value]) -> VmResult<Option<Value>> {
 }
 
 // 💡 3桁区切りの数値表記（en-US）
+}
+
 fn group_number(value: f64, digits: usize) -> String {
     if !value.is_finite() {
         return format_number(value);
@@ -4079,89 +5786,851 @@ fn parse_number(value: &Value) -> VmResult<f64> {
     }
 }
 
+// 📌 store保存（JSON従来互換・SQLiteはPython版と同じ表）
+// 💡 SQLite指定かどうか
+fn is_sqlite_path(path: &Path) -> bool {
+    let text = path.to_string_lossy().to_ascii_lowercase();
+    text.ends_with(".db")
+        || text.ends_with(".sqlite")
+        || text.ends_with(".sqlite3")
+}
+
+// 💡 宣言済みstore項目を読む
+fn store_field_defs(ir: &Value) -> Vec<Value> {
+    let mut defs: Vec<Value> = Vec::new();
+    for store in list_field(ir, "stores") {
+        let scope = str_field(&store, "scope");
+        for field_decl in list_field(&store, "fields") {
+            let def = field_decl.deep_clone();
+            def.set("scope", Value::Str(scope.clone()));
+            defs.push(def);
+        }
+    }
+    defs
+}
+
+// 💡 storeキーからscopeとscope_idへ分ける
+fn store_scope_of(key: &str) -> Option<(String, String)> {
+    if key == "global" {
+        return Some(("global".to_string(), "global".to_string()));
+    }
+    if let Some(id) = key.strip_prefix("guild:") {
+        return Some(("guild".to_string(), id.to_string()));
+    }
+    if let Some(id) = key.strip_prefix("member:") {
+        return Some(("member".to_string(), id.to_string()));
+    }
+    None
+}
+
+// 💡 scopeとscope_idからstoreキーへ戻す
+fn store_key_of(scope: &str, scope_id: &str) -> Option<String> {
+    match scope {
+        "global" => Some("global".to_string()),
+        "guild" => Some(format!("guild:{}", scope_id)),
+        "member" => Some(format!("member:{}", scope_id)),
+        _ => None,
+    }
+}
+
+// 💡 JSON保存先を読む（無ければ空、壊れていれば明示エラー）
+fn load_json_store(path: &Path) -> Result<Value, String> {
+    match fs::read_to_string(path) {
+        Ok(text) => {
+            let value = JsonParser::parse(
+                text.trim_start_matches('\u{feff}'),
+            )
+            .map_err(|message| {
+                format!("store保存先を読めません: {}", message)
+            })?;
+            if value.is_object() {
+                Ok(value)
+            } else {
+                Err("store保存先の形式が不正です。".to_string())
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Ok(Value::empty_object())
+        }
+        Err(_) => Err(format!(
+            "store保存先を読めません: {}",
+            path.display()
+        )),
+    }
+}
+
+// 💡 JSONへ原子的に書く（権限600）
+fn save_json_store(path: &Path, data: &Value) -> VmResult<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|_| {
+                flow_error(format!(
+                    "store保存先のフォルダを作れません: {}",
+                    parent.display()
+                ))
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(
+                    parent,
+                    fs::Permissions::from_mode(0o700),
+                );
+            }
+        }
+    }
+    let text = to_json(data).map_err(flow_error)?;
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, text).map_err(|_| {
+        flow_error(format!(
+            "store保存先へ書けません: {}",
+            path.display()
+        ))
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(
+            &tmp,
+            fs::Permissions::from_mode(0o600),
+        );
+    }
+    fs::rename(&tmp, path).map_err(|_| {
+        flow_error(format!(
+            "store保存先へ書けません: {}",
+            path.display()
+        ))
+    })
+}
+
+// 💡 保存先を読む（SQLiteは黙ってJSONへ落とさない）
+fn load_store_path(
+    ir: &Value,
+    path: &Option<PathBuf>,
+) -> Result<Value, String> {
+    let Some(path) = path else {
+        return Ok(Value::empty_object());
+    };
+    if is_sqlite_path(path) {
+        return sqlite_load(ir, path)
+            .map_err(|message| flow_message(&message));
+    }
+    load_json_store(path)
+}
+
+// 💡 保存先へ書く（shared側は共有項目とenv上書きのみ）
+fn save_store_path(
+    ir: &Value,
+    path: &Path,
+    data: &Value,
+    shared: bool,
+) -> VmResult<()> {
+    if is_sqlite_path(path) {
+        return sqlite_save(ir, path, data, shared);
+    }
+    save_json_store(path, data)
+}
+
+// 📌 SQLite（システムlibsqlite3をdlopenし、依存を増やさない）
+#[cfg(unix)]
+mod sqlite_ffi {
+    use std::ffi::{c_char, c_int, c_void, CString};
+
+    // 💡 dlopen/dlsymの宣言
+    extern "C" {
+        fn dlopen(filename: *const c_char, flag: c_int)
+            -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char)
+            -> *mut c_void;
+    }
+
+    // 💡 sqlite3関数の型
+    pub type OpenFn = unsafe extern "C" fn(
+        *const c_char,
+        *mut *mut c_void,
+    ) -> c_int;
+    pub type CloseFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+    pub type ExecFn = unsafe extern "C" fn(
+        *mut c_void,
+        *const c_char,
+        *mut c_void,
+        *mut c_void,
+        *mut *mut c_char,
+    ) -> c_int;
+    pub type PrepareFn = unsafe extern "C" fn(
+        *mut c_void,
+        *const c_char,
+        c_int,
+        *mut *mut c_void,
+        *mut *const c_char,
+    ) -> c_int;
+    pub type StepFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+    pub type FinalizeFn =
+        unsafe extern "C" fn(*mut c_void) -> c_int;
+    pub type BindTextFn = unsafe extern "C" fn(
+        *mut c_void,
+        c_int,
+        *const c_char,
+        c_int,
+        *mut c_void,
+    ) -> c_int;
+    pub type ColumnTextFn =
+        unsafe extern "C" fn(*mut c_void, c_int) -> *const u8;
+    pub type ErrmsgFn =
+        unsafe extern "C" fn(*mut c_void) -> *const c_char;
+    pub type FreeFn = unsafe extern "C" fn(*mut c_void);
+
+    // 💡 読み込んだ関数表
+    pub struct Sqlite {
+        pub open: OpenFn,
+        pub close: CloseFn,
+        pub exec: ExecFn,
+        pub prepare: PrepareFn,
+        pub step: StepFn,
+        pub finalize: FinalizeFn,
+        pub bind_text: BindTextFn,
+        pub column_text: ColumnTextFn,
+        pub errmsg: ErrmsgFn,
+        pub free: FreeFn,
+        pub reset: FinalizeFn,
+        pub clear_bindings: FinalizeFn,
+    }
+
+    // 🔐 libsqlite3を読み込む（無ければ明示エラー）
+    pub fn load() -> Result<Sqlite, String> {
+        unsafe {
+            let mut handle: *mut c_void = std::ptr::null_mut();
+            for name in [
+                "libsqlite3.so.0",
+                "libsqlite3.so",
+                "libsqlite3.dylib",
+            ] {
+                if let Ok(c_name) = CString::new(name) {
+                    handle = dlopen(c_name.as_ptr(), 2);
+                    if !handle.is_null() {
+                        break;
+                    }
+                }
+            }
+            if handle.is_null() {
+                return Err(
+                    "SQLite storeにはシステムのlibsqlite3が必要です。\\
+                     JSON保存先を使うか、libsqlite3を入れてください。\\
+                     （黙ってJSONへは切り替えません）"
+                        .to_string(),
+                );
+            }
+            macro_rules! sym {
+                ($name:literal, $ty:ty) => {{
+                    let c_name = CString::new($name).unwrap();
+                    let ptr = dlsym(handle, c_name.as_ptr());
+                    if ptr.is_null() {
+                        return Err(
+                            "libsqlite3の関数を読めません。".to_string(),
+                        );
+                    }
+                    std::mem::transmute::<*mut c_void, $ty>(ptr)
+                }};
+            }
+            Ok(Sqlite {
+                open: sym!("sqlite3_open", OpenFn),
+                close: sym!("sqlite3_close", CloseFn),
+                exec: sym!("sqlite3_exec", ExecFn),
+                prepare: sym!("sqlite3_prepare_v2", PrepareFn),
+                step: sym!("sqlite3_step", StepFn),
+                finalize: sym!("sqlite3_finalize", FinalizeFn),
+                bind_text: sym!("sqlite3_bind_text", BindTextFn),
+                column_text: sym!("sqlite3_column_text", ColumnTextFn),
+                errmsg: sym!("sqlite3_errmsg", ErrmsgFn),
+                free: sym!("sqlite3_free", FreeFn),
+                reset: sym!("sqlite3_reset", FinalizeFn),
+                clear_bindings: sym!(
+                    "sqlite3_clear_bindings",
+                    FinalizeFn
+                ),
+            })
+        }
+    }
+}
+
+// 💡 SQLite接続を開き、Python版と同じ表を用意する
+#[cfg(unix)]
+fn sqlite_open(
+    path: &Path,
+) -> VmResult<(sqlite_ffi::Sqlite, *mut std::ffi::c_void)> {
+    use std::ffi::CString;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+    let sqlite = sqlite_ffi::load().map_err(flow_error)?;
+    let c_path = CString::new(path.to_string_lossy().as_bytes())
+        .map_err(|_| {
+            flow_error("store保存先のパスが不正です。".to_string())
+        })?;
+    let mut db: *mut std::ffi::c_void = std::ptr::null_mut();
+    let rc = unsafe { (sqlite.open)(c_path.as_ptr(), &mut db) };
+    if rc != 0 || db.is_null() {
+        if !db.is_null() {
+            unsafe { (sqlite.close)(db) };
+        }
+        return fail(format!(
+            "SQLite storeを開けません: {}",
+            path.display()
+        ));
+    }
+    let ddl = CString::new(
+        "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; \
+         CREATE TABLE IF NOT EXISTS sabalang_store(\
+         scope TEXT NOT NULL, scope_id TEXT NOT NULL, \
+         field TEXT NOT NULL, value TEXT NOT NULL, \
+         updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, \
+         PRIMARY KEY(scope,scope_id,field)); \
+         CREATE TABLE IF NOT EXISTS sabalang_history(\
+         id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, \
+         scope_id TEXT NOT NULL, field TEXT NOT NULL, \
+         value TEXT NOT NULL, created_at TEXT NOT NULL \
+         DEFAULT CURRENT_TIMESTAMP); \
+         CREATE INDEX IF NOT EXISTS idx_sabalang_history \
+         ON sabalang_history(scope,scope_id,field,id); \
+         CREATE TABLE IF NOT EXISTS sabalang_reminders(\
+         id TEXT PRIMARY KEY, name TEXT NOT NULL, args TEXT NOT NULL, \
+         due_at TEXT NOT NULL, context TEXT NOT NULL, \
+         created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP); \
+         CREATE INDEX IF NOT EXISTS idx_sabalang_reminders_due \
+         ON sabalang_reminders(due_at); \
+         CREATE TABLE IF NOT EXISTS sabalang_shared_schema(\
+         scope TEXT NOT NULL, field TEXT NOT NULL, \
+         type_name TEXT NOT NULL, default_value TEXT, \
+         PRIMARY KEY(scope,field));",
+    )
+    .unwrap();
+    let mut err: *mut std::ffi::c_char = std::ptr::null_mut();
+    let rc = unsafe {
+        (sqlite.exec)(
+            db,
+            ddl.as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut err,
+        )
+    };
+    if rc != 0 {
+        let message = sqlite_error(&sqlite, db, err);
+        unsafe { (sqlite.close)(db) };
+        return fail(message);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for suffix in ["", "-wal", "-shm"] {
+            let file = PathBuf::from(format!(
+                "{}{}",
+                path.display(),
+                suffix
+            ));
+            let _ = fs::set_permissions(
+                file,
+                fs::Permissions::from_mode(0o600),
+            );
+        }
+    }
+    Ok((sqlite, db))
+}
+
+// 💡 SQLiteのエラー文を読む（値は含めない）
+#[cfg(unix)]
+fn sqlite_error(
+    sqlite: &sqlite_ffi::Sqlite,
+    db: *mut std::ffi::c_void,
+    err: *mut std::ffi::c_char,
+) -> String {
+    unsafe {
+        let ptr = if !err.is_null() {
+            err
+        } else {
+            (sqlite.errmsg)(db)
+        };
+        let text = if ptr.is_null() {
+            "不明なエラー".to_string()
+        } else {
+            std::ffi::CStr::from_ptr(ptr)
+                .to_string_lossy()
+                .into_owned()
+        };
+        if !err.is_null() {
+            (sqlite.free)(err as *mut std::ffi::c_void);
+        }
+        format!("SQLite storeの操作に失敗しました: {}", text)
+    }
+}
+
+// 💡 文字列をバインドする（SQLITE_TRANSIENT相当）
+#[cfg(unix)]
+fn sqlite_bind(
+    sqlite: &sqlite_ffi::Sqlite,
+    stmt: *mut std::ffi::c_void,
+    index: i32,
+    text: &str,
+) -> i32 {
+    unsafe {
+        (sqlite.bind_text)(
+            stmt,
+            index,
+            text.as_ptr() as *const std::ffi::c_char,
+            text.len() as i32,
+            (-1isize) as *mut std::ffi::c_void,
+        )
+    }
+}
+
+// 💡 列の文字列を読む
+#[cfg(unix)]
+fn sqlite_column(
+    sqlite: &sqlite_ffi::Sqlite,
+    stmt: *mut std::ffi::c_void,
+    index: i32,
+) -> String {
+    unsafe {
+        let ptr = (sqlite.column_text)(stmt, index);
+        if ptr.is_null() {
+            String::new()
+        } else {
+            std::ffi::CStr::from_ptr(
+                ptr as *const std::ffi::c_char,
+            )
+            .to_string_lossy()
+            .into_owned()
+        }
+    }
+}
+
+// 💡 SQLiteから宣言済み項目とenv上書きを読む
+#[cfg(unix)]
+fn sqlite_load(ir: &Value, path: &Path) -> VmResult<Value> {
+    use std::ffi::CString;
+    let (sqlite, db) = sqlite_open(path)?;
+    let result = (|| -> VmResult<Value> {
+        let data = Value::empty_object();
+        let sql = CString::new(
+            "SELECT scope, scope_id, field, value \
+             FROM sabalang_store ORDER BY scope, scope_id, field",
+        )
+        .unwrap();
+        let mut stmt: *mut std::ffi::c_void = std::ptr::null_mut();
+        let rc = unsafe {
+            (sqlite.prepare)(
+                db,
+                sql.as_ptr(),
+                -1,
+                &mut stmt,
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != 0 {
+            return fail(sqlite_error(
+                &sqlite,
+                db,
+                std::ptr::null_mut(),
+            ));
+        }
+        let declared: Vec<(String, String)> = store_field_defs(ir)
+            .iter()
+            .map(|def| {
+                (
+                    str_field(def, "scope"),
+                    str_field(def, "name"),
+                )
+            })
+            .collect();
+        let overrides: Vec<String> =
+            list_field(&field(ir, "bot"), "env_override")
+                .iter()
+                .map(|value| to_text(value))
+                .collect();
+        loop {
+            let rc = unsafe { (sqlite.step)(stmt) };
+            if rc == 101 {
+                break;
+            }
+            if rc != 100 {
+                let message =
+                    sqlite_error(&sqlite, db, std::ptr::null_mut());
+                unsafe { (sqlite.finalize)(stmt) };
+                return fail(message);
+            }
+            let scope = sqlite_column(&sqlite, stmt, 0);
+            let scope_id = sqlite_column(&sqlite, stmt, 1);
+            let field_name = sqlite_column(&sqlite, stmt, 2);
+            let raw = sqlite_column(&sqlite, stmt, 3);
+            let value = JsonParser::parse(&raw)
+                .unwrap_or(Value::Null);
+            if scope == "env_override"
+                && field_name == "state"
+                && overrides.contains(&scope_id)
+            {
+                let map = match data.get("__env_override__") {
+                    Some(value) if value.is_object() => value,
+                    _ => {
+                        let value = Value::empty_object();
+                        data.set("__env_override__", value.clone());
+                        value
+                    }
+                };
+                map.set(&scope_id, normalize_env_state(&value));
+                continue;
+            }
+            if !declared
+                .iter()
+                .any(|(s, f)| s == &scope && f == &field_name)
+            {
+                continue;
+            }
+            if let Some(key) = store_key_of(&scope, &scope_id) {
+                let bucket = match data.get(&key) {
+                    Some(value) if value.is_object() => value,
+                    _ => {
+                        let value = Value::empty_object();
+                        data.set(&key, value.clone());
+                        value
+                    }
+                };
+                bucket.set(&field_name, value);
+            }
+        }
+        unsafe { (sqlite.finalize)(stmt) };
+        Ok(data)
+    })();
+    unsafe { (sqlite.close)(db) };
+    result
+}
+
+// 💡 SQLiteへ宣言済み項目とenv上書きを書く
+#[cfg(unix)]
+fn sqlite_save(
+    ir: &Value,
+    path: &Path,
+    data: &Value,
+    shared: bool,
+) -> VmResult<()> {
+    use std::ffi::CString;
+    let (sqlite, db) = sqlite_open(path)?;
+    let result = (|| -> VmResult<()> {
+        let exec = |sql: &str| -> VmResult<()> {
+            let c_sql = CString::new(sql).unwrap();
+            let mut err: *mut std::ffi::c_char =
+                std::ptr::null_mut();
+            let rc = unsafe {
+                (sqlite.exec)(
+                    db,
+                    c_sql.as_ptr(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut err,
+                )
+            };
+            if rc != 0 {
+                return fail(sqlite_error(&sqlite, db, err));
+            }
+            Ok(())
+        };
+        exec("BEGIN IMMEDIATE")?;
+        let inner = (|| -> VmResult<()> {
+            let sql = CString::new(
+                "INSERT INTO sabalang_store\
+                 (scope,scope_id,field,value,updated_at) \
+                 VALUES(?,?,?,?,CURRENT_TIMESTAMP) \
+                 ON CONFLICT(scope,scope_id,field) DO UPDATE SET \
+                 value=excluded.value, \
+                 updated_at=CURRENT_TIMESTAMP",
+            )
+            .unwrap();
+            let mut stmt: *mut std::ffi::c_void =
+                std::ptr::null_mut();
+            let rc = unsafe {
+                (sqlite.prepare)(
+                    db,
+                    sql.as_ptr(),
+                    -1,
+                    &mut stmt,
+                    std::ptr::null_mut(),
+                )
+            };
+            if rc != 0 {
+                return fail(sqlite_error(
+                    &sqlite,
+                    db,
+                    std::ptr::null_mut(),
+                ));
+            }
+            let write_row = |scope: &str,
+                                 scope_id: &str,
+                                 field_name: &str,
+                                 value: &Value|
+             -> VmResult<()> {
+                let raw = to_json(value).map_err(flow_error)?;
+                for (index, text) in
+                    [scope, scope_id, field_name, raw.as_str()]
+                        .iter()
+                        .enumerate()
+                {
+                    if sqlite_bind(
+                        &sqlite,
+                        stmt,
+                        (index + 1) as i32,
+                        text,
+                    ) != 0
+                    {
+                        return fail(sqlite_error(
+                            &sqlite,
+                            db,
+                            std::ptr::null_mut(),
+                        ));
+                    }
+                }
+                let rc = unsafe { (sqlite.step)(stmt) };
+                unsafe {
+                    (sqlite.reset)(stmt);
+                    (sqlite.clear_bindings)(stmt);
+                }
+                if rc != 101 {
+                    return fail(sqlite_error(
+                        &sqlite,
+                        db,
+                        std::ptr::null_mut(),
+                    ));
+                }
+                Ok(())
+            };
+            let outcome = (|| -> VmResult<()> {
+                for def in store_field_defs(ir) {
+                    if bool_field(&def, "shared") != shared {
+                        continue;
+                    }
+                    let scope = str_field(&def, "scope");
+                    let field_name = str_field(&def, "name");
+                    for (key, bucket) in data.entries() {
+                        if !bucket.is_object() {
+                            continue;
+                        }
+                        let Some((bucket_scope, scope_id)) =
+                            store_scope_of(&key)
+                        else {
+                            continue;
+                        };
+                        if bucket_scope != scope {
+                            continue;
+                        }
+                        if let Some(value) =
+                            bucket.get(&field_name)
+                        {
+                            write_row(
+                                &scope,
+                                &scope_id,
+                                &field_name,
+                                &value,
+                            )?;
+                        }
+                    }
+                }
+                if shared {
+                    let overrides =
+                        field(data, "__env_override__");
+                    for (name, state) in overrides.entries() {
+                        write_row(
+                            "env_override",
+                            &name,
+                            "state",
+                            &normalize_env_state(&state),
+                        )?;
+                    }
+                }
+                Ok(())
+            })();
+            unsafe { (sqlite.finalize)(stmt) };
+            outcome
+        })();
+        match inner {
+            Ok(()) => exec("COMMIT"),
+            Err(flow) => {
+                let _ = exec("ROLLBACK");
+                Err(flow)
+            }
+        }
+    })();
+    unsafe { (sqlite.close)(db) };
+    result
+}
+
+// 💡 非UnixではSQLiteを使えない旨を明示する
+#[cfg(not(unix))]
+fn sqlite_load(_ir: &Value, _path: &Path) -> VmResult<Value> {
+    fail(
+        "SQLite storeはこのビルドでは使えません。JSON保存先を\\
+         使ってください。（黙ってJSONへは切り替えません）"
+            .to_string(),
+    )
+}
+
+// 💡 非UnixではSQLiteを使えない旨を明示する
+#[cfg(not(unix))]
+fn sqlite_save(
+    _ir: &Value,
+    _path: &Path,
+    _data: &Value,
+    _shared: bool,
+) -> VmResult<()> {
+    fail(
+        "SQLite storeはこのビルドでは使えません。JSON保存先を\\
+         使ってください。（黙ってJSONへは切り替えません）"
+            .to_string(),
+    )
+}
+
 // 📌 入口
-// 💡 dry-runの文脈（他実行系とそろえる）
+// 💡 dry-runの文脈（Python版run_dry_runと同等）
 fn dry_run_context() -> Value {
+    let channel = Value::object(vec![
+        ("id".to_string(), Value::Str("dry-run-channel".to_string())),
+        ("name".to_string(), Value::Str("テスト".to_string())),
+        ("type".to_string(), Value::Str("text".to_string())),
+        ("parent_id".to_string(), Value::Null),
+        ("mention".to_string(), Value::Str("#テスト".to_string())),
+        ("position".to_string(), Value::Num(0.0)),
+        ("topic".to_string(), Value::Str(String::new())),
+        ("overwrites".to_string(), Value::list(Vec::new())),
+    ]);
+    let role = Value::object(vec![
+        ("id".to_string(), Value::Str("dry-run-role".to_string())),
+        ("name".to_string(), Value::Str("テスト".to_string())),
+        ("mention".to_string(), Value::Str("@テスト".to_string())),
+        ("position".to_string(), Value::Num(0.0)),
+        ("color".to_string(), Value::Str("#000000".to_string())),
+    ]);
+    let member = Value::object(vec![
+        ("id".to_string(), Value::Str("dry-run-member".to_string())),
+        ("name".to_string(), Value::Str("テスト".to_string())),
+        ("display_name".to_string(), Value::Str("テスト".to_string())),
+        ("mention".to_string(), Value::Str("@テスト".to_string())),
+        ("bot".to_string(), Value::Bool(false)),
+        ("roles".to_string(), Value::list(Vec::new())),
+        ("role_ids".to_string(), Value::list(Vec::new())),
+        ("permissions".to_string(), Value::list(Vec::new())),
+        ("voice_channel".to_string(), Value::Null),
+        ("content".to_string(), Value::Str("おはよう".to_string())),
+    ]);
+    let guild = Value::object(vec![
+        ("id".to_string(), Value::Str("dry-run-guild".to_string())),
+        ("name".to_string(), Value::Str("テスト".to_string())),
+        (
+            "channels".to_string(),
+            Value::list(vec![channel.clone()]),
+        ),
+        ("roles".to_string(), Value::list(vec![role])),
+        (
+            "members".to_string(),
+            Value::list(vec![member.clone()]),
+        ),
+        (
+            "owner_id".to_string(),
+            Value::Str("dry-run-member".to_string()),
+        ),
+    ]);
+    let message = Value::object(vec![
+        ("id".to_string(), Value::Str("dry-run-message".to_string())),
+        ("content".to_string(), Value::Str("おはよう".to_string())),
+        ("author".to_string(), member.clone()),
+        ("channel".to_string(), channel.clone()),
+        (
+            "channel_id".to_string(),
+            Value::Str("dry-run-channel".to_string()),
+        ),
+        (
+            "guild_id".to_string(),
+            Value::Str("dry-run-guild".to_string()),
+        ),
+        ("attachments".to_string(), Value::list(Vec::new())),
+        ("embeds".to_string(), Value::list(Vec::new())),
+        ("roles".to_string(), Value::list(Vec::new())),
+        ("role_ids".to_string(), Value::list(Vec::new())),
+        ("permissions".to_string(), Value::list(Vec::new())),
+        ("display_name".to_string(), Value::Str("テスト".to_string())),
+        ("name".to_string(), Value::Str("テスト".to_string())),
+        ("mention".to_string(), Value::Str("@テスト".to_string())),
+        ("embed_count".to_string(), Value::Num(0.0)),
+        ("attachment_count".to_string(), Value::Num(0.0)),
+        ("position".to_string(), Value::Num(0.0)),
+        (
+            "created_at".to_string(),
+            Value::Str("2026-01-01".to_string()),
+        ),
+    ]);
+    let invite = Value::object(vec![
+        ("code".to_string(), Value::Str("dry-run".to_string())),
+        ("uses".to_string(), Value::Num(0.0)),
+        ("channel".to_string(), channel.clone()),
+        ("inviter".to_string(), member.clone()),
+    ]);
     Value::object(vec![
         (
             "bot".to_string(),
             Value::object(vec![
+                ("id".to_string(), Value::Str("dry-run-bot".to_string())),
                 ("ping".to_string(), Value::Num(0.0)),
                 ("uptime".to_string(), Value::Num(0.0)),
+                ("permissions".to_string(), Value::list(Vec::new())),
             ]),
         ),
+        ("guild".to_string(), guild),
+        ("member".to_string(), member.clone()),
+        ("author".to_string(), member.clone()),
+        ("user".to_string(), member),
+        ("message".to_string(), message.clone()),
+        ("messages".to_string(), Value::list(vec![message.clone()])),
+        ("selected".to_string(), Value::Str("テスト".to_string())),
         (
-            "guild".to_string(),
-            Value::object(vec![(
-                "id".to_string(),
-                Value::Str("dry-run-guild".to_string()),
-            )]),
+            "values".to_string(),
+            Value::list(vec![Value::Str("テスト".to_string())]),
         ),
+        ("message_count".to_string(), Value::Num(1.0)),
         (
-            "member".to_string(),
+            "emoji".to_string(),
             Value::object(vec![
-                (
-                    "id".to_string(),
-                    Value::Str("dry-run-member".to_string()),
-                ),
-                (
-                    "mention".to_string(),
-                    Value::Str("@テスト".to_string()),
-                ),
+                ("id".to_string(), Value::Str("dry-run-emoji".to_string())),
+                ("name".to_string(), Value::Str("テスト".to_string())),
             ]),
         ),
         (
-            "author".to_string(),
+            "reaction".to_string(),
             Value::object(vec![
-                (
-                    "id".to_string(),
-                    Value::Str("dry-run-member".to_string()),
-                ),
-                (
-                    "mention".to_string(),
-                    Value::Str("@テスト".to_string()),
-                ),
+                ("emoji".to_string(), Value::Str("テスト".to_string())),
+                ("count".to_string(), Value::Num(1.0)),
             ]),
         ),
+        ("before".to_string(), message.clone()),
+        ("after".to_string(), message),
+        ("channel".to_string(), channel.clone()),
+        ("thread".to_string(), channel),
+        ("invite".to_string(), invite),
         (
-            "message".to_string(),
+            "voice".to_string(),
             Value::object(vec![
-                (
-                    "content".to_string(),
-                    Value::Str("おはよう".to_string()),
-                ),
-                (
-                    "author".to_string(),
-                    Value::object(vec![(
-                        "bot".to_string(),
-                        Value::Bool(false),
-                    )]),
-                ),
+                ("channel".to_string(), Value::Null),
+                ("before".to_string(), Value::Null),
+                ("after".to_string(), Value::Null),
             ]),
-        ),
-        (
-            "channel".to_string(),
-            Value::object(vec![(
-                "id".to_string(),
-                Value::Str("dry-run-channel".to_string()),
-            )]),
         ),
         (
             "target".to_string(),
             Value::object(vec![
-                (
-                    "id".to_string(),
-                    Value::Str("dry-run-target".to_string()),
-                ),
+                ("id".to_string(), Value::Str("dry-run-target".to_string())),
                 ("name".to_string(), Value::Str("テスト".to_string())),
                 (
                     "display_name".to_string(),
                     Value::Str("テスト".to_string()),
                 ),
-                (
-                    "content".to_string(),
-                    Value::Str("引用元".to_string()),
-                ),
+                ("content".to_string(), Value::Str("引用元".to_string())),
             ]),
         ),
     ])
@@ -4181,11 +6650,38 @@ fn dry_run_options(command: &Value) -> Value {
     options
 }
 
-// 💡 dry-runを他実行系と同じ順序で実行する
+// 💡 dry-runをPython版と同じ順序で実行する
 fn run_dry_run(vm: &mut Vm) -> VmResult<()> {
+    vm.dry_run = true;
+    vm.rng_state = 42;
+    vm.host_counter = 0;
+    vm.message_counter = 0;
+    vm.last_message = Value::Null;
     let context = dry_run_context();
     vm.run_handler("ready", &context, None)?;
     vm.run_handler("message", &context, None)?;
+    for event in [
+        "guild_join",
+        "member_join",
+        "member_leave",
+        "member_update",
+        "message_edit",
+        "message_delete",
+        "message_bulk_delete",
+        "voice_state",
+        "thread_create",
+        "invite_create",
+        "channel_delete",
+        "channel_create",
+        "channel_update",
+        "role_create",
+        "role_delete",
+        "role_update",
+        "reaction_add",
+        "reaction_remove",
+    ] {
+        vm.run_handler(event, &context, None)?;
+    }
     for command in vm.section("commands") {
         let mut path: Vec<String> = list_field(&command, "path")
             .iter()
@@ -4217,13 +6713,47 @@ fn run_dry_run(vm: &mut Vm) -> VmResult<()> {
             &context,
         )?;
     }
+    for handler in vm.section("handlers") {
+        let event = str_field(&handler, "event");
+        if event != "button" && event != "select" {
+            continue;
+        }
+        let component_context = Value::empty_object();
+        for (name, value) in context.entries() {
+            component_context.set(&name, value);
+        }
+        component_context
+            .set("selected", Value::Str("テスト".to_string()));
+        component_context.set(
+            "values",
+            Value::list(vec![Value::Str("テスト".to_string())]),
+        );
+        component_context.set(
+            "component",
+            Value::object(vec![(
+                "id".to_string(),
+                Value::Str(str_field(&handler, "target_id")),
+            )]),
+        );
+        vm.run_handler(
+            &event,
+            &component_context,
+            Some(&str_field(&handler, "target_id")),
+        )?;
+    }
     for modal in vm.section("modals") {
         let values = Value::empty_object();
         for modal_field in list_field(&modal, "fields") {
-            values.set(
-                &str_field(&modal_field, "name"),
-                Value::Str("テスト".to_string()),
-            );
+            let name = str_field(&modal_field, "name");
+            let value = if ["capacity", "count", "number", "amount"]
+                .iter()
+                .any(|suffix| name.ends_with(suffix))
+            {
+                "1"
+            } else {
+                "テスト"
+            };
+            values.set(&name, Value::Str(value.to_string()));
         }
         vm.run_modal(&str_field(&modal, "id"), &values, &context)?;
     }
@@ -4302,7 +6832,14 @@ fn main() {
     let store_path = env::var_os("SABA_IR_STORE_PATH")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from);
-    let mut vm = match Vm::new(ir, store_path) {
+    let shared_store_path = env::var_os("SABA_SHARED_STORE_PATH")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
+    let mut vm = match Vm::new_with_shared(
+        ir,
+        store_path,
+        shared_store_path,
+    ) {
         Ok(vm) => vm,
         Err(message) => exit_with_error(&message),
     };

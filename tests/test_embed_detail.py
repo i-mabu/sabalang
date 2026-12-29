@@ -172,19 +172,25 @@ on message_delete {
 
     # 🧪 他言語実行系にも同じ名前の埋め込みレコードがある
     def test_other_runtimes_have_embed_record(self):
+        # 💡 埋め込みレコードとメッセージ文脈が別ファイルの実行系もある
         expected = [
-            "runtimes/node/saba-vm.mjs",
-            "runtimes/typescript/src/discord.ts",
-            "runtimes/go/discord.go",
-            "runtimes/csharp/Discord.cs",
-            "runtimes/java/SabaVm.java",
-            "runtimes/rust/discord/src/main.rs",
+            ["runtimes/node/saba-vm.mjs"],
+            ["runtimes/typescript/src/vm.ts",
+             "runtimes/typescript/src/discord.ts"],
+            ["runtimes/go/discord.go"],
+            ["runtimes/csharp/Discord.cs"],
+            ["runtimes/java/SabaVm.java"],
+            ["runtimes/rust/discord/src/main.rs",
+             "runtimes/rust/discord/src/host.rs"],
         ]
-        for relative in expected:
-            text = (ROOT / relative).read_text(encoding="utf-8")
-            self.assertIn("field_count", text, relative)
-            self.assertIn("footer_icon", text, relative)
-            self.assertIn("embed_count", text, relative)
+        for relatives in expected:
+            text = "".join(
+                (ROOT / relative).read_text(encoding="utf-8")
+                for relative in relatives)
+            label = ", ".join(relatives)
+            self.assertIn("field_count", text, label)
+            self.assertIn("footer_icon", text, label)
+            self.assertIn("embed_count", text, label)
 
 
 if __name__ == "__main__":

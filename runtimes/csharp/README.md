@@ -43,12 +43,17 @@ DISCORD_TOKEN=... dotnet runtimes/csharp/bin/Release/net8.0/saba-vm.dll /tmp/ir-
 日本語エラーで止まります。トークンはランタイムだけが環境変数
 から読み、プログラム（IR）からは見えず、ログにも出しません。
 
-dry-runは `ready` / `message` ハンドラ、コマンド、
-コンテキストメニュー、プレフィックスコマンド、モーダル送信、
-スケジュール、リマインダー本体の順に1件ずつ実行し、
-アクションをUTF-8のJSON1行で標準出力へ出します。
-必須オプションとモーダル入力、リマインダー引数には
-「テスト」が渡ります。出力はNode.js実行系と一致します。
+dry-runは `ready`、`message`、イベント系（guild_join /
+member_join / member_leave / member_update / message_edit /
+message_delete / message_bulk_delete / voice_state /
+thread_create / invite_create / channel系 / role系 /
+reaction系）、コマンド（任意オプションはdefaultかnull）、
+コンテキストメニュー、プレフィックスコマンド、button / select
+ハンドラ（selectedは「テスト」）、モーダル送信（capacity等で
+終わる項目は"1"、他は「テスト」）、スケジュール、
+リマインダー本体の順に1件ずつ実行し、アクションをUTF-8の
+JSON1行で標準出力へ出します。Python版 `run_dry_run` と同じ
+文脈・順序で、乱数の種と現在時刻も固定します。
 
 storeをファイルへ残したい場合は、ホスト側で
 `SABA_IR_STORE_PATH` に保存先を指定してください。
@@ -57,10 +62,17 @@ storeをファイルへ残したい場合は、ホスト側で
 同じファイルへ残り、再起動後にリマインダーを仕掛け直します
 （期限切れ分は `reminder_restart` の指定どおり、
 `fire` なら即実行、`skip` なら片付けます）。
+保存先が `.db` / `.sqlite` / `.sqlite3` の場合は、Python版と
+同じSQLite表（`sabalang_store` 等）へ保存します。shared
+store項目とenv overrideは `SABA_SHARED_STORE_PATH` の共有先へ
+振り分けます。共有状態があるのに共有先が未指定の実接続では、
+黙って分断せず起動時にエラーにします。SQLiteは依存追加なしで
+システムのlibsqlite3へP/Invokeします（見つからない場合はJSONへ
+自動で切り替えず明示エラーにします）。
 
 ## 対応範囲
 
-- IRの版1・2・3・4（現在のコンパイラは版4を出す）。
+- IRの版1・2・3・4・5（現在のコンパイラは版5を出す）。
   未知の版と違う形式は日本語エラーで拒否します。
 - ハンドラ（ready / message / modal / button / select等）、
   スラッシュコマンド（command_groupのサブコマンド含む）、
@@ -91,16 +103,29 @@ storeをファイルへ残したい場合は、ホスト側で
 - payload: Embed、ボタン、選択メニュー
   （string / user / role / channel / mentionable）、投票、
   返信参照、ステッカー、メディアURL、pages
-  （実接続では最初のページ表示まで）。
+  （実接続では最初のページ表示まで）、attachments /
+  clear_attachments（実接続ではmultipart送信）。
+- IR v5ホスト境界: bot宣言のenv_allow / env_override /
+  http_allow_hosts / http_allow_local / http_allow_http /
+  http_timeout / http_max_bytes / guild_leave、env系・http系・
+  action文・message_effect、ホスト組み込み（find / fetch /
+  list / search / create系、session_*、invite_*、has_role /
+  has_permission、is_bot_owner / bot_owner_ids、local_file /
+  spoiler_file / download_attachment、store_entries等）。
 - 実接続: Gateway（Identify / Resume / ハートビート /
   再接続、特権intent不足時の日本語案内）、コマンド登録
   （全体・サーバー別、サブコマンド、コンテキストメニュー、
   権限・contexts・installs・ローカライズ）、
   ready / messageCreate / interactionCreate
   （スラッシュ・コンテキストメニュー・ボタン・選択メニュー・
-  モーダル送信）、reply / followup / update / send /
-  edit_message / typing / defer / show_modal /
-  disable_components、presence表示、429レート制限の再試行。
+  モーダル送信・autocomplete関数評価）とGatewayイベント
+  （member / message編集・削除 / voice / thread / invite /
+  channel / role / reaction / emoji / sticker / presence /
+  typing / webhook / scheduled event / AutoMod / audit log /
+  ban等）、reply / followup / update / send / edit_message /
+  typing / defer / show_modal / disable_components、action文の
+  REST実行（leave_guildはguild_leave宣言と現在サーバー・
+  reason必須）、presence表示、429レート制限の再試行。
 
 ## 安全機構
 
@@ -110,12 +135,19 @@ C#実行系でもこの前提は変わりません。
 - 逃げ道なし: 任意コード実行、無制限のファイル／
   ネットワークアクセス、プロセス起動、環境変数の読み取りは、
   IRの命令にも実行系の機能にもありません。読む環境変数は
-  ホスト指定の `SABA_IR_STORE_PATH`、実接続時のみ
-  ランタイムだけが読む `DISCORD_TOKEN`、制限判定で
-  owner_env・channel_envに指定されたものだけです。
-  秘密らしい名前は制限判定に使わず、値は表示しません。
-  接続先はRESTが `discord.com` 固定、GatewayはDiscordが
-  返した `wss://*.discord.gg` 系だけを許可します。
+  ホスト指定の `SABA_IR_STORE_PATH` /
+  `SABA_SHARED_STORE_PATH`、実接続時のみランタイムだけが読む
+  `DISCORD_TOKEN`、制限判定でowner_env・channel_envに指定
+  されたもの、bot宣言env_allowで許可されたものだけです。
+  秘密らしい名前（TOKEN / SECRET / KEY等やDATABASE_URL等）は
+  envでも制限判定でも読めず、値は表示しません。dry-runでは
+  実環境を読まず空にします。接続先はRESTが `discord.com`
+  固定、GatewayはDiscordが返した `wss://*.discord.gg` 系だけを
+  許可します。http組み込みはbot宣言で許可したホストだけへ
+  httpsで接続し（allow_localのホスト:ポート完全一致だけ平文可、
+  IP直接指定は拒否）、解決済みIPが公開アドレスでない場合は
+  送りません（SSRF対策）。bearer_env等の値はアクション・
+  ログ・エラーへ出しません。
 - 安全側の既定値: メンションは許可宣言がない限り
   `@everyone` / `@here` を無効化し、実接続でも
   `allowed_mentions` の `parse=[]` で無効化します
@@ -128,7 +160,10 @@ C#実行系でもこの前提は変わりません。
   installs・channel_ids/channel_env・permissions・
   bot_permissions・bot_owner_only・クールダウン）は
   Python版と同じ意味論・案内文で判定します。制限なし
-  コマンドは判定を省略します。登録時はcontexts・
+  コマンドは判定を省略します。ハンドラ・schedule
+  （per_guild）・reminder・modalにもguild_only /
+  bot_owner_only / Bot権限を判定し、autocompleteは
+  クールダウンを消費せずに全制限を判定します。登録時はcontexts・
   integration_types・default_member_permissions
   （permissionsのみ）を反映し、guild_ids指定は指定
   サーバーへだけ登録します。
@@ -144,11 +179,9 @@ C#実行系でもこの前提は変わりません。
   Gateway／RESTの実装は入っていますが、実機確認は
   まだです。
 - pagesのページ送り操作（実接続は最初のページ表示まで）、
-  部品のtimeout・owner_only、オートコンプリート候補の
-  生成、モーダル内のテキスト以外の部品。
-- ready / message / interaction以外のイベント
-  （presence_update等）の実接続ハンドラ。
+  部品のtimeout・owner_only、モーダル内のテキスト以外の部品。
 - シャーディング（大規模Bot向けの分割接続）。
+- SQLite利用時はシステムのlibsqlite3が必要。
 
 ## CIコマンド
 

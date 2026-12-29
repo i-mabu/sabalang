@@ -18,6 +18,10 @@ from typing import Any
 
 from .errors import SabaError
 from .errors import suggestion_suffix
+from .env_config import (effective_env_list, empty_env_override,
+                         is_secret_env_name, normalize_env_override,
+                         parse_env_list)
+from .http_client import perform_request, validate_url
 from .ir import IR_FORMAT, IR_VERSION, SUPPORTED_IR_VERSIONS
 
 
@@ -34,8 +38,9 @@ class _Continue(Exception):
 
 
 class _Throw(Exception):
-    def __init__(self, value: Any) -> None:
+    def __init__(self, value: Any, line: int = 1) -> None:
         self.value = value
+        self.line = line
 
 
 class _Return(Exception):
@@ -57,6 +62,43 @@ def to_text(value: Any) -> str:
 MAX_STEPS = 10000
 _PURE_MISSING = object()
 LIST_LIMIT = 10000
+# 💡 IR v5のホスト境界。実接続では各実行系のDiscord層が処理し、
+# 💡 dry-runでは決定的な疑似応答とhost_callアクションになる
+HOST_BUILTINS = frozenset({
+    "env", "env_list", "env_set", "env_clear", "env_list_add",
+    "env_list_remove", "env_list_reset",
+    "http_get", "http_post", "http_put", "http_patch",
+    "http_delete", "http_head", "http_request",
+    "find_channel", "find_role", "find_member", "fetch_member",
+    "search_members", "list_members", "role_members", "list_roles",
+    "search_roles", "list_channels", "search_channels",
+    "list_categories", "fetch_message", "fetch_messages",
+    "search_messages", "purge_messages", "create_channel",
+    "create_role", "create_dm", "open_dm", "create_invite",
+    "list_invites", "create_webhook", "list_webhooks",
+    "create_thread", "create_forum_post", "list_threads",
+    "find_thread", "create_forum_tag", "list_forum_tags",
+    "start_stage", "stage_instance", "create_scheduled_event",
+    "list_scheduled_events", "find_scheduled_event",
+    "fetch_audit_logs", "create_automod_rule",
+    "list_automod_rules", "create_emoji", "list_emojis",
+    "find_emoji", "create_sticker", "list_stickers",
+    "find_sticker", "create_soundboard_sound",
+    "list_soundboard_sounds", "find_soundboard_sound",
+    "local_file", "spoiler_file", "download_attachment",
+    "first_attachment", "reaction_users", "list_reaction_users",
+    "guild_emoji", "emoji_mention", "has_permission",
+    "has_any_permission", "has_all_permissions",
+    "member_permissions", "bot_permissions", "has_role",
+    "has_any_role", "has_all_roles", "is_owner",
+    "is_administrator", "is_bot_owner", "bot_owner_ids",
+    "list_channel_overwrites", "channel_overwrite",
+    "session_set", "session_get", "session_exists",
+    "session_delete", "session_keys", "invite_join",
+    "invite_leave", "invite_snapshot", "invite_stats",
+    "invite_stats_for", "store_entries", "store_sum",
+    "store_count", "top_members",
+})
 
 
 # 💡 メンション無効化（許可宣言がない限り全実行系で既定）
@@ -70,6 +112,20 @@ def neutralize_mentions(text: str,
     return text
 
 
+class _StoreBucket(dict):
+    """💡 shared/専用を項目ごとに振り分けるstoreビュー。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._targets: dict[str, dict[str, Any]] = {}
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        dict.__setitem__(self, key, value)
+        target = self._targets.get(key)
+        if target is not None:
+            target[key] = value
+
+
 class IrVm:
     """中間表現を実行し、アクションを記録する。
 
@@ -78,7 +134,10 @@ class IrVm:
     """
 
     def __init__(self, ir: dict[str, Any],
-                 store_path: str | None = None) -> None:
+                 store_path: str | None = None,
+                 shared_store_path: str | None = None,
+                 host: Any = None,
+                 environ: dict[str, str] | None = None) -> None:
         if ir.get("format") != IR_FORMAT:
             raise SabaError(
                 "中間表現の形式が違います: "
@@ -101,8 +160,16 @@ class IrVm:
         # 💡 storeは実行系が保持する。保存先はホストが指定した場合
         # だけファイルへ書き、プログラムからは場所が見えない
         self.store_path = store_path
+        self.shared_store_path = shared_store_path
+        self.host = host
+        # 💡 dry-runの既定は空。実環境はホストが明示した場合だけ読む
+        self.environ = dict(environ or {})
+        self._host_counter = 0
+        self._message_counter = 0
         self.store_data: dict[str, Any] = {}
-        if store_path and Path(store_path).exists():
+        if store_path and self._is_sqlite_path(store_path):
+            self.store_data = self._load_sqlite(store_path)
+        elif store_path and Path(store_path).exists():
             try:
                 loaded = json.loads(
                     Path(store_path).read_text(encoding="utf-8"))
@@ -118,6 +185,98 @@ class IrVm:
             "__histories__", {})
         self.pending_reminders = self.store_data.setdefault(
             "__reminders__", [])
+        self.shared_data: dict[str, Any] = {}
+        if shared_store_path and self._is_sqlite_path(
+                shared_store_path):
+            self.shared_data = self._load_sqlite(shared_store_path)
+        elif shared_store_path and Path(shared_store_path).exists():
+            loaded = json.loads(Path(shared_store_path).read_text(
+                encoding="utf-8"))
+            if isinstance(loaded, dict):
+                self.shared_data = loaded
+
+
+    # 💡 SQLite保存先かどうか（拡張子で判定し、JSONと混ぜない）
+    @staticmethod
+    def _is_sqlite_path(path: str) -> bool:
+        return Path(path).suffix.lower() in {
+            ".db", ".sqlite", ".sqlite3"}
+
+    # 💡 Python版storeと同じ sabalang_store 表を読む
+    def _load_sqlite(self, path: str) -> dict[str, Any]:
+        from .store import SqliteStore
+        backend = SqliteStore(path)
+        try:
+            data: dict[str, Any] = {}
+            # 💡 宣言済み項目と内部領域だけを読み、他Botの項目は壊さない
+            for decl in self.ir.get("stores", []):
+                for field in decl.get("fields", []):
+                    for scope_id, value in backend.entries(
+                            decl["scope"], field["name"]):
+                        key = ("global" if decl["scope"] == "global"
+                               else f"{decl['scope']}:{scope_id}")
+                        data.setdefault(key, {})[field["name"]] = value
+            for name in self.ir.get("bot", {}).get("env_override", []):
+                data.setdefault("__env_override__", {})[name] = \
+                    backend.get_env_override(name)
+            return data
+        finally:
+            # 💡 Windowsでファイル削除を妨げないよう必ず閉じる
+            backend.close()
+
+    # 💡 Python版storeと同じ表へ書き戻す（共有項目は共有先へ）
+    def _save_sqlite(self, path: str, data: dict[str, Any],
+                     shared: bool) -> None:
+        from .store import SqliteStore
+        backend = SqliteStore(path)
+        try:
+            self._save_sqlite_rows(backend, data, shared)
+        finally:
+            # 💡 Windowsでファイル削除を妨げないよう必ず閉じる
+            backend.close()
+
+    # 💡 開いたSQLite接続へ宣言済み項目を書き戻す
+    def _save_sqlite_rows(self, backend: Any,
+                          data: dict[str, Any], shared: bool) -> None:
+        for decl in self.ir.get("stores", []):
+            for field in decl.get("fields", []):
+                if bool(field.get("shared")) != shared:
+                    continue
+                prefix = f"{decl['scope']}:"
+                for key, bucket in data.items():
+                    if not isinstance(bucket, dict):
+                        continue
+                    if decl["scope"] == "global":
+                        if key != "global":
+                            continue
+                        scope_id = "global"
+                    elif key.startswith(prefix):
+                        scope_id = key[len(prefix):]
+                    else:
+                        continue
+                    if field["name"] in bucket:
+                        backend.set(decl["scope"], scope_id,
+                                    field["name"],
+                                    bucket[field["name"]])
+        if shared:
+            for name, state in data.get(
+                    "__env_override__", {}).items():
+                backend.mutate_env_override(
+                    name, lambda _old, state=state: state)
+
+    # 💡 アクションへ載せる安全な要約（秘密値・本文の垂れ流し防止）
+    def _host_summary(self, value: Any) -> Any:
+        if isinstance(value, dict):
+            return {str(k): self._host_summary(v)
+                    for k, v in value.items()
+                    if k not in {"token", "authorization",
+                                 "bearer", "secret"}}
+        if isinstance(value, list):
+            return [self._host_summary(v) for v in value]
+        if isinstance(value, (str, int, float, bool)) \
+                or value is None:
+            return value
+        return to_text(value)
 
     # 💡 storeの実体を文脈（サーバー・メンバー）ごとに用意する
     def _store_for(self, scope_name: str,
@@ -145,12 +304,24 @@ class IrVm:
             key = f"guild:{gid}"
         else:
             key = f"member:{gid}:{mid}"
-        bucket = self.store_data.setdefault(key, {})
+        # 💡 shared項目は共有先、他はBot専用先へ振り分ける
+        if any(f.get("shared") for f in decl["fields"]) \
+                and not self.shared_store_path and self.host is not None:
+            raise SabaError(
+                "共有storeの保存先が指定されていません。"
+                "SABA_SHARED_STORE_PATH で、共有するBot全員に"
+                "同じSQLiteファイルを指定してください。", 1)
+        bucket = _StoreBucket()
         for f in decl["fields"]:
-            if f["name"] not in bucket:
-                bucket[f["name"]] = copy.deepcopy(
+            data = (self.shared_data if f.get("shared")
+                    else self.store_data)
+            target = data.setdefault(key, {})
+            if f["name"] not in target:
+                target[f["name"]] = copy.deepcopy(
                     f.get("default") if f.get("has_default")
                     else None)
+            bucket._targets[f["name"]] = target
+            dict.__setitem__(bucket, f["name"], target[f["name"]])
         return bucket
 
     # 💡 文脈へstoreを差し込んだ実行範囲を作る
@@ -164,7 +335,23 @@ class IrVm:
 
     # 💡 保存先が指定されている場合だけstoreを書き戻す
     def _save_store(self) -> None:
+        if self.shared_store_path:
+            if self._is_sqlite_path(self.shared_store_path):
+                self._save_sqlite(self.shared_store_path,
+                                  self.shared_data, True)
+            else:
+                path = Path(self.shared_store_path)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_suffix(path.suffix + ".tmp")
+                tmp.write_text(json.dumps(
+                    self.shared_data, ensure_ascii=False),
+                    encoding="utf-8")
+                tmp.replace(path)
         if not self.store_path:
+            return
+        if self._is_sqlite_path(self.store_path):
+            self._save_sqlite(self.store_path, self.store_data,
+                              False)
             return
         path = Path(self.store_path)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -220,6 +407,8 @@ class IrVm:
                         scope[opt["name"]] = options[opt["name"]]
                     elif opt.get("has_default"):
                         scope[opt["name"]] = opt.get("default")
+                    else:
+                        scope[opt["name"]] = None
                 self._run_body(cmd["body"], scope)
                 self._save_store()
                 return self.actions
@@ -291,20 +480,61 @@ class IrVm:
     def run_dry_run(self) -> list[dict]:
         self._dry_run = True
         self._rng_state = 42
+        channel = {"id": "dry-run-channel", "name": "テスト",
+                   "type": "text", "parent_id": None,
+                   "mention": "#テスト", "position": 0,
+                   "topic": "", "overwrites": []}
+        role = {"id": "dry-run-role", "name": "テスト",
+                "mention": "@テスト", "position": 0,
+                "color": "#000000"}
+        member = {"id": "dry-run-member", "name": "テスト",
+                  "display_name": "テスト", "mention": "@テスト",
+                  "bot": False, "roles": [], "role_ids": [],
+                  "permissions": [], "voice_channel": None,
+                  "content": "おはよう"}
+        guild = {"id": "dry-run-guild", "name": "テスト",
+                 "channels": [channel], "roles": [role],
+                 "members": [member], "owner_id": "dry-run-member"}
+        message = {"id": "dry-run-message", "content": "おはよう",
+                   "author": member, "channel": channel,
+                   "channel_id": channel["id"],
+                   "guild_id": guild["id"], "attachments": [],
+                   "embeds": [], "roles": [], "role_ids": [],
+                   "permissions": [], "display_name": "テスト",
+                   "name": "テスト", "mention": "@テスト",
+                   "embed_count": 0, "attachment_count": 0,
+                   "position": 0, "created_at": "2026-01-01"}
         ctx: dict[str, Any] = {
-            "bot": {"ping": 0, "uptime": 0},
-            "guild": {"id": "dry-run-guild"},
-            "member": {"id": "dry-run-member", "mention": "@テスト"},
-            "author": {"id": "dry-run-member", "mention": "@テスト"},
-            "message": {"content": "おはよう",
-                        "author": {"bot": False}},
-            "channel": {"id": "dry-run-channel"},
+            "bot": {"id": "dry-run-bot", "ping": 0, "uptime": 0,
+                    "permissions": []},
+            "guild": guild, "member": member, "author": member,
+            "user": member, "message": message,
+            "messages": [message], "selected": "テスト",
+            "values": ["テスト"], "message_count": 1,
+            "emoji": {"id": "dry-run-emoji", "name": "テスト"},
+            "reaction": {"emoji": "テスト", "count": 1},
+            "before": message, "after": message,
+            "channel": channel, "thread": channel,
+            "invite": {"code": "dry-run", "uses": 0,
+                       "channel": channel, "inviter": member},
+            "voice": {"channel": None, "before": None,
+                      "after": None},
             "target": {"id": "dry-run-target", "name": "テスト",
                        "display_name": "テスト",
                        "content": "引用元"},
         }
         self.run_handler("ready", ctx)
         self.run_handler("message", ctx)
+        # 💡 IR v5: イベント系ハンドラも決定的文脈で一通り実行する
+        for event in ("guild_join", "member_join", "member_leave",
+                      "member_update", "message_edit",
+                      "message_delete", "message_bulk_delete",
+                      "voice_state", "thread_create",
+                      "invite_create", "channel_delete",
+                      "channel_create", "channel_update",
+                      "role_create", "role_delete", "role_update",
+                      "reaction_add", "reaction_remove"):
+            self.run_handler(event, ctx)
         for cmd in self.ir.get("commands", []):
             options = {o["name"]: "テスト"
                        for o in cmd.get("options", [])
@@ -319,9 +549,21 @@ class IrVm:
                        for o in cmd.get("options", [])
                        if o.get("required")}
             self.run_prefix_command(cmd["name"], options, ctx)
+        for handler in self.ir.get("handlers", []):
+            if handler["event"] in {"button", "select"}:
+                component_ctx = dict(ctx)
+                component_ctx["selected"] = "テスト"
+                component_ctx["values"] = ["テスト"]
+                component_ctx["component"] = {
+                    "id": handler.get("target_id")}
+                self.run_handler(handler["event"], component_ctx,
+                                 target_id=handler.get("target_id"))
         for modal in self.ir.get("modals", []):
-            values = {f["name"]: "テスト"
-                      for f in modal.get("fields", [])}
+            values = {f["name"]: (
+                "1" if f["name"].endswith(
+                    ("capacity", "count", "number", "amount"))
+                else "テスト")
+                for f in modal.get("fields", [])}
             self.run_modal(modal["id"], values, ctx)
         for sc in self.ir.get("schedules", []):
             self.run_schedule(sc["name"], ctx)
@@ -443,6 +685,11 @@ class IrVm:
             "allow_targets": [
                 self._expr(t, scope)
                 for t in payload.get("allow_targets", [])],
+            "attachments": [
+                self._host_summary(self._expr(a, scope))
+                for a in payload.get("attachments", [])],
+            "clear_attachments": bool(
+                payload.get("clear_attachments", False)),
         }
 
     # 💡 アクション本文とpayloadをそろえる
@@ -488,6 +735,7 @@ class IrVm:
             action = self._message_action("reply", stmt, scope)
             action["ephemeral"] = bool(stmt.get("ephemeral"))
             self.actions.append(action)
+            self._last_message = self._message_record(action)
         elif op == "log":
             self.actions.append({
                 "kind": "log",
@@ -551,10 +799,12 @@ class IrVm:
                 channel.get("id", channel.get("name"))
                 if isinstance(channel, dict) else to_text(channel))
             self.actions.append(action)
+            self._last_message = self._message_record(action)
         elif op in ("update", "followup"):
             action = self._message_action(op, stmt, scope)
             action["ephemeral"] = bool(stmt.get("ephemeral"))
             self.actions.append(action)
+            self._last_message = self._message_record(action)
         elif op == "remind":
             record = {
                 "id": str(len(self.pending_reminders) + 1),
@@ -581,7 +831,8 @@ class IrVm:
         elif op == "continue":
             raise _Continue()
         elif op == "throw":
-            raise _Throw(self._expr(stmt["value"], scope))
+            raise _Throw(self._expr(stmt["value"], scope),
+                         stmt.get("line", 1))
         elif op == "try":
             try:
                 for st in stmt["body"]:
@@ -592,9 +843,25 @@ class IrVm:
                 if not stmt.get("has_catch"):
                     raise
                 if stmt.get("catch_name"):
-                    scope[stmt["catch_name"]] = (
-                        exc.value if isinstance(exc, _Throw)
-                        else str(exc))
+                    # 💡 catch変数は本体実行系と同じ
+                    # 💡 {message, line, filename} のレコードにする。
+                    # 💡 throwした値もmessageへ寄せる
+                    if isinstance(exc, _Throw):
+                        value = exc.value
+                        message = to_text(
+                            value["message"]
+                            if isinstance(value, dict)
+                            and "message" in value else value)
+                        line = exc.line
+                    elif isinstance(exc, SabaError):
+                        message = exc.message
+                        line = exc.line or stmt.get("line", 1)
+                    else:
+                        message = str(exc)
+                        line = stmt.get("line", 1)
+                    scope[stmt["catch_name"]] = {
+                        "message": message, "line": line,
+                        "filename": ""}
                 for st in stmt["catch_body"]:
                     self._stmt(st, scope)
             finally:
@@ -669,6 +936,8 @@ class IrVm:
                 if isinstance(channel, dict)
                 else to_text(channel) if channel is not None
                 else None})
+        elif op == "action":
+            self._run_action(stmt, scope)
         elif op == "expr":
             self._expr(stmt["value"], scope)
         else:
@@ -694,6 +963,9 @@ class IrVm:
 
     def _expr(self, expr: dict, scope: dict[str, Any]) -> Any:
         kind = expr["kind"]
+        if kind == "message_effect":
+            self._stmt(expr["stmt"], scope)
+            return getattr(self, "_last_message", None)
         if kind == "literal":
             return expr["value"]
         if kind == "template":
@@ -716,6 +988,14 @@ class IrVm:
         if kind == "method":
             target = self._expr(expr["target"], scope)
             args = [self._expr(a, scope) for a in expr["args"]]
+            if expr["name"] in {"has_role", "has_any_role",
+                                "has_all_roles"}:
+                return self._has_role(target, args, expr["name"])
+            if expr["name"] in {"has_permission",
+                                "has_any_permission",
+                                "has_all_permissions"}:
+                return self._has_permission(
+                    target, args, expr["name"])
             # 💡 guild.channel("名前") 等は dry-run では名前を保持する
             if isinstance(target, dict) and callable(
                     target.get(expr["name"])):
@@ -725,7 +1005,13 @@ class IrVm:
                     "kind": expr["name"]}
         if kind == "property":
             target = self._expr(expr["target"], scope)
+            if expr["name"] in {"length", "count", "size"} and \
+                    isinstance(target, (str, list, dict)):
+                return len(target)
             if isinstance(target, dict):
+                if expr["name"].endswith("_count"):
+                    rows = target.get(expr["name"][:-6] + "s")
+                    return len(rows) if isinstance(rows, list) else 0
                 return target.get(expr["name"])
             return getattr(target, expr["name"], None)
         if kind == "unary":
@@ -740,8 +1026,35 @@ class IrVm:
         if kind == "list":
             return [self._expr(i, scope) for i in expr["items"]]
         if kind == "index":
-            return self._expr(expr["target"], scope)[
-                self._expr(expr["index"], scope)]
+            # 💡 添字の意味論は本体実行系（runtime.py）とそろえる。
+            # 💡 欠けたキー・範囲外を黙ってNoneにせず日本語エラーにする
+            target = self._expr(expr["target"], scope)
+            index = self._expr(expr["index"], scope)
+            line = expr.get("line", 1)
+            if isinstance(target, dict):
+                if not isinstance(index, str):
+                    raise SabaError(
+                        "レコードのキーは文字列にしてください。", line)
+                if index not in target:
+                    raise SabaError(
+                        f"レコードにキー {index} がありません。", line)
+                return target[index]
+            if not isinstance(target, (list, str)):
+                raise SabaError(
+                    "添字を使えるのはリスト・文字列・レコードです。",
+                    line)
+            if (not isinstance(index, (int, float))
+                    or isinstance(index, bool)
+                    or not float(index).is_integer()):
+                raise SabaError("添字は整数にしてください。", line)
+            position = int(index)
+            if position < 0:
+                position += len(target)
+            if not 0 <= position < len(target):
+                raise SabaError(
+                    f"添字 {int(index)} は範囲外です"
+                    f"（{len(target)}件）。", line)
+            return target[position]
         if kind == "call":
             return self._call(expr, scope)
         raise SabaError(
@@ -786,7 +1099,7 @@ class IrVm:
             args[0].append(args[1])
             return args[0]
         if name in ("len", "count") and len(args) == 1:
-            return len(args[0])
+            return 0 if args[0] is None else len(args[0])
         if name in ("member_store_for", "guild_store_for") \
                 and len(args) == 1:
             scope_name = ("member" if name == "member_store_for"
@@ -868,6 +1181,9 @@ class IrVm:
         if name == "list_reminders" and not args:
             return copy.deepcopy(self.pending_reminders)
 
+        if name in HOST_BUILTINS:
+            return self._host_builtin(name, args, scope,
+                                      expr.get("line", 1))
         # 💡 純粋な組み込み（文字列・数値・レコード・リスト）
         pure = self._pure_builtin(name, args, expr.get("line", 1))
         if pure is not _PURE_MISSING:
@@ -896,6 +1212,386 @@ class IrVm:
             + suggestion_suffix(name, known)
             + "Python版ではそのまま実行できます。",
             expr.get("line", 1))
+
+
+    # 💡 send等の戻り値（決定的なメッセージ記録）
+    def _message_record(self, action: dict[str, Any]) -> dict:
+        self._message_counter += 1
+        return {"id": f"dry-run-message-{self._message_counter}",
+                "content": action.get("text", ""),
+                "channel_id": action.get("channel"),
+                "embeds": action.get("embeds", []),
+                "attachments": (action.get("payload") or {}).get(
+                    "attachments", [])}
+
+    # 💡 ロール保持判定（文脈のroles/role_idsを実判定する）
+    def _has_role(self, target: Any, args: list[Any],
+                  name: str = "has_role") -> bool:
+        if not isinstance(target, dict):
+            return False
+        held = {to_text(r.get("id") if isinstance(r, dict) else r)
+                for r in target.get("roles", [])}
+        held.update(to_text(r) for r in target.get("role_ids", []))
+        wanted = [to_text(a.get("id") if isinstance(a, dict) else a)
+                  for a in args]
+        if name == "has_all_roles":
+            return all(w in held for w in wanted)
+        return any(w in held for w in wanted)
+
+    # 💡 権限判定（administratorは全権限として扱う）
+    def _has_permission(self, target: Any, args: list[Any],
+                        name: str = "has_permission") -> bool:
+        if not isinstance(target, dict):
+            return False
+        held = {to_text(v) for v in target.get("permissions", [])}
+        if "administrator" in held:
+            return True
+        wanted = [to_text(a) for a in args]
+        if name == "has_all_permissions":
+            return all(w in held for w in wanted)
+        return any(w in held for w in wanted)
+
+    # 💡 Discord操作文。実接続はホスト、dry-runはaction記録
+    def _run_action(self, stmt: dict, scope: dict[str, Any]) -> None:
+        name = stmt["name"]
+        line = stmt.get("line", 1)
+        if name == "leave_guild" and not self.ir.get(
+                "bot", {}).get("guild_leave"):
+            raise SabaError(
+                "leave_guild には bot 宣言の guild_leave enabled "
+                "が必要です。", line)
+        args = [self._expr(a, scope) for a in stmt.get("args", [])]
+        options = {k: self._expr(v, scope) for k, v in
+                   stmt.get("options", {}).items()}
+        payload = self._payload(stmt.get("payload"), scope) \
+            if stmt.get("payload") else None
+        if self.host is not None:
+            self.host("action:" + name, args,
+                      {"options": options, "payload": payload}, line)
+            return
+        self.actions.append({
+            "kind": "action", "name": name,
+            "args": self._host_summary(args),
+            "options": self._host_summary(options)})
+
+    # 💡 env許可・秘密名検査
+    def _env_name(self, name: str, args: list[Any], line: int) -> str:
+        env_name = args[0] if args else None
+        if not isinstance(env_name, str) or not env_name:
+            raise SabaError(
+                f"{name} の1番目は環境変数名の固定文字列に"
+                "してください。", line)
+        if is_secret_env_name(env_name):
+            raise SabaError(
+                f"環境変数 {env_name} は秘密情報らしい名前のため"
+                "読めません。", line)
+        if env_name not in self.ir.get("bot", {}).get(
+                "env_allow", []):
+            raise SabaError(
+                f"環境変数 {env_name} は bot 宣言の env allow に"
+                "ありません。", line)
+        return env_name
+
+    def _env_state(self, env_name: str, line: int) -> dict | None:
+        if env_name not in self.ir.get("bot", {}).get(
+                "env_override", []):
+            return None
+        if not self.shared_store_path and not self._dry_run:
+            raise SabaError(
+                f"環境変数 {env_name} の上書き保存先が指定されて"
+                "いません。SABA_SHARED_STORE_PATH で共有先を"
+                "指定してください。", line)
+        raw = self.shared_data.setdefault(
+            "__env_override__", {}).get(env_name)
+        state = normalize_env_override(raw)
+        if state is None:
+            raise SabaError(
+                f"環境変数 {env_name} の上書き状態が壊れています。",
+                line)
+        return state
+
+    # 💡 ホスト組み込みの共通入口
+    def _host_builtin(self, name: str, args: list[Any],
+                      scope: dict[str, Any], line: int) -> Any:
+        bot = self.ir.get("bot", {})
+        ctx = scope.get("__context__", {})
+        if name in {"env", "env_list"}:
+            env_name = self._env_name(name, args, line)
+            default = to_text(args[1]) if len(args) > 1 else ""
+            state = self._env_state(env_name, line)
+            if state is not None and state.get("has_set"):
+                value = str(state.get("set", ""))
+            else:
+                value = self.environ.get(env_name, default)
+            if name == "env":
+                return value
+            base = parse_env_list(value)
+            return effective_env_list(base, state) \
+                if state is not None else base
+        if name in {"env_set", "env_clear", "env_list_add",
+                    "env_list_remove", "env_list_reset"}:
+            env_name = self._env_name(name, args, line)
+            state = self._env_state(env_name, line)
+            if state is None:
+                raise SabaError(
+                    f"環境変数 {env_name} は上書きが許可されて"
+                    "いません。", line)
+            value = to_text(args[1]) if len(args) > 1 else ""
+            if name == "env_set":
+                state["has_set"] = True
+                state["set"] = value
+            elif name == "env_clear":
+                state["has_set"] = False
+                state["set"] = ""
+            elif name == "env_list_reset":
+                state.update(empty_env_override())
+            elif name == "env_list_add":
+                if value not in state["add"]:
+                    state["add"].append(value)
+                state["remove"] = [v for v in state["remove"]
+                                    if v != value]
+            else:
+                if value not in state["remove"]:
+                    state["remove"].append(value)
+                state["add"] = [v for v in state["add"]
+                                 if v != value]
+            self.shared_data.setdefault(
+                "__env_override__", {})[env_name] = state
+            return None
+        if name.startswith("http_"):
+            method = ("GET" if name == "http_get" else
+                      "POST" if name == "http_post" else
+                      name[5:].upper())
+            url = to_text(args[0]) if args else ""
+            options = args[1] if len(args) > 1 and isinstance(
+                args[1], dict) else {}
+            if name == "http_request":
+                method = to_text(args[0]).upper() if args else "GET"
+                url = to_text(args[1]) if len(args) > 1 else ""
+                options = args[2] if len(args) > 2 and isinstance(
+                    args[2], dict) else {}
+            # 💡 許可ホスト検証はdry-runでも必ず行う
+            validate_url(url, bot.get("http_allow_hosts", []),
+                         bool(bot.get("http_allow_http")), line,
+                         allow_local=bot.get("http_allow_local", []))
+            if self.host is not None:
+                return self.host(name, args, {}, line)
+            if not self._dry_run:
+                return perform_request(
+                    method, url, options,
+                    bot.get("http_allow_hosts", []),
+                    bool(bot.get("http_allow_http")),
+                    float(bot.get("http_timeout", 5.0)),
+                    int(bot.get("http_max_bytes", 262144)),
+                    line=line,
+                    allow_local=bot.get("http_allow_local", []))
+            self.actions.append({
+                "kind": "host_call", "name": name,
+                "args": [url, self._host_summary(options)]})
+            return {"ok": True, "status": 200, "json": {},
+                    "text": "", "headers": {}, "url": url,
+                    "bytes": 0}
+        if name in {"session_set", "session_get", "session_exists",
+                    "session_delete", "session_keys"}:
+            sessions = self.store_data.setdefault("__sessions__", {})
+            key = to_text(args[0]) if args else ""
+            if name == "session_set":
+                sessions[key] = copy.deepcopy(
+                    args[1] if len(args) > 1 else None)
+                return None
+            if name == "session_get":
+                return copy.deepcopy(sessions.get(
+                    key, args[1] if len(args) > 1 else None))
+            if name == "session_exists":
+                return key in sessions
+            if name == "session_delete":
+                return sessions.pop(key, None) is not None
+            return sorted(sessions)
+        if name.startswith("invite_"):
+            invites = self.store_data.setdefault("__invites__", {})
+            if name == "invite_snapshot":
+                guild = args[0] if args else ctx.get("guild", {})
+                rows = guild.get("invites", []) \
+                    if isinstance(guild, dict) else []
+                invites[to_text(guild.get("id"))] = copy.deepcopy(rows)
+                return rows
+            if name in {"invite_join", "invite_leave"}:
+                record = {"member": self._host_summary(
+                    args[0] if args else None),
+                    "invite": self._host_summary(
+                        args[1] if len(args) > 1 else None)}
+                invites.setdefault(name, []).append(record)
+                return record
+            rows = invites.get("invite_join", [])
+            return {"joins": len(rows), "leaves": len(
+                invites.get("invite_leave", [])), "records": rows}
+        if name in {"has_permission", "has_any_permission",
+                    "has_all_permissions"}:
+            return self._has_permission(
+                args[0] if args else None, args[1:], name)
+        if name in {"has_role", "has_any_role", "has_all_roles"}:
+            return self._has_role(args[0] if args else None,
+                                  args[1:], name)
+        if name == "member_permissions":
+            target = args[0] if args else {}
+            return list(target.get("permissions", [])) \
+                if isinstance(target, dict) else []
+        if name == "bot_permissions":
+            return list(ctx.get("bot", {}).get("permissions", []))
+        if name == "is_owner":
+            guild = ctx.get("guild", {})
+            target = args[0] if args else ctx.get("author", {})
+            return to_text(target.get("id") if isinstance(
+                target, dict) else target) == to_text(
+                    guild.get("owner_id"))
+        if name == "is_administrator":
+            return self._has_permission(
+                args[0] if args else ctx.get("author"),
+                ["administrator"])
+        if name in {"is_bot_owner", "bot_owner_ids"}:
+            owners = [to_text(v) for v in bot.get("owner_ids", [])]
+            owner_env = bot.get("owner_env", "")
+            if owner_env and not is_secret_env_name(owner_env):
+                owners.extend(parse_env_list(
+                    self.environ.get(owner_env, "")))
+            if name == "bot_owner_ids":
+                return owners
+            target = args[0] if args else ctx.get("author", {})
+            return to_text(target.get("id") if isinstance(
+                target, dict) else target) in owners
+        if name in {"find_channel", "find_role", "find_member",
+                    "fetch_member", "find_thread", "find_emoji",
+                    "find_sticker", "find_scheduled_event",
+                    "find_soundboard_sound"}:
+            guild = args[0] if args and isinstance(
+                args[0], dict) else ctx.get("guild", {})
+            wanted = to_text(args[1]) if len(args) > 1 else ""
+            if not wanted:
+                return None
+            key = {"find_channel": "channels",
+                   "find_role": "roles",
+                   "find_member": "members",
+                   "fetch_member": "members",
+                   "find_thread": "threads"}.get(name, "channels")
+            for row in guild.get(key, []) if isinstance(
+                    guild, dict) else []:
+                if isinstance(row, dict) and wanted in {
+                        to_text(row.get("id")),
+                        to_text(row.get("name"))}:
+                    return row
+            if self.host is not None:
+                return self.host(name, args, {}, line)
+            return None
+        if name.startswith("list_") or name.startswith("search_") \
+                or name in {"role_members", "reaction_users"}:
+            if self.host is not None:
+                return self.host(name, args, {}, line)
+            guild = ctx.get("guild", {})
+            key = {"list_channels": "channels",
+                   "search_channels": "channels",
+                   "list_categories": "channels",
+                   "list_roles": "roles", "search_roles": "roles",
+                   "list_members": "members",
+                   "search_members": "members",
+                   "list_invites": "invites",
+                   "list_threads": "threads"}.get(name)
+            rows = list(guild.get(key, [])) if key and isinstance(
+                guild, dict) else []
+            if name == "list_channel_overwrites":
+                channel = args[0] if args else {}
+                return list(channel.get("overwrites", [])) \
+                    if isinstance(channel, dict) else []
+            return rows
+        if name == "channel_overwrite":
+            channel = args[0] if args else {}
+            wanted = to_text(args[1]) if len(args) > 1 else ""
+            for row in channel.get("overwrites", []) if isinstance(
+                    channel, dict) else []:
+                if to_text(row.get("id")) == wanted:
+                    return row
+            return None
+        if name in {"fetch_message", "fetch_messages",
+                    "search_messages", "first_attachment"}:
+            if self.host is not None:
+                return self.host(name, args, {}, line)
+            message = ctx.get("message", {})
+            if name == "fetch_messages" or name == "search_messages":
+                return [message]
+            if name == "first_attachment":
+                rows = message.get("attachments", [])
+                return rows[0] if rows else None
+            return message
+        if name in {"local_file", "spoiler_file",
+                    "download_attachment"}:
+            if self.host is not None:
+                return self.host(name, args, {}, line)
+            raw = args[0] if args else ""
+            label = to_text(raw.get("name") or raw.get("filename")
+                            or raw.get("url")) \
+                if isinstance(raw, dict) else to_text(raw)
+            filename = label.replace("\\", "/").rstrip("/").split(
+                "/")[-1] or "file"
+            return {"id": "dry-run-attachment", "name": filename,
+                    "filename": filename, "url": label,
+                    "size": 0, "spoiler": name == "spoiler_file"}
+        if name in {"store_entries", "store_sum", "store_count",
+                    "top_members"}:
+            rows = []
+            for key, bucket in self.store_data.items():
+                if isinstance(bucket, dict):
+                    rows.append({"id": key, **copy.deepcopy(bucket)})
+            if name == "store_count":
+                return len(rows)
+            if name == "store_sum":
+                field = to_text(args[-1]) if args else ""
+                return sum(float(r.get(field) or 0) for r in rows)
+            return rows
+        # 💡 create_*等の残りホスト効果
+        if self.host is not None:
+            return self.host(name, args, {}, line)
+        self._host_counter += 1
+        self.actions.append({
+            "kind": "host_call", "name": name,
+            "args": self._host_summary(args)})
+        return {"id": f"dry-run-{name}-{self._host_counter}",
+                "name": to_text(args[-1]) if args else name,
+                "code": f"dry-run-{self._host_counter}",
+                "url": f"https://discord.com/dry-run/{name}"}
+
+    # 💡 オートコンプリート候補（関数を実評価する）
+    def run_autocomplete(self, function_name: str,
+                         args: list[Any],
+                         context: dict[str, Any]) -> list[Any]:
+        fn = self.functions.get(function_name)
+        if fn is None:
+            raise SabaError(
+                f"オートコンプリート関数がありません: {function_name}",
+                1)
+        scope = self._scope(context)
+        scope.update(zip(fn["params"], args))
+        try:
+            for stmt in fn["body"]:
+                self._stmt(stmt, scope)
+        except _Return as ret:
+            return list(ret.value or [])
+        return []
+
+    # 💡 per_guild scheduleを参加ギルドごとに実行する
+    def run_schedule_per_guild(
+            self, name: str, guilds: list[dict[str, Any]],
+            base_context: dict[str, Any]) -> list[dict]:
+        decl = next((sc for sc in self.ir.get("schedules", [])
+                     if sc["name"] == name), None)
+        if decl is None:
+            raise SabaError(f"scheduleがありません: {name}", 1)
+        if not decl.get("per_guild"):
+            return self.run_schedule(name, base_context)
+        for guild in guilds:
+            ctx = dict(base_context)
+            ctx["guild"] = guild
+            self._run_body(decl["body"], self._scope(ctx))
+        self._save_store()
+        return self.actions
 
     # 💡 現在時刻。dry-runでは固定し、実行系同士でそろえる
     def _now(self) -> datetime:

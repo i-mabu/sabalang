@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+## v0.36.0 - 2026-12-29
+
+- IR v5として、全7言語実行系（Python・Node.js・TypeScript・
+  Go・C#・Java・Rust）へホスト境界をそろえた。bot宣言の
+  env allow/override、http allow/allow_local/timeout/max_bytes、
+  guild_leave、speech、voice_recording等の安全機構宣言、
+  ハンドラ・schedule・関数のbot_permissions/bot_owner_onlyを
+  IRへ保持し、黙って落ちない形にした。env/env_listと上書き、
+  許可ホスト検証付きhttp_*、leave_guild等のDiscord操作文、
+  find/fetch/list/create系、session、招待追跡、添付、
+  send/reply戻り値、per_guild schedule、autocomplete、
+  has_role/has_permission実判定、イベント系ハンドラの
+  dry-run実行を共通化した。storeはSQLite保存先と
+  SABA_SHARED_STORE_PATH共有先に対応する。音声操作と
+  Components V2・外部コマンドは、黙って落とさず明示エラーに
+  する。添字（欠けたキー・範囲外・None対象）とcatch変数
+  （{message, line, filename}）の意味論も本体実行系へそろえた。
+  実Discord接続での目視確認は未実施
+
 ## v0.35.0 - 2026-12-29
 
 - IR実行系の安全機構を全ネイティブ実行系へそろえた。

@@ -128,5 +128,21 @@
     ],
     "description": "関数の宣言",
     "prefix": "fn"
+  },
+  "IR v5ホスト境界": {
+    "prefix": "ir-v5-host",
+    "body": [
+      "guild_leave enabled",
+      "env {",
+      "  allow \"${1:SABA_ALLOWED_GUILD_IDS}\"",
+      "  override \"${1:SABA_ALLOWED_GUILD_IDS}\"",
+      "}",
+      "http {",
+      "  allow \"${2:api.example.com}\"",
+      "  timeout 5",
+      "  max_bytes 262144",
+      "}"
+    ],
+    "description": "IR v5のenv・http・guild_leave宣言"
   }
 }

@@ -34,7 +34,7 @@ internal sealed class CooldownTracker
 
     // 💡 使える場合は記録して0、待つ場合は残り秒数を返す
     public double Check(Value command, ActorContext actor,
-        DateTimeOffset now)
+        DateTimeOffset now, bool consume = true)
     {
         Value? secondsValue = Util.Field(command,
             "cooldown_seconds");
@@ -110,7 +110,10 @@ internal sealed class CooldownTracker
                     (now - uses[0]).TotalSeconds;
                 return Math.Max(remaining, 0);
             }
-            uses.Add(now);
+            if (consume)
+            {
+                uses.Add(now);
+            }
             return 0;
         }
     }
@@ -223,22 +226,34 @@ internal static class CommandRestrictions
     // 🔐 秘密らしい環境変数名は所有者指定に使わない
     internal static bool IsSecretEnvName(string name)
     {
-        HashSet<string> parts = new HashSet<string>
+        return Vm.IsSecretEnvName(name);
+    }
+
+    // 🔐 ハンドラ・schedule・reminderの制限判定
+    internal static string? HandlerNotice(Value ir, Value decl,
+        string? guildId, string? userId, ulong? botPermissions)
+    {
+        if (Util.BoolField(decl, "guild_only") &&
+            string.IsNullOrEmpty(guildId))
         {
-            "TOKEN", "SECRET", "PASSWORD", "PASSWD", "PRIVATE",
-            "CREDENTIAL", "CREDENTIALS", "KEY", "AUTH",
-            "SESSION", "COOKIE", "BEARER", "DSN", "OAUTH",
-            "JWT",
-        };
-        foreach (string part in
-            name.ToUpperInvariant().Split('_'))
-        {
-            if (parts.Contains(part))
-            {
-                return true;
-            }
+            return "この操作はサーバー内だけで使えます。";
         }
-        return false;
+        if (Util.BoolField(decl, "bot_owner_only") &&
+            !IsBotOwner(ir, userId ?? ""))
+        {
+            return "この操作はBotのオーナーだけが使えます。";
+        }
+        List<Value> required =
+            new List<Value>(Util.ArrField(decl, "permissions"));
+        required.AddRange(Util.ArrField(decl, "bot_permissions"));
+        if (!string.IsNullOrEmpty(guildId) &&
+            required.Count > 0 && botPermissions != null &&
+            !HasAll(botPermissions.Value, required))
+        {
+            return "Botに必要な権限がありません。" +
+                "Botの権限とロール順位を確認してください。";
+        }
+        return null;
     }
 
     // 🔐 Botオーナーかどうか（未設定時は常にfalse、安全側）
@@ -320,7 +335,7 @@ internal static class CommandRestrictions
         Value ir, Value command, ActorContext actor,
         CooldownTracker cooldowns,
         Dictionary<string, Dictionary<string, ulong>>?
-            guildRoles)
+            guildRoles, bool consumeCooldown = true)
     {
         // 💡 文脈・インストール・サーバー指定
         Value? installs = Util.Field(command, "installs");
@@ -499,7 +514,7 @@ internal static class CommandRestrictions
         }
         // 💡 クールダウン（最後に数える）
         double remaining = cooldowns.Check(command, actor,
-            DateTimeOffset.UtcNow);
+            DateTimeOffset.UtcNow, consumeCooldown);
         if (remaining > 0)
         {
             return CooldownNotice(remaining);

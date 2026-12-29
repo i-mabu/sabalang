@@ -6,7 +6,7 @@
 export const IR_FORMAT = 'sabalang-ir';
 
 /** この実行系が読めるIRの版。未知の版は日本語エラーで拒否する。 */
-export const SUPPORTED_IR_VERSIONS: readonly number[] = [1, 2, 3, 4];
+export const SUPPORTED_IR_VERSIONS: readonly number[] = [1, 2, 3, 4, 5];
 
 /** 命令数上限。全実行系で共通の安全機構。 */
 export const MAX_STEPS = 10000;
@@ -92,6 +92,12 @@ export interface IrMethodExpr extends IrExprBase {
   args: IrExpr[];
 }
 
+/** send等の戻り値（message_effect）。 */
+export interface IrMessageEffectExpr extends IrExprBase {
+  kind: 'message_effect';
+  stmt: IrStmt;
+}
+
 /** IRの式。 */
 export type IrExpr =
   | IrLiteralExpr
@@ -104,7 +110,8 @@ export type IrExpr =
   | IrRecordExpr
   | IrIndexExpr
   | IrCallExpr
-  | IrMethodExpr;
+  | IrMethodExpr
+  | IrMessageEffectExpr;
 
 // 📌 Embed・ボタンのpayload
 /** Embed 1件。itemsは[項目名, 式, 行番号]の並び。 */
@@ -177,6 +184,9 @@ export interface IrPayload {
   silent?: boolean;
   allow_mentions?: string[];
   allow_targets?: IrExpr[];
+  /** 添付ファイルの式（local_file等）の並び。 */
+  attachments?: IrExpr[];
+  clear_attachments?: boolean;
 }
 
 // 📌 命令（文）
@@ -331,6 +341,14 @@ export interface IrTypingStmt extends IrStmtBase {
   channel?: IrExpr | null;
 }
 
+export interface IrActionStmt extends IrStmtBase {
+  op: 'action';
+  name: string;
+  args?: IrExpr[];
+  options?: Record<string, IrExpr>;
+  payload?: IrPayload | null;
+}
+
 export interface IrAssignIndexStmt extends IrStmtBase {
   op: 'assign_index';
   target: IrExpr;
@@ -365,7 +383,8 @@ export type IrStmt =
   | IrExprStmt
   | IrEditMessageStmt
   | IrTypingStmt
-  | IrAssignIndexStmt;
+  | IrAssignIndexStmt
+  | IrActionStmt;
 
 // 📌 宣言
 /** bot宣言。 */
@@ -380,6 +399,18 @@ export interface IrBot {
   reminder_restart?: string;
   owner_ids?: string[];
   owner_env?: string;
+  /** IR v5: 読める環境変数名。 */
+  env_allow?: string[];
+  /** IR v5: 上書きできる環境変数名。 */
+  env_override?: string[];
+  /** IR v5: 外部HTTPの許可ホスト。 */
+  http_allow_hosts?: string[];
+  http_allow_local?: string[];
+  http_allow_http?: boolean;
+  http_timeout?: number | null;
+  http_max_bytes?: number | null;
+  /** IR v5: leave_guildを許可するか。 */
+  guild_leave?: boolean;
 }
 
 /** on ready / on message等のハンドラ。 */
@@ -615,6 +646,8 @@ export interface MessagePayload {
   silent: boolean;
   allow_mentions: string[];
   allow_targets: Value[];
+  attachments: Value[];
+  clear_attachments: boolean;
 }
 
 /** reply / send / update / followupのアクション。 */
@@ -630,6 +663,21 @@ export interface MessageAction {
   ephemeral?: boolean;
   channel?: Value;
   target?: Value;
+}
+
+export interface HostCallAction {
+  kind: 'host_call';
+  name: string;
+  args: Value[];
+  placeholder?: string;
+}
+
+export interface DiscordAction {
+  kind: 'action';
+  name: string;
+  args: Value[];
+  options: Record<string, Value>;
+  payload?: MessagePayload | null;
 }
 
 export interface TypingAction {
@@ -687,7 +735,9 @@ export type Action =
   | RemindAction
   | DeferAction
   | DisableComponentsAction
-  | TypingAction;
+  | TypingAction
+  | HostCallAction
+  | DiscordAction;
 
 /** 履歴1件。 */
 export interface HistoryEntry {

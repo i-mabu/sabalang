@@ -1,13 +1,31 @@
 // 📌 SabaLang TypeScript実行系の入口
 // 💡 型のあるAPIとして、IRの検証・VM・dry-run・
 // discord.js実接続をここから公開する。
-export {IrVm, parseIr} from './vm.js';
-export type {IrVmOptions} from './vm.js';
+export {HOST_BUILTINS, IrVm, parseIr, validateHttpUrl} from './vm.js';
+export type {HostCallback, IrVmOptions} from './vm.js';
 export {dryRunContext, runDryRun} from './dry-run.js';
-export {messageSendFlags, runDiscord} from './discord.js';
+export {
+  autocompleteChoices,
+  channelRecordOf,
+  createDiscordHost,
+  discordMessagePayload,
+  emojiRecordOf,
+  executeDiscordActions,
+  guildRecordOf,
+  inviteRecordOf,
+  memberRecordOf,
+  messageRecordOf,
+  messageSendFlags,
+  permissionNames,
+  resolveLocalAttachmentPath,
+  roleRecordOf,
+  runDiscord,
+  userRecordOf,
+} from './discord.js';
 export {
   commandNotice,
   isBotOwner,
+  isSecretEnvName,
   registrationPlan,
 } from './restrictions.js';
 export type {ActorContext, RegistrationPlan} from './restrictions.js';
@@ -18,8 +36,11 @@ export type {
   ButtonPayload,
   DeferAction,
   DisableComponentsAction,
+  DiscordAction,
   EmbedPayload,
   HistoryEntry,
+  HostCallAction,
+  IrActionStmt,
   IrAssignPropertyStmt,
   IrAssignStmt,
   IrBinaryExpr,
@@ -45,6 +66,7 @@ export type {
   IrLetStmt,
   IrListExpr,
   IrLiteralExpr,
+  IrMessageEffectExpr,
   IrLogStmt,
   IrMethodExpr,
   IrModal,

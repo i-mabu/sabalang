@@ -1,4 +1,4 @@
-// 📌 Go実行系の単体テスト（IR v4・組み込み・安全機構）
+// 📌 Go実行系の単体テスト（IR v5・組み込み・安全機構）
 package main
 
 import (
@@ -61,9 +61,9 @@ func runTestCommand(t *testing.T, vm *VM) string {
 	return string(out)
 }
 
-// 🧪 対応版1〜4だけを受け付け、未知の版は日本語エラー
+// 🧪 対応版1〜5だけを受け付け、未知の版は日本語エラー
 func TestParseIRVersions(t *testing.T) {
-	for _, version := range []string{"1", "2", "3", "4"} {
+	for _, version := range []string{"1", "2", "3", "4", "5"} {
 		_, err := parseIR([]byte(
 			`{"format":"sabalang-ir","version":` + version + `}`))
 		if err != nil {
@@ -71,7 +71,7 @@ func TestParseIRVersions(t *testing.T) {
 		}
 	}
 	_, err := parseIR([]byte(
-		`{"format":"sabalang-ir","version":5}`))
+		`{"format":"sabalang-ir","version":6}`))
 	if err == nil ||
 		!strings.Contains(err.Error(), "対応していません") {
 		t.Errorf("未知の版を拒否できていません: %v", err)
@@ -304,5 +304,71 @@ func TestStorePersistence(t *testing.T) {
 	var saved map[string]interface{}
 	if json.Unmarshal(raw, &saved) != nil {
 		t.Errorf("保存ファイルがJSONではありません: %s", raw)
+	}
+}
+
+// 🧪 添字とcatchの意味論（本体・Python参照実装とそろえる）
+func TestIndexAndCatch(t *testing.T) {
+	caught := func(body string) string {
+		return `{"op":"try","line":1,"has_catch":true,` +
+			`"catch_name":"error","body":[` + body + `],` +
+			`"catch_body":[{"op":"log","value":` +
+			`{"kind":"template","parts":[` +
+			`{"kind":"property","name":"message","target":` +
+			`{"kind":"var","name":"error"}},"/",` +
+			`{"kind":"property","name":"line","target":` +
+			`{"kind":"var","name":"error"}}]}}],` +
+			`"finally_body":[]}`
+	}
+	expr := func(value string, line string) string {
+		return `{"op":"expr","line":` + line +
+			`,"value":` + value + `}`
+	}
+	idx := func(target, index, line string) string {
+		return `{"kind":"index","line":` + line +
+			`,"target":` + target + `,"index":` + index + `}`
+	}
+	lit := func(value string) string {
+		return `{"kind":"literal","value":` + value + `}`
+	}
+	list := `{"kind":"list","items":[` + lit("10") + `,` +
+		lit("20") + `]}`
+	record := `{"kind":"record","items":[["a",` + lit("1") + `]]}`
+	body := `[` + strings.Join([]string{
+		// 💡 範囲外・欠けたキー・null対象は日本語エラーで受けられる
+		caught(expr(idx(list, lit("5"), "11"), "11")),
+		caught(expr(idx(record, lit(`"b"`), "12"), "12")),
+		caught(expr(idx(lit("null"), lit("0"), "13"), "13")),
+		// 💡 throw文字列・throwレコードはerror.messageへ入る
+		caught(`{"op":"throw","line":14,"value":` +
+			lit(`"やばい"`) + `}`),
+		caught(`{"op":"throw","line":15,"value":` +
+			`{"kind":"record","items":[["message",` +
+			lit(`"内側"`) + `]]}}`),
+		caught(expr(idx(list, lit("0.5"), "16"), "16")),
+		caught(expr(idx(record, lit("0"), "17"), "17")),
+		caught(expr(idx(lit(`"あい"`), lit("-3"), "18"), "18")),
+		// 💡 負の添字は巻き戻し、文字列はコードポイント単位
+		`{"op":"log","value":` + idx(list, lit("-1"), "1") + `}`,
+		`{"op":"log","value":` +
+			idx(lit(`"あ𐮷い"`), lit("1"), "1") + `}`,
+	}, ",") + `]`
+	out := runTestCommand(t, testVM(t, body))
+	for _, want := range []string{
+		`"text":"添字 5 は範囲外です（2件）。/11"`,
+		`"text":"レコードにキー b がありません。/12"`,
+		`"text":"添字を使えるのはリスト・文字列・レコードです。/13"`,
+		`"text":"やばい/14"`,
+		`"text":"内側/15"`,
+		`"text":"添字は整数にしてください。/16"`,
+		`"text":"レコードのキーは文字列にしてください。/17"`,
+		`"text":"添字 -3 は範囲外です（2件）。/18"`,
+		`"text":"20"`,
+		`"text":"𐮷"`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("添字とcatchの結果に %s がありません: %s",
+				want, out)
+		}
 	}
 }

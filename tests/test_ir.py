@@ -25,7 +25,7 @@ class IrTest(unittest.TestCase):
     def test_ir_format_and_version(self):
         ir = _ir("ping.saba")
         self.assertEqual(ir["format"], "sabalang-ir")
-        self.assertEqual(ir["version"], 4)
+        self.assertEqual(ir["version"], 5)
         self.assertEqual([c["name"] for c in ir["commands"]],
                          ["ping", "echo"])
 
@@ -123,7 +123,7 @@ class IrTest(unittest.TestCase):
 
     def test_ir_v4_select_poll_and_reference(self):
         ir = _ir("ir-bot.saba")
-        self.assertEqual(ir["version"], 4)
+        self.assertEqual(ir["version"], 5)
         vm = IrVm(ir)
         vm.run_command("pick", {}, CTX)
         action = vm.actions[-1]
