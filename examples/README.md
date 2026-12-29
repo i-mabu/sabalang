@@ -2,7 +2,7 @@
 
 [English](README.en.md) | [日本語](README.md)
 
-用途からサンプルを探すための索引です（全24件）。各ファイルはそのまま
+用途からサンプルを探すための索引です（全25件）。各ファイルはそのまま
 `saba check` と `saba test` で確認できます。期待値ファイル
 （`<名前>.test.json`）があるものは `saba test examples` で
 期待文字列も確認されます。
@@ -122,6 +122,7 @@ saba test examples
 | 22 | `local-ai.saba` | 発展 | 同一マシンのAI・文字起こし連携 | `guilds`、`guild_voice_states` | Connect。ローカルHTTPは許可先明示制 |
 | 23 | `phase20.saba` | 発展 | storeの辞書型、セッション状態、招待追跡、数値整形など | `guilds`、`guild_messages`、`message_content`（特権）、`guild_members`（特権） | Manage Guild（対象操作のみ） |
 | 24 | `ir-bot.saba` | 発展 | 中間表現（IR）対応。store・schedule・modal・command_group・context_menu・prefix_command・reminder・history・Embed／ボタンを各言語実行系で共有 | `guilds`、`guild_messages`、`message_content`（特権） | View Channel、Send Messages |
+| 25 | `ir-v5-bot.saba` | 発展 | IR v5ホスト境界。env・http・leave_guild・操作文・session・添付・send戻り値を各言語実行系で共有 | `guilds`、`guild_members`（特権）、`guild_messages`、`message_content`（特権）、`guild_invites` | View Channel、Send Messages、Attach Files |
 
 ## 参考にした考え方
 

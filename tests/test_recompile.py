@@ -62,9 +62,9 @@ class RecompileTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "bot.saba"
             source.write_text(
-                'bot "x" {\n  intents guilds\n}\n'
-                'command kick {\n  description "x"\n'
-                '  kick member reason "x"\n}\n',
+                'bot "x" {\n  intents guilds, guild_voice_states\n}\n'
+                'command join {\n  description "x"\n'
+                '  guild_only\n  join_voice channel\n}\n',
                 encoding="utf-8")
             program = load_program(str(source))
             with self.assertRaises(SabaError) as ctx:
