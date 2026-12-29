@@ -1,0 +1,1038 @@
+// 📌 IR v5ホスト境界（env・http・Discord参照・session等）
+package main
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+)
+
+// 💡 実接続側が実装するホスト境界（dry-runでは未設定）
+type hostBoundary interface {
+	flushActions() error
+	executeMessage(action *ordered) (interface{}, error)
+	hostCall(name string, args []interface{},
+		context map[string]interface{}) (interface{}, bool, error)
+	actionCall(name string, args []interface{},
+		options map[string]interface{}, payload *ordered,
+		context map[string]interface{}) error
+	httpCall(method, url string, options map[string]interface{}) (interface{}, error)
+}
+
+// 💡 shared項目と通常項目を分けて持つstoreバケット
+type storeBucket struct {
+	*ordered
+	targets map[string]map[string]interface{}
+}
+
+// 💡 storeバケットのJSON化は通常レコードと同じ
+func (b *storeBucket) MarshalJSON() ([]byte, error) {
+	return b.ordered.MarshalJSON()
+}
+
+// 💡 Python版HOST_BUILTINSと同じ名前一覧
+var hostBuiltinNames = []string{
+	"env", "env_list", "env_set", "env_clear", "env_list_add",
+	"env_list_remove", "env_list_reset",
+	"http_get", "http_post", "http_put", "http_patch",
+	"http_delete", "http_head", "http_request",
+	"find_channel", "find_role", "find_member", "fetch_member",
+	"search_members", "list_members", "role_members",
+	"list_roles", "search_roles", "list_channels",
+	"search_channels", "list_categories", "fetch_message",
+	"fetch_messages", "search_messages", "purge_messages",
+	"create_channel", "create_role", "create_dm", "open_dm",
+	"create_invite", "list_invites", "create_webhook",
+	"list_webhooks", "create_thread", "create_forum_post",
+	"list_threads", "find_thread", "create_forum_tag",
+	"list_forum_tags", "start_stage", "stage_instance",
+	"create_scheduled_event", "list_scheduled_events",
+	"find_scheduled_event", "fetch_audit_logs",
+	"create_automod_rule", "list_automod_rules",
+	"create_emoji", "list_emojis", "find_emoji",
+	"create_sticker", "list_stickers", "find_sticker",
+	"create_soundboard_sound", "list_soundboard_sounds",
+	"find_soundboard_sound", "local_file", "spoiler_file",
+	"download_attachment", "first_attachment",
+	"reaction_users", "list_reaction_users", "guild_emoji",
+	"emoji_mention", "has_permission", "has_any_permission",
+	"has_all_permissions", "member_permissions",
+	"bot_permissions", "has_role", "has_any_role",
+	"has_all_roles", "is_owner", "is_administrator",
+	"is_bot_owner", "bot_owner_ids", "list_channel_overwrites",
+	"channel_overwrite", "session_set", "session_get",
+	"session_exists", "session_delete", "session_keys",
+	"invite_join", "invite_leave", "invite_snapshot",
+	"invite_stats", "invite_stats_for", "store_entries",
+	"store_sum", "store_count", "top_members",
+}
+
+// 💡 ホスト組み込みかどうかを判定する
+func isHostBuiltin(name string) bool {
+	for _, known := range hostBuiltinNames {
+		if known == name {
+			return true
+		}
+	}
+	return false
+}
+
+// 💡 秘密らしいキー名を落として複製する（Python版_host_summary）
+func hostSummary(v interface{}) interface{} {
+	if items, ok := listItems(v); ok {
+		out := make([]interface{}, len(items))
+		for i, item := range items {
+			out[i] = hostSummary(item)
+		}
+		return out
+	}
+	if keys, ok := objectKeys(v); ok && obj(v) != nil {
+		out := newOrdered()
+		for _, key := range keys {
+			switch key {
+			case "token", "authorization", "bearer", "secret":
+				continue
+			}
+			value, _ := objectGet(v, key)
+			out.set(key, hostSummary(value))
+		}
+		return out
+	}
+	return v
+}
+
+// 💡 dry-run文脈（Python版run_dry_runと同等・キー順もそろえる）
+func dryRunContext() map[string]interface{} {
+	channel := newOrdered(
+		"id", "dry-run-channel", "name", "テスト", "type", "text",
+		"parent_id", nil, "mention", "#テスト",
+		"position", float64(0), "topic", "",
+		"overwrites", []interface{}{})
+	role := newOrdered(
+		"id", "dry-run-role", "name", "テスト",
+		"mention", "@テスト", "position", float64(0),
+		"color", "#000000")
+	member := newOrdered(
+		"id", "dry-run-member", "name", "テスト",
+		"display_name", "テスト", "mention", "@テスト",
+		"bot", false, "roles", []interface{}{},
+		"role_ids", []interface{}{},
+		"permissions", []interface{}{},
+		"voice_channel", nil, "content", "おはよう")
+	guild := newOrdered(
+		"id", "dry-run-guild", "name", "テスト",
+		"channels", []interface{}{channel},
+		"roles", []interface{}{role},
+		"members", []interface{}{member},
+		"owner_id", "dry-run-member")
+	message := newOrdered(
+		"id", "dry-run-message", "content", "おはよう",
+		"author", member, "channel", channel,
+		"channel_id", "dry-run-channel",
+		"guild_id", "dry-run-guild",
+		"attachments", []interface{}{},
+		"embeds", []interface{}{},
+		"roles", []interface{}{}, "role_ids", []interface{}{},
+		"permissions", []interface{}{},
+		"display_name", "テスト", "name", "テスト",
+		"mention", "@テスト", "embed_count", float64(0),
+		"attachment_count", float64(0), "position", float64(0),
+		"created_at", "2026-01-01")
+	return map[string]interface{}{
+		"bot": newOrdered("id", "dry-run-bot",
+			"ping", float64(0), "uptime", float64(0),
+			"permissions", []interface{}{}),
+		"guild": guild, "member": member, "author": member,
+		"user": member, "message": message,
+		"messages":      &listValue{items: []interface{}{message}},
+		"selected":      "テスト",
+		"values":        &listValue{items: []interface{}{"テスト"}},
+		"message_count": float64(1),
+		"emoji": newOrdered("id", "dry-run-emoji",
+			"name", "テスト"),
+		"reaction": newOrdered("emoji", "テスト",
+			"count", float64(1)),
+		"before": message, "after": message,
+		"channel": channel, "thread": channel,
+		"invite": newOrdered("code", "dry-run",
+			"uses", float64(0), "channel", channel,
+			"inviter", member),
+		"voice": newOrdered("channel", nil,
+			"before", nil, "after", nil),
+		"target": newOrdered("id", "dry-run-target",
+			"name", "テスト", "display_name", "テスト",
+			"content", "引用元"),
+	}
+}
+
+// 💡 メッセージ系アクションを記録し、戻り値レコードを作る
+func (vm *VM) emitMessage(action *ordered) error {
+	vm.messageCounter++
+	var channelID interface{}
+	if v, exists := objectGet(action, "channel"); exists {
+		channelID = v
+	}
+	var embeds interface{} = []interface{}{}
+	if v := action.get("embeds"); v != nil {
+		embeds = v
+	}
+	var attachments interface{} = []interface{}{}
+	if payload := obj(action.get("payload")); payload != nil {
+		if v := payload["attachments"]; v != nil {
+			attachments = v
+		}
+	}
+	record := newOrdered(
+		"id", fmt.Sprintf("dry-run-message-%d", vm.messageCounter),
+		"content", action.get("text"),
+		"channel_id", channelID,
+		"embeds", embeds, "attachments", attachments)
+	if vm.host != nil {
+		sent, err := vm.host.executeMessage(action)
+		if err != nil {
+			return err
+		}
+		if sent != nil {
+			record = sent.(*ordered)
+		}
+		vm.lastMessage = record
+		return nil
+	}
+	vm.actions = append(vm.actions, action)
+	vm.lastMessage = record
+	return nil
+}
+
+// 💡 action文を実行する（leave_guildは宣言必須）
+func (vm *VM) runActionStatement(stmt map[string]interface{},
+	scope map[string]interface{}) error {
+	name := str(stmt, "name")
+	if name == "leave_guild" && vm.ir.Bot["guild_leave"] != true {
+		return fmt.Errorf(
+			"leave_guild には bot 宣言の guild_leave enabled が必要です。")
+	}
+	var args []interface{}
+	for _, av := range list(stmt, "args") {
+		v, err := vm.expr(obj(av), scope)
+		if err != nil {
+			return err
+		}
+		args = append(args, v)
+	}
+	if args == nil {
+		args = []interface{}{}
+	}
+	options := newOrdered()
+	if raw := obj(stmt["options"]); raw != nil {
+		keys, _ := objectKeys(stmt["options"])
+		if keys == nil {
+			for key := range raw {
+				keys = append(keys, key)
+			}
+			sort.Strings(keys)
+		}
+		for _, key := range keys {
+			v, err := vm.expr(obj(raw[key]), scope)
+			if err != nil {
+				return err
+			}
+			options.set(key, v)
+		}
+	}
+	var payload *ordered
+	if stmt["payload"] != nil {
+		var err error
+		payload, err = vm.payload(stmt["payload"], scope)
+		if err != nil {
+			return err
+		}
+	}
+	if vm.host != nil {
+		if err := vm.host.flushActions(); err != nil {
+			return err
+		}
+		context := obj(scope["__context__"])
+		return vm.host.actionCall(name, args,
+			options.vals, payload, context)
+	}
+	vm.actions = append(vm.actions, newOrdered(
+		"kind", "action", "name", name,
+		"args", hostSummary(args),
+		"options", hostSummary(options)))
+	return nil
+}
+
+// 💡 bot宣言の文字列リストを読む
+func (vm *VM) botStringList(key string) []string {
+	var out []string
+	for _, v := range list(vm.ir.Bot, key) {
+		out = append(out, toText(v))
+	}
+	return out
+}
+
+// 💡 env組み込みの引数名を検査する
+func (vm *VM) envName(args []interface{}) (string, error) {
+	if len(args) == 0 {
+		return "", fmt.Errorf("env の1番目は環境変数名にしてください。")
+	}
+	name, ok := args[0].(string)
+	if !ok || name == "" {
+		return "", fmt.Errorf("env の1番目は環境変数名にしてください。")
+	}
+	if isSecretEnvName(name) {
+		return "", fmt.Errorf(
+			"環境変数 %s は秘密情報らしい名前のため読めません。", name)
+	}
+	for _, allowed := range vm.botStringList("env_allow") {
+		if allowed == name {
+			return name, nil
+		}
+	}
+	return "", fmt.Errorf(
+		"環境変数 %s は bot 宣言の env allow にありません。", name)
+}
+
+// 💡 env上書き状態の正規化（上限・重複除去）
+func normalizeEnvState(raw interface{}) *ordered {
+	m := obj(raw)
+	state := newOrdered("has_set", false, "set", "",
+		"add", []interface{}{}, "remove", []interface{}{})
+	if m == nil {
+		return state
+	}
+	if m["has_set"] == true {
+		state.set("has_set", true)
+		text := toText(m["set"])
+		if len([]rune(text)) > 4000 {
+			text = string([]rune(text)[:4000])
+		}
+		state.set("set", text)
+	}
+	clean := func(v interface{}) []interface{} {
+		var out []interface{}
+		seen := map[string]bool{}
+		for _, item := range listOf(v) {
+			text := toText(item)
+			if text == "" || len([]rune(text)) > 200 || seen[text] {
+				continue
+			}
+			seen[text] = true
+			out = append(out, text)
+			if len(out) >= 1000 {
+				break
+			}
+		}
+		if out == nil {
+			out = []interface{}{}
+		}
+		return out
+	}
+	add := clean(m["add"])
+	remove := clean(m["remove"])
+	addSet := map[string]bool{}
+	for _, v := range add {
+		addSet[toText(v)] = true
+	}
+	var kept []interface{}
+	for _, v := range remove {
+		if !addSet[toText(v)] {
+			kept = append(kept, v)
+		}
+	}
+	if kept == nil {
+		kept = []interface{}{}
+	}
+	state.set("add", add)
+	state.set("remove", kept)
+	return state
+}
+
+// 💡 env上書き状態を読む（無ければ空状態）
+func (vm *VM) envState(name string) *ordered {
+	overrides := obj(vm.sharedData["__env_override__"])
+	if overrides == nil {
+		return normalizeEnvState(nil)
+	}
+	return normalizeEnvState(overrides[name])
+}
+
+// 💡 env上書き状態を共有storeへ書く
+func (vm *VM) setEnvState(name string, state *ordered) error {
+	allowed := false
+	for _, candidate := range vm.botStringList("env_override") {
+		if candidate == name {
+			allowed = true
+		}
+	}
+	if !allowed {
+		return fmt.Errorf(
+			"環境変数 %s は上書きが許可されていません。", name)
+	}
+	if vm.host != nil && vm.sharedStorePath == "" {
+		return fmt.Errorf(
+			"環境変数の上書きには SABA_SHARED_STORE_PATH の指定が必要です。")
+	}
+	overrides := obj(vm.sharedData["__env_override__"])
+	if overrides == nil {
+		overrides = map[string]interface{}{}
+		vm.sharedData["__env_override__"] = overrides
+		vm.trackStoreKey(true, "__env_override__")
+	}
+	overrides[name] = normalizeEnvState(state)
+	return nil
+}
+
+// 💡 envの実効値を読む（dry-runでは実環境を読まない）
+func (vm *VM) envValue(name, fallback string) string {
+	state := vm.envState(name)
+	if state.get("has_set") == true {
+		return toText(state.get("set"))
+	}
+	if vm.dryRun {
+		return fallback
+	}
+	if value, exists := os.LookupEnv(name); exists {
+		return value
+	}
+	return fallback
+}
+
+// 💡 カンマ・空白区切りのリストを重複なしで読む
+func parseEnvList(text string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, part := range strings.FieldsFunc(text,
+		func(r rune) bool {
+			return r == ',' || r == ' ' || r == '\t' ||
+				r == '\n' || r == '\r'
+		}) {
+		if part != "" && !seen[part] {
+			seen[part] = true
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
+// 💡 env_listの実効リスト（上書きの追加・除外を反映）
+func (vm *VM) envListValue(name string) []interface{} {
+	state := vm.envState(name)
+	var base []string
+	if state.get("has_set") == true {
+		base = parseEnvList(toText(state.get("set")))
+	} else if !vm.dryRun {
+		base = parseEnvList(os.Getenv(name))
+	}
+	remove := map[string]bool{}
+	for _, v := range listOf(state.get("remove")) {
+		remove[toText(v)] = true
+	}
+	var out []interface{}
+	seen := map[string]bool{}
+	for _, item := range base {
+		if !remove[item] && !seen[item] {
+			seen[item] = true
+			out = append(out, item)
+		}
+	}
+	for _, v := range listOf(state.get("add")) {
+		item := toText(v)
+		if !seen[item] {
+			seen[item] = true
+			out = append(out, item)
+		}
+	}
+	if out == nil {
+		out = []interface{}{}
+	}
+	return out
+}
+
+// 💡 env系組み込みを実行する
+func (vm *VM) envBuiltin(name string,
+	args []interface{}) (interface{}, error) {
+	envName, err := vm.envName(args)
+	if err != nil {
+		return nil, err
+	}
+	switch name {
+	case "env":
+		fallback := ""
+		if len(args) > 1 {
+			fallback = toText(args[1])
+		}
+		return vm.envValue(envName, fallback), nil
+	case "env_list":
+		return &listValue{items: vm.envListValue(envName)}, nil
+	}
+	state := vm.envState(envName)
+	switch name {
+	case "env_set":
+		if len(args) < 2 {
+			return nil, fmt.Errorf("env_set の2番目は値にしてください。")
+		}
+		state.set("has_set", true)
+		state.set("set", toText(args[1]))
+	case "env_clear", "env_list_reset":
+		state = normalizeEnvState(nil)
+	case "env_list_add", "env_list_remove":
+		if len(args) < 2 {
+			return nil, fmt.Errorf("%s の2番目は値にしてください。", name)
+		}
+		value := toText(args[1])
+		addKey, removeKey := "add", "remove"
+		if name == "env_list_remove" {
+			addKey, removeKey = "remove", "add"
+		}
+		var kept []interface{}
+		for _, v := range listOf(state.get(removeKey)) {
+			if toText(v) != value {
+				kept = append(kept, v)
+			}
+		}
+		state.set(removeKey, kept)
+		found := false
+		for _, v := range listOf(state.get(addKey)) {
+			if toText(v) == value {
+				found = true
+			}
+		}
+		if !found {
+			state.set(addKey,
+				append(listOf(state.get(addKey)), value))
+		}
+	}
+	if err := vm.setEnvState(envName, state); err != nil {
+		return nil, err
+	}
+	return nil, nil
+}
+
+// 💡 session入れ物を読む
+func (vm *VM) sessions() map[string]interface{} {
+	sessions := obj(vm.storeData["__sessions__"])
+	if sessions == nil {
+		sessions = map[string]interface{}{}
+		vm.storeData["__sessions__"] = sessions
+		vm.trackStoreKey(false, "__sessions__")
+	}
+	return sessions
+}
+
+// 💡 invite記録入れ物を読む
+func (vm *VM) invites() map[string]interface{} {
+	invites := obj(vm.storeData["__invites__"])
+	if invites == nil {
+		invites = map[string]interface{}{}
+		vm.storeData["__invites__"] = invites
+		vm.trackStoreKey(false, "__invites__")
+	}
+	return invites
+}
+
+// 💡 権限・ロールの保有判定（Python版と同等）
+func (vm *VM) rolePermissionBuiltin(name string,
+	args []interface{},
+	context map[string]interface{}) (interface{}, error) {
+	if len(args) == 0 || obj(args[0]) == nil {
+		return false, nil
+	}
+	target := obj(args[0])
+	if strings.Contains(name, "permission") {
+		var held []string
+		for _, v := range listOf(target["permissions"]) {
+			held = append(held, toText(v))
+		}
+		check := func(want string) bool {
+			for _, have := range held {
+				if have == "administrator" || have == want {
+					return true
+				}
+			}
+			return false
+		}
+		if name == "has_permission" || name == "has_any_permission" {
+			for _, want := range args[1:] {
+				if check(toText(want)) {
+					return true, nil
+				}
+			}
+			return false, nil
+		}
+		for _, want := range args[1:] {
+			if !check(toText(want)) {
+				return false, nil
+			}
+		}
+		return true, nil
+	}
+	held := map[string]bool{}
+	for _, v := range listOf(target["roles"]) {
+		if m := obj(v); m != nil {
+			held[toText(m["id"])] = true
+		} else {
+			held[toText(v)] = true
+		}
+	}
+	for _, v := range listOf(target["role_ids"]) {
+		held[toText(v)] = true
+	}
+	check := func(want interface{}) bool {
+		if m := obj(want); m != nil {
+			return held[toText(m["id"])]
+		}
+		return held[toText(want)]
+	}
+	if name == "has_role" || name == "has_any_role" {
+		for _, want := range args[1:] {
+			if check(want) {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+	for _, want := range args[1:] {
+		if !check(want) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// 💡 Bot所有者ID一覧（宣言＋owner_env、dry-runでは実環境を読まない）
+func (vm *VM) botOwnerIDs() []interface{} {
+	var out []interface{}
+	for _, v := range list(vm.ir.Bot, "owner_ids") {
+		out = append(out, toText(v))
+	}
+	ownerEnv := str(vm.ir.Bot, "owner_env")
+	if ownerEnv != "" && !isSecretEnvName(ownerEnv) && !vm.dryRun {
+		for _, item := range parseEnvList(os.Getenv(ownerEnv)) {
+			out = append(out, item)
+		}
+	}
+	if out == nil {
+		out = []interface{}{}
+	}
+	return out
+}
+
+// 💡 store_entries等の行を作る（挿入順を保つ）
+func (vm *VM) storeRows() []interface{} {
+	var rows []interface{}
+	keys := append([]string{}, vm.storeOrder...)
+	seen := map[string]bool{}
+	for _, key := range keys {
+		seen[key] = true
+	}
+	var extra []string
+	for key := range vm.storeData {
+		if !seen[key] {
+			extra = append(extra, key)
+		}
+	}
+	sort.Strings(extra)
+	keys = append(keys, extra...)
+	for _, key := range keys {
+		bucket := obj(vm.storeData[key])
+		if bucket == nil {
+			continue
+		}
+		row := newOrdered("id", key)
+		// 💡 宣言順の項目を先に、残りは名前順で並べる
+		var fieldNames []string
+		for _, st := range vm.ir.Stores {
+			for _, fv := range list(st, "fields") {
+				fieldNames = append(fieldNames,
+					str(obj(fv), "name"))
+			}
+		}
+		used := map[string]bool{"id": true}
+		for _, field := range fieldNames {
+			if value, exists := bucket[field]; exists && !used[field] {
+				row.set(field, cloneValue(value))
+				used[field] = true
+			}
+		}
+		var rest []string
+		for field := range bucket {
+			if !used[field] {
+				rest = append(rest, field)
+			}
+		}
+		sort.Strings(rest)
+		for _, field := range rest {
+			row.set(field, cloneValue(bucket[field]))
+		}
+		rows = append(rows, row)
+	}
+	if rows == nil {
+		rows = []interface{}{}
+	}
+	return rows
+}
+
+// 💡 添付ファイル名を取り出す（dry-run記述子用）
+func attachmentLabel(arg interface{}) string {
+	if m := obj(arg); m != nil {
+		for _, key := range []string{"name", "filename", "url"} {
+			if m[key] != nil && toText(m[key]) != "" {
+				return toText(m[key])
+			}
+		}
+		return ""
+	}
+	return toText(arg)
+}
+
+// 💡 dry-run添付記述子（Python版と同等）
+func dryAttachment(name string, arg interface{}) *ordered {
+	label := attachmentLabel(arg)
+	filename := filepath.Base(
+		strings.TrimRight(strings.ReplaceAll(label, "\\", "/"), "/"))
+	if filename == "." || filename == "/" || filename == "" {
+		filename = "file"
+	}
+	return newOrdered(
+		"id", "dry-run-attachment", "name", filename,
+		"filename", filename, "url", label,
+		"size", float64(0), "spoiler", name == "spoiler_file")
+}
+
+// 📌 ホスト組み込みを実行する（Python版HOST_BUILTINSと同等）
+func (vm *VM) hostBuiltin(name string, args []interface{},
+	context map[string]interface{}) (interface{}, error) {
+	// 💡 env系は宣言判定を先に行う
+	if strings.HasPrefix(name, "env") {
+		return vm.envBuiltin(name, args)
+	}
+	// 💡 http系は許可ホスト検証をdry-runでも行う
+	if strings.HasPrefix(name, "http_") {
+		return vm.httpBuiltin(name, args)
+	}
+	switch name {
+	case "session_set":
+		if len(args) < 2 {
+			return nil, fmt.Errorf("session_set にはキーと値が必要です。")
+		}
+		vm.sessions()[toText(args[0])] = cloneValue(args[1])
+		return nil, nil
+	case "session_get":
+		if len(args) < 1 {
+			return nil, fmt.Errorf("session_get にはキーが必要です。")
+		}
+		if value, exists := vm.sessions()[toText(args[0])]; exists {
+			return cloneValue(value), nil
+		}
+		if len(args) > 1 {
+			return cloneValue(args[1]), nil
+		}
+		return nil, nil
+	case "session_exists":
+		if len(args) < 1 {
+			return false, nil
+		}
+		_, exists := vm.sessions()[toText(args[0])]
+		return exists, nil
+	case "session_delete":
+		if len(args) < 1 {
+			return false, nil
+		}
+		_, exists := vm.sessions()[toText(args[0])]
+		delete(vm.sessions(), toText(args[0]))
+		return exists, nil
+	case "session_keys":
+		var keys []string
+		for key := range vm.sessions() {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		out := []interface{}{}
+		for _, key := range keys {
+			out = append(out, key)
+		}
+		return &listValue{items: out}, nil
+	case "invite_snapshot":
+		guild := obj(context["guild"])
+		if len(args) > 0 && obj(args[0]) != nil {
+			guild = obj(args[0])
+		}
+		rows := []interface{}{}
+		if guild != nil {
+			rows = listOf(guild["invites"])
+		}
+		guildID := ""
+		if guild != nil {
+			guildID = toText(guild["id"])
+		}
+		vm.invites()[guildID] = cloneValue(rows)
+		return &listValue{items: rows}, nil
+	case "invite_join", "invite_leave":
+		var member, invite interface{}
+		if len(args) > 0 {
+			member = args[0]
+		}
+		if len(args) > 1 {
+			invite = args[1]
+		}
+		record := newOrdered(
+			"member", hostSummary(member),
+			"invite", hostSummary(invite))
+		records, _ := vm.invites()[name].([]interface{})
+		vm.invites()[name] = append(records, record)
+		return record, nil
+	case "invite_stats", "invite_stats_for":
+		joins, _ := vm.invites()["invite_join"].([]interface{})
+		leaves, _ := vm.invites()["invite_leave"].([]interface{})
+		if joins == nil {
+			joins = []interface{}{}
+		}
+		return newOrdered(
+			"joins", float64(len(joins)),
+			"leaves", float64(len(leaves)),
+			"records", joins), nil
+	case "has_permission", "has_any_permission",
+		"has_all_permissions", "has_role", "has_any_role",
+		"has_all_roles":
+		return vm.rolePermissionBuiltin(name, args, context)
+	case "member_permissions":
+		if len(args) > 0 && obj(args[0]) != nil {
+			return &listValue{
+				items: listOf(obj(args[0])["permissions"])}, nil
+		}
+		return &listValue{items: []interface{}{}}, nil
+	case "bot_permissions":
+		bot := obj(context["bot"])
+		if bot != nil {
+			return &listValue{items: listOf(bot["permissions"])}, nil
+		}
+		return &listValue{items: []interface{}{}}, nil
+	case "is_owner", "is_administrator", "is_bot_owner":
+		var target interface{} = context["author"]
+		if len(args) > 0 {
+			target = args[0]
+		}
+		if name == "is_administrator" {
+			return vm.rolePermissionBuiltin("has_permission",
+				[]interface{}{target, "administrator"}, context)
+		}
+		targetID := ""
+		if m := obj(target); m != nil {
+			targetID = toText(m["id"])
+		} else {
+			targetID = toText(target)
+		}
+		if name == "is_owner" {
+			guild := obj(context["guild"])
+			return guild != nil &&
+				toText(guild["owner_id"]) == targetID, nil
+		}
+		for _, ownerID := range vm.botOwnerIDs() {
+			if toText(ownerID) == targetID {
+				return true, nil
+			}
+		}
+		return false, nil
+	case "bot_owner_ids":
+		return &listValue{items: vm.botOwnerIDs()}, nil
+	case "store_entries", "top_members":
+		return &listValue{items: vm.storeRows()}, nil
+	case "store_count":
+		return float64(len(vm.storeRows())), nil
+	case "store_sum":
+		field := ""
+		if len(args) > 0 {
+			field = toText(args[len(args)-1])
+		}
+		total := 0.0
+		for _, row := range vm.storeRows() {
+			total += toNumber(obj(row)[field])
+		}
+		return total, nil
+	case "local_file", "spoiler_file", "download_attachment":
+		if vm.host != nil {
+			if err := vm.host.flushActions(); err != nil {
+				return nil, err
+			}
+			value, handled, err := vm.host.hostCall(name, args, context)
+			if err != nil || handled {
+				return value, err
+			}
+		}
+		var arg interface{}
+		if len(args) > 0 {
+			arg = args[0]
+		}
+		return dryAttachment(name, arg), nil
+	case "first_attachment":
+		message := obj(context["message"])
+		if message != nil {
+			if items := listOf(message["attachments"]); len(items) > 0 {
+				return items[0], nil
+			}
+		}
+		return nil, nil
+	case "list_channel_overwrites":
+		if len(args) > 0 && obj(args[0]) != nil {
+			return &listValue{
+				items: listOf(obj(args[0])["overwrites"])}, nil
+		}
+		return &listValue{items: []interface{}{}}, nil
+	case "channel_overwrite":
+		if len(args) >= 2 && obj(args[0]) != nil {
+			for _, item := range listOf(obj(args[0])["overwrites"]) {
+				if m := obj(item); m != nil &&
+					toText(m["id"]) == toText(args[1]) {
+					return item, nil
+				}
+			}
+		}
+		return nil, nil
+	}
+	// 💡 find系は文脈から探し、無ければ実接続へ委ねる
+	if strings.HasPrefix(name, "find_") || name == "fetch_member" {
+		if found := vm.findInContext(name, args, context); found != nil {
+			return found, nil
+		}
+		if vm.host != nil {
+			if err := vm.host.flushActions(); err != nil {
+				return nil, err
+			}
+			value, handled, err := vm.host.hostCall(name, args, context)
+			if err != nil || handled {
+				return value, err
+			}
+		}
+		return nil, nil
+	}
+	// 💡 list/search系は実接続を優先し、dry-runでは文脈から返す
+	if strings.HasPrefix(name, "list_") ||
+		strings.HasPrefix(name, "search_") ||
+		name == "role_members" || name == "reaction_users" {
+		if vm.host != nil {
+			if err := vm.host.flushActions(); err != nil {
+				return nil, err
+			}
+			value, handled, err := vm.host.hostCall(name, args, context)
+			if err != nil || handled {
+				return value, err
+			}
+		}
+		return &listValue{
+			items: vm.listFromContext(name, context)}, nil
+	}
+	if name == "fetch_message" {
+		if vm.host != nil {
+			if err := vm.host.flushActions(); err != nil {
+				return nil, err
+			}
+			value, handled, err := vm.host.hostCall(name, args, context)
+			if err != nil || handled {
+				return value, err
+			}
+		}
+		return context["message"], nil
+	}
+	if name == "fetch_messages" || name == "search_messages" {
+		if vm.host != nil {
+			if err := vm.host.flushActions(); err != nil {
+				return nil, err
+			}
+			value, handled, err := vm.host.hostCall(name, args, context)
+			if err != nil || handled {
+				return value, err
+			}
+		}
+		return &listValue{
+			items: []interface{}{context["message"]}}, nil
+	}
+	// 💡 create系等は実接続へ委ね、dry-runでは決定的レコードを返す
+	if vm.host != nil {
+		if err := vm.host.flushActions(); err != nil {
+			return nil, err
+		}
+		value, handled, err := vm.host.hostCall(name, args, context)
+		if err != nil {
+			return nil, err
+		}
+		if handled {
+			return value, nil
+		}
+		return nil, fmt.Errorf(
+			"%s はこの実行系の実接続では未対応です。"+
+				"Python版ではそのまま実行できます。", name)
+	}
+	vm.hostCounter++
+	label := name
+	if len(args) > 0 {
+		label = toText(args[len(args)-1])
+	}
+	vm.actions = append(vm.actions, newOrdered(
+		"kind", "host_call", "name", name,
+		"args", hostSummary(args)))
+	return newOrdered(
+		"id", fmt.Sprintf("dry-run-%s-%d", name, vm.hostCounter),
+		"name", label,
+		"code", fmt.Sprintf("dry-run-%d", vm.hostCounter),
+		"url", "https://discord.com/dry-run/"+name), nil
+}
+
+// 💡 find系を文脈のギルド情報から探す
+func (vm *VM) findInContext(name string, args []interface{},
+	context map[string]interface{}) interface{} {
+	guild := obj(context["guild"])
+	wantedIndex := 0
+	if len(args) > 0 && obj(args[0]) != nil {
+		guild = obj(args[0])
+		wantedIndex = 1
+	}
+	if guild == nil || len(args) <= wantedIndex {
+		return nil
+	}
+	wanted := toText(args[wantedIndex])
+	if wanted == "" {
+		return nil
+	}
+	key := "channels"
+	switch name {
+	case "find_role":
+		key = "roles"
+	case "find_member", "fetch_member":
+		key = "members"
+	case "find_thread":
+		key = "threads"
+	}
+	for _, item := range listOf(guild[key]) {
+		if m := obj(item); m != nil &&
+			(toText(m["id"]) == wanted ||
+				toText(m["name"]) == wanted) {
+			return item
+		}
+	}
+	return nil
+}
+
+// 💡 list/search系のdry-run戻り値を文脈から作る
+func (vm *VM) listFromContext(name string,
+	context map[string]interface{}) []interface{} {
+	guild := obj(context["guild"])
+	if guild == nil {
+		return []interface{}{}
+	}
+	switch name {
+	case "list_channels", "search_channels", "list_categories":
+		return listOf(guild["channels"])
+	case "list_roles", "search_roles":
+		return listOf(guild["roles"])
+	case "list_members", "search_members":
+		return listOf(guild["members"])
+	case "list_invites":
+		return listOf(guild["invites"])
+	case "list_threads":
+		return listOf(guild["threads"])
+	}
+	return []interface{}{}
+}

@@ -151,7 +151,7 @@ func TestCooldown(t *testing.T) {
 	}
 	// 💡 期限切れ後は通る
 	now := time.Now()
-	key := "slash:slow:user:111"
+	key := "slash:slow:user:111111111111111111"
 	c.cooldowns.mu.Lock()
 	c.cooldowns.uses[key] = []time.Time{
 		now.Add(-61 * time.Second)}
@@ -210,12 +210,12 @@ func TestRegistrationRestrictions(t *testing.T) {
 	c := restrictionClient()
 	c.ir.Commands = []map[string]interface{}{
 		{"name": "mod", "path": []interface{}{"mod"},
-			"description": "mod",
-			"permissions": []interface{}{"manage_messages"},
+			"description":     "mod",
+			"permissions":     []interface{}{"manage_messages"},
 			"bot_permissions": []interface{}{"ban_members"},
-			"contexts": []interface{}{"guild"},
-			"installs": []interface{}{"guild", "user"},
-			"options":  []interface{}{}},
+			"contexts":        []interface{}{"guild"},
+			"installs":        []interface{}{"guild", "user"},
+			"options":         []interface{}{}},
 		{"name": "local", "path": []interface{}{"local"},
 			"description": "local",
 			"guild_ids":   []interface{}{"222"},

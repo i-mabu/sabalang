@@ -1,7 +1,7 @@
 # 📌 SabaLang Rust実行系
 
 `.saba` をコンパイルした中間表現（IR、形式 `sabalang-ir`、対応版
-1・2・3・4）を読み、dry-run実行とDiscordへの実接続を行う
+1・2・3・4・5）を読み、dry-run実行とDiscordへの実接続を行う
 Rust実行系です。未知の版は日本語エラーで拒否します。
 
 構成は2つに分かれています。
@@ -38,15 +38,20 @@ DISCORD_TOKEN=（Botトークン） \
 ./target/release/saba-vm-rust-discord /tmp/ir-bot.ir.json --dry-run
 ```
 
-dry-runは ready / message ハンドラ、commands、context_menus、
-prefix_commands、modals、schedules、reminders の順に実行し、
+dry-runはPython版run_dry_runと同じ順序（ready、message、
+イベント系、commands、context、prefix、button/select、
+modal、schedule、reminder）で実行し、
 アクション（reply / log / send / edit_message / typing /
 show_modal / remind 等）のJSON配列を1行で出します。順序と
-アクション形式・キー順はNode.js実行系とそろえています。
+アクション形式・キー順はPython版run_dry_runとそろえています。
 
 storeの保存先ファイルは、ホストが環境変数
 `SABA_IR_STORE_PATH` で指定した場合だけ読み書きします。
+共有項目は `SABA_SHARED_STORE_PATH` へ分けます。
 プログラムからは場所が見えません。実接続でも同じです。
+SQLiteは新規クレートを増やさず、Unixでシステムの
+libsqlite3.so.0をdlopenして使います。無い環境・非Unixでは
+SQLite指定時に明示エラーとなり、JSONへ黙って切り替えません。
 
 ## 💡 実接続の対応範囲
 
@@ -71,7 +76,7 @@ storeの保存先ファイルは、ホストが環境変数
 
 ## 💡 対応範囲（IR）
 
-- IR版1・2・3・4（形式 `sabalang-ir`）。未知の版・形式は拒否。
+- IR版1・2・3・4・5（形式 `sabalang-ir`）。未知の版・形式は拒否。
 - ハンドラ（ready / message / modal / button / select等）、
   スラッシュコマンド（command_groupのサブコマンドを含む）、
   context_menu、prefix_command（別名を含む）、modal
@@ -97,6 +102,43 @@ storeの保存先ファイルは、ホストが環境変数
   history（上限で古い記録を落とす）、reminderの予約・取消・
   一覧、Embed・ボタン・選択メニュー・投票・pages等の
   ペイロード。
+
+## 💡 IR v5ホスト境界
+
+- bot宣言の env_allow / env_override / http_allow_hosts /
+  http_allow_local / http_allow_http / http_timeout /
+  http_max_bytes / guild_leave を保持・判定します。
+  env / env_list は許可名だけ読み、TOKEN・SECRET・KEY等の
+  秘密らしい名前と許可外はエラーです。dry-runでは実環境を
+  読まず、env overrideは共有store状態へ入ります。
+- http_* はdry-runでも許可ホストを検証し、決定的200応答と
+  host_callアクションを出します。実接続では実通信し、
+  bearer_envの値は出しません。timeout・max_bytes・
+  プライベートIP拒否（SSRF対策）を効かせます。https既定で、
+  IP直接指定は拒否します（allow_localの正確な
+  host:portだけ例外）。
+- action文（leave_guildはguild_leave必須、その他は実接続で
+  RESTへ）、message_effect（send戻り値はdry-runでは
+  dry-run-message-N）、payloadのattachments /
+  clear_attachmentsに対応します。
+- ホスト組み込み（find / fetch / list / search / create系、
+  session_*、invite_*、has_role / has_permission
+  （メソッド含む実判定）、is_bot_owner / bot_owner_ids、
+  local_file / spoiler_file / download_attachment、
+  store_entries等）はPython版HOST_BUILTINSとdry-run
+  戻り値をそろえます。local_fileは実行時の作業フォルダ
+  配下の相対パスだけ受けます。
+- per_guild schedule、autocomplete関数評価、Gateway
+  イベント（member / message_edit / delete / bulk_delete /
+  voice_state / thread / invite / channel系 / role系 /
+  reaction系）を実接続側へ配線しています。guild_joinは
+  初期GUILD_CREATEと新規参加を区別します。
+- store保存先が .db / .sqlite / .sqlite3 のときはPython版と
+  同じSQLite表 sabalang_store（scope / scope_id / field /
+  value JSON）へ保存します。shared項目とenv overrideは
+  SABA_SHARED_STORE_PATHへ分けます。JSON保存先は従来互換
+  です。SQLiteが使えない環境では黙ってJSONへ切り替えず
+  明示エラーにします。
 
 ## 🔐 安全機構
 
@@ -138,7 +180,8 @@ Rust実行系でもこの前提は変わりません。
   までは確認済みです。
 - pagesのページ送り操作（ボタンでの遷移）は未対応で、
   最初のページだけ表示します。
-- オートコンプリートは空の候補で応答します。
+- オートコンプリートは関数を評価して候補を返します。
+  実Discord表示の目視確認は残件です。
 - reminderの再起動時挙動は、残っていた分を起動時点から
   遅延し直す形です（期限切れ分の即時実行はしません）。
 - IRへ変換できない構文（Discord操作の文など）は

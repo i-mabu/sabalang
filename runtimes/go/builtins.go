@@ -39,6 +39,8 @@ var pureBuiltinNames = []string{
 	"seconds_between", "minutes_between", "hours_between",
 	"days_between", "is_before", "is_after", "weekday",
 	"weekday_name", "is_today", "time_until", "duration_text",
+	"random_int", "random_number", "chance", "choice",
+	"random_choice", "shuffle",
 }
 
 // 💡 値を数値として読む（Node.jsのNumber()へそろえる）
@@ -140,8 +142,35 @@ func builtinArgError(name string) error {
 	return fmt.Errorf("%s の引数が正しくありません。", name)
 }
 
-// 📌 純粋な組み込みを実行する（対応しない名前はhandled=false）
+// 💡 テスト等から使う純粋な組み込み（乱数は決定的に初期化する）
 func pureBuiltin(name string,
+	args []interface{}) (interface{}, bool, error) {
+	vm := &VM{rngState: 42}
+	return vm.pureBuiltin(name, args)
+}
+
+// 💡 Python版と同じ乱数列を1つ進める
+func (vm *VM) nextRandom() float64 {
+	if vm.rngState == 0 {
+		vm.rngState = 42
+	}
+	vm.rngState += 0x6D2B79F5
+	value := vm.rngState
+	value = (value ^ (value >> 15)) * (value | 1)
+	value ^= value + ((value ^ (value >> 7)) * (value | 61))
+	return float64(value^(value>>14)) / 4294967296.0
+}
+
+// 💡 dry-runでは固定時刻、それ以外は現在時刻を返す
+func (vm *VM) nowTime() time.Time {
+	if vm.dryRun {
+		return time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	}
+	return time.Now()
+}
+
+// 📌 純粋な組み込みを実行する（対応しない名前はhandled=false）
+func (vm *VM) pureBuiltin(name string,
 	args []interface{}) (interface{}, bool, error) {
 	t := func(v interface{}) string { return toText(v) }
 	n := func(v interface{}) float64 { return toNumber(v) }
@@ -666,8 +695,49 @@ func pureBuiltin(name string,
 			}
 			return total, true, nil
 		}
+	case "random_int":
+		if argc == 2 {
+			low := math.Ceil(n(args[0]))
+			high := math.Floor(n(args[1]))
+			if high < low {
+				low, high = high, low
+			}
+			return low + math.Floor(vm.nextRandom()*(high-low+1)), true, nil
+		}
+	case "random_number":
+		if argc == 0 {
+			return vm.nextRandom(), true, nil
+		}
+		if argc == 2 {
+			return n(args[0]) + vm.nextRandom()*(n(args[1])-n(args[0])), true, nil
+		}
+	case "chance":
+		if argc == 1 {
+			return vm.nextRandom()*100 < n(args[0]), true, nil
+		}
+	case "choice", "random_choice":
+		if argc == 1 {
+			items, ok := listItems(args[0])
+			if !ok || len(items) == 0 {
+				return nil, true, nil
+			}
+			return items[int(vm.nextRandom()*float64(len(items)))%len(items)], true, nil
+		}
+	case "shuffle":
+		if argc == 1 {
+			items, ok := listItems(args[0])
+			if !ok {
+				return &listValue{items: []interface{}{}}, true, nil
+			}
+			out := append([]interface{}{}, items...)
+			for i := len(out) - 1; i > 0; i-- {
+				j := int(vm.nextRandom() * float64(i+1))
+				out[i], out[j] = out[j], out[i]
+			}
+			return &listValue{items: out}, true, nil
+		}
 	default:
-		return datetimeBuiltin(name, args)
+		return vm.datetimeBuiltin(name, args)
 	}
 	return nil, false, nil
 }
@@ -837,7 +907,7 @@ func parseMoment(value interface{}, zone string) (time.Time, error) {
 }
 
 // 📌 日時の組み込みを実行する
-func datetimeBuiltin(name string,
+func (vm *VM) datetimeBuiltin(name string,
 	args []interface{}) (interface{}, bool, error) {
 	argc := len(args)
 	zoneOf := func(index int) string {
@@ -851,7 +921,7 @@ func datetimeBuiltin(name string,
 		if argc > 1 {
 			return nil, false, nil
 		}
-		record, err := datetimeRecord(time.Now(), zoneOf(0))
+		record, err := datetimeRecord(vm.nowTime(), zoneOf(0))
 		if err != nil {
 			return nil, true, err
 		}
@@ -867,7 +937,7 @@ func datetimeBuiltin(name string,
 		}
 	case "timestamp":
 		if argc == 0 {
-			return float64(time.Now().Unix()), true, nil
+			return float64(vm.nowTime().Unix()), true, nil
 		}
 		if argc == 1 {
 			moment, err := parseMoment(args[0], "Asia/Tokyo")
@@ -983,7 +1053,7 @@ func datetimeBuiltin(name string,
 			case "weekday_name":
 				return record.get("weekday_name"), true, nil
 			default:
-				today, err := datetimeRecord(time.Now(), zone)
+				today, err := datetimeRecord(vm.nowTime(), zone)
 				if err != nil {
 					return nil, true, err
 				}
@@ -998,7 +1068,7 @@ func datetimeBuiltin(name string,
 				return nil, true, err
 			}
 			return math.Trunc(
-				time.Until(moment).Seconds()), true, nil
+				moment.Sub(vm.nowTime()).Seconds()), true, nil
 		}
 	case "duration_text":
 		if argc == 1 {

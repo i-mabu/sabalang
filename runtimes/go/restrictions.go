@@ -45,15 +45,15 @@ var permissionBits = map[string]uint{
 
 // 📌 実行者と文脈（制限判定の入力）
 type actorContext struct {
-	userID         string
-	guildID        string
-	channelID      string
+	userID    string
+	guildID   string
+	channelID string
 	// 💡 "guild" / "bot_dm" / "private_channel"
-	context        string
-	installUser    bool
-	permissions    string
-	hasPerms       bool
-	memberRoleIDs  []string
+	context       string
+	installUser   bool
+	permissions   string
+	hasPerms      bool
+	memberRoleIDs []string
 	// 💡 Bot側の実効権限（interactionのapp_permissions等）
 	botPermissions string
 	hasBotPerms    bool
@@ -83,6 +83,12 @@ func envList(name string) []string {
 
 // 🔐 秘密らしい環境変数名は所有者指定に使わない
 func isSecretEnvName(name string) bool {
+	switch strings.ToUpper(name) {
+	case "DATABASE_URL", "REDIS_URL", "AMQP_URL",
+		"MONGODB_URI", "MONGO_URL", "MYSQL_URL",
+		"POSTGRES_URL", "POSTGRESQL_URL":
+		return true
+	}
 	parts := map[string]bool{
 		"TOKEN": true, "SECRET": true, "PASSWORD": true,
 		"PASSWD": true, "PRIVATE": true, "CREDENTIAL": true,

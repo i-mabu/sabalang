@@ -1,4 +1,4 @@
-// 📌 Go実行系の単体テスト（IR v4・組み込み・安全機構）
+// 📌 Go実行系の単体テスト（IR v5・組み込み・安全機構）
 package main
 
 import (
@@ -61,9 +61,9 @@ func runTestCommand(t *testing.T, vm *VM) string {
 	return string(out)
 }
 
-// 🧪 対応版1〜4だけを受け付け、未知の版は日本語エラー
+// 🧪 対応版1〜5だけを受け付け、未知の版は日本語エラー
 func TestParseIRVersions(t *testing.T) {
-	for _, version := range []string{"1", "2", "3", "4"} {
+	for _, version := range []string{"1", "2", "3", "4", "5"} {
 		_, err := parseIR([]byte(
 			`{"format":"sabalang-ir","version":` + version + `}`))
 		if err != nil {
@@ -71,7 +71,7 @@ func TestParseIRVersions(t *testing.T) {
 		}
 	}
 	_, err := parseIR([]byte(
-		`{"format":"sabalang-ir","version":5}`))
+		`{"format":"sabalang-ir","version":6}`))
 	if err == nil ||
 		!strings.Contains(err.Error(), "対応していません") {
 		t.Errorf("未知の版を拒否できていません: %v", err)

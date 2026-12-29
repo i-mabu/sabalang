@@ -4,10 +4,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/url"
 	"os"
@@ -49,6 +51,11 @@ type discordClient struct {
 	// 💡 prefix判定用: サーバー→ロールID→権限ビット列とBotのロール
 	guildRoles map[string]map[string]uint64
 	botRoles   map[string][]string
+	// 💡 IR v5実接続の文脈・ギルド全体・VC状態・presence送信
+	currentExec    *execContext
+	guildCache     map[string]map[string]interface{}
+	voiceStates    map[string]map[string]interface{}
+	presenceSender func(map[string]interface{}) error
 
 	readyDone      bool
 	schedulesOn    bool
@@ -85,7 +92,7 @@ type interactionState struct {
 
 // 💡 Discord接続の入れ物を作る
 func newDiscordClient(ir *IR, vm *VM, token string) *discordClient {
-	return &discordClient{
+	client := &discordClient{
 		token: token, base: discordAPIBase,
 		httpClient: &http.Client{Timeout: 30 * time.Second},
 		ir:         ir, vm: vm, started: time.Now(),
@@ -95,6 +102,8 @@ func newDiscordClient(ir *IR, vm *VM, token string) *discordClient {
 		channels:       map[string]map[string]interface{}{},
 		guildRoles:     map[string]map[string]uint64{},
 		botRoles:       map[string][]string{},
+		guildCache:     map[string]map[string]interface{}{},
+		voiceStates:    map[string]map[string]interface{}{},
 		reminderTimers: map[string]*time.Timer{},
 		ownerOnly:      map[string]string{},
 		pageStates:     map[string]*pageState{},
@@ -102,6 +111,10 @@ func newDiscordClient(ir *IR, vm *VM, token string) *discordClient {
 			fmt.Fprintf(os.Stderr, format+"\n", args...)
 		},
 	}
+	if vm != nil {
+		vm.host = client
+	}
+	return client
 }
 
 // 📌 実接続の入口（トークンが無い・不正なら日本語エラーで止まる）
@@ -274,6 +287,173 @@ func retryAfterSeconds(data []byte) float64 {
 	return 1
 }
 
+// 💡 理由付きREST（監査ログ理由ヘッダーを付ける）
+func (c *discordClient) restReason(method, path string,
+	body interface{}, reason string) (int, []byte, error) {
+	if reason == "" {
+		return c.rest(method, path, body)
+	}
+	// 💡 理由はクエリではなくヘッダーで送るため専用経路を使う
+	return c.restWithHeaders(method, path, body,
+		map[string]string{
+			"X-Audit-Log-Reason": url.QueryEscape(
+				truncateRunes(reason, 512))})
+}
+
+// 💡 追加ヘッダー付きREST
+func (c *discordClient) restWithHeaders(method, path string,
+	body interface{},
+	extra map[string]string) (int, []byte, error) {
+	if !strings.HasPrefix(path, "/") || strings.Contains(path, "://") {
+		return 0, nil, fmt.Errorf("Discord APIの宛先が正しくありません。")
+	}
+	var payload []byte
+	if body != nil {
+		var err error
+		payload, err = marshalJSONValue(body)
+		if err != nil {
+			return 0, nil, err
+		}
+	}
+	for attempt := 0; ; attempt++ {
+		var reader io.Reader
+		if payload != nil {
+			reader = strings.NewReader(string(payload))
+		}
+		req, err := http.NewRequest(method, c.base+path, reader)
+		if err != nil {
+			return 0, nil, err
+		}
+		req.Header.Set("Authorization", "Bot "+c.token)
+		req.Header.Set("User-Agent", "DiscordBot "+
+			"(https://github.com/i-mabu/sabalang, go-runtime)")
+		if payload != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		for name, value := range extra {
+			req.Header.Set(name, value)
+		}
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			return 0, nil, fmt.Errorf(
+				"Discordへ接続できませんでした。" +
+					"ネットワークを確認してください。")
+		}
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusTooManyRequests &&
+			attempt < 3 {
+			wait := retryAfterSeconds(data)
+			if wait > 30 {
+				wait = 30
+			}
+			time.Sleep(time.Duration(wait * float64(time.Second)))
+			continue
+		}
+		if resp.StatusCode >= 400 {
+			apiErr := &discordAPIError{status: resp.StatusCode}
+			var parsed map[string]interface{}
+			if json.Unmarshal(data, &parsed) == nil {
+				apiErr.code = asFloat(parsed["code"])
+				apiErr.message = str(parsed, "message")
+			}
+			if apiErr.message == "" {
+				apiErr.message = "理由は返ってきませんでした"
+			}
+			return resp.StatusCode, data, apiErr
+		}
+		return resp.StatusCode, data, nil
+	}
+}
+
+// 💡 添付ファイル付きmultipart REST
+func (c *discordClient) restMultipart(method, path string,
+	payload map[string]interface{},
+	files []attachmentFile) (map[string]interface{}, error) {
+	var buffer bytes.Buffer
+	writer := multipart.NewWriter(&buffer)
+	encoded, err := marshalJSONValue(payload)
+	if err != nil {
+		return nil, err
+	}
+	if err := writer.WriteField("payload_json",
+		string(encoded)); err != nil {
+		return nil, err
+	}
+	for i, file := range files {
+		part, err := writer.CreateFormFile(
+			fmt.Sprintf("files[%d]", i), file.filename)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := part.Write(file.data); err != nil {
+			return nil, err
+		}
+	}
+	if err := writer.Close(); err != nil {
+		return nil, err
+	}
+	for attempt := 0; ; attempt++ {
+		req, err := http.NewRequest(method, c.base+path,
+			bytes.NewReader(buffer.Bytes()))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bot "+c.token)
+		req.Header.Set("User-Agent", "DiscordBot "+
+			"(https://github.com/i-mabu/sabalang, go-runtime)")
+		req.Header.Set("Content-Type", writer.FormDataContentType())
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"Discordへ接続できませんでした。" +
+					"ネットワークを確認してください。")
+		}
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusTooManyRequests &&
+			attempt < 3 {
+			wait := retryAfterSeconds(data)
+			if wait > 30 {
+				wait = 30
+			}
+			time.Sleep(time.Duration(wait * float64(time.Second)))
+			continue
+		}
+		if resp.StatusCode >= 400 {
+			apiErr := &discordAPIError{status: resp.StatusCode}
+			var parsed map[string]interface{}
+			if json.Unmarshal(data, &parsed) == nil {
+				apiErr.code = asFloat(parsed["code"])
+				apiErr.message = str(parsed, "message")
+			}
+			if apiErr.message == "" {
+				apiErr.message = "理由は返ってきませんでした"
+			}
+			return nil, apiErr
+		}
+		out := map[string]interface{}{}
+		if len(data) > 0 {
+			_ = json.Unmarshal(data, &out)
+		}
+		return out, nil
+	}
+}
+
+// 💡 RESTの応答をJSON配列として読む
+func (c *discordClient) restList(method, path string,
+	body interface{}) ([]interface{}, error) {
+	_, data, err := c.rest(method, path, body)
+	if err != nil {
+		return nil, err
+	}
+	out := []interface{}{}
+	if len(data) > 0 {
+		_ = json.Unmarshal(data, &out)
+	}
+	return out, nil
+}
+
 // 💡 RESTの応答をJSONオブジェクトとして読む
 func (c *discordClient) restJSON(method, path string,
 	body interface{}) (map[string]interface{}, error) {
@@ -430,6 +610,14 @@ func (c *discordClient) gatewayOnce(ctx context.Context,
 		return false, false, err
 	}
 	defer ws.close(1000)
+	c.presenceSender = func(payload map[string]interface{}) error {
+		encoded, err := marshalJSONValue(payload)
+		if err != nil {
+			return err
+		}
+		return ws.writeText(encoded)
+	}
+	defer func() { c.presenceSender = nil }()
 	// 💡 終了指示で読み取り待ちも解けるようにする
 	go func() {
 		<-ctx.Done()
@@ -633,8 +821,9 @@ func (c *discordClient) baseContext(
 	ctx := map[string]interface{}{
 		"bot": map[string]interface{}{
 			"id": c.botID, "name": str(c.ir.Bot, "name"),
-			"ping":   float64(c.pingMs.Load()),
-			"uptime": float64(int(time.Since(c.started).Seconds())),
+			"ping":        float64(c.pingMs.Load()),
+			"uptime":      float64(int(time.Since(c.started).Seconds())),
+			"permissions": []interface{}{},
 		},
 		"guild":   map[string]interface{}{"id": "dm"},
 		"member":  nil,
@@ -644,6 +833,11 @@ func (c *discordClient) baseContext(
 	}
 	for k, v := range extra {
 		ctx[k] = v
+	}
+	if guild := obj(ctx["guild"]); guild != nil {
+		if bot := obj(ctx["bot"]); bot != nil {
+			bot["permissions"] = c.botPermissionNames(str(guild, "id"))
+		}
 	}
 	return ctx
 }
@@ -660,9 +854,13 @@ func userObject(user map[string]interface{}) map[string]interface{} {
 	}
 	return map[string]interface{}{
 		"id": str(user, "id"), "name": name, "username": name,
-		"display_name": display,
-		"mention":      "<@" + str(user, "id") + ">",
-		"bot":          user["bot"] == true,
+		"display_name":  display,
+		"mention":       "<@" + str(user, "id") + ">",
+		"bot":           user["bot"] == true,
+		"roles":         []interface{}{},
+		"role_ids":      []interface{}{},
+		"permissions":   []interface{}{},
+		"voice_channel": nil,
 	}
 }
 
@@ -683,6 +881,10 @@ func memberObject(member, user map[string]interface{},
 			roles = []interface{}{}
 		}
 		out["roles"] = roles
+		out["role_ids"] = roles
+		if perms := str(member, "permissions"); perms != "" {
+			out["permissions"] = permissionNames(perms)
+		}
 		if member["user"] != nil && out["id"] == "" {
 			return memberObject(member, obj(member["user"]))
 		}
@@ -690,19 +892,62 @@ func memberObject(member, user map[string]interface{},
 	return out
 }
 
-// 💡 チャンネルオブジェクトをSabaLangから読める形にする
-func (c *discordClient) channelObject(
-	channelID string) map[string]interface{} {
-	out := map[string]interface{}{
-		"id": channelID, "mention": "<#" + channelID + ">"}
+// 💡 ギルドのロール表からメンバー権限名を補う
+func (c *discordClient) memberObjectInGuild(
+	member, user map[string]interface{},
+	guildID string) map[string]interface{} {
+	out := memberObject(member, user)
+	if out == nil {
+		return nil
+	}
+	if perms, ok := out["permissions"].([]interface{}); ok &&
+		len(perms) > 0 {
+		return out
+	}
 	c.cacheMu.RLock()
-	if info := c.channels[channelID]; info != nil {
-		out["name"] = str(info, "name")
-		out["guild_id"] = str(info, "guild_id")
-		out["type"] = info["type"]
+	roles, known := c.guildRoles[guildID]
+	bits := uint64(0)
+	if known {
+		bits = roles[guildID]
+		for _, rv := range listOf(out["role_ids"]) {
+			bits |= roles[toText(rv)]
+		}
+	}
+	c.cacheMu.RUnlock()
+	if known {
+		out["permissions"] = permissionNames(
+			strconv.FormatUint(bits, 10))
+	}
+	// 💡 VC状態が分かればvoice_channelへ入れる
+	c.cacheMu.RLock()
+	if state := c.voiceStates[guildID+"/"+str(out, "id")]; state != nil &&
+		str(state, "channel_id") != "" {
+		out["voice_channel"] = c.channelObjectLocked(
+			str(state, "channel_id"))
 	}
 	c.cacheMu.RUnlock()
 	return out
+}
+
+// 💡 チャンネルオブジェクトをSabaLangから読める形にする
+func (c *discordClient) channelObject(
+	channelID string) map[string]interface{} {
+	c.cacheMu.RLock()
+	defer c.cacheMu.RUnlock()
+	return c.channelObjectLocked(channelID)
+}
+
+// 💡 ロック済み前提でチャンネルレコードを作る
+func (c *discordClient) channelObjectLocked(
+	channelID string) map[string]interface{} {
+	if info := c.channels[channelID]; info != nil {
+		return channelRecord(info)
+	}
+	return map[string]interface{}{
+		"id": channelID, "name": "", "type": "text",
+		"parent_id": nil, "mention": "<#" + channelID + ">",
+		"position": float64(0), "topic": "",
+		"overwrites": []interface{}{}}
 }
 
 // 💡 ギルドオブジェクトをSabaLangから読める形にする
@@ -711,13 +956,17 @@ func (c *discordClient) guildObject(
 	if guildID == "" {
 		guildID = "dm"
 	}
-	out := map[string]interface{}{"id": guildID}
 	c.cacheMu.RLock()
-	if name := c.guildNames[guildID]; name != "" {
-		out["name"] = name
-	}
+	raw := c.guildCache[guildID]
+	name := c.guildNames[guildID]
 	c.cacheMu.RUnlock()
-	return out
+	if raw != nil {
+		return c.guildRecord(raw)
+	}
+	return map[string]interface{}{
+		"id": guildID, "name": name,
+		"channels": []interface{}{}, "roles": []interface{}{},
+		"members": []interface{}{}, "owner_id": nil}
 }
 
 // 💡 受信した埋め込みを送信時と同じ名前の平らなレコードにする
@@ -778,12 +1027,21 @@ func messageObject(msg map[string]interface{},
 	for _, ev := range list(msg, "embeds") {
 		embeds = append(embeds, embedRecord(obj(ev)))
 	}
+	attachments := []interface{}{}
+	for _, av := range list(msg, "attachments") {
+		attachments = append(attachments,
+			attachmentRecord(obj(av)))
+	}
+	author := memberObject(obj(msg["member"]), obj(msg["author"]))
 	return map[string]interface{}{
 		"id": str(msg, "id"), "content": str(msg, "content"),
-		"author":     userObject(obj(msg["author"])),
+		"author":     author,
 		"channel_id": str(msg, "channel_id"),
 		"guild_id":   guildID,
 		"embeds":     embeds, "embed_count": float64(len(embeds)),
+		"attachments":      attachments,
+		"attachment_count": float64(len(attachments)),
+		"created_at":       str(msg, "timestamp"),
 		"url": "https://discord.com/channels/" + guildPart +
 			"/" + str(msg, "channel_id") + "/" + str(msg, "id"),
 	}
@@ -804,21 +1062,20 @@ func (c *discordClient) hasHandler(event string) bool {
 func (c *discordClient) execute(run func() error, exec *execContext) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if exec == nil {
+		exec = &execContext{}
+	}
+	c.currentExec = exec
+	c.vm.host = c
 	c.vm.actions = nil
 	c.vm.steps = 0
 	if err := run(); err != nil {
 		c.logf("実行エラー: %v", err)
 	}
-	actions := c.vm.actions
-	c.vm.actions = nil
-	if exec == nil {
-		exec = &execContext{}
+	if err := c.flushActions(); err != nil {
+		c.logf("送信エラー: %v", err)
 	}
-	for _, action := range actions {
-		if err := c.executeAction(action, exec); err != nil {
-			c.logf("送信エラー: %v", err)
-		}
-	}
+	c.currentExec = nil
 	c.armRemindersLocked(exec.base)
 }
 
@@ -1479,13 +1736,33 @@ func discordMessagePayload(action *ordered,
 			out["sticker_ids"] = stickers
 		}
 	}
+	if payload != nil {
+		if payload["clear_attachments"] == true {
+			out["attachments"] = []interface{}{}
+		} else if attachments := listOf(payload["attachments"]); len(attachments) > 0 {
+			meta := []interface{}{}
+			for i, av := range attachments {
+				a := obj(av)
+				item := map[string]interface{}{
+					"id":       float64(i),
+					"filename": attachmentFilename(a),
+				}
+				if a != nil && str(a, "description") != "" {
+					item["description"] = str(a, "description")
+				}
+				meta = append(meta, item)
+			}
+			out["attachments"] = meta
+		}
+	}
 	out["allowed_mentions"] = allowedMentions(payload)
 	// 🔕 silent送信だけ通知抑制flags（4096）を付ける。編集では付けない
 	if !forEdit && payload != nil && payload["silent"] == true {
 		addMessageFlag(out, 4096)
 	}
 	if content == "" && len(embeds) == 0 && len(components) == 0 &&
-		out["poll"] == nil && out["sticker_ids"] == nil && !forEdit {
+		out["poll"] == nil && out["sticker_ids"] == nil &&
+		out["attachments"] == nil && !forEdit {
 		return nil, fmt.Errorf(
 			"送る内容が空です。contentやembedを書いてください。")
 	}
@@ -1752,6 +2029,14 @@ func isSnowflake(s string) bool {
 func (c *discordClient) interactionCallback(
 	exec *execContext, typ int,
 	data map[string]interface{}) (string, string, error) {
+	return c.interactionCallbackFiles(exec, typ, data, nil)
+}
+
+// 💡 添付付きインタラクション応答
+func (c *discordClient) interactionCallbackFiles(
+	exec *execContext, typ int,
+	data map[string]interface{},
+	files []attachmentFile) (string, string, error) {
 	interaction := exec.interaction
 	path := "/interactions/" + url.PathEscape(interaction.id) +
 		"/" + url.PathEscape(interaction.token) +
@@ -1760,7 +2045,13 @@ func (c *discordClient) interactionCallback(
 	if data != nil {
 		body["data"] = data
 	}
-	resp, err := c.restJSON("POST", path, body)
+	var resp map[string]interface{}
+	var err error
+	if len(files) > 0 {
+		resp, err = c.restMultipart("POST", path, body, files)
+	} else {
+		resp, err = c.restJSON("POST", path, body)
+	}
 	if err != nil {
 		return "", "", err
 	}
@@ -1777,9 +2068,22 @@ func (c *discordClient) interactionCallback(
 func (c *discordClient) interactionFollowup(
 	exec *execContext,
 	data map[string]interface{}) (string, string, error) {
+	return c.interactionFollowupFiles(exec, data, nil)
+}
+
+// 💡 添付付きfollowup
+func (c *discordClient) interactionFollowupFiles(
+	exec *execContext, data map[string]interface{},
+	files []attachmentFile) (string, string, error) {
 	path := "/webhooks/" + url.PathEscape(c.appID) + "/" +
 		url.PathEscape(exec.interaction.token)
-	msg, err := c.restJSON("POST", path, data)
+	var msg map[string]interface{}
+	var err error
+	if len(files) > 0 {
+		msg, err = c.restMultipart("POST", path, data, files)
+	} else {
+		msg, err = c.restJSON("POST", path, data)
+	}
 	if err != nil {
 		return "", "", err
 	}
@@ -1790,8 +2094,21 @@ func (c *discordClient) interactionFollowup(
 // 💡 チャンネルへメッセージを送る
 func (c *discordClient) sendToChannel(channelID string,
 	data map[string]interface{}) (string, string, error) {
-	msg, err := c.restJSON("POST",
-		"/channels/"+url.PathEscape(channelID)+"/messages", data)
+	return c.sendToChannelFiles(channelID, data, nil)
+}
+
+// 💡 添付付きチャンネル送信
+func (c *discordClient) sendToChannelFiles(channelID string,
+	data map[string]interface{},
+	files []attachmentFile) (string, string, error) {
+	path := "/channels/" + url.PathEscape(channelID) + "/messages"
+	var msg map[string]interface{}
+	var err error
+	if len(files) > 0 {
+		msg, err = c.restMultipart("POST", path, data, files)
+	} else {
+		msg, err = c.restJSON("POST", path, data)
+	}
 	if err != nil {
 		return "", "", err
 	}
@@ -1993,16 +2310,27 @@ func (c *discordClient) executeAction(action *ordered,
 			return fmt.Errorf(
 				"編集するメッセージのチャンネルが分かりません。")
 		}
-		_, _, err = c.rest("PATCH",
-			"/channels/"+url.PathEscape(channelID)+
-				"/messages/"+url.PathEscape(target), data)
+		files, fileErr := c.attachmentFiles(action)
+		if fileErr != nil {
+			return fileErr
+		}
+		if len(files) > 0 {
+			_, err = c.restMultipart("PATCH",
+				"/channels/"+url.PathEscape(channelID)+
+					"/messages/"+url.PathEscape(target), data, files)
+		} else {
+			_, _, err = c.rest("PATCH",
+				"/channels/"+url.PathEscape(channelID)+
+					"/messages/"+url.PathEscape(target), data)
+		}
 		if err == nil {
 			c.afterSend(action, data, channelID, target,
 				ownerIDOf(exec))
 		}
 		return err
 	case "reply", "followup", "update", "send":
-		return c.executeMessageAction(action, exec, kind)
+		_, _, err := c.executeMessageAction(action, exec, kind)
+		return err
 	default:
 		c.logf("知らないアクションを読み飛ばしました: %s", kind)
 		return nil
@@ -2038,11 +2366,15 @@ func (c *discordClient) disableOriginal(exec *execContext) error {
 
 // 📌 メッセージ系アクション（reply・followup・update・send）を送る
 func (c *discordClient) executeMessageAction(action *ordered,
-	exec *execContext, kind string) error {
+	exec *execContext, kind string) (string, string, error) {
 	forEdit := kind == "update"
 	data, err := discordMessagePayload(action, forEdit)
 	if err != nil {
-		return err
+		return "", "", err
+	}
+	files, err := c.attachmentFiles(action)
+	if err != nil {
+		return "", "", err
 	}
 	ephemeral := action.get("ephemeral") == true
 	var channelID, messageID string
@@ -2051,65 +2383,71 @@ func (c *discordClient) executeMessageAction(action *ordered,
 		resolved, err := c.resolveChannelID(
 			toText(action.get("channel")), exec)
 		if err != nil {
-			return err
+			return "", "", err
 		}
-		channelID, messageID, err = c.sendToChannel(resolved, data)
+		channelID, messageID, err =
+			c.sendToChannelFiles(resolved, data, files)
 		if err != nil {
-			return err
+			return "", "", err
 		}
 	case exec.interaction != nil && kind == "update" &&
 		!exec.interaction.responded:
 		channelID, messageID, err =
-			c.interactionCallback(exec, 7, data)
+			c.interactionCallbackFiles(exec, 7, data, files)
 		if err != nil {
-			return err
+			return "", "", err
 		}
 		if messageID == "" {
 			messageID = exec.messageID
 			channelID = exec.channelID
 		}
 	case exec.interaction != nil && kind == "update":
-		// 💡 応答済みなら元メッセージを編集する
 		path := "/webhooks/" + url.PathEscape(c.appID) + "/" +
 			url.PathEscape(exec.interaction.token) +
 			"/messages/@original"
-		msg, err := c.restJSON("PATCH", path, data)
+		var msg map[string]interface{}
+		if len(files) > 0 {
+			msg, err = c.restMultipart("PATCH", path, data, files)
+		} else {
+			msg, err = c.restJSON("PATCH", path, data)
+		}
 		if err != nil {
-			return err
+			return "", "", err
 		}
 		channelID, messageID = str(msg, "channel_id"), str(msg, "id")
 	case exec.interaction != nil &&
 		!exec.interaction.responded && !exec.interaction.deferred:
 		if ephemeral {
-			// 🔕 silentの4096を消さずephemeral（64）を合成する
 			addMessageFlag(data, 64)
 		}
 		channelID, messageID, err =
-			c.interactionCallback(exec, 4, data)
+			c.interactionCallbackFiles(exec, 4, data, files)
 		if err != nil {
-			return err
+			return "", "", err
 		}
 	case exec.interaction != nil:
 		if ephemeral {
-			// 🔕 silentの4096を消さずephemeral（64）を合成する
 			addMessageFlag(data, 64)
 		}
 		channelID, messageID, err =
-			c.interactionFollowup(exec, data)
+			c.interactionFollowupFiles(exec, data, files)
 		if err != nil {
-			return err
+			return "", "", err
 		}
 	case kind == "update" && exec.channelID != "" &&
 		exec.messageID != "":
-		_, _, err := c.rest("PATCH",
-			"/channels/"+url.PathEscape(exec.channelID)+
-				"/messages/"+url.PathEscape(exec.messageID), data)
+		path := "/channels/" + url.PathEscape(exec.channelID) +
+			"/messages/" + url.PathEscape(exec.messageID)
+		if len(files) > 0 {
+			_, err = c.restMultipart("PATCH", path, data, files)
+		} else {
+			_, _, err = c.rest("PATCH", path, data)
+		}
 		if err != nil {
-			return err
+			return "", "", err
 		}
 		channelID, messageID = exec.channelID, exec.messageID
 	case exec.channelID != "":
-		// 💡 メッセージへの返信は参照を付ける（明示指定が優先）
 		if kind == "reply" && exec.messageID != "" &&
 			data["message_reference"] == nil {
 			data["message_reference"] = map[string]interface{}{
@@ -2117,8 +2455,7 @@ func (c *discordClient) executeMessageAction(action *ordered,
 				"fail_if_not_exists": false}
 			if mentions, ok := data["allowed_mentions"].(map[string]interface{}); ok {
 				if raw := obj(action.get("payload")); raw != nil {
-					for _, v := range listOf(
-						raw["allow_mentions"]) {
+					for _, v := range listOf(raw["allow_mentions"]) {
 						if toText(v) == "replied_user" {
 							mentions["replied_user"] = true
 						}
@@ -2127,22 +2464,21 @@ func (c *discordClient) executeMessageAction(action *ordered,
 			}
 		}
 		channelID, messageID, err =
-			c.sendToChannel(exec.channelID, data)
+			c.sendToChannelFiles(exec.channelID, data, files)
 		if err != nil {
-			return err
+			return "", "", err
 		}
 	default:
-		// 💡 宛先が無い場面（schedule等）ではログへ出す
 		if text := toText(action.get("text")); text != "" {
 			c.logf("%s", text)
 		}
-		return nil
+		return "", "", nil
 	}
 	if channelID == "" {
 		channelID = exec.channelID
 	}
 	c.afterSend(action, data, channelID, messageID, ownerIDOf(exec))
-	return nil
+	return channelID, messageID, nil
 }
 
 // 💡 Gatewayイベント名からSabaLangのハンドラ名への対応
@@ -2152,7 +2488,7 @@ var gatewayEventNames = map[string]string{
 	"GUILD_MEMBER_UPDATE":              "member_update",
 	"MESSAGE_REACTION_ADD":             "reaction_add",
 	"MESSAGE_REACTION_REMOVE":          "reaction_remove",
-	"MESSAGE_UPDATE":                   "message_update",
+	"MESSAGE_UPDATE":                   "message_edit",
 	"MESSAGE_DELETE":                   "message_delete",
 	"MESSAGE_DELETE_BULK":              "message_bulk_delete",
 	"TYPING_START":                     "typing_start",
@@ -2211,6 +2547,7 @@ func (c *discordClient) dispatchEvent(event string,
 		delete(c.guildNames, guildID)
 		delete(c.guildRoles, guildID)
 		delete(c.botRoles, guildID)
+		delete(c.guildCache, guildID)
 		c.cacheMu.Unlock()
 		if c.hasHandler("guild_leave") {
 			ctx := c.baseContext(map[string]interface{}{
@@ -2225,6 +2562,14 @@ func (c *discordClient) dispatchEvent(event string,
 	case "CHANNEL_CREATE", "CHANNEL_UPDATE":
 		c.cacheChannel(data)
 		c.dispatchGeneric(event, data)
+	case "VOICE_STATE_UPDATE":
+		guildID := str(data, "guild_id")
+		c.cacheMu.Lock()
+		key := guildID + "/" + str(data, "user_id")
+		before := c.voiceStates[key]
+		c.voiceStates[key] = data
+		c.cacheMu.Unlock()
+		c.dispatchGenericVoice(data, before)
 	case "CHANNEL_DELETE":
 		c.cacheMu.Lock()
 		delete(c.channels, str(data, "id"))
@@ -2240,20 +2585,33 @@ func (c *discordClient) cacheGuild(data map[string]interface{}) {
 	c.cacheMu.Lock()
 	defer c.cacheMu.Unlock()
 	guildID := str(data, "id")
+	if guildID != "" {
+		c.guildCache[guildID] = data
+	}
 	if str(data, "name") != "" {
 		c.guildNames[guildID] = str(data, "name")
 	}
 	for _, cv := range list(data, "channels") {
 		channel := obj(cv)
-		c.channels[str(channel, "id")] = map[string]interface{}{
-			"name": str(channel, "name"), "guild_id": guildID,
-			"type": channel["type"]}
+		copied := map[string]interface{}{}
+		for k, v := range channel {
+			copied[k] = v
+		}
+		copied["guild_id"] = guildID
+		c.channels[str(channel, "id")] = copied
 	}
 	for _, tv := range list(data, "threads") {
 		thread := obj(tv)
-		c.channels[str(thread, "id")] = map[string]interface{}{
-			"name": str(thread, "name"), "guild_id": guildID,
-			"type": thread["type"]}
+		copied := map[string]interface{}{}
+		for k, v := range thread {
+			copied[k] = v
+		}
+		copied["guild_id"] = guildID
+		c.channels[str(thread, "id")] = copied
+	}
+	for _, vv := range list(data, "voice_states") {
+		state := obj(vv)
+		c.voiceStates[guildID+"/"+str(state, "user_id")] = state
 	}
 	if guildID != "" {
 		roles := map[string]uint64{}
@@ -2321,9 +2679,42 @@ func (c *discordClient) cacheRoleEvent(
 func (c *discordClient) cacheChannel(data map[string]interface{}) {
 	c.cacheMu.Lock()
 	defer c.cacheMu.Unlock()
-	c.channels[str(data, "id")] = map[string]interface{}{
-		"name":     str(data, "name"),
-		"guild_id": str(data, "guild_id"), "type": data["type"]}
+	copied := map[string]interface{}{}
+	for k, v := range data {
+		copied[k] = v
+	}
+	c.channels[str(data, "id")] = copied
+}
+
+// 💡 VC状態イベントをbefore・after付きで実行する
+func (c *discordClient) dispatchGenericVoice(
+	data, before map[string]interface{}) {
+	if !c.hasHandler("voice_state") {
+		return
+	}
+	guildID := str(data, "guild_id")
+	member := c.memberObjectInGuild(
+		obj(data["member"]), obj(obj(data["member"])["user"]), guildID)
+	voiceOf := func(state map[string]interface{}) interface{} {
+		if state == nil || str(state, "channel_id") == "" {
+			return nil
+		}
+		return c.channelObject(str(state, "channel_id"))
+	}
+	extra := map[string]interface{}{
+		"guild":   c.guildObject(guildID),
+		"channel": voiceOf(data),
+		"member":  member, "author": member, "user": member,
+		"voice": map[string]interface{}{
+			"channel": voiceOf(data),
+			"before":  voiceOf(before),
+			"after":   voiceOf(data)},
+		"event": data,
+	}
+	ctx := c.baseContext(extra)
+	c.runSimpleHandler("voice_state", ctx, &execContext{
+		channelID: str(data, "channel_id"), guildID: guildID,
+		base: ctx})
 }
 
 // 💡 その他のイベントは同名ハンドラがあれば汎用コンテキストで実行する
@@ -2336,26 +2727,84 @@ func (c *discordClient) dispatchGeneric(event string,
 	guildID := str(data, "guild_id")
 	channelID := str(data, "channel_id")
 	user := obj(data["user"])
-	member := obj(data["member"])
-	if member != nil && user == nil {
-		user = obj(member["user"])
+	memberRaw := obj(data["member"])
+	if memberRaw != nil && user == nil {
+		user = obj(memberRaw["user"])
 	}
+	if event == "GUILD_MEMBER_ADD" || event == "GUILD_MEMBER_UPDATE" {
+		memberRaw = data
+		if user == nil {
+			user = obj(data["user"])
+		}
+	}
+	if event == "GUILD_MEMBER_REMOVE" {
+		user = obj(data["user"])
+	}
+	member := c.memberObjectInGuild(memberRaw, user, guildID)
 	extra := map[string]interface{}{
 		"guild":   c.guildObject(guildID),
 		"channel": c.channelObject(channelID),
-		"member":  memberObject(member, user),
-		"author":  userObject(user),
+		"member":  member,
+		"author":  member,
+		"user":    member,
 		"event":   data,
 	}
-	if data["message_id"] != nil {
+	switch event {
+	case "MESSAGE_UPDATE", "MESSAGE_DELETE":
+		message := messageObject(data)
+		if str(data, "id") != "" {
+			message["id"] = str(data, "id")
+		}
+		extra["message"] = message
+		extra["before"] = message
+		extra["after"] = message
+		if author := obj(data["author"]); author != nil {
+			extra["author"] = c.memberObjectInGuild(
+				obj(data["member"]), author, guildID)
+			extra["member"] = extra["author"]
+		}
+	case "MESSAGE_DELETE_BULK":
+		ids := list(data, "ids")
+		messages := []interface{}{}
+		for _, id := range ids {
+			messages = append(messages, map[string]interface{}{
+				"id": toText(id), "channel_id": channelID,
+				"guild_id": guildID})
+		}
+		extra["messages"] = messages
+		extra["message_ids"] = ids
+		extra["message_count"] = float64(len(ids))
+	case "THREAD_CREATE", "THREAD_UPDATE", "THREAD_DELETE":
+		thread := channelRecord(data)
+		extra["thread"] = thread
+		extra["channel"] = thread
+		if guildID == "" {
+			guildID = str(data, "guild_id")
+		}
+	case "INVITE_CREATE", "INVITE_DELETE":
+		extra["invite"] = inviteRecord(data, c)
+	case "CHANNEL_CREATE", "CHANNEL_UPDATE", "CHANNEL_DELETE":
+		extra["channel"] = channelRecord(data)
+		if guildID == "" {
+			guildID = str(data, "guild_id")
+		}
+	case "GUILD_ROLE_CREATE", "GUILD_ROLE_UPDATE":
+		extra["role"] = roleRecord(obj(data["role"]))
+	case "GUILD_ROLE_DELETE":
+		extra["role"] = map[string]interface{}{
+			"id": str(data, "role_id")}
+	}
+	if data["message_id"] != nil && extra["message"] == nil {
 		extra["message"] = map[string]interface{}{
 			"id":         str(data, "message_id"),
 			"channel_id": channelID, "guild_id": guildID}
 	}
 	if emoji := obj(data["emoji"]); emoji != nil {
-		extra["emoji"] = emoji
+		extra["emoji"] = emojiRecord(emoji)
 		extra["reaction"] = map[string]interface{}{
-			"emoji": emoji, "message_id": str(data, "message_id")}
+			"emoji":      emojiRecord(emoji),
+			"message_id": str(data, "message_id"),
+			"count":      float64(1)}
 	}
 	ctx := c.baseContext(extra)
 	c.runSimpleHandler(name, ctx, &execContext{
@@ -2371,15 +2820,21 @@ func (c *discordClient) handleMessage(data map[string]interface{}) {
 	}
 	channelID := str(data, "channel_id")
 	guildID := str(data, "guild_id")
-	member := memberObject(obj(data["member"]), author)
+	member := c.memberObjectInGuild(obj(data["member"]), author, guildID)
 	ctx := c.baseContext(map[string]interface{}{
 		"message": messageObject(data),
 		"content": str(data, "content"),
 		"channel": c.channelObject(channelID),
 		"guild":   c.guildObject(guildID),
 		"member":  member,
-		"author":  userObject(author),
+		"author":  member,
+		"user":    member,
 	})
+	if message := obj(ctx["message"]); message != nil {
+		message["channel"] = ctx["channel"]
+		message["guild"] = ctx["guild"]
+		message["author"] = member
+	}
 	exec := &execContext{channelID: channelID, guildID: guildID,
 		messageID: str(data, "id"), base: ctx}
 	content := str(data, "content")
@@ -2678,7 +3133,7 @@ func (c *discordClient) handleInteraction(
 	if user == nil && memberRaw != nil {
 		user = obj(memberRaw["user"])
 	}
-	member := memberObject(memberRaw, user)
+	member := c.memberObjectInGuild(memberRaw, user, guildID)
 	interaction := &interactionState{
 		id: str(data, "id"), token: str(data, "token")}
 	exec := &execContext{channelID: channelID, guildID: guildID,
@@ -2691,7 +3146,8 @@ func (c *discordClient) handleInteraction(
 			"channel": c.channelObject(channelID),
 			"guild":   c.guildObject(guildID),
 			"member":  member,
-			"author":  userObject(user),
+			"author":  member,
+			"user":    member,
 			"message": messageObject(obj(data["message"])),
 			"interaction": map[string]interface{}{
 				"id": interaction.id, "type": float64(typ)},
@@ -2997,17 +3453,17 @@ func (c *discordClient) handleAutocomplete(
 	}
 	ctx := c.baseContext(extra)
 	c.mu.Lock()
+	c.currentExec = exec
+	c.vm.host = c
 	c.vm.actions = nil
 	c.vm.steps = 0
-	scope, err := c.vm.scope(ctx)
-	var result interface{}
+	items, err := c.vm.runAutocomplete(fnName,
+		[]interface{}{focused["value"]}, ctx)
+	var result interface{} = &listValue{items: items}
 	if err == nil {
-		result, err = c.vm.expr(map[string]interface{}{
-			"kind": "call", "name": fnName,
-			"args": []interface{}{map[string]interface{}{
-				"kind": "literal", "value": focused["value"]}},
-		}, scope)
+		err = c.flushActions()
 	}
+	c.currentExec = nil
 	c.mu.Unlock()
 	if err != nil {
 		c.logf("オートコンプリートでエラーになりました: %v", err)
