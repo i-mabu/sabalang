@@ -1,7 +1,15 @@
 // 📌 SabaLang TypeScript実行系の入口
 // 💡 型のあるAPIとして、IRの検証・VM・dry-run・
 // discord.js実接続をここから公開する。
-export {HOST_BUILTINS, IrVm, parseIr, validateHttpUrl} from './vm.js';
+export {
+  HOST_BUILTINS, IrVm, VOICE_ACTIONS, VOICE_BUILTINS,
+  applyVoiceAction, channelSummary, cleanSpeechText,
+  delegateVoiceAction, fetchVoiceEvents, initialVoiceStatus,
+  isVoiceAction, normalizeVoiceAction, normalizeVoiceBuiltin,
+  parseIr, recordingRecord, sanitizeMentions, splitSpeech,
+  syncVoiceSidecarRequest, transcriptRecord, validateHttpUrl,
+  voiceSidecarConfig,
+} from './vm.js';
 export type {HostCallback, IrVmOptions} from './vm.js';
 export {dryRunContext, runDryRun} from './dry-run.js';
 export {

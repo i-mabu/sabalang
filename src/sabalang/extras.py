@@ -96,26 +96,8 @@ def format_percent(value: float, digits: int = 1) -> str:
 
 
 # 📌 読み上げの分割
-def split_speech(text: str, limit: int) -> list[str]:
-    """文章を上限以内へ分ける。句読点・空白の位置を優先する。"""
-    if len(text) <= limit:
-        return [text] if text else []
-    chunks: list[str] = []
-    rest = text
-    while len(rest) > limit:
-        window = rest[:limit]
-        cut = -1
-        for mark in ("。", "！", "？", "!", "?", "、", " ", "\n"):
-            found = window.rfind(mark)
-            if found > cut:
-                cut = found
-        if cut < limit // 3:
-            cut = limit - 1
-        chunks.append(rest[:cut + 1].strip())
-        rest = rest[cut + 1:].strip()
-    if rest:
-        chunks.append(rest)
-    return [chunk for chunk in chunks if chunk]
+# 💡 正本は voice_spec.split_speech（全実行系で同じ手順にする）
+from .voice_spec import split_speech  # noqa: E402,F401
 
 
 # 📌 外部コマンド連携

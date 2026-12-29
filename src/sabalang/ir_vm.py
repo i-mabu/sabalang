@@ -23,6 +23,16 @@ from .env_config import (effective_env_list, empty_env_override,
                          parse_env_list)
 from .http_client import perform_request, validate_url
 from .ir import IR_FORMAT, IR_VERSION, SUPPORTED_IR_VERSIONS
+from .voice_spec import (
+    VOICE_ACTIONS,
+    VOICE_BUILTINS,
+    apply_voice_action,
+    initial_voice_status,
+    normalize_voice_action,
+    normalize_voice_builtin,
+    recording_record,
+    transcript_record,
+)
 
 
 class _Stop(Exception):
@@ -56,6 +66,9 @@ def to_text(value: Any) -> str:
         return "true"
     if value is False:
         return "false"
+    # 💡 整数値の浮動小数は他実行系と同じく整数表記にする
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
     return str(value)
 
 
@@ -98,6 +111,8 @@ HOST_BUILTINS = frozenset({
     "invite_leave", "invite_snapshot", "invite_stats",
     "invite_stats_for", "store_entries", "store_sum",
     "store_count", "top_members",
+    # 💡 音声系組み込み。実接続は音声サイドカーへ委譲する
+    "tts_speakers", "transcribe_file", "delete_recording",
 })
 
 
@@ -166,6 +181,16 @@ class IrVm:
         self.environ = dict(environ or {})
         self._host_counter = 0
         self._message_counter = 0
+        # 💡 音声状態はサーバーごとに保持し、voice.* へ反映する
+        self._voice_statuses: dict[str, dict[str, Any]] = {}
+        self._voice_queues: dict[str, list[str]] = {}
+        # 💡 store宣言とビューは使い回す（毎イベントの再生成を避ける）
+        self._store_decls = {
+            st["scope"]: st for st in ir.get("stores", [])}
+        self._store_views: dict[tuple[str, str], _StoreBucket] = {}
+        self._store_shared = {
+            scope: any(f.get("shared") for f in st["fields"])
+            for scope, st in self._store_decls.items()}
         self.store_data: dict[str, Any] = {}
         if store_path and self._is_sqlite_path(store_path):
             self.store_data = self._load_sqlite(store_path)
@@ -283,8 +308,7 @@ class IrVm:
                    context: dict[str, Any],
                    member_id: Any = None,
                    guild_id: Any = None) -> dict[str, Any]:
-        decl = next((st for st in self.ir.get("stores", [])
-                     if st["scope"] == scope_name), None)
+        decl = self._store_decls.get(scope_name)
         if decl is None:
             raise SabaError(
                 f"{scope_name} のstoreが宣言されていません。"
@@ -305,12 +329,15 @@ class IrVm:
         else:
             key = f"member:{gid}:{mid}"
         # 💡 shared項目は共有先、他はBot専用先へ振り分ける
-        if any(f.get("shared") for f in decl["fields"]) \
+        if self._store_shared.get(scope_name) \
                 and not self.shared_store_path and self.host is not None:
             raise SabaError(
                 "共有storeの保存先が指定されていません。"
                 "SABA_SHARED_STORE_PATH で、共有するBot全員に"
                 "同じSQLiteファイルを指定してください。", 1)
+        cached = self._store_views.get((scope_name, key))
+        if cached is not None:
+            return cached
         bucket = _StoreBucket()
         for f in decl["fields"]:
             data = (self.shared_data if f.get("shared")
@@ -322,14 +349,41 @@ class IrVm:
                     else None)
             bucket._targets[f["name"]] = target
             dict.__setitem__(bucket, f["name"], target[f["name"]])
+        self._store_views[(scope_name, key)] = bucket
         return bucket
 
     # 💡 文脈へstoreを差し込んだ実行範囲を作る
+    # 💡 サーバーごとの音声状態（voice.connected 等の実体）
+    def _voice_status_for(
+            self, guild_id: str,
+            provided: Any = None) -> dict[str, Any]:
+        status = self._voice_statuses.get(guild_id)
+        if status is not None:
+            return status
+        if isinstance(provided, dict) and "connected" in provided:
+            # 💡 ホストが渡した実状態の写しを初期値として採用する
+            status = initial_voice_status()
+            for key in status:
+                if key in provided:
+                    status[key] = provided[key]
+            queue_count = status.get("queue_count") or 0
+            self._voice_queues[guild_id] = [""] * int(queue_count)
+        else:
+            status = initial_voice_status()
+            self._voice_queues[guild_id] = []
+        self._voice_statuses[guild_id] = status
+        return status
+
     def _scope(self, context: dict[str, Any]) -> dict[str, Any]:
         scope = dict(context)
         for st in self.ir.get("stores", []):
             scope[f"{st['scope']}_store"] = self._store_for(
                 st["scope"], context)
+        guild = context.get("guild")
+        guild_id = (to_text(guild.get("id"))
+                    if isinstance(guild, dict) else "")
+        scope["voice"] = self._voice_status_for(
+            guild_id, context.get("voice"))
         scope["__context__"] = context
         return scope
 
@@ -487,13 +541,25 @@ class IrVm:
         role = {"id": "dry-run-role", "name": "テスト",
                 "mention": "@テスト", "position": 0,
                 "color": "#000000"}
+        # 💡 音声の決定的文脈。実行者はVC参加済み、Botは未参加から始める
+        voice_channel = {
+            "id": "dry-run-voice-channel", "name": "テスト",
+            "type": "voice", "voice": True, "parent_id": None,
+            "mention": "#テスト", "position": 1, "topic": "",
+            "overwrites": [],
+            "members": [{"id": "dry-run-member", "name": "テスト",
+                         "display_name": "テスト",
+                         "mention": "@テスト", "bot": False,
+                         "roles": [], "role_ids": [],
+                         "permissions": []}]}
         member = {"id": "dry-run-member", "name": "テスト",
                   "display_name": "テスト", "mention": "@テスト",
                   "bot": False, "roles": [], "role_ids": [],
-                  "permissions": [], "voice_channel": None,
+                  "permissions": [], "voice_channel": voice_channel,
                   "content": "おはよう"}
         guild = {"id": "dry-run-guild", "name": "テスト",
-                 "channels": [channel], "roles": [role],
+                 "channels": [channel, voice_channel],
+                 "roles": [role],
                  "members": [member], "owner_id": "dry-run-member"}
         message = {"id": "dry-run-message", "content": "おはよう",
                    "author": member, "channel": channel,
@@ -517,15 +583,25 @@ class IrVm:
             "channel": channel, "thread": channel,
             "invite": {"code": "dry-run", "uses": 0,
                        "channel": channel, "inviter": member},
-            "voice": {"channel": None, "before": None,
-                      "after": None},
+            "voice": initial_voice_status(),
+            "track": {"title": "テスト", "kind": "speak"},
+            "recording": recording_record(
+                "recordings/recording-1.wav",
+                channel=voice_channel,
+                guild_id=guild["id"], guild_name=guild["name"],
+                member_count=1),
+            "transcript": transcript_record(
+                "（偽Discordの文字起こし）", language="ja",
+                duration_seconds=1, channel=channel,
+                guild_id=guild["id"], guild_name=guild["name"]),
             "target": {"id": "dry-run-target", "name": "テスト",
                        "display_name": "テスト",
                        "content": "引用元"},
         }
         self.run_handler("ready", ctx)
         self.run_handler("message", ctx)
-        # 💡 IR v5: イベント系ハンドラも決定的文脈で一通り実行する
+        # 💡 IR v5: イベント系ハンドラも決定的文脈で一通り実行する。
+        # 💡 音声イベントは reaction 系の後、コマンドの前に置く
         for event in ("guild_join", "member_join", "member_leave",
                       "member_update", "message_edit",
                       "message_delete", "message_bulk_delete",
@@ -533,10 +609,26 @@ class IrVm:
                       "invite_create", "channel_delete",
                       "channel_create", "channel_update",
                       "role_create", "role_delete", "role_update",
-                      "reaction_add", "reaction_remove"):
-            self.run_handler(event, ctx)
+                      "reaction_add", "reaction_remove",
+                      "playback_end", "recording_end",
+                      "transcription"):
+            event_ctx = dict(ctx)
+            if event == "voice_state":
+                voice_state = {
+                    "channel": None, "self_mute": False,
+                    "self_deaf": False, "mute": False,
+                    "deaf": False, "streaming": False,
+                    "video": False, "suppress": False,
+                    "requested_to_speak_at": ""}
+                event_ctx["before"] = voice_state
+                event_ctx["after"] = {
+                    **voice_state, "channel": voice_channel}
+            self.run_handler(event, event_ctx)
         for cmd in self.ir.get("commands", []):
-            options = {o["name"]: "テスト"
+            options = {o["name"]: (
+                           voice_channel
+                           if o.get("type") == "voice_channel"
+                           else "テスト")
                        for o in cmd.get("options", [])
                        if o.get("required")}
             self.run_command(
@@ -545,7 +637,10 @@ class IrVm:
         for cmd in self.ir.get("context_menus", []):
             self.run_context_menu(cmd["name"], ctx, cmd.get("kind"))
         for cmd in self.ir.get("prefix_commands", []):
-            options = {o["name"]: "テスト"
+            options = {o["name"]: (
+                           voice_channel
+                           if o.get("type") == "voice_channel"
+                           else "テスト")
                        for o in cmd.get("options", [])
                        if o.get("required")}
             self.run_prefix_command(cmd["name"], options, ctx)
@@ -1009,10 +1104,14 @@ class IrVm:
                     isinstance(target, (str, list, dict)):
                 return len(target)
             if isinstance(target, dict):
+                # 💡 実フィールド（voice.queue_count等）を優先し、
+                # 無いときだけ *_count を一覧の件数として補う
+                if expr["name"] in target:
+                    return target[expr["name"]]
                 if expr["name"].endswith("_count"):
                     rows = target.get(expr["name"][:-6] + "s")
                     return len(rows) if isinstance(rows, list) else 0
-                return target.get(expr["name"])
+                return None
             return getattr(target, expr["name"], None)
         if kind == "unary":
             value = self._expr(expr["operand"], scope)
@@ -1263,6 +1362,9 @@ class IrVm:
         args = [self._expr(a, scope) for a in stmt.get("args", [])]
         options = {k: self._expr(v, scope) for k, v in
                    stmt.get("options", {}).items()}
+        if name in VOICE_ACTIONS:
+            self._run_voice_action(name, args, options, scope, line)
+            return
         payload = self._payload(stmt.get("payload"), scope) \
             if stmt.get("payload") else None
         if self.host is not None:
@@ -1273,6 +1375,45 @@ class IrVm:
             "kind": "action", "name": name,
             "args": self._host_summary(args),
             "options": self._host_summary(options)})
+
+    # 💡 音声操作文。正規形へそろえ、実接続はホスト経由で
+    # 💡 音声サイドカーへ委譲し、dry-runはアクション記録だけにする。
+    # 💡 接続状態の前提はサイドカーが判定し、安全機構はここで検査する
+    def _run_voice_action(self, name: str, args: list[Any],
+                          options: dict[str, Any],
+                          scope: dict[str, Any], line: int) -> None:
+        context = scope.get("__context__", {})
+        guild = scope.get("guild") or context.get("guild")
+        guild_id = (to_text(guild.get("id"))
+                    if isinstance(guild, dict) else "")
+        status = self._voice_status_for(
+            guild_id, context.get("voice"))
+        queue = self._voice_queues.setdefault(guild_id, [])
+        actions = normalize_voice_action(
+            name, guild_id, args, options,
+            bot=self.ir.get("bot", {}), environ=self.environ,
+            notice_channel=scope.get("channel")
+            or context.get("channel"),
+            queue_count=len(queue), line=line)
+        for action in actions:
+            if action["kind"] == "send":
+                # 💡 録音告知は通常送信。メンションは無効化済み
+                if self.host is not None:
+                    self.host("action:send", [action["text"]],
+                              {"options": {}, "payload": None,
+                               "channel_id": action["channel"]},
+                              line)
+                else:
+                    self.actions.append(action)
+                continue
+            public = {key: value for key, value in action.items()
+                      if not key.startswith("_")}
+            if self.host is not None:
+                # 💡 ホストは正規アクションをそのままサイドカーへ送る
+                self.host("voice_action", [public], {}, line)
+            else:
+                self.actions.append(public)
+            apply_voice_action(status, queue, action)
 
     # 💡 env許可・秘密名検査
     def _env_name(self, name: str, args: list[Any], line: int) -> str:
@@ -1311,6 +1452,129 @@ class IrVm:
         return state
 
     # 💡 ホスト組み込みの共通入口
+    # 💡 store列挙・集計。Python実接続（runtime._store_aggregate）と
+    # 同じ意味論で、範囲・項目・shared振り分け・現在サーバー絞り込みを行う
+    def _store_aggregate(self, name: str, args: list[Any],
+                         ctx: dict[str, Any], line: int) -> Any:
+        if name == "top_members":
+            scope_name = "member"
+            field_name = to_text(args[0]) if args else ""
+            raw_limit = args[1] if len(args) > 1 else 0
+            if not isinstance(raw_limit, (int, float)) or \
+                    isinstance(raw_limit, bool) or \
+                    int(raw_limit) != raw_limit or \
+                    not 1 <= int(raw_limit) <= 100:
+                raise SabaError(
+                    "top_members の件数は1〜100にしてください。", line)
+            limit = int(raw_limit)
+        else:
+            scope_name = to_text(args[0]) if args else ""
+            field_name = to_text(args[1]) if len(args) > 1 else ""
+            limit = 0
+        if scope_name not in {"guild", "member", "global"}:
+            raise SabaError(
+                "store の範囲は guild、member、global の"
+                "どれかです。", line)
+        decl = next((st for st in self.ir.get("stores", [])
+                     if st.get("scope") == scope_name), None)
+        if decl is None:
+            raise SabaError(
+                f"store {scope_name} の宣言が必要です。", line)
+        field_decl = next(
+            (f for f in decl.get("fields", [])
+             if f.get("name") == field_name), None)
+        if field_decl is None:
+            raise SabaError(
+                f"{scope_name}_store に項目 {field_name} が"
+                "ありません。使えるのは "
+                + "、".join(f.get("name", "")
+                            for f in decl.get("fields", []))
+                + " です。", line)
+        data = (self.shared_data if field_decl.get("shared")
+                else self.store_data)
+        guild = ctx.get("guild") or {}
+        guild_id = to_text(guild.get("id")) \
+            if isinstance(guild, dict) else ""
+        rows: list[dict[str, Any]] = []
+        for key, bucket in data.items():
+            if not isinstance(bucket, dict) \
+                    or field_name not in bucket:
+                continue
+            if scope_name == "member":
+                if not key.startswith("member:"):
+                    continue
+                scope_id = key[len("member:"):]
+                saved_guild, _, member_id = \
+                    scope_id.partition(":")
+                if guild_id and saved_guild != guild_id:
+                    continue
+                rows.append({
+                    "id": scope_id, "guild_id": saved_guild,
+                    "member_id": member_id,
+                    "value": copy.deepcopy(bucket[field_name])})
+            elif scope_name == "guild":
+                if not key.startswith("guild:"):
+                    continue
+                scope_id = key[len("guild:"):]
+                rows.append({
+                    "id": scope_id, "guild_id": scope_id,
+                    "value": copy.deepcopy(bucket[field_name])})
+            else:
+                if key != "global":
+                    continue
+                rows.append({
+                    "id": "global",
+                    "value": copy.deepcopy(bucket[field_name])})
+        if name == "store_count":
+            return len(rows)
+        if name == "store_sum":
+            total = sum(float(row["value"] or 0) for row in rows)
+            return int(total) if float(total).is_integer() else total
+        if name == "store_entries":
+            rows.sort(key=lambda row: str(row["id"]))
+            return rows
+        # 💡 top_members: 数値の大きい順、同点はメンバーID順
+        if field_decl.get("type") != "number":
+            raise SabaError(
+                "top_members は数値の項目だけに使えます。", line)
+        if not guild_id:
+            raise SabaError(
+                "top_members はサーバー内だけで使えます。", line)
+        rows.sort(key=lambda row: (-float(row["value"] or 0),
+                                   str(row["member_id"])))
+        members = guild.get("members") \
+            if isinstance(guild, dict) else None
+        result: list[dict[str, Any]] = []
+        for rank, row in enumerate(rows[:limit], start=1):
+            member_id = str(row["member_id"])
+            member = None
+            if isinstance(members, list):
+                member = next(
+                    (m for m in members
+                     if isinstance(m, dict)
+                     and to_text(m.get("id")) == member_id), None)
+            if member is None:
+                for person_key in ("member", "author"):
+                    person = ctx.get(person_key)
+                    if isinstance(person, dict) and \
+                            to_text(person.get("id")) == member_id:
+                        member = person
+                        break
+            display = ""
+            mention = ""
+            if isinstance(member, dict):
+                display = to_text(member.get("display_name")
+                                  or member.get("name"))
+                mention = to_text(member.get("mention"))
+            result.append({
+                "rank": rank, "member_id": member_id,
+                "name": display or member_id,
+                "mention": mention or f"<@{member_id}>",
+                "value": row["value"],
+                "member": copy.deepcopy(member)
+                if isinstance(member, dict) else None})
+        return result
+
     def _host_builtin(self, name: str, args: list[Any],
                       scope: dict[str, Any], line: int) -> Any:
         bot = self.ir.get("bot", {})
@@ -1534,18 +1798,31 @@ class IrVm:
             return {"id": "dry-run-attachment", "name": filename,
                     "filename": filename, "url": label,
                     "size": 0, "spoiler": name == "spoiler_file"}
+        if name in VOICE_BUILTINS:
+            normalized = normalize_voice_builtin(
+                name, args, bot=bot, line=line)
+            if self.host is not None:
+                return self.host(name, normalized, {}, line)
+            self.actions.append({
+                "kind": "host_call", "name": name,
+                "args": normalized})
+            # 💡 dry-runの決定的な戻り値（偽Discordとそろえる）
+            if name == "tts_speakers":
+                return []
+            if name == "delete_recording":
+                return True
+            guild = ctx.get("guild") or {}
+            return transcript_record(
+                "（偽Discordの文字起こし）",
+                language=normalized[1]["language"],
+                channel=ctx.get("channel"),
+                guild_id=to_text(guild.get("id"))
+                if isinstance(guild, dict) else "",
+                guild_name=to_text(guild.get("name"))
+                if isinstance(guild, dict) else "")
         if name in {"store_entries", "store_sum", "store_count",
                     "top_members"}:
-            rows = []
-            for key, bucket in self.store_data.items():
-                if isinstance(bucket, dict):
-                    rows.append({"id": key, **copy.deepcopy(bucket)})
-            if name == "store_count":
-                return len(rows)
-            if name == "store_sum":
-                field = to_text(args[-1]) if args else ""
-                return sum(float(r.get(field) or 0) for r in rows)
-            return rows
+            return self._store_aggregate(name, args, ctx, line)
         # 💡 create_*等の残りホスト効果
         if self.host is not None:
             return self.host(name, args, {}, line)

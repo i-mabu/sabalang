@@ -126,6 +126,15 @@ store項目とenv overrideは `SABA_SHARED_STORE_PATH` の共有先へ
   typing / defer / show_modal / disable_components、action文の
   REST実行（leave_guildはguild_leave宣言と現在サーバー・
   reason必須）、presence表示、429レート制限の再試行。
+- 音声操作（join_voice / leave_voice / play / speak /
+  pause_playback / resume_playback / stop_playback /
+  start_recording / stop_recording）は、dry-runでは実接続せず
+  action記録に残し、実接続では共通音声サイドカーへ委譲します。
+  接続先は環境変数 `SABA_VOICE_SIDECAR_URL`（localhostの
+  http URLだけ）と `SABA_VOICE_SIDECAR_TOKEN`（bearerトークン）
+  で指定し、未設定・localhost以外は明示エラーです。speakは
+  bot宣言の speech、録音と join_voice listen は
+  voice_recording enabled がIRに無いとエラーです。
 
 ## 安全機構
 
@@ -138,7 +147,9 @@ C#実行系でもこの前提は変わりません。
   ホスト指定の `SABA_IR_STORE_PATH` /
   `SABA_SHARED_STORE_PATH`、実接続時のみランタイムだけが読む
   `DISCORD_TOKEN`、制限判定でowner_env・channel_envに指定
-  されたもの、bot宣言env_allowで許可されたものだけです。
+  されたもの、bot宣言env_allowで許可されたもの、音声操作の
+  実接続時にだけ読む `SABA_VOICE_SIDECAR_URL` /
+  `SABA_VOICE_SIDECAR_TOKEN` だけです。
   秘密らしい名前（TOKEN / SECRET / KEY等やDATABASE_URL等）は
   envでも制限判定でも読めず、値は表示しません。dry-runでは
   実環境を読まず空にします。接続先はRESTが `discord.com`

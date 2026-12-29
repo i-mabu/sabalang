@@ -124,6 +124,15 @@ SABA_IR_STORE_PATH=/tmp/saba-store.json \
   per_guildは参加ギルドごとにBot権限を判定）、reminderの遅延実行
 - action文のREST実行（leave_guildはguild_leave宣言と現在
   サーバー・reason必須、その他Discord操作）、set_presence
+- 音声操作（join_voice / leave_voice / play / speak /
+  pause_playback / resume_playback / stop_playback /
+  start_recording / stop_recording）は、dry-runでは実接続せず
+  action記録に残し、実接続では共通音声サイドカーへ委譲。
+  接続先は環境変数 `SABA_VOICE_SIDECAR_URL`（localhostの
+  http URLだけ）と `SABA_VOICE_SIDECAR_TOKEN`（bearerトークン）
+  で指定し、未設定・localhost以外は明示エラー。speakは
+  bot宣言の speech、録音と join_voice listen は
+  voice_recording enabled がIRに無いとエラー
 - prefixコマンド（名前・別名、最後のオプションは残り全部を受ける）
 - store保存（`SABA_IR_STORE_PATH`）
 
@@ -143,7 +152,9 @@ SABA_IR_STORE_PATH=/tmp/saba-store.json \
 - 読む環境変数は、実接続時の `DISCORD_TOKEN`、ホストがstore
   保存先を指定する `SABA_IR_STORE_PATH`／
   `SABA_SHARED_STORE_PATH`、制限判定でowner_env・channel_envに
-  指定されたもの、bot宣言env_allowで許可されたものだけです。
+  指定されたもの、bot宣言env_allowで許可されたもの、音声操作の
+  実接続時にだけ読む `SABA_VOICE_SIDECAR_URL`／
+  `SABA_VOICE_SIDECAR_TOKEN` だけです。
   秘密らしい名前（TOKEN／SECRET／KEY等やDATABASE_URL等）は
   envでも制限判定でも読めず、値は表示しません。dry-runでは
   実環境を読まず空にします。トークンはログやエラーへ出しません。

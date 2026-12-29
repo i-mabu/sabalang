@@ -9,7 +9,7 @@ the `.saba` extension and the command is `saba`.
 
 | Item | Detail |
 |---|---|
-| Version | v0.36.0 |
+| Version | v0.37.0 |
 | Status | Phase 21 (real-connection hardening) |
 | Implementation | Python 3.11+ |
 | License | MIT |
@@ -118,7 +118,7 @@ python3 -m pip --version
 For a real Discord connection, `pipx` is recommended:
 
 ```bash
-pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.36.0"
+pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.37.0"
 
 > PyPI and VS Code Marketplace publishing is prepared but not done yet; see [PUBLISHING.md](PUBLISHING.md). After publishing, install becomes `pipx install "sabalang[discord]"` and `code --install-extension i-mabu.sabalang`.
 saba --version
@@ -127,7 +127,7 @@ saba --version
 With `uv`, the equivalent is:
 
 ```bash
-uv tool install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.36.0"
+uv tool install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.37.0"
 ```
 
 When developing from a local checkout, install inside a virtual
@@ -982,7 +982,7 @@ paper over a shortage with "Administrator".
 ## Target languages and the IR
 
 SabaLang compiles to a shared intermediate representation (IR
-version 4, JSON), and each language runtime reads the same IR.
+version 5, JSON), and each language runtime reads the same IR.
 `saba recompile` generates a runnable project in a major language,
 with the program embedded in the target-language source and the
 runtime bundled, keeping the same safety mechanisms (token only
@@ -1004,8 +1004,13 @@ The IR covers store, schedule, modal, command groups, context
 menus, prefix commands, reminders, and history; embed, button,
 select-menu, poll, and paging payloads; `edit_message` and
 `typing`; index assignment; and pure string, number, record, list,
-and datetime builtins. Syntax outside the IR subset (attachments,
-Components V2 layouts, moderation, thread, and voice statements,
+and datetime builtins. Voice statements are part of the IR too: every runtime records
+the same canonical dry-run actions and voice-state transitions,
+and on a real connection the non-Python runtimes delegate voice
+operations to a shared localhost sidecar (`saba voice-sidecar`,
+bearer token required, operation allowlist, guild/channel
+re-validation; see VOICE_SIDECAR.md). Syntax outside the IR
+subset (attachments, Components V2 layouts, moderation, thread,
 and similar Discord operations) stops recompilation with a
 Japanese error explaining the cause and the next step; it is never
 silently dropped, and the Python version runs that code as-is. The

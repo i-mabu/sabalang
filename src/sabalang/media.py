@@ -15,6 +15,12 @@ from pathlib import Path
 from typing import Any
 
 from .errors import SabaError
+from .paths import (  # noqa: F401  # 💡 既存の読み込み先を保つ
+    AUDIO_FILE_EXTENSIONS,
+    BLOCKED_EXTENSIONS,
+    extension_of,
+    validate_relative_path,
+)
 
 # 📌 上限と拡張子
 MAX_ATTACHMENT_SIZE = 25_000_000
@@ -22,15 +28,9 @@ DEFAULT_DOWNLOAD_SIZE = 10_000_000
 MAX_IMAGE_PIXELS = 16_000_000
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
 VIDEO_EXTENSIONS = {".mp4", ".webm", ".mov", ".m4v"}
-AUDIO_FILE_EXTENSIONS = {
-    ".mp3", ".wav", ".ogg", ".opus", ".m4a", ".flac", ".webm"}
 SEND_EXTENSIONS = (
     IMAGE_EXTENSIONS | VIDEO_EXTENSIONS | AUDIO_FILE_EXTENSIONS
     | {".pdf", ".txt", ".md", ".csv", ".json", ".zip", ".log"})
-# 💡 実行形式は受け取り・送信のどちらでも扱わない
-BLOCKED_EXTENSIONS = {
-    ".exe", ".dll", ".bat", ".cmd", ".sh", ".ps1", ".msi", ".com",
-    ".scr", ".jar", ".app", ".dmg", ".vbs", ".js", ".html", ".htm"}
 
 
 @dataclass(slots=True)
@@ -90,44 +90,9 @@ def _image_pixels(image: Any) -> list[Any]:
     return list(image.getdata())
 
 
-def extension_of(filename: str) -> str:
-    name = str(filename or "").replace("\\", "/").rsplit("/", 1)[-1]
-    if "." not in name:
-        return ""
-    return "." + name.rsplit(".", 1)[-1].lower()
-
-
 def guess_content_type(filename: str) -> str:
     guessed, _encoding = mimetypes.guess_type(filename)
     return guessed or "application/octet-stream"
-
-
-def validate_relative_path(text: str, what: str,
-                           extensions: set[str] | None = None,
-                           line: int | None = None) -> str:
-    """Botフォルダ内の相対パスだけを受け付ける。"""
-    cleaned = str(text or "").strip().replace("\\", "/")
-    if "://" in cleaned or cleaned.startswith(("http:", "https:")):
-        raise SabaError(
-            f"{what} ではURLを使えません。Botフォルダへ置いた"
-            "ファイルの相対パスを指定してください。", line)
-    parts = [part for part in cleaned.split("/") if part not in {"", "."}]
-    if (not parts or cleaned.startswith(("/", "~"))
-            or ".." in parts or ":" in parts[0]):
-        raise SabaError(
-            f"{what} のパスはBotフォルダ内の相対パスにしてください"
-            "（例: assets/cat.png）。", line)
-    normalized = "/".join(parts)
-    suffix = extension_of(normalized)
-    if suffix in BLOCKED_EXTENSIONS:
-        raise SabaError(
-            f"{what} では実行形式のファイル（{suffix}）を"
-            "扱えません。", line)
-    if extensions is not None and suffix not in extensions:
-        raise SabaError(
-            f"{what} に使えるのは "
-            + "、".join(sorted(extensions)) + " ファイルです。", line)
-    return normalized
 
 
 def resolve_under_base(base: Path, relative: str, what: str) -> Path:

@@ -2074,6 +2074,39 @@ func (c *discordClient) actionCall(name string, args []interface{},
 			}
 		}
 		return c.purgeMessages(channelID, limit, options)
+	case "join_voice", "leave_voice", "play", "speak",
+		"pause_playback", "resume_playback", "stop_playback",
+		"start_recording", "stop_recording":
+		// 💡 音声操作はVMが正規形へそろえて委譲する。
+		// 💡 ここへ来た場合は正規化してから委譲する
+		var bot map[string]interface{}
+		if c.ir != nil {
+			bot = c.ir.Bot
+		}
+		results, err := normalizeVoiceAction(
+			name, guildID, args, options, bot,
+			map[string]string{"SABA_TTS_MAX_CHARS": os.Getenv(
+				"SABA_TTS_MAX_CHARS")},
+			map[string]interface{}{"id": channelID}, 0)
+		if err != nil {
+			return err
+		}
+		for _, result := range results {
+			if toText(result.record.get("kind")) == "send" {
+				if _, err := c.executeMessage(
+					result.record); err != nil {
+					return err
+				}
+				continue
+			}
+			data, err := delegateVoiceAction(
+				result.record, nil, nil)
+			if err != nil {
+				return err
+			}
+			c.vm.updateVoiceStatus(guildID, data["status"])
+		}
+		return nil
 	}
 	return fmt.Errorf(
 		"action %s はこの実行系の実接続では未対応です。"+

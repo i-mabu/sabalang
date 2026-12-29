@@ -732,6 +732,14 @@ internal sealed partial class Vm
     internal int MessageCounter { get; set; }
     internal Value? LastMessage { get; set; }
     internal bool InMessageEffect { get; set; }
+    // 💡 サーバーごとのvoice状態と再生キュー（写し）
+    internal Dictionary<string, Value> VoiceStatuses { get; } =
+        new Dictionary<string, Value>();
+    internal Dictionary<string, List<string>> VoiceQueues { get; } =
+        new Dictionary<string, List<string>>();
+    // 💡 storeビューは使い回す（毎イベントの再生成を避ける）
+    private readonly Dictionary<string, Value> _storeViews =
+        new Dictionary<string, Value>();
     internal string? StorePath { get { return _storePath; } }
     internal string? SharedStorePath
     {
@@ -1023,6 +1031,12 @@ internal sealed partial class Vm
                 "指定が必要です。共有storeの保存先を" +
                 "設定してください。");
         }
+        string viewKey = scopeName + ":" + key;
+        Value? cached;
+        if (_storeViews.TryGetValue(viewKey, out cached))
+        {
+            return cached;
+        }
         Value view = Value.NewRecord();
         foreach (Value field in Util.ArrField(decl, "fields"))
         {
@@ -1054,6 +1068,7 @@ internal sealed partial class Vm
                 : privateBucket;
             bucket.Set(name, value);
         };
+        _storeViews[viewKey] = view;
         return view;
     }
 
@@ -1086,6 +1101,13 @@ internal sealed partial class Vm
     {
         Dictionary<string, Value> vars =
             new Dictionary<string, Value>(context);
+        // 💡 voice状態の写しを差し込む
+        Value? guild;
+        context.TryGetValue("guild", out guild);
+        Value? providedVoice;
+        context.TryGetValue("voice", out providedVoice);
+        vars["voice"] = VoiceStatusFor(
+            Util.StrField(guild, "id"), providedVoice);
         foreach (Value store in Util.ArrField(_ir, "stores"))
         {
             string scopeName = Util.StrField(store, "scope");
@@ -2289,7 +2311,12 @@ internal sealed partial class Vm
                 }
                 Value? actionPayload =
                     Payload(Util.Field(stmt, "payload"), scope);
-                if (Host != null && !DryRun)
+                if (IsVoiceAction(actionName))
+                {
+                    RunVoiceAction(stmt, actionName, args, options,
+                        scope);
+                }
+                else if (Host != null && !DryRun)
                 {
                     Host.HostAction(actionName, args, options,
                         actionPayload ?? Value.NewRecord(),
@@ -3504,10 +3531,41 @@ internal static partial class Program
             "invite_create", "channel_delete", "channel_create",
             "channel_update", "role_create", "role_delete",
             "role_update", "reaction_add", "reaction_remove",
+            "playback_end", "recording_end", "transcription",
         };
         foreach (string eventName in events)
         {
-            vm.RunHandler(eventName, context);
+            Dictionary<string, Value> eventContext = context;
+            if (eventName == "voice_state")
+            {
+                eventContext =
+                    new Dictionary<string, Value>(context);
+                Value memberValue = context["member"];
+                Value voiceChannel =
+                    Util.Field(memberValue, "voice_channel")
+                        ?? Value.Null;
+                eventContext["before"] = RecordOf(
+                    "channel", Value.Null,
+                    "self_mute", Value.FromBool(false),
+                    "self_deaf", Value.FromBool(false),
+                    "mute", Value.FromBool(false),
+                    "deaf", Value.FromBool(false),
+                    "streaming", Value.FromBool(false),
+                    "video", Value.FromBool(false),
+                    "suppress", Value.FromBool(false),
+                    "requested_to_speak_at", Value.FromText(""));
+                eventContext["after"] = RecordOf(
+                    "channel", voiceChannel,
+                    "self_mute", Value.FromBool(false),
+                    "self_deaf", Value.FromBool(false),
+                    "mute", Value.FromBool(false),
+                    "deaf", Value.FromBool(false),
+                    "streaming", Value.FromBool(false),
+                    "video", Value.FromBool(false),
+                    "suppress", Value.FromBool(false),
+                    "requested_to_speak_at", Value.FromText(""));
+            }
+            vm.RunHandler(eventName, eventContext);
         }
         foreach (Value command in Util.ArrField(vm.Ir, "commands"))
         {
@@ -3519,7 +3577,8 @@ internal static partial class Program
             string name = path.Count > 0
                 ? string.Join(" ", path)
                 : Util.StrField(command, "name");
-            vm.RunCommand(name, RequiredOptions(command), context);
+            vm.RunCommand(name,
+                RequiredOptions(command, context), context);
         }
         foreach (Value command in
             Util.ArrField(vm.Ir, "context_menus"))
@@ -3531,7 +3590,7 @@ internal static partial class Program
             Util.ArrField(vm.Ir, "prefix_commands"))
         {
             vm.RunPrefixCommand(Util.StrField(command, "name"),
-                RequiredOptions(command), context);
+                RequiredOptions(command, context), context);
         }
         foreach (Value handler in Util.ArrField(vm.Ir, "handlers"))
         {
@@ -3592,7 +3651,7 @@ internal static partial class Program
 
     // 💡 dry-runで必須オプションへ渡す値
     private static Dictionary<string, Value> RequiredOptions(
-        Value command)
+        Value command, Dictionary<string, Value> context)
     {
         Dictionary<string, Value> options =
             new Dictionary<string, Value>();
@@ -3601,7 +3660,11 @@ internal static partial class Program
             if (Util.BoolField(option, "required"))
             {
                 options[Util.StrField(option, "name")] =
-                    Value.FromText("テスト");
+                    Util.StrField(option, "type")
+                            == "voice_channel"
+                        ? Util.Field(context["member"],
+                            "voice_channel") ?? Value.Null
+                        : Value.FromText("テスト");
             }
         }
         return options;
@@ -3642,6 +3705,26 @@ internal static partial class Program
             "mention", Value.FromText("@テスト"),
             "position", Value.FromNumber(0),
             "color", Value.FromText("#000000"));
+        // 💡 音声の決定的文脈。実行者はVC参加済み、Botは未参加
+        Value voiceChannel = RecordOf(
+            "id", Value.FromText("dry-run-voice-channel"),
+            "name", Value.FromText("テスト"),
+            "type", Value.FromText("voice"),
+            "voice", Value.FromBool(true),
+            "parent_id", Value.Null,
+            "mention", Value.FromText("#テスト"),
+            "position", Value.FromNumber(1),
+            "topic", Value.FromText(""),
+            "overwrites", Value.NewList(),
+            "members", ListOf(RecordOf(
+                "id", Value.FromText("dry-run-member"),
+                "name", Value.FromText("テスト"),
+                "display_name", Value.FromText("テスト"),
+                "mention", Value.FromText("@テスト"),
+                "bot", Value.FromBool(false),
+                "roles", Value.NewList(),
+                "role_ids", Value.NewList(),
+                "permissions", Value.NewList())));
         Value member = RecordOf(
             "id", Value.FromText("dry-run-member"),
             "name", Value.FromText("テスト"),
@@ -3651,12 +3734,12 @@ internal static partial class Program
             "roles", Value.NewList(),
             "role_ids", Value.NewList(),
             "permissions", Value.NewList(),
-            "voice_channel", Value.Null,
+            "voice_channel", voiceChannel,
             "content", Value.FromText("おはよう"));
         Value guild = RecordOf(
             "id", Value.FromText("dry-run-guild"),
             "name", Value.FromText("テスト"),
-            "channels", ListOf(channel),
+            "channels", ListOf(channel, voiceChannel),
             "roles", ListOf(role),
             "members", ListOf(member),
             "owner_id", Value.FromText("dry-run-member"));
@@ -3695,10 +3778,16 @@ internal static partial class Program
             "uses", Value.FromNumber(0),
             "channel", channel,
             "inviter", member);
-        Value voice = RecordOf(
-            "channel", Value.Null,
-            "before", Value.Null,
-            "after", Value.Null);
+        Value voice = Vm.InitialVoiceStatus();
+        Value track = RecordOf(
+            "title", Value.FromText("テスト"),
+            "kind", Value.FromText("speak"));
+        Value recording = Vm.RecordingRecord(
+            "recordings/recording-1.wav", voiceChannel,
+            "dry-run-guild", "テスト", 1);
+        Value transcript = Vm.TranscriptRecord(
+            "（偽Discordの文字起こし）", "ja", 1, channel,
+            "dry-run-guild", "テスト");
         Value target = RecordOf(
             "id", Value.FromText("dry-run-target"),
             "name", Value.FromText("テスト"),
@@ -3725,6 +3814,9 @@ internal static partial class Program
             { "thread", channel },
             { "invite", invite },
             { "voice", voice },
+            { "track", track },
+            { "recording", recording },
+            { "transcript", transcript },
             { "target", target },
             { "role", role },
         };

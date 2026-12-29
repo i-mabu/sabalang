@@ -28,6 +28,11 @@ internal interface IHost
         Dictionary<string, Value> context, int line);
     void HostAction(string name, List<Value> args, Value options,
         Value payload, Dictionary<string, Value> context, int line);
+
+    // 💡 溜まったアクションを先に送る（音声委譲の順序用）
+    void FlushActions()
+    {
+    }
 }
 
 internal sealed partial class Vm
@@ -67,6 +72,7 @@ internal sealed partial class Vm
         "invite_join", "invite_leave", "invite_snapshot",
         "invite_stats", "invite_stats_for", "store_entries",
         "store_sum", "store_count", "top_members",
+        "tts_speakers", "transcribe_file", "delete_recording",
     };
 
     private static readonly HashSet<string> HostBuiltinSet =
@@ -88,6 +94,1417 @@ internal sealed partial class Vm
             StringComparison.Ordinal);
     }
 
+    // 📌 音声操作（共通音声サイドカーへ委譲する）
+    // 💡 正規形はVOICE_SIDECAR.mdとPython版voice_spec.pyが正本。
+    // 💡 dry-run記録はkind,name,guild_id,channel_id,args,optionsの順で、
+    // 💡 optionsの省略項目も既定値で必ず出す。実接続の委譲本文は
+    // 💡 正規形からkindを除いた形をPOST /v1/voiceへ送る
+    private static readonly HashSet<string> VoiceActions =
+        new HashSet<string>
+        {
+            "join_voice", "leave_voice", "play", "speak",
+            "pause_playback", "resume_playback", "stop_playback",
+            "start_recording", "stop_recording",
+        };
+
+    // 💡 音声系のホスト境界組み込み
+    private static readonly HashSet<string> VoiceBuiltins =
+        new HashSet<string>
+        {
+            "tts_speakers", "transcribe_file", "delete_recording",
+        };
+
+    // 💡 音声操作かどうか
+    internal static bool IsVoiceAction(string name)
+    {
+        return VoiceActions.Contains(name);
+    }
+
+    // 💡 音声系組み込みかどうか
+    internal static bool IsVoiceBuiltin(string name)
+    {
+        return VoiceBuiltins.Contains(name);
+    }
+
+    // 💡 宣言値が有効かどうか（真偽・enabled付きレコード・文字列）
+    private static bool DeclEnabled(Value? value)
+    {
+        if (value == null)
+        {
+            return false;
+        }
+        if (value.Kind == ValueKind.Bool)
+        {
+            return value.Bool;
+        }
+        if (value.Kind == ValueKind.Text)
+        {
+            string text = value.Text.Trim().ToLowerInvariant();
+            return text == "enabled" || text == "true"
+                || text == "on" || text == "yes";
+        }
+        if (value.Kind == ValueKind.Record)
+        {
+            Value? enabled = value.Get("enabled");
+            return enabled == null || Util.Truthy(enabled);
+        }
+        return false;
+    }
+
+    // 💡 voice_recording宣言が有効かどうか
+    private bool VoiceRecordingDeclared()
+    {
+        Value? value = Util.Field(BotDecl, "voice_recording");
+        return value != null && DeclEnabled(value);
+    }
+
+    // 💡 順序付きレコードを作る
+    private static Value VoiceRec(params object?[] pairs)
+    {
+        Value record = Value.NewRecord();
+        for (int i = 0; i + 1 < pairs.Length; i += 2)
+        {
+            record.Set((string)pairs[i]!, (Value)pairs[i + 1]!);
+        }
+        return record;
+    }
+
+    // 💡 メンバー要約（id、name、botの順）
+    private static Value MemberSummary(Value? value)
+    {
+        if (value == null || value.Kind != ValueKind.Record)
+        {
+            return Value.Null;
+        }
+        return VoiceRec(
+            "id", Value.FromText(Util.StrField(value, "id")),
+            "name", Value.FromText(Util.StrField(value, "name")),
+            "bot", Value.FromBool(
+                Util.Truthy(Util.Field(value, "bot"))));
+    }
+
+    // 💡 チャンネル要約（id、name、type、membersの順）
+    private static Value ChannelSummary(Value? value)
+    {
+        if (value == null || value.Kind != ValueKind.Record)
+        {
+            return Value.Null;
+        }
+        Value members = Value.NewList();
+        foreach (Value item in Util.ArrField(value, "members"))
+        {
+            Value summary = MemberSummary(item);
+            if (summary.Kind != ValueKind.Null)
+            {
+                members.Items.Add(summary);
+            }
+        }
+        return VoiceRec(
+            "id", Value.FromText(Util.StrField(value, "id")),
+            "name", Value.FromText(Util.StrField(value, "name")),
+            "type", Value.FromText(Util.StrField(value, "type")),
+            "members", members);
+    }
+
+    // 💡 voice状態の初期値（項目順は仕様どおり）
+    internal static Value InitialVoiceStatus()
+    {
+        return VoiceRec(
+            "connected", Value.FromBool(false),
+            "playing", Value.FromBool(false),
+            "paused", Value.FromBool(false),
+            "channel", Value.Null,
+            "queue_count", Value.FromNumber(0),
+            "current", Value.FromText(""),
+            "recording", Value.FromBool(false),
+            "transcribing", Value.FromBool(false),
+            "listening", Value.FromBool(false));
+    }
+
+    // 💡 正規アクションをvoice状態へ反映する
+    private static void ApplyVoiceAction(Value status,
+        List<string> queue, Value action, Value? channel)
+    {
+        string name = Util.StrField(action, "name");
+        Value? options = Util.Field(action, "options");
+        List<Value> args = Util.ArrField(action, "args");
+        switch (name)
+        {
+            case "join_voice":
+            {
+                bool listen = Util.Truthy(
+                    Util.Field(options, "listen"));
+                if (Util.Truthy(Util.Field(status, "connected"))
+                        && Util.Truthy(
+                            Util.Field(status, "listening"))
+                            != listen)
+                {
+                    queue.Clear();
+                    status.Set("current", Value.FromText(""));
+                    status.Set("paused", Value.FromBool(false));
+                }
+                status.Set("connected", Value.FromBool(true));
+                status.Set("listening", Value.FromBool(listen));
+                if (channel != null
+                        && channel.Kind == ValueKind.Record)
+                {
+                    status.Set("channel", ChannelSummary(channel));
+                }
+                break;
+            }
+            case "leave_voice":
+            {
+                queue.Clear();
+                Value initial = InitialVoiceStatus();
+                foreach (KeyValuePair<string, Value> field
+                        in initial.Fields)
+                {
+                    status.Set(field.Key, field.Value);
+                }
+                break;
+            }
+            case "play":
+            case "speak":
+            {
+                string current = args.Count > 0
+                    ? Util.ToText(args[0]) : "";
+                if (Util.StrField(status, "current").Length == 0)
+                {
+                    status.Set("current",
+                        Value.FromText(current));
+                }
+                else
+                {
+                    queue.Add(current);
+                }
+                break;
+            }
+            case "pause_playback":
+                if (Util.StrField(status, "current").Length > 0)
+                {
+                    status.Set("paused", Value.FromBool(true));
+                }
+                break;
+            case "resume_playback":
+                status.Set("paused", Value.FromBool(false));
+                break;
+            case "stop_playback":
+                queue.Clear();
+                status.Set("current", Value.FromText(""));
+                status.Set("paused", Value.FromBool(false));
+                break;
+            case "start_recording":
+                status.Set("recording", Value.FromBool(true));
+                break;
+            case "stop_recording":
+                status.Set("recording", Value.FromBool(false));
+                status.Set("transcribing", Value.FromBool(false));
+                break;
+        }
+        status.Set("queue_count", Value.FromNumber(queue.Count));
+        status.Set("playing", Value.FromBool(
+            Util.StrField(status, "current").Length > 0
+                && !Util.Truthy(Util.Field(status, "paused"))));
+    }
+
+    // 💡 文字数（コードポイント単位）
+    private static int CharCount(string text)
+    {
+        int count = 0;
+        foreach (System.Text.Rune rune in text.EnumerateRunes())
+        {
+            count++;
+        }
+        return count;
+    }
+
+    // 💡 先頭から指定文字数だけ取る（コードポイント単位）
+    private static string TakeChars(string text, int limit)
+    {
+        StringBuilder builder = new StringBuilder();
+        int count = 0;
+        foreach (System.Text.Rune rune in text.EnumerateRunes())
+        {
+            if (count >= limit)
+            {
+                break;
+            }
+            builder.Append(rune.ToString());
+            count++;
+        }
+        return builder.ToString();
+    }
+
+    // 💡 読み上げ用に文章を整える（Python版clean_speech_textと同等）
+    private static string CleanSpeechText(string text)
+    {
+        string outText = Regex.Replace(
+            text, "<a?:([A-Za-z0-9_]+):\\d+>", "$1");
+        outText = Regex.Replace(
+            outText, "<@[!&]?\\d+>|<#\\d+>", "メンション");
+        outText = Regex.Replace(
+            outText, "https?://\\S+", "リンク");
+        outText = outText.Replace("@everyone", "全員")
+            .Replace("@here", "ここにいる人");
+        StringBuilder joined = new StringBuilder();
+        bool pendingSpace = false;
+        foreach (System.Text.Rune rune in outText.EnumerateRunes())
+        {
+            if (System.Text.Rune.IsWhiteSpace(rune))
+            {
+                pendingSpace = joined.Length > 0;
+            }
+            else
+            {
+                if (pendingSpace)
+                {
+                    joined.Append(' ');
+                    pendingSpace = false;
+                }
+                joined.Append(rune.ToString());
+            }
+        }
+        return joined.ToString();
+    }
+
+    // 💡 メンション無効化（Python版sanitize_mentionsと同等）
+    private static string SanitizeMentionsText(string text)
+    {
+        string outText = text.Replace("@everyone", "@\u200beveryone")
+            .Replace("@here", "@\u200bhere");
+        return Regex.Replace(
+            outText, "<@&(\\d+)>", "<@\u200b&$1>");
+    }
+
+    // 💡 文章を上限以内へ分ける（Python版split_speechと同等）
+    private static List<string> SplitSpeech(string text, int limit)
+    {
+        List<string> chunks = new List<string>();
+        string rest = text;
+        if (CharCount(rest) <= limit)
+        {
+            if (rest.Length > 0)
+            {
+                chunks.Add(rest);
+            }
+            return chunks;
+        }
+        while (CharCount(rest) > limit)
+        {
+            string window = TakeChars(rest, limit);
+            int cut = -1;
+            foreach (string mark in new[]
+                    { "。", "！", "？", "!", "?", "、", " ", "\n" })
+            {
+                int found = window.LastIndexOf(
+                    mark, StringComparison.Ordinal);
+                if (found >= 0)
+                {
+                    int foundChars =
+                        CharCount(window.Substring(0, found));
+                    if (foundChars > cut)
+                    {
+                        cut = foundChars;
+                    }
+                }
+            }
+            if (cut < limit / 3)
+            {
+                cut = limit - 1;
+            }
+            string head = TakeChars(rest, cut + 1);
+            string chunk = head.Trim();
+            if (chunk.Length > 0)
+            {
+                chunks.Add(chunk);
+            }
+            rest = rest.Substring(head.Length).Trim();
+        }
+        if (rest.Length > 0)
+        {
+            chunks.Add(rest);
+        }
+        chunks.RemoveAll(chunk => chunk.Length == 0);
+        return chunks;
+    }
+
+    // 💡 数値として読む（数値文字列・真偽もPython版と同じく受ける）
+    private static double VoiceNumber(Value? value)
+    {
+        if (value == null)
+        {
+            return double.NaN;
+        }
+        switch (value.Kind)
+        {
+            case ValueKind.Number:
+                return value.Number;
+            case ValueKind.Bool:
+                return value.Bool ? 1 : 0;
+            case ValueKind.Text:
+                double parsed;
+                return double.TryParse(value.Text.Trim(),
+                    NumberStyles.Float,
+                    CultureInfo.InvariantCulture, out parsed)
+                    ? parsed : double.NaN;
+            default:
+                return double.NaN;
+        }
+    }
+
+    // 💡 音声ファイルの相対パスを検査する
+    private static string CheckAudioPath(string text, Value stmt)
+    {
+        string path = text.Trim();
+        if (path.Contains("://")
+                || path.StartsWith(
+                    "http:", StringComparison.Ordinal)
+                || path.StartsWith(
+                    "https:", StringComparison.Ordinal))
+        {
+            throw Util.ErrorAt(
+                "play ではURLを再生できません。" +
+                "Botフォルダへ置いた音声ファイルの" +
+                "相対パスを指定してください。", stmt);
+        }
+        string normalized = path.Replace('\\', '/');
+        bool parent = false;
+        foreach (string part in normalized.Split('/'))
+        {
+            if (part == "..")
+            {
+                parent = true;
+            }
+        }
+        if (normalized.Length == 0
+                || normalized.StartsWith(
+                    "/", StringComparison.Ordinal)
+                || normalized.StartsWith(
+                    "~", StringComparison.Ordinal)
+                || parent)
+        {
+            throw Util.ErrorAt(
+                "play のパスはBotフォルダ内の" +
+                "相対パスにしてください" +
+                "（例: audio/chime.mp3）。", stmt);
+        }
+        string suffix = "";
+        int dot = normalized.LastIndexOf('.');
+        if (dot >= 0)
+        {
+            suffix = normalized.Substring(dot).ToLowerInvariant();
+        }
+        if (suffix != ".mp3" && suffix != ".wav"
+                && suffix != ".ogg" && suffix != ".opus"
+                && suffix != ".m4a" && suffix != ".flac"
+                && suffix != ".webm")
+        {
+            throw Util.ErrorAt(
+                "play できるのは mp3、wav、ogg、opus、" +
+                "m4a、flac、webm ファイルです。", stmt);
+        }
+        return normalized;
+    }
+
+    // 💡 読み上げ上限と超過時の扱い（宣言なしは既定200文字・error）
+    private (int Limit, string OnExceed) SpeechLimit(
+        Dictionary<string, string>? environ)
+    {
+        Value? max = Util.Field(BotDecl, "speech_max_chars");
+        string onExceed = Util.StrField(BotDecl, "speech_on_exceed");
+        Value? speech = Util.Field(BotDecl, "speech");
+        if (speech != null && speech.Kind == ValueKind.Record)
+        {
+            Value? inner = Util.Field(speech, "max_chars")
+                ?? Util.Field(speech, "speech_max_chars");
+            if (inner != null && inner.Kind == ValueKind.Number)
+            {
+                max = inner;
+            }
+            string text = Util.StrField(speech, "on_exceed");
+            if (text.Length > 0)
+            {
+                onExceed = text;
+            }
+        }
+        int limit = 200;
+        if (max != null && max.Kind == ValueKind.Number)
+        {
+            long value = (long)max.Number;
+            if (value >= 1 && value <= 2000)
+            {
+                limit = (int)value;
+            }
+        }
+        // 💡 実接続では環境変数が優先する（dry-runでは読まない）
+        string? raw;
+        if (environ != null
+                && environ.TryGetValue(
+                    "SABA_TTS_MAX_CHARS", out raw)
+                && raw != null)
+        {
+            long value;
+            if (long.TryParse(raw.Trim(), out value)
+                    && value >= 1 && value <= 2000)
+            {
+                limit = (int)value;
+            }
+        }
+        if (onExceed != "truncate" && onExceed != "split")
+        {
+            onExceed = "error";
+        }
+        return (limit, onExceed);
+    }
+
+    // 💡 言語コードを検査する（空文字は自動判定）
+    private static string CheckLanguage(string text, Value stmt)
+    {
+        string language = text.Trim();
+        if (language.Length == 0)
+        {
+            return language;
+        }
+        if (!Regex.IsMatch(language,
+                "^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})?$"))
+        {
+            throw Util.ErrorAt(
+                "文字起こしの language は \"ja\" のような" +
+                "言語コードにしてください。", stmt);
+        }
+        return language;
+    }
+
+    // 💡 正規アクション1件を作る（フィールド順は仕様どおり）
+    private static Value VoiceRecord(string name, string guildId,
+        Value channelId, List<Value> args, Value options)
+    {
+        Value argList = Value.NewList();
+        argList.Items.AddRange(args);
+        return VoiceRec(
+            "kind", Value.FromText("action"),
+            "name", Value.FromText(name),
+            "guild_id", Value.FromText(guildId),
+            "channel_id", channelId,
+            "args", argList,
+            "options", options);
+    }
+
+    // 📌 音声操作を正規形へそろえる
+    // 💡 戻り値は（記録、参加先チャンネル）の列。告知sendが先頭
+    private List<(Value Record, Value? Channel)>
+        NormalizeVoiceAction(Value stmt, string name,
+            string guildId, List<Value> args, Value options,
+            Value? noticeChannel, int queueCount,
+            Dictionary<string, string>? environ)
+    {
+        if (guildId.Length == 0 || guildId == "dm")
+        {
+            throw Util.ErrorAt(
+                name + " はサーバー内だけで使えます。", stmt);
+        }
+        if (Util.Field(BotDecl, "intents") != null)
+        {
+            bool has = false;
+            foreach (Value item in
+                    Util.ArrField(BotDecl, "intents"))
+            {
+                if (Util.ToText(item) == "guild_voice_states")
+                {
+                    has = true;
+                }
+            }
+            if (!has)
+            {
+                throw Util.ErrorAt(
+                    name + " には bot 宣言の intents に " +
+                    "guild_voice_states が必要です。", stmt);
+            }
+        }
+        List<string> allowed;
+        switch (name)
+        {
+            case "join_voice":
+                allowed = new List<string> { "listen", "reason" };
+                break;
+            case "play":
+                allowed = new List<string> { "volume", "loop" };
+                break;
+            case "speak":
+                allowed = new List<string>
+                    { "speaker", "rate", "volume" };
+                break;
+            case "start_recording":
+                allowed = new List<string>
+                {
+                    "consent_notice", "notice_channel",
+                    "max_seconds", "language", "transcribe",
+                    "keep_recording",
+                };
+                break;
+            case "stop_recording":
+                allowed = new List<string>
+                    { "transcribe", "keep_recording" };
+                break;
+            default:
+                allowed = new List<string>();
+                break;
+        }
+        foreach (KeyValuePair<string, Value> field
+                in options.Fields)
+        {
+            if (!allowed.Contains(field.Key))
+            {
+                List<string> names = new List<string>(allowed);
+                names.Sort(StringComparer.Ordinal);
+                throw Util.ErrorAt(
+                    name + " に " + field.Key +
+                    " は書けません。使えるのは " +
+                    (names.Count == 0
+                        ? "なし" : string.Join("、", names)) +
+                    " です。", stmt);
+            }
+        }
+        Value arg0 = args.Count > 0 ? args[0] : Value.Null;
+        List<(Value, Value?)> output =
+            new List<(Value, Value?)>();
+        if (name == "join_voice")
+        {
+            string channelId = arg0.Kind == ValueKind.Record
+                ? Util.StrField(arg0, "id") : "";
+            if (channelId.Length == 0)
+            {
+                throw Util.ErrorAt(
+                    "参加先のボイスチャンネルがありません。" +
+                    "先にVCへ入ってから実行してください。", stmt);
+            }
+            string kind = Util.StrField(arg0, "type");
+            if (!Util.Truthy(Util.Field(arg0, "voice"))
+                    && kind != "voice" && kind != "stage_voice")
+            {
+                throw Util.ErrorAt(
+                    "join_voice にはボイスチャンネルが必要です。" +
+                    "member.voice_channel や voice_channel 型の" +
+                    "オプションを使ってください。", stmt);
+            }
+            bool listen = Util.Truthy(
+                Util.Field(options, "listen"));
+            if (listen && !VoiceRecordingDeclared())
+            {
+                throw Util.ErrorAt(
+                    "join_voice listen には bot 宣言の " +
+                    "voice_recording enabled が必要です。" +
+                    "音声受信は明示opt-inのときだけ" +
+                    "有効になります。", stmt);
+            }
+            output.Add((VoiceRecord(name, guildId,
+                Value.FromText(channelId),
+                new List<Value> { Value.FromText(channelId) },
+                VoiceRec(
+                    "listen", Value.FromBool(listen),
+                    "reason", Value.FromText(
+                        Util.Field(options, "reason") == null
+                            ? ""
+                            : Util.ToText(Util.Field(
+                                options, "reason"))))),
+                arg0));
+            return output;
+        }
+        if (name == "play" || name == "speak")
+        {
+            if (queueCount >= 20)
+            {
+                throw Util.ErrorAt(
+                    "再生キューがいっぱいです（20件まで）。" +
+                    "stop_playback で止めるか、終わるまで" +
+                    "待ってください。", stmt);
+            }
+            double volume = 1.0;
+            if (Util.Field(options, "volume") != null)
+            {
+                volume = VoiceNumber(
+                    Util.Field(options, "volume"));
+                if (!(volume >= 0 && volume <= 2))
+                {
+                    throw Util.ErrorAt(
+                        "volume は0〜2にしてください。", stmt);
+                }
+            }
+            if (name == "play")
+            {
+                string path = CheckAudioPath(
+                    Util.ToText(arg0), stmt);
+                output.Add((VoiceRecord(name, guildId, Value.Null,
+                    new List<Value> { Value.FromText(path) },
+                    VoiceRec(
+                        "volume", Value.FromNumber(volume),
+                        "loop", Value.FromBool(Util.Truthy(
+                            Util.Field(options, "loop"))))),
+                    null));
+                return output;
+            }
+            double rate = 1.0;
+            if (Util.Field(options, "rate") != null)
+            {
+                rate = VoiceNumber(Util.Field(options, "rate"));
+                if (!(rate >= 0.5 && rate <= 2))
+                {
+                    throw Util.ErrorAt(
+                        "rate は0.5〜2にしてください。", stmt);
+                }
+            }
+            Value speaker = Value.Null;
+            Value? speakerValue = Util.Field(options, "speaker");
+            if (speakerValue != null
+                    && speakerValue.Kind != ValueKind.Null)
+            {
+                double value = VoiceNumber(speakerValue);
+                if (value != Math.Truncate(value)
+                        || !(value >= 0 && value <= 10000))
+                {
+                    throw Util.ErrorAt(
+                        "speaker は0〜10000の整数に" +
+                        "してください。", stmt);
+                }
+                speaker = Value.FromNumber(value);
+            }
+            string speechText = SanitizeMentionsText(
+                CleanSpeechText(Util.ToText(arg0)));
+            if (speechText.Length == 0)
+            {
+                throw Util.ErrorAt(
+                    "speak の文章が空です。", stmt);
+            }
+            (int limit, string onExceed) = SpeechLimit(environ);
+            int count = CharCount(speechText);
+            List<string> chunks;
+            if (count > limit && onExceed == "error")
+            {
+                throw Util.ErrorAt(
+                    "speak の文章は" + limit +
+                    "文字以内にしてください。上限は bot 宣言の " +
+                    "speech { max_chars 数値 } か環境変数 " +
+                    "SABA_TTS_MAX_CHARS で変えられ、" +
+                    "on_exceed split / truncate も選べます。",
+                    stmt);
+            }
+            else if (onExceed == "truncate")
+            {
+                chunks = new List<string>
+                    { TakeChars(speechText, limit) };
+            }
+            else if (onExceed == "split")
+            {
+                chunks = SplitSpeech(speechText, limit);
+            }
+            else
+            {
+                chunks = new List<string> { speechText };
+            }
+            if (queueCount + chunks.Count > 20)
+            {
+                throw Util.ErrorAt(
+                    "再生キューがいっぱいです（20件まで）。" +
+                    "stop_playback で止めるか、終わるまで" +
+                    "待ってください。", stmt);
+            }
+            foreach (string chunk in chunks)
+            {
+                output.Add((VoiceRecord(name, guildId, Value.Null,
+                    new List<Value> { Value.FromText(chunk) },
+                    VoiceRec(
+                        "speaker", speaker,
+                        "rate", Value.FromNumber(rate),
+                        "volume", Value.FromNumber(volume))),
+                    null));
+            }
+            return output;
+        }
+        if (name == "start_recording")
+        {
+            if (!VoiceRecordingDeclared())
+            {
+                throw Util.ErrorAt(
+                    "start_recording には bot 宣言の " +
+                    "voice_recording enabled が必要です。" +
+                    "録音は既定で無効です。", stmt);
+            }
+            string rawNotice = Util.ToText(
+                Util.Field(options, "consent_notice"));
+            if (rawNotice.Trim().Length == 0)
+            {
+                throw Util.ErrorAt(
+                    "start_recording には consent_notice が" +
+                    "必要です（例: start_recording " +
+                    "consent_notice \"録音を開始します\" " +
+                    "max_seconds 60）。参加者への告知なしに" +
+                    "録音はできません。", stmt);
+            }
+            string notice = SanitizeMentionsText(rawNotice.Trim());
+            int count = CharCount(notice);
+            if (count < 1 || count > 500)
+            {
+                throw Util.ErrorAt(
+                    "consent_notice は1〜500文字にしてください。",
+                    stmt);
+            }
+            string noticeId;
+            Value? noticeOption =
+                Util.Field(options, "notice_channel");
+            if (noticeOption != null)
+            {
+                noticeId = noticeOption.Kind == ValueKind.Record
+                    ? Util.StrField(noticeOption, "id")
+                    : Util.ToText(noticeOption).Trim();
+            }
+            else
+            {
+                noticeId = noticeChannel != null
+                        && noticeChannel.Kind == ValueKind.Record
+                    ? Util.StrField(noticeChannel, "id") : "";
+            }
+            if (noticeId.Length == 0)
+            {
+                throw Util.ErrorAt(
+                    "録音の告知先チャンネルがありません。" +
+                    "notice_channel で指定してください。", stmt);
+            }
+            double maxSeconds = 60;
+            if (Util.Field(options, "max_seconds") != null)
+            {
+                maxSeconds = VoiceNumber(
+                    Util.Field(options, "max_seconds"));
+                if (maxSeconds != Math.Truncate(maxSeconds)
+                        || !(maxSeconds >= 1
+                            && maxSeconds <= 600))
+                {
+                    throw Util.ErrorAt(
+                        "max_seconds は1〜600の整数に" +
+                        "してください。", stmt);
+                }
+            }
+            string language = CheckLanguage(Util.ToText(
+                Util.Field(options, "language")), stmt);
+            output.Add((VoiceRec(
+                "kind", Value.FromText("send"),
+                "text", Value.FromText(notice),
+                "channel", Value.FromText(noticeId)), null));
+            output.Add((VoiceRecord(name, guildId, Value.Null,
+                new List<Value>(), VoiceRec(
+                    "consent_notice", Value.FromText(notice),
+                    "notice_channel_id",
+                        Value.FromText(noticeId),
+                    "max_seconds", Value.FromNumber(maxSeconds),
+                    "language", Value.FromText(language),
+                    "transcribe", Value.FromBool(Util.Truthy(
+                        Util.Field(options, "transcribe"))),
+                    "keep_recording", Value.FromBool(Util.Truthy(
+                        Util.Field(options, "keep_recording"))))),
+                null));
+            return output;
+        }
+        if (name == "stop_recording")
+        {
+            // 💡 止める操作は宣言が無くても許可する
+            output.Add((VoiceRecord(name, guildId, Value.Null,
+                new List<Value>(), VoiceRec(
+                    "transcribe", Value.FromBool(Util.Truthy(
+                        Util.Field(options, "transcribe"))),
+                    "keep_recording", Value.FromBool(Util.Truthy(
+                        Util.Field(options, "keep_recording"))))),
+                null));
+            return output;
+        }
+        output.Add((VoiceRecord(name, guildId, Value.Null,
+            new List<Value>(), Value.NewRecord()), null));
+        return output;
+    }
+
+    // 💡 Botフォルダ内相対パスを検査する（Python版mediaと同等）
+    private static string ValidateRelativePath(string text,
+            string what, Value stmt)
+    {
+        string raw = text.Trim().Replace('\\', '/');
+        if (raw.Contains("://")
+                || raw.StartsWith(
+                    "http:", StringComparison.Ordinal)
+                || raw.StartsWith(
+                    "https:", StringComparison.Ordinal))
+        {
+            throw Util.ErrorAt(
+                what + " ではURLを使えません。" +
+                "Botフォルダへ置いたファイルの相対パスを" +
+                "指定してください。", stmt);
+        }
+        List<string> parts = new List<string>();
+        foreach (string part in raw.Split('/'))
+        {
+            if (part.Length > 0 && part != ".")
+            {
+                parts.Add(part);
+            }
+        }
+        if (parts.Count == 0
+                || raw.StartsWith("/", StringComparison.Ordinal)
+                || raw.StartsWith("~", StringComparison.Ordinal)
+                || parts.Contains("..")
+                || parts[0].Contains(":"))
+        {
+            throw Util.ErrorAt(
+                what + " のパスはBotフォルダ内の" +
+                "相対パスにしてください" +
+                "（例: assets/cat.png）。", stmt);
+        }
+        string path = string.Join("/", parts);
+        string suffix = "";
+        int dot = path.LastIndexOf('.');
+        if (dot >= 0)
+        {
+            suffix = path.Substring(dot).ToLowerInvariant();
+        }
+        if (suffix == ".exe" || suffix == ".dll"
+                || suffix == ".bat" || suffix == ".cmd"
+                || suffix == ".sh" || suffix == ".ps1"
+                || suffix == ".msi" || suffix == ".com"
+                || suffix == ".scr" || suffix == ".jar"
+                || suffix == ".app" || suffix == ".dmg"
+                || suffix == ".vbs" || suffix == ".js"
+                || suffix == ".html" || suffix == ".htm")
+        {
+            throw Util.ErrorAt(
+                what + " では実行形式のファイル（" + suffix +
+                "）を扱えません。", stmt);
+        }
+        if (suffix != ".flac" && suffix != ".m4a"
+                && suffix != ".mp3" && suffix != ".ogg"
+                && suffix != ".opus" && suffix != ".wav"
+                && suffix != ".webm")
+        {
+            throw Util.ErrorAt(
+                what + " に使えるのは.flac、.m4a、.mp3、.ogg、" +
+                ".opus、.wav、.webm ファイルです。", stmt);
+        }
+        return path;
+    }
+
+    // 📌 音声系組み込みを正規化する（host_callの引数列を返す）
+    private List<Value> NormalizeVoiceBuiltin(Value stmt,
+        string name, List<Value> args)
+    {
+        List<Value> output = new List<Value>();
+        if (name == "tts_speakers")
+        {
+            return output;
+        }
+        Value first = args.Count > 0 ? args[0] : Value.Null;
+        string raw;
+        if (first.Kind == ValueKind.Record)
+        {
+            raw = Util.StrField(first, "path");
+            if (raw.Length == 0)
+            {
+                raw = Util.StrField(first, "filename");
+            }
+        }
+        else
+        {
+            raw = Util.ToText(first);
+        }
+        if (name == "transcribe_file")
+        {
+            string path = ValidateRelativePath(raw, name, stmt);
+            Value? options = args.Count > 1 ? args[1] : null;
+            string language = CheckLanguage(
+                options != null
+                        && options.Kind == ValueKind.Record
+                    ? Util.StrField(options, "language") : "",
+                stmt);
+            string prompt = options != null
+                    && options.Kind == ValueKind.Record
+                ? Util.StrField(options, "prompt") : "";
+            if (CharCount(prompt) > 2000)
+            {
+                throw Util.ErrorAt(
+                    "文字起こしの prompt は2000文字までに" +
+                    "してください。", stmt);
+            }
+            output.Add(Value.FromText(path));
+            output.Add(VoiceRec(
+                "language", Value.FromText(language),
+                "prompt", Value.FromText(prompt)));
+            return output;
+        }
+        // 💡 delete_recording
+        if (!VoiceRecordingDeclared())
+        {
+            throw Util.ErrorAt(
+                "delete_recording には bot 宣言の " +
+                "voice_recording enabled が必要です。", stmt);
+        }
+        string deletePath = ValidateRelativePath(raw, name, stmt);
+        if (!deletePath.StartsWith(
+                "recordings/", StringComparison.Ordinal))
+        {
+            throw Util.ErrorAt(
+                "delete_recording できるのは recordings/ 配下の" +
+                "録音だけです。", stmt);
+        }
+        output.Add(Value.FromText(deletePath));
+        return output;
+    }
+
+    // 💡 録音レコード（項目順は仕様どおり）
+    internal static Value RecordingRecord(string path,
+        Value? channel, string guildId, string guildName,
+        int memberCount)
+    {
+        string filename = path.Substring(
+            path.LastIndexOf('/') + 1);
+        return VoiceRec(
+            "path", Value.FromText(path),
+            "filename", Value.FromText(filename),
+            "size", Value.FromNumber(44),
+            "duration_seconds", Value.FromNumber(1),
+            "channel", ChannelSummary(channel),
+            "guild", VoiceRec(
+                "id", Value.FromText(guildId),
+                "name", Value.FromText(guildName)),
+            "member_count", Value.FromNumber(memberCount),
+            "transcribed", Value.FromBool(false),
+            "deleted", Value.FromBool(false));
+    }
+
+    // 💡 文字起こしレコード（項目順は仕様どおり）
+    internal static Value TranscriptRecord(string text,
+        string language, double durationSeconds, Value? channel,
+        string guildId, string guildName)
+    {
+        return VoiceRec(
+            "text", Value.FromText(text),
+            "language", Value.FromText(language),
+            "duration_seconds", Value.FromNumber(durationSeconds),
+            "member", Value.Null,
+            "channel", ChannelSummary(channel),
+            "guild", VoiceRec(
+                "id", Value.FromText(guildId),
+                "name", Value.FromText(guildName)),
+            "recording", Value.Null);
+    }
+
+    // 💡 サイドカー応答（状態コードと本文）
+    internal sealed class VoiceSidecarResponse
+    {
+        public int Status { get; }
+        public string Body { get; }
+
+        public VoiceSidecarResponse(int status, string body)
+        {
+            Status = status;
+            Body = body ?? "";
+        }
+    }
+
+    // 💡 テスト用の差し替え（nullなら実HTTPで送る）
+    internal Func<string, string, string, VoiceSidecarResponse>?
+        VoiceTransport { get; set; }
+
+    // 💡 環境変数を読む（Environ優先、無ければ実環境）
+    private string? VoiceEnv(string name)
+    {
+        string? value;
+        if (Environ.TryGetValue(name, out value))
+        {
+            return value;
+        }
+        return Environment.GetEnvironmentVariable(name);
+    }
+
+    // 🔐 サイドカー接続先とトークンを環境変数から読む
+    // 💡 接続先の既定は http://127.0.0.1:8791（経路は付けない）
+    private (string Url, string Token) VoiceSidecarConfig(
+        Value stmt)
+    {
+        string? rawUrl = VoiceEnv("SABA_VOICE_SIDECAR_URL");
+        string url = string.IsNullOrWhiteSpace(rawUrl)
+            ? "http://127.0.0.1:8791" : rawUrl.Trim();
+        Uri? uri;
+        bool parsed = Uri.TryCreate(
+            url, UriKind.Absolute, out uri);
+        string hostName = parsed && uri != null ? uri.Host : "";
+        bool local = hostName.Equals(
+                "localhost", StringComparison.OrdinalIgnoreCase)
+            || hostName == "127.0.0.1"
+            || hostName == "::1"
+            || hostName == "[::1]";
+        if (!parsed || uri == null || uri.Scheme != "http"
+                || !local || uri.UserInfo.Length > 0
+                || uri.Fragment.Length > 0
+                || uri.Query.Length > 0
+                || (uri.AbsolutePath.Length > 0
+                    && uri.AbsolutePath != "/")
+                || url.EndsWith("/", StringComparison.Ordinal))
+        {
+            throw Util.ErrorAt(
+                "音声サイドカーの接続先は " +
+                "http://127.0.0.1:8791 のようなlocalhostのURLに" +
+                "してください。", stmt);
+        }
+        string? token = VoiceEnv("SABA_VOICE_SIDECAR_TOKEN");
+        if (string.IsNullOrWhiteSpace(token))
+        {
+            throw Util.ErrorAt(
+                "環境変数 SABA_VOICE_SIDECAR_TOKEN が" +
+                "設定されていません。", stmt);
+        }
+        return (url, token.Trim());
+    }
+
+    // 🔐 音声サイドカーへ要求を送る（bearerトークン必須・localhost限定）
+    // 💡 エラー応答はサイドカーの日本語文をそのまま返す
+    internal Value VoiceSidecarRequest(Value stmt, string method,
+        string path, Value? payload)
+    {
+        (string baseUrl, string token) = VoiceSidecarConfig(stmt);
+        string url = baseUrl + path;
+        string json = payload == null ? ""
+            : Util.ToJson(payload)?.ToJsonString(JsonOptions())
+                ?? "{}";
+        VoiceSidecarResponse response;
+        try
+        {
+            if (VoiceTransport != null && method == "POST")
+            {
+                response = VoiceTransport(url, token, json);
+            }
+            else
+            {
+                using SocketsHttpHandler handler =
+                    new SocketsHttpHandler
+                    {
+                        AllowAutoRedirect = false,
+                        UseProxy = false,
+                        ConnectTimeout =
+                            TimeSpan.FromSeconds(5),
+                    };
+                using HttpClient client = new HttpClient(handler);
+                client.Timeout = TimeSpan.FromSeconds(120);
+                using HttpRequestMessage request =
+                    new HttpRequestMessage(
+                        method == "POST"
+                            ? HttpMethod.Post : HttpMethod.Get,
+                        url);
+                request.Headers.TryAddWithoutValidation(
+                    "Authorization", "Bearer " + token);
+                request.Headers.TryAddWithoutValidation(
+                    "User-Agent", "SabaLang/0.37.0");
+                if (method == "POST")
+                {
+                    request.Content = new StringContent(
+                        json, Encoding.UTF8, "application/json");
+                }
+                using HttpResponseMessage sent = client
+                    .SendAsync(request).GetAwaiter().GetResult();
+                string sentBody = sent.Content
+                    .ReadAsStringAsync().GetAwaiter().GetResult();
+                response = new VoiceSidecarResponse(
+                    (int)sent.StatusCode, sentBody);
+            }
+        }
+        catch (Exception ex) when (
+            ex is HttpRequestException
+            || ex is TaskCanceledException)
+        {
+            throw Util.ErrorAt(
+                "音声サイドカーへ接続できませんでした。" +
+                "saba voice-sidecar が起動しているか、" +
+                "SABA_VOICE_SIDECAR_URL が正しいか" +
+                "確認してください。", stmt);
+        }
+        string body = response.Body;
+        if (body.Length > 1024 * 1024)
+        {
+            body = body.Substring(0, 1024 * 1024);
+        }
+        Value? map = null;
+        try
+        {
+            using JsonDocument document = JsonDocument.Parse(body);
+            map = Util.FromJson(document.RootElement);
+        }
+        catch (Exception)
+        {
+            // 💡 JSONでない応答は下の状態判定で扱う
+        }
+        bool ok = map != null
+            && Util.Truthy(Util.Field(map, "ok"));
+        if (response.Status < 200 || response.Status >= 300
+                || !ok)
+        {
+            string detail = map == null
+                ? "" : Util.StrField(map, "error");
+            if (detail.Trim().Length > 0)
+            {
+                throw Util.ErrorAt(
+                    detail.Replace(token, "***"), stmt);
+            }
+            throw Util.ErrorAt(
+                "音声サイドカーがエラーを返しました" +
+                "（HTTP " + response.Status + "）。", stmt);
+        }
+        return map ?? Value.NewRecord();
+    }
+
+    // 🔐 正規アクションをサイドカーへ委譲する（kindを除いた本文）
+    private Value DelegateVoiceAction(Value stmt, Value record)
+    {
+        Value payload = VoiceRec(
+            "name", Util.Field(record, "name") ?? Value.Null,
+            "guild_id",
+                Util.Field(record, "guild_id") ?? Value.Null,
+            "channel_id",
+                Util.Field(record, "channel_id") ?? Value.Null,
+            "args", Util.Field(record, "args") ?? Value.NewList(),
+            "options",
+                Util.Field(record, "options")
+                    ?? Value.NewRecord());
+        return VoiceSidecarRequest(stmt, "POST", "/v1/voice",
+            payload);
+    }
+
+    // 💡 voice_statusで状態写しを取り直す（失敗時は写しを保つ）
+    internal bool TryRefreshVoiceStatus(string guildId)
+    {
+        try
+        {
+            Value payload = VoiceRec(
+                "name", Value.FromText("voice_status"),
+                "guild_id", Value.FromText(guildId),
+                "channel_id", Value.Null,
+                "args", Value.NewList(),
+                "options", Value.NewRecord());
+            Value data = VoiceSidecarRequest(Value.Null,
+                "POST", "/v1/voice", payload);
+            UpdateVoiceStatus(guildId,
+                Util.Field(data, "status"));
+            return true;
+        }
+        catch (SabaException)
+        {
+            // 💡 音声操作の時点で明示エラーにするためここでは保つ
+            return false;
+        }
+    }
+
+    // 💡 音声イベントを取得する（長ポーリング）
+    internal Value FetchVoiceEvents(long since, double waitSeconds)
+    {
+        return VoiceSidecarRequest(Value.Null, "GET",
+            "/v1/voice/events?since=" + since +
+            "&wait_seconds=" + waitSeconds.ToString(
+                CultureInfo.InvariantCulture), null);
+    }
+
+    // 💡 サーバーのvoice状態を取り出す（ホスト提供分を採用）
+    internal Value VoiceStatusFor(string guildId, Value? provided)
+    {
+        Value status;
+        if (VoiceStatuses.TryGetValue(guildId, out status))
+        {
+            return status;
+        }
+        status = InitialVoiceStatus();
+        if (provided != null
+                && provided.Kind == ValueKind.Record
+                && provided.Has("connected"))
+        {
+            foreach (KeyValuePair<string, Value> field
+                    in provided.Fields)
+            {
+                status.Set(field.Key, field.Value);
+            }
+            double count = VoiceNumber(
+                Util.Field(status, "queue_count"));
+            if (count > 0)
+            {
+                List<string> queue = new List<string>();
+                for (int i = 0; i < (int)count; i++)
+                {
+                    queue.Add("");
+                }
+                VoiceQueues[guildId] = queue;
+            }
+        }
+        VoiceStatuses[guildId] = status;
+        return status;
+    }
+
+    // 💡 サイドカー応答の状態で写しを更新する
+    internal void UpdateVoiceStatus(string guildId, Value? provided)
+    {
+        if (provided == null
+                || provided.Kind != ValueKind.Record)
+        {
+            return;
+        }
+        Value status = VoiceStatusFor(guildId, null);
+        foreach (KeyValuePair<string, Value> field
+                in provided.Fields)
+        {
+            status.Set(field.Key, field.Value);
+        }
+        double count = VoiceNumber(
+            Util.Field(status, "queue_count"));
+        List<string> queue;
+        if (!VoiceQueues.TryGetValue(guildId, out queue))
+        {
+            queue = new List<string>();
+            VoiceQueues[guildId] = queue;
+        }
+        int target = (int)Math.Max(0, count);
+        while (queue.Count > target)
+        {
+            queue.RemoveAt(queue.Count - 1);
+        }
+        while (queue.Count < target)
+        {
+            queue.Add("");
+        }
+    }
+
+    // 📌 音声操作を実行する（dry-runは記録、実接続はサイドカー委譲）
+    private void RunVoiceAction(Value stmt, string name,
+        List<Value> args, Value options, Scope scope)
+    {
+        Value? guild;
+        scope.Context.TryGetValue("guild", out guild);
+        string guildId = Util.StrField(guild, "id");
+        Value? providedVoice;
+        scope.Context.TryGetValue("voice", out providedVoice);
+        Value status = VoiceStatusFor(guildId, providedVoice);
+        List<string> queue;
+        if (!VoiceQueues.TryGetValue(guildId, out queue))
+        {
+            queue = new List<string>();
+            VoiceQueues[guildId] = queue;
+        }
+        bool live = Host != null && !DryRun;
+        // 💡 dry-runでは実環境を読まない
+        Dictionary<string, string>? speechEnviron = null;
+        if (live)
+        {
+            speechEnviron = new Dictionary<string, string>();
+            string? value = VoiceEnv("SABA_TTS_MAX_CHARS");
+            if (value != null)
+            {
+                speechEnviron["SABA_TTS_MAX_CHARS"] = value;
+            }
+        }
+        Value? noticeChannel;
+        scope.Context.TryGetValue("channel", out noticeChannel);
+        List<(Value Record, Value? Channel)> results =
+            NormalizeVoiceAction(stmt, name, guildId, args,
+                options, noticeChannel, queue.Count,
+                speechEnviron);
+        foreach ((Value record, Value? channel) in results)
+        {
+            if (Util.StrField(record, "kind") == "send")
+            {
+                // 💡 録音の告知は開始前に通常送信する
+                if (live)
+                {
+                    Value? sent = Host!.HostMessage(
+                        record, scope.Context);
+                    if (sent == null)
+                    {
+                        Actions.Add(record);
+                    }
+                }
+                else
+                {
+                    Actions.Add(record);
+                }
+                continue;
+            }
+            if (live)
+            {
+                Host!.FlushActions();
+                Value data = DelegateVoiceAction(stmt, record);
+                ApplyVoiceAction(status, queue, record, channel);
+                if (data.Has("status"))
+                {
+                    UpdateVoiceStatus(guildId,
+                        Util.Field(data, "status"));
+                }
+            }
+            else
+            {
+                Actions.Add(record);
+                ApplyVoiceAction(status, queue, record, channel);
+            }
+        }
+    }
+
+    // 📌 音声系組み込みを実行する
+    // 💡 dry-runはhost_call記録と決定的な戻り値、実接続は委譲
+    private Value VoiceBuiltin(Value expr, string name,
+        List<Value> args, Dictionary<string, Value> context)
+    {
+        List<Value> normalized =
+            NormalizeVoiceBuiltin(expr, name, args);
+        Value? guild;
+        context.TryGetValue("guild", out guild);
+        string guildId = Util.StrField(guild, "id");
+        if (Host != null && !DryRun)
+        {
+            Host.FlushActions();
+            Value argList = Value.NewList();
+            argList.Items.AddRange(normalized);
+            Value payload = VoiceRec(
+                "name", Value.FromText(name),
+                "guild_id", name == "tts_speakers"
+                        || guildId.Length == 0
+                    ? Value.Null : Value.FromText(guildId),
+                "channel_id", Value.Null,
+                "args", argList,
+                "options", Value.NewRecord());
+            Value data = VoiceSidecarRequest(
+                expr, "POST", "/v1/voice", payload);
+            if (name == "tts_speakers")
+            {
+                return Util.Field(data, "speakers")
+                    ?? Value.NewList();
+            }
+            if (name == "delete_recording")
+            {
+                return Value.FromBool(Util.Truthy(
+                    Util.Field(data, "deleted")));
+            }
+            return Util.Field(data, "transcript") ?? Value.Null;
+        }
+        Value hostArgs = Value.NewList();
+        hostArgs.Items.AddRange(normalized);
+        Actions.Add(VoiceRec(
+            "kind", Value.FromText("host_call"),
+            "name", Value.FromText(name),
+            "args", hostArgs));
+        if (name == "tts_speakers")
+        {
+            return Value.NewList();
+        }
+        if (name == "delete_recording")
+        {
+            return Value.FromBool(true);
+        }
+        Value? options = normalized.Count > 1
+            ? normalized[1] : null;
+        Value? channel;
+        context.TryGetValue("channel", out channel);
+        return TranscriptRecord("（偽Discordの文字起こし）",
+            options == null
+                ? "" : Util.StrField(options, "language"),
+            0, channel, guildId, Util.StrField(guild, "name"));
+    }
+
     internal DateTimeOffset NowInstant()
     {
         return DryRun
@@ -105,12 +1522,14 @@ internal sealed partial class Vm
     // 💡 Python版と同じ手順の疑似乱数（dry-run決定性用）
     private double NextRandom()
     {
-        long state = RngState;
-        state ^= state << 13;
-        state ^= (long)((ulong)state >> 7);
-        state ^= state << 17;
+        uint state = unchecked((uint)RngState + 0x6D2B79F5u);
         RngState = state;
-        return (ulong)state / (double)ulong.MaxValue;
+        uint value = state;
+        value = unchecked((value ^ (value >> 15)) *
+            (value | 1u));
+        value ^= unchecked(value +
+            ((value ^ (value >> 7)) * (value | 61u)));
+        return (value ^ (value >> 14)) / 4294967296.0;
     }
 
     private Value? RandomBuiltin(string name, List<Value> args,
@@ -915,7 +2334,7 @@ internal sealed partial class Vm
         }
         if (!plan.Headers.ContainsKey("User-Agent"))
         {
-            plan.Headers["User-Agent"] = "SabaLang/0.36.0";
+            plan.Headers["User-Agent"] = "SabaLang/0.37.0";
         }
         if (!plan.Headers.ContainsKey("Accept"))
         {
@@ -1405,6 +2824,10 @@ internal sealed partial class Vm
         Scope scope, Value expr)
     {
         int line = Util.LineOf(expr);
+        if (IsVoiceBuiltin(name))
+        {
+            return VoiceBuiltin(expr, name, args, scope.Context);
+        }
         if (IsEnvBuiltin(name))
         {
             return EnvBuiltin(name, args, line);
@@ -1681,7 +3104,7 @@ internal sealed partial class Vm
             case "store_sum":
             case "store_count":
             case "top_members":
-                return StoreBuiltin(name, args, line);
+                return StoreBuiltin(name, args, context, line);
             default:
             {
                 if (Host != null && !DryRun)
@@ -1877,82 +3300,254 @@ internal sealed partial class Vm
                 : joins.DeepClone());
     }
 
+    // 💡 store列挙・集計。Python実接続と同じ意味論で、範囲・項目・
+    // shared振り分け・現在サーバー絞り込みを行う
     private Value StoreBuiltin(string name, List<Value> args,
-        int line)
+        Dictionary<string, Value> context, int line)
     {
-        string fieldName = Util.ToText(ArgAt(args, 0));
-        Value entries = Value.NewList();
-        foreach (KeyValuePair<string, Value> bucketField in
-            _storeData.Fields)
+        string scopeName;
+        string fieldName;
+        int limit = 0;
+        if (name == "top_members")
         {
-            if (bucketField.Key.StartsWith("__",
-                    StringComparison.Ordinal) ||
-                bucketField.Value.Kind != ValueKind.Record)
+            scopeName = "member";
+            fieldName = Util.ToText(ArgAt(args, 0));
+            Value rawLimit = ArgAt(args, 1);
+            if (rawLimit.Kind != ValueKind.Number ||
+                rawLimit.Number != Math.Floor(rawLimit.Number) ||
+                rawLimit.Number < 1 || rawLimit.Number > 100)
+            {
+                throw new SabaException(
+                    "top_members の件数は1〜100にしてください。（" +
+                    line + "行目）");
+            }
+            limit = (int)rawLimit.Number;
+        }
+        else
+        {
+            scopeName = Util.ToText(ArgAt(args, 0));
+            fieldName = Util.ToText(ArgAt(args, 1));
+        }
+        if (scopeName != "guild" && scopeName != "member" &&
+            scopeName != "global")
+        {
+            throw new SabaException(
+                "store の範囲は guild、member、global の" +
+                "どれかです。（" + line + "行目）");
+        }
+        Value? decl = null;
+        foreach (Value store in Util.ArrField(Ir, "stores"))
+        {
+            if (Util.StrField(store, "scope") == scopeName)
+            {
+                decl = store;
+                break;
+            }
+        }
+        if (decl == null)
+        {
+            throw new SabaException(
+                "store " + scopeName + " の宣言が必要です。（" +
+                line + "行目）");
+        }
+        Value? fieldDecl = null;
+        List<string> fieldNames = new List<string>();
+        foreach (Value field in Util.ArrField(decl, "fields"))
+        {
+            fieldNames.Add(Util.StrField(field, "name"));
+            if (Util.StrField(field, "name") == fieldName)
+            {
+                fieldDecl = field;
+            }
+        }
+        if (fieldDecl == null)
+        {
+            throw new SabaException(
+                scopeName + "_store に項目 " + fieldName +
+                " がありません。使えるのは " +
+                string.Join("、", fieldNames) + " です。（" +
+                line + "行目）");
+        }
+        Value data = Util.BoolField(fieldDecl, "shared")
+            ? _sharedData : _storeData;
+        Value? guild;
+        context.TryGetValue("guild", out guild);
+        string guildId = guild == null
+            ? "" : Util.ToText(guild.Get("id"));
+        List<Value> rows = new List<Value>();
+        foreach (KeyValuePair<string, Value> entry in data.Fields)
+        {
+            Value bucket = entry.Value;
+            if (bucket.Kind != ValueKind.Record ||
+                !bucket.Has(fieldName))
             {
                 continue;
             }
+            string key = entry.Key;
             Value row = Value.NewRecord();
-            row.Set("id", Value.FromText(bucketField.Key));
-            foreach (KeyValuePair<string, Value> field in
-                bucketField.Value.Fields)
+            if (scopeName == "member")
             {
-                row.Set(field.Key, field.Value.DeepClone());
+                if (!key.StartsWith("member:",
+                        StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                string scopeId = key.Substring("member:".Length);
+                int splitAt = scopeId.IndexOf(':');
+                string savedGuild = splitAt >= 0
+                    ? scopeId.Substring(0, splitAt) : scopeId;
+                string memberId = splitAt >= 0
+                    ? scopeId.Substring(splitAt + 1) : "";
+                if (guildId.Length > 0 && savedGuild != guildId)
+                {
+                    continue;
+                }
+                row.Set("id", Value.FromText(scopeId));
+                row.Set("guild_id", Value.FromText(savedGuild));
+                row.Set("member_id", Value.FromText(memberId));
             }
-            entries.Items.Add(row);
-        }
-        if (name == "store_entries")
-        {
-            return entries;
+            else if (scopeName == "guild")
+            {
+                if (!key.StartsWith("guild:",
+                        StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                string scopeId = key.Substring("guild:".Length);
+                row.Set("id", Value.FromText(scopeId));
+                row.Set("guild_id", Value.FromText(scopeId));
+            }
+            else
+            {
+                if (key != "global")
+                {
+                    continue;
+                }
+                row.Set("id", Value.FromText("global"));
+            }
+            row.Set("value",
+                bucket.Get(fieldName)!.DeepClone());
+            rows.Add(row);
         }
         if (name == "store_count")
         {
-            return Value.FromNumber(entries.Items.Count);
+            return Value.FromNumber(rows.Count);
         }
         if (name == "store_sum")
         {
             double total = 0;
-            foreach (Value row in entries.Items)
+            foreach (Value row in rows)
             {
-                Value? value = row.Get(fieldName);
-                if (value == null ||
-                    value.Kind == ValueKind.Null)
+                Value? value = row.Get("value");
+                if (value != null &&
+                    value.Kind == ValueKind.Number)
                 {
-                    continue;
+                    total += value.Number;
                 }
-                if (value.Kind != ValueKind.Number)
-                {
-                    throw new SabaException(
-                        "store_sumの対象が数値ではありません: " +
-                        fieldName + "。（" + line + "行目）");
-                }
-                total += value.Number;
             }
             return Value.FromNumber(total);
         }
-        // 💡 top_members: 数値項目の降順
-        List<Value> rows = new List<Value>(entries.Items);
+        if (name == "store_entries")
+        {
+            rows.Sort((a, b) => string.CompareOrdinal(
+                Util.ToText(a.Get("id")),
+                Util.ToText(b.Get("id"))));
+            Value entries = Value.NewList();
+            entries.Items.AddRange(rows);
+            return entries;
+        }
+        // 💡 top_members: 数値の大きい順、同点はメンバーID順
+        if (Util.StrField(fieldDecl, "type") != "number")
+        {
+            throw new SabaException(
+                "top_members は数値の項目だけに使えます。（" +
+                line + "行目）");
+        }
+        if (guildId.Length == 0)
+        {
+            throw new SabaException(
+                "top_members はサーバー内だけで使えます。（" +
+                line + "行目）");
+        }
         rows.Sort((a, b) =>
         {
-            double av = a.Get(fieldName) != null &&
-                a.Get(fieldName)!.Kind == ValueKind.Number
-                ? a.Get(fieldName)!.Number
-                : 0;
-            double bv = b.Get(fieldName) != null &&
-                b.Get(fieldName)!.Kind == ValueKind.Number
-                ? b.Get(fieldName)!.Number
-                : 0;
-            return bv.CompareTo(av);
+            double left = a.Get("value") != null &&
+                a.Get("value")!.Kind == ValueKind.Number
+                ? a.Get("value")!.Number : 0;
+            double right = b.Get("value") != null &&
+                b.Get("value")!.Kind == ValueKind.Number
+                ? b.Get("value")!.Number : 0;
+            int compared = right.CompareTo(left);
+            return compared != 0 ? compared
+                : string.CompareOrdinal(
+                    Util.ToText(a.Get("member_id")),
+                    Util.ToText(b.Get("member_id")));
         });
-        int limit = args.Count > 1 &&
-            args[1].Kind == ValueKind.Number
-            ? (int)args[1].Number
-            : 10;
-        Value outList = Value.NewList();
-        for (int i = 0; i < Math.Min(limit, rows.Count); i++)
+        Value result = Value.NewList();
+        int count = Math.Min(limit, rows.Count);
+        for (int i = 0; i < count; i++)
         {
-            outList.Items.Add(rows[i]);
+            Value row = rows[i];
+            string memberId = Util.ToText(row.Get("member_id"));
+            Value? member = null;
+            if (guild != null)
+            {
+                foreach (Value candidate in
+                    Util.ArrField(guild, "members"))
+                {
+                    if (candidate.Kind == ValueKind.Record &&
+                        Util.ToText(candidate.Get("id")) ==
+                            memberId)
+                    {
+                        member = candidate;
+                        break;
+                    }
+                }
+            }
+            if (member == null)
+            {
+                foreach (string key in
+                    new string[] { "member", "author" })
+                {
+                    Value? candidate;
+                    if (context.TryGetValue(key, out candidate) &&
+                        candidate != null &&
+                        candidate.Kind == ValueKind.Record &&
+                        Util.ToText(candidate.Get("id")) ==
+                            memberId)
+                    {
+                        member = candidate;
+                        break;
+                    }
+                }
+            }
+            string display = "";
+            string mention = "";
+            if (member != null)
+            {
+                display = Util.ToText(
+                    member.Get("display_name"));
+                if (display.Length == 0)
+                {
+                    display = Util.ToText(member.Get("name"));
+                }
+                mention = Util.ToText(member.Get("mention"));
+            }
+            Value outRow = Value.NewRecord();
+            outRow.Set("rank", Value.FromNumber(i + 1));
+            outRow.Set("member_id", Value.FromText(memberId));
+            outRow.Set("name", Value.FromText(
+                display.Length > 0 ? display : memberId));
+            outRow.Set("mention", Value.FromText(
+                mention.Length > 0
+                    ? mention : "<@" + memberId + ">"));
+            outRow.Set("value",
+                row.Get("value") ?? Value.Null);
+            outRow.Set("member", member == null
+                ? Value.Null : member.DeepClone());
+            result.Items.Add(outRow);
         }
-        return outList;
+        return result;
     }
 }
 

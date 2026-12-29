@@ -299,7 +299,8 @@ test("actionとmessage_effectと添付", () => {
 test("ホスト組み込み", () => {
   const ir = baseIr({
     stores: [{name: "points", scope: "member", fields: [
-      {name: "total", has_default: true, default: 0}]}],
+      {name: "total", type: "number",
+      has_default: true, default: 0}]}],
     handlers: [handler("ready", [
       {op: "expr", line: 1, value: call("session_set",
         lit("key"), lit("値"))},
@@ -308,7 +309,10 @@ test("ホスト組み込み", () => {
         lit("administrator"))),
       logStmt(call("has_role", vr("author"), lit("dry-run-role"))),
       logStmt(call("is_bot_owner", vr("author"))),
-      logStmt(call("store_sum", lit("total"))),
+      logStmt(call("store_sum", lit("member"), lit("total"))),
+      logStmt(call("store_count", lit("member"), lit("total"))),
+      logStmt(call("len", call("top_members", lit("total"),
+        lit(10)))),
       logStmt(call("len", call("list_channels", vr("guild")))),
       logStmt({kind: "property", name: "name", line: 1,
         target: call("find_channel", vr("guild"),
@@ -316,7 +320,8 @@ test("ホスト組み込み", () => {
     ])]});
   const texts = runDryRun(ir).map((a) => a.text);
   assert.deepEqual(texts,
-    ["値", "false", "false", "false", "0", "1", "テスト"]);
+    ["値", "false", "false", "false", "0", "1", "1", "2",
+     "テスト"]);
 });
 
 // 🧪 dry-run順序・任意オプションnull・modal数値・文脈
@@ -608,4 +613,286 @@ test("添字とcatch", () => {
     "20",
     "𐮷",
   ]);
+});
+
+// 🧪 音声操作（正規dry-run記録・宣言ゲート・サイドカー委譲）
+import {
+  createDiscordHost, delegateVoiceAction, dryRunContext,
+  executeDiscordActions, voiceSidecarConfig,
+} from "./saba-vm.mjs";
+const voiceBot = (extra = {}) => ({
+  ...baseIr().bot,
+  intents: ["guilds", "guild_voice_states"],
+  speech_max_chars: 200, speech_on_exceed: "error",
+  voice_recording: true, ...extra,
+});
+const voiceStmt = (name, args = [], options = {}) => ({
+  op: "action", name, line: 1,
+  args: args.map(lit),
+  options: Object.fromEntries(
+    Object.entries(options).map(([k, v]) => [k, lit(v)])),
+  payload: null,
+});
+const voiceIr = (body, bot = voiceBot()) => baseIr({
+  bot,
+  commands: [{name: "voice", path: ["voice"],
+    options: [], body}],
+});
+const vcRecord = {
+  kind: "record", line: 1,
+  items: [["id", lit("vc1")], ["name", lit("通話")],
+    ["type", lit("voice")]],
+};
+
+test("音声操作のdry-run記録", () => {
+  const body = [
+    {...voiceStmt("join_voice", [], {listen: true}),
+      args: [vcRecord]},
+    voiceStmt("speak", ["こんにちは"], {rate: 1.0}),
+    voiceStmt("play", ["audio/chime.mp3"], {volume: 0.8}),
+    voiceStmt("pause_playback"),
+    voiceStmt("resume_playback"),
+    voiceStmt("stop_playback"),
+    voiceStmt("start_recording", [], {
+      consent_notice: "録音を開始します", max_seconds: 60,
+      transcribe: true}),
+    voiceStmt("stop_recording", [], {transcribe: true}),
+    voiceStmt("leave_voice"),
+  ];
+  // 💡 正規形（kind,name,guild_id,channel_id,args,options）で、
+  // 💡 省略オプションも既定値で出し、告知送信が直前に来る
+  const actions = runDryRun(voiceIr(body));
+  assert.deepEqual(Object.keys(actions[0]), [
+    "kind", "name", "guild_id", "channel_id", "args",
+    "options"]);
+  assert.deepEqual(actions, [
+    {kind: "action", name: "join_voice",
+      guild_id: "dry-run-guild", channel_id: "vc1",
+      args: ["vc1"], options: {listen: true, reason: ""}},
+    {kind: "action", name: "speak",
+      guild_id: "dry-run-guild", channel_id: null,
+      args: ["こんにちは"],
+      options: {speaker: null, rate: 1, volume: 1}},
+    {kind: "action", name: "play",
+      guild_id: "dry-run-guild", channel_id: null,
+      args: ["audio/chime.mp3"],
+      options: {volume: 0.8, loop: false}},
+    {kind: "action", name: "pause_playback",
+      guild_id: "dry-run-guild", channel_id: null,
+      args: [], options: {}},
+    {kind: "action", name: "resume_playback",
+      guild_id: "dry-run-guild", channel_id: null,
+      args: [], options: {}},
+    {kind: "action", name: "stop_playback",
+      guild_id: "dry-run-guild", channel_id: null,
+      args: [], options: {}},
+    {kind: "send", text: "録音を開始します",
+      channel: "dry-run-channel"},
+    {kind: "action", name: "start_recording",
+      guild_id: "dry-run-guild", channel_id: null, args: [],
+      options: {consent_notice: "録音を開始します",
+        notice_channel_id: "dry-run-channel",
+        max_seconds: 60, language: "", transcribe: true,
+        keep_recording: false}},
+    {kind: "action", name: "stop_recording",
+      guild_id: "dry-run-guild", channel_id: null, args: [],
+      options: {transcribe: true, keep_recording: false}},
+    {kind: "action", name: "leave_voice",
+      guild_id: "dry-run-guild", channel_id: null,
+      args: [], options: {}},
+  ]);
+});
+
+test("音声操作の宣言ゲートと引数検証", () => {
+  // 💡 speech宣言が無ければ既定200文字・errorで進む
+  const noSpeech = voiceBot();
+  delete noSpeech.speech_max_chars;
+  delete noSpeech.speech_on_exceed;
+  assert.equal(runDryRun(voiceIr(
+    [voiceStmt("speak", ["こんにちは"])], noSpeech))[0]
+    .options.speaker, null);
+  // 🔐 voice_recording未宣言では録音開始・listen不可
+  const noRecording = voiceBot({voice_recording: false});
+  assert.throws(() => runDryRun(voiceIr(
+    [voiceStmt("start_recording", [],
+      {consent_notice: "録音します"})], noRecording)),
+    /voice_recording/);
+  assert.throws(() => runDryRun(voiceIr(
+    [{...voiceStmt("join_voice", [], {listen: true}),
+      args: [vcRecord]}], noRecording)), /voice_recording/);
+  // 💡 stop_recordingは宣言なしでも止められる
+  assert.equal(runDryRun(voiceIr(
+    [voiceStmt("stop_recording")], noRecording))[0].name,
+    "stop_recording");
+  // 🔐 intentsにguild_voice_statesが無ければ止める
+  assert.throws(() => runDryRun(voiceIr(
+    [voiceStmt("leave_voice")],
+    voiceBot({intents: ["guilds"]}))),
+    /guild_voice_states/);
+  // 🔐 文字数上限（error）とtruncate・split
+  assert.throws(() => runDryRun(voiceIr(
+    [voiceStmt("speak", ["あ".repeat(201)])])), /200文字/);
+  const truncated = runDryRun(voiceIr(
+    [voiceStmt("speak", ["あ".repeat(201)])],
+    voiceBot({speech_on_exceed: "truncate"})));
+  assert.equal([...truncated[0].args[0]].length, 200);
+  const split = runDryRun(voiceIr(
+    [voiceStmt("speak", ["こんにちは。世界です"])],
+    voiceBot({speech_max_chars: 6,
+      speech_on_exceed: "split"})));
+  assert.deepEqual(split.map((a) => a.args[0]),
+    ["こんにちは。", "世界です"]);
+  // 🔐 playのURL・上位パス、空のspeak、範囲外・未知オプション
+  assert.throws(() => runDryRun(voiceIr(
+    [voiceStmt("play", ["https://example.com/a.mp3"])])),
+    /URL/);
+  assert.throws(() => runDryRun(voiceIr(
+    [voiceStmt("play", ["../secret.mp3"])])), /相対パス/);
+  assert.throws(() => runDryRun(voiceIr(
+    [voiceStmt("speak", ["  "])])), /空/);
+  assert.throws(() => runDryRun(voiceIr(
+    [voiceStmt("play", ["audio/a.mp3"], {volume: 3})])),
+    /volume は0〜2/);
+  assert.throws(() => runDryRun(voiceIr(
+    [voiceStmt("speak", ["x"], {url: "https://x"})])),
+    /書けません。使えるのは rate、speaker、volume です/);
+  // 🔐 consent_noticeなし・長すぎる告知は不可
+  assert.throws(() => runDryRun(voiceIr(
+    [voiceStmt("start_recording")])), /consent_notice/);
+  assert.throws(() => runDryRun(voiceIr(
+    [voiceStmt("start_recording", [],
+      {consent_notice: "あ".repeat(501)})])),
+    /1〜500文字/);
+  // 🔐 テキストチャンネルへのjoin_voiceは不可
+  const textRecord = {kind: "record", line: 1, items: [
+    ["id", lit("c1")], ["type", lit("text")]]};
+  assert.throws(() => runDryRun(voiceIr(
+    [{...voiceStmt("join_voice"), args: [textRecord]}])),
+    /ボイスチャンネル/);
+});
+
+test("音声サイドカー設定の検証", () => {
+  // 🔐 トークン未設定は明示エラー（黙って成功にしない）
+  assert.throws(() => voiceSidecarConfig({}),
+    /SABA_VOICE_SIDECAR_TOKEN/);
+  // 💡 接続先の既定は http://127.0.0.1:8791
+  assert.equal(voiceSidecarConfig({
+    SABA_VOICE_SIDECAR_TOKEN: "dummy-token",
+  }).url, "http://127.0.0.1:8791");
+  // 🔐 外部ホスト・経路付き・認証情報入りURLは拒否し、
+  // 🔐 値は出さない
+  assert.throws(() => voiceSidecarConfig({
+    SABA_VOICE_SIDECAR_URL: "https://example.com",
+    SABA_VOICE_SIDECAR_TOKEN: "dummy-token",
+  }), (error) => /localhost/.test(error.message) &&
+    !error.message.includes("dummy-token"));
+  assert.throws(() => voiceSidecarConfig({
+    SABA_VOICE_SIDECAR_URL: "http://127.0.0.1:8791/voice",
+    SABA_VOICE_SIDECAR_TOKEN: "dummy-token",
+  }), /localhost/);
+  assert.throws(() => voiceSidecarConfig({
+    SABA_VOICE_SIDECAR_URL:
+      "http://user:pass@127.0.0.1:8791",
+    SABA_VOICE_SIDECAR_TOKEN: "dummy-token",
+  }), /localhost/);
+});
+
+test("音声サイドカーへの委譲", async () => {
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push([url, init]);
+    return {ok: true, status: 200,
+      text: async () => JSON.stringify({ok: true})};
+  };
+  const environ = {
+    SABA_VOICE_SIDECAR_URL: "http://127.0.0.1:8791",
+    SABA_VOICE_SIDECAR_TOKEN: "dummy-token",
+  };
+  const result = await delegateVoiceAction(
+    {kind: "action", name: "join_voice",
+      guild_id: "g1", channel_id: "vc1", args: ["vc1"],
+      options: {listen: true, reason: ""}},
+    {environ, fetchImpl});
+  assert.deepEqual(result, {ok: true});
+  assert.equal(calls[0][0], "http://127.0.0.1:8791/v1/voice");
+  assert.equal(calls[0][1].method, "POST");
+  assert.equal(calls[0][1].headers.Authorization,
+    "Bearer dummy-token");
+  // 💡 本文は正規形からkindを除いた形で、順序もそろえる
+  const payload = JSON.parse(calls[0][1].body);
+  assert.deepEqual(Object.keys(payload), [
+    "name", "guild_id", "channel_id", "args", "options"]);
+  assert.deepEqual(payload, {
+    name: "join_voice", guild_id: "g1", channel_id: "vc1",
+    args: ["vc1"], options: {listen: true, reason: ""}});
+  // 🔐 未設定・拒否・接続失敗は明示エラーでトークンを出さない
+  await assert.rejects(() => delegateVoiceAction(
+    {name: "leave_voice", guild_id: "g1", channel_id: null,
+      args: [], options: {}},
+    {environ: {}, fetchImpl}),
+    /SABA_VOICE_SIDECAR_TOKEN/);
+  const refused = async () => ({ok: false, status: 503,
+    text: async () => JSON.stringify(
+      {ok: false, error: "まだVCに参加していません。"})});
+  await assert.rejects(() => delegateVoiceAction(
+    {name: "play", guild_id: "g1", channel_id: null,
+      args: ["audio/a.mp3"],
+      options: {volume: 1, loop: false}},
+    {environ, fetchImpl: refused}),
+    /まだVCに参加していません。/);
+  const down = async () => {
+    throw new Error("fetch failed");
+  };
+  await assert.rejects(() => delegateVoiceAction(
+    {name: "leave_voice", guild_id: "g1", channel_id: null,
+      args: [], options: {}},
+    {environ, fetchImpl: down}),
+    /音声サイドカーへ接続できませんでした/);
+});
+
+test("音声操作の実接続配線", async () => {
+  const ir = voiceIr([voiceStmt("leave_voice")]);
+  // 🔐 サイドカー未設定では文の時点で止まる
+  const vm = new IrVm(ir, {environ: {}});
+  const state = {current: null, counter: 0,
+    idMap: new Map()};
+  vm.host = createDiscordHost(
+    {client: {}, vm, state, baseDir: "."});
+  assert.throws(
+    () => vm.runCommand("voice", {}, dryRunContext()),
+    /SABA_VOICE_SIDECAR_TOKEN/);
+  // 💡 実行器は委譲し、失敗時は後続の送信を実行しない
+  const errors = [];
+  const sent = [];
+  const channel = {id: "c1", name: "general",
+    send: async () => { sent.push("send"); }};
+  const client = {
+    guilds: {cache: new Map()},
+    channels: {cache: new Map([["c1", channel]])},
+  };
+  const actions = [
+    {kind: "action", name: "join_voice", guild_id: "g1",
+      channel_id: "vc1", args: ["vc1"],
+      options: {listen: false, reason: ""}},
+    {kind: "send", channel: "c1", text: "参加しました",
+      payload: {content: "参加しました", embeds: [],
+        buttons: [], selects: [], poll: null, silent: false}},
+  ];
+  await executeDiscordActions({
+    client, vm: {ir, messageCounter: 0}, actions,
+    objects: {guildObject: {id: "g1"},
+      channelObject: channel},
+    state: {idMap: new Map()},
+    log: {log: () => {}, error: (m) => errors.push(m)},
+    environ: {
+      SABA_VOICE_SIDECAR_URL: "http://127.0.0.1:8791",
+      SABA_VOICE_SIDECAR_TOKEN: "dummy-token",
+    },
+    fetchImpl: async () => ({ok: false, status: 503,
+      text: async () => JSON.stringify(
+        {ok: false, error: "接続できません"})}),
+  });
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /接続できません/);
+  assert.deepEqual(sent, []);
 });

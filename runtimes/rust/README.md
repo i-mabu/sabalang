@@ -117,6 +117,15 @@ SQLite指定時に明示エラーとなり、JSONへ黙って切り替えませ�
   プライベートIP拒否（SSRF対策）を効かせます。https既定で、
   IP直接指定は拒否します（allow_localの正確な
   host:portだけ例外）。
+- 音声操作（join_voice / leave_voice / play / speak /
+  pause_playback / resume_playback / stop_playback /
+  start_recording / stop_recording）は、dry-runでは実接続せず
+  action記録に残し、実接続では共通音声サイドカーへ委譲します。
+  接続先は環境変数 `SABA_VOICE_SIDECAR_URL`（localhostの
+  http URLだけ）と `SABA_VOICE_SIDECAR_TOKEN`（bearerトークン）
+  で指定し、未設定・localhost以外は明示エラーです。speakは
+  bot宣言の speech、録音と join_voice listen は
+  voice_recording enabled がIRに無いとエラーです。
 - action文（leave_guildはguild_leave必須、その他は実接続で
   RESTへ）、message_effect（send戻り値はdry-runでは
   dry-run-message-N）、payloadのattachments /

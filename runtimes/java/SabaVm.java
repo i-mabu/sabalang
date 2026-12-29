@@ -99,6 +99,14 @@ public class SabaVm {
     // 💡 dry-runでは空のままにして実環境を読まない
     Map<String, String> environ = new LinkedHashMap<String, String>();
     Host host;
+    // 💡 サーバーごとのvoice状態と再生キュー（写し）
+    final Map<String, Map<String, Object>> voiceStatuses =
+        new LinkedHashMap<String, Map<String, Object>>();
+    final Map<String, List<String>> voiceQueues =
+        new LinkedHashMap<String, List<String>>();
+    // 💡 storeビューは使い回す（毎イベントの再生成を避ける）
+    private final Map<String, Map<String, Object>> storeViews =
+        new LinkedHashMap<String, Map<String, Object>>();
 
     // 📌 ホスト境界（実接続のDiscord層が実装する）
     // 💡 dry-runではhostを持たず、決定的な疑似応答になる
@@ -117,6 +125,10 @@ public class SabaVm {
         // 💡 遅延実行でよい場合はnullを返す
         Map<String, Object> hostMessage(
             Map<String, Object> action, Map<String, Object> context);
+
+        // 💡 溜まったアクションを先に送る（音声委譲の順序用）
+        default void flushActions() {
+        }
     }
 
     // 💡 shared/専用を項目ごとに振り分けるstoreビュー
@@ -615,6 +627,11 @@ public class SabaVm {
                 + "SABA_SHARED_STORE_PATH で、共有するBot全員に"
                 + "同じSQLiteファイルを指定してください。");
         }
+        String viewKey = scopeName + ":" + key;
+        Map<String, Object> cached = storeViews.get(viewKey);
+        if (cached != null) {
+            return cached;
+        }
         StoreBucket bucket = new StoreBucket();
         for (Object fValue : list(decl, "fields")) {
             Map<String, Object> f = obj(fValue);
@@ -638,12 +655,18 @@ public class SabaVm {
             bucket.targets.put(name, target);
             bucket.put(name, target.get(name));
         }
+        storeViews.put(viewKey, bucket);
         return bucket;
     }
 
     Map<String, Object> scope(Map<String, Object> context) {
         Map<String, Object> scope = new LinkedHashMap<String, Object>();
         scope.putAll(context);
+        // 💡 voice状態の写しを差し込む
+        Map<String, Object> guild = obj(context.get("guild"));
+        scope.put("voice", voiceStatusFor(
+            guild == null ? "" : str(guild, "id"),
+            context.get("voice")));
         scope.put("__context__", context);
         for (Object stValue : list(ir, "stores")) {
             Map<String, Object> st = obj(stValue);
@@ -1506,6 +1529,11 @@ public class SabaVm {
                 return Double.valueOf(size);
             }
             Map<String, Object> m = obj(target);
+            // 💡 実フィールド（voice.queue_count等）を優先し、
+            // 無いときだけ *_count を一覧の件数として補う
+            if (m != null && m.containsKey(propName)) {
+                return m.get(propName);
+            }
             if (m != null && propName.endsWith("_count")) {
                 List<Object> rows = asList(m.get(
                     propName.substring(0, propName.length() - 6)
@@ -3155,7 +3183,9 @@ public class SabaVm {
             "session_delete", "session_keys", "invite_join",
             "invite_leave", "invite_snapshot", "invite_stats",
             "invite_stats_for", "store_entries", "store_sum",
-            "store_count", "top_members"));
+            "store_count", "top_members",
+            "tts_speakers", "transcribe_file",
+            "delete_recording"));
 
     private static int lineOf(Map<String, Object> node) {
         Object line = node == null ? null : node.get("line");
@@ -3422,6 +3452,10 @@ public class SabaVm {
         }
         Map<String, Object> payload = stmt.get("payload") != null
             ? payload(stmt.get("payload"), scope) : null;
+        if (isVoiceAction(name)) {
+            runVoiceAction(name, args, options, scope, line);
+            return;
+        }
         if (host != null) {
             host.hostAction(name, args, options, payload,
                 obj(scope.get("__context__")), line);
@@ -3434,6 +3468,1055 @@ public class SabaVm {
         action.put("args", hostSummary(args));
         action.put("options", hostSummary(options));
         actions.add(action);
+    }
+
+    // 📌 音声操作（共通音声サイドカーへ委譲する）
+    // 💡 正規形はVOICE_SIDECAR.mdとPython版voice_spec.pyが正本。
+    // 💡 dry-run記録はkind,name,guild_id,channel_id,args,optionsの順で、
+    // 💡 optionsの省略項目も既定値で必ず出す。実接続の委譲本文は
+    // 💡 正規形からkindを除いた形をPOST /v1/voiceへ送る
+    private static final Set<String> VOICE_ACTIONS =
+        new LinkedHashSet<String>(Arrays.asList(
+            "join_voice", "leave_voice", "play", "speak",
+            "pause_playback", "resume_playback", "stop_playback",
+            "start_recording", "stop_recording"));
+
+    // 💡 音声系のホスト境界組み込み
+    private static final Set<String> VOICE_BUILTINS =
+        new LinkedHashSet<String>(Arrays.asList(
+            "tts_speakers", "transcribe_file", "delete_recording"));
+
+    // 💡 音声操作かどうか
+    static boolean isVoiceAction(String name) {
+        return VOICE_ACTIONS.contains(name);
+    }
+
+    // 💡 音声系組み込みかどうか
+    static boolean isVoiceBuiltin(String name) {
+        return VOICE_BUILTINS.contains(name);
+    }
+
+    // 💡 宣言値が有効かどうか（真偽・enabled付きレコード・文字列）
+    private static boolean declEnabled(Object value) {
+        if (value instanceof Boolean) {
+            return ((Boolean) value).booleanValue();
+        }
+        if (value instanceof String) {
+            String text = ((String) value).trim()
+                .toLowerCase(java.util.Locale.ROOT);
+            return "enabled".equals(text) || "true".equals(text)
+                || "on".equals(text) || "yes".equals(text);
+        }
+        Map<String, Object> map = obj(value);
+        if (map != null) {
+            return !map.containsKey("enabled")
+                || truthy(map.get("enabled"));
+        }
+        return false;
+    }
+
+    // 💡 voice_recording宣言が有効かどうか
+    private boolean voiceRecordingDeclared() {
+        Map<String, Object> bot = bot();
+        return bot.containsKey("voice_recording")
+            && declEnabled(bot.get("voice_recording"));
+    }
+
+    // 💡 順序付きレコードを作る
+    private static Map<String, Object> voiceMap(Object... pairs) {
+        Map<String, Object> out = new LinkedHashMap<String, Object>();
+        for (int i = 0; i + 1 < pairs.length; i += 2) {
+            out.put(toText(pairs[i]), pairs[i + 1]);
+        }
+        return out;
+    }
+
+    // 💡 メンバー要約（id、name、botの順）
+    private static Map<String, Object> memberSummary(Object value) {
+        Map<String, Object> member = obj(value);
+        if (member == null) {
+            return null;
+        }
+        return voiceMap("id", str(member, "id"),
+            "name", str(member, "name"),
+            "bot", Boolean.valueOf(truthy(member.get("bot"))));
+    }
+
+    // 💡 チャンネル要約（id、name、type、membersの順）
+    private static Map<String, Object> channelSummary(Object value) {
+        Map<String, Object> channel = obj(value);
+        if (channel == null) {
+            return null;
+        }
+        List<Object> members = new ArrayList<Object>();
+        for (Object item : list(channel, "members")) {
+            Map<String, Object> summary = memberSummary(item);
+            if (summary != null) {
+                members.add(summary);
+            }
+        }
+        return voiceMap("id", str(channel, "id"),
+            "name", str(channel, "name"),
+            "type", str(channel, "type"),
+            "members", members);
+    }
+
+    // 💡 voice状態の初期値（項目順は仕様どおり）
+    static Map<String, Object> initialVoiceStatus() {
+        return voiceMap(
+            "connected", Boolean.FALSE,
+            "playing", Boolean.FALSE,
+            "paused", Boolean.FALSE,
+            "channel", null,
+            "queue_count", Double.valueOf(0),
+            "current", "",
+            "recording", Boolean.FALSE,
+            "transcribing", Boolean.FALSE,
+            "listening", Boolean.FALSE);
+    }
+
+    // 💡 正規アクションをvoice状態へ反映する
+    private static void applyVoiceAction(
+            Map<String, Object> status, List<String> queue,
+            Map<String, Object> action, Object channel) {
+        String name = str(action, "name");
+        Map<String, Object> options = obj(action.get("options"));
+        List<Object> args = list(action, "args");
+        if ("join_voice".equals(name)) {
+            boolean listen = options != null
+                && truthy(options.get("listen"));
+            if (truthy(status.get("connected"))
+                    && truthy(status.get("listening")) != listen) {
+                queue.clear();
+                status.put("current", "");
+                status.put("paused", Boolean.FALSE);
+            }
+            status.put("connected", Boolean.TRUE);
+            status.put("listening", Boolean.valueOf(listen));
+            if (obj(channel) != null) {
+                status.put("channel", channelSummary(channel));
+            }
+        } else if ("leave_voice".equals(name)) {
+            queue.clear();
+            status.putAll(initialVoiceStatus());
+        } else if ("play".equals(name) || "speak".equals(name)) {
+            String current = args.isEmpty() ? ""
+                : toText(args.get(0));
+            if (str(status, "current").isEmpty()) {
+                status.put("current", current);
+            } else {
+                queue.add(current);
+            }
+        } else if ("pause_playback".equals(name)) {
+            if (!str(status, "current").isEmpty()) {
+                status.put("paused", Boolean.TRUE);
+            }
+        } else if ("resume_playback".equals(name)) {
+            status.put("paused", Boolean.FALSE);
+        } else if ("stop_playback".equals(name)) {
+            queue.clear();
+            status.put("current", "");
+            status.put("paused", Boolean.FALSE);
+        } else if ("start_recording".equals(name)) {
+            status.put("recording", Boolean.TRUE);
+        } else if ("stop_recording".equals(name)) {
+            status.put("recording", Boolean.FALSE);
+            status.put("transcribing", Boolean.FALSE);
+        }
+        status.put("queue_count", Double.valueOf(queue.size()));
+        status.put("playing", Boolean.valueOf(
+            !str(status, "current").isEmpty()
+                && !truthy(status.get("paused"))));
+    }
+
+    // 💡 読み上げ用に文章を整える（Python版clean_speech_textと同等）
+    private static String cleanSpeechText(String text) {
+        String out = Pattern.compile("<a?:([A-Za-z0-9_]+):\\d+>")
+            .matcher(text).replaceAll("$1");
+        out = Pattern.compile("<@[!&]?\\d+>|<#\\d+>")
+            .matcher(out).replaceAll("メンション");
+        out = Pattern.compile("https?://\\S+")
+            .matcher(out).replaceAll("リンク");
+        out = out.replace("@everyone", "全員")
+            .replace("@here", "ここにいる人");
+        StringBuilder joined = new StringBuilder();
+        boolean pendingSpace = false;
+        for (int i = 0; i < out.length();) {
+            int cp = out.codePointAt(i);
+            i += Character.charCount(cp);
+            if (Character.isWhitespace(cp)
+                    || Character.isSpaceChar(cp)) {
+                pendingSpace = joined.length() > 0;
+            } else {
+                if (pendingSpace) {
+                    joined.append(' ');
+                    pendingSpace = false;
+                }
+                joined.appendCodePoint(cp);
+            }
+        }
+        return joined.toString();
+    }
+
+    // 💡 メンション無効化（Python版sanitize_mentionsと同等）
+    private static String sanitizeMentionsText(String text) {
+        String out = text.replace("@everyone", "@\u200beveryone")
+            .replace("@here", "@\u200bhere");
+        return Pattern.compile("<@&(\\d+)>").matcher(out)
+            .replaceAll("<@\u200b&$1>");
+    }
+
+    // 💡 文章を上限以内へ分ける（Python版split_speechと同等）
+    private static List<String> splitSpeech(String text, int limit) {
+        List<String> chunks = new ArrayList<String>();
+        String rest = text;
+        if (rest.codePointCount(0, rest.length()) <= limit) {
+            if (!rest.isEmpty()) {
+                chunks.add(rest);
+            }
+            return chunks;
+        }
+        while (rest.codePointCount(0, rest.length()) > limit) {
+            int windowEnd = rest.offsetByCodePoints(0, limit);
+            String window = rest.substring(0, windowEnd);
+            int cut = -1;
+            for (String mark : Arrays.asList(
+                    "。", "！", "？", "!", "?", "、", " ", "\n")) {
+                int found = window.lastIndexOf(mark);
+                if (found >= 0) {
+                    int foundCp = window.codePointCount(0, found);
+                    if (foundCp > cut) {
+                        cut = foundCp;
+                    }
+                }
+            }
+            if (cut < limit / 3) {
+                cut = limit - 1;
+            }
+            int cutEnd = rest.offsetByCodePoints(0, cut + 1);
+            String chunk = rest.substring(0, cutEnd).trim();
+            if (!chunk.isEmpty()) {
+                chunks.add(chunk);
+            }
+            rest = rest.substring(cutEnd).trim();
+        }
+        if (!rest.isEmpty()) {
+            chunks.add(rest);
+        }
+        chunks.removeIf(String::isEmpty);
+        return chunks;
+    }
+
+    // 💡 数値として読む（数値文字列・真偽もPython版と同じく受ける）
+    private static double voiceNumber(Object value) {
+        if (value == null || obj(value) != null
+                || asList(value) != null) {
+            return Double.NaN;
+        }
+        return asFloat(value);
+    }
+
+    // 💡 音声ファイルの相対パスを検査する
+    private static String checkAudioPath(String text, int line) {
+        String path = text.trim();
+        if (path.contains("://") || path.startsWith("http:")
+                || path.startsWith("https:")) {
+            throw errorAt("play ではURLを再生できません。"
+                + "Botフォルダへ置いた音声ファイルの"
+                + "相対パスを指定してください。", line);
+        }
+        String normalized = path.replace('\\', '/');
+        boolean parent = false;
+        for (String part : normalized.split("/")) {
+            if ("..".equals(part)) {
+                parent = true;
+            }
+        }
+        if (normalized.isEmpty() || normalized.startsWith("/")
+                || normalized.startsWith("~") || parent) {
+            throw errorAt("play のパスはBotフォルダ内の"
+                + "相対パスにしてください"
+                + "（例: audio/chime.mp3）。", line);
+        }
+        String suffix = "";
+        int dot = normalized.lastIndexOf('.');
+        if (dot >= 0) {
+            suffix = normalized.substring(dot)
+                .toLowerCase(java.util.Locale.ROOT);
+        }
+        if (!Arrays.asList(".mp3", ".wav", ".ogg", ".opus",
+                ".m4a", ".flac", ".webm").contains(suffix)) {
+            throw errorAt("play できるのは mp3、wav、ogg、"
+                + "opus、m4a、flac、webm ファイルです。", line);
+        }
+        return normalized;
+    }
+
+    // 💡 読み上げ上限と超過時の扱い（宣言なしは既定200文字・error）
+    private Object[] speechLimit(Map<String, String> environ) {
+        Map<String, Object> bot = bot();
+        Object max = bot.get("speech_max_chars");
+        String onExceed = str(bot, "speech_on_exceed");
+        Map<String, Object> speech = obj(bot.get("speech"));
+        if (speech != null) {
+            Object inner = speech.get("max_chars") != null
+                ? speech.get("max_chars")
+                : speech.get("speech_max_chars");
+            if (inner instanceof Number) {
+                max = inner;
+            }
+            if (!str(speech, "on_exceed").isEmpty()) {
+                onExceed = str(speech, "on_exceed");
+            }
+        }
+        int limit = 200;
+        if (max instanceof Number) {
+            long value = ((Number) max).longValue();
+            if (value >= 1 && value <= 2000) {
+                limit = (int) value;
+            }
+        }
+        // 💡 実接続では環境変数が優先する（dry-runでは読まない）
+        if (environ != null) {
+            String raw = environ.get("SABA_TTS_MAX_CHARS");
+            if (raw != null) {
+                try {
+                    long value = Long.parseLong(raw.trim());
+                    if (value >= 1 && value <= 2000) {
+                        limit = (int) value;
+                    }
+                } catch (NumberFormatException ignored) {
+                    // 💡 読めない値は宣言側の上限を使う
+                }
+            }
+        }
+        if (!"truncate".equals(onExceed)
+                && !"split".equals(onExceed)) {
+            onExceed = "error";
+        }
+        return new Object[] {Integer.valueOf(limit), onExceed};
+    }
+
+    // 💡 言語コードを検査する（空文字は自動判定）
+    private static String checkLanguage(String text, int line) {
+        String language = text.trim();
+        if (language.isEmpty()) {
+            return language;
+        }
+        if (!language.matches(
+                "[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})?")) {
+            throw errorAt("文字起こしの language は \"ja\" のような"
+                + "言語コードにしてください。", line);
+        }
+        return language;
+    }
+
+    // 💡 正規アクション1件を作る（フィールド順は仕様どおり）
+    private static Map<String, Object> voiceRecord(String name,
+            String guildId, Object channelId, List<Object> args,
+            Map<String, Object> options) {
+        return voiceMap("kind", "action", "name", name,
+            "guild_id", guildId, "channel_id", channelId,
+            "args", args, "options", options);
+    }
+
+    // 📌 音声操作を正規形へそろえる
+    // 💡 戻り値は（記録、参加先チャンネル）の列。告知sendが先頭
+    private List<Object[]> normalizeVoiceAction(String name,
+            String guildId, List<Object> args,
+            Map<String, Object> options, Object noticeChannel,
+            int queueCount, Map<String, String> environ, int line) {
+        if (guildId == null || guildId.isEmpty()
+                || "dm".equals(guildId)) {
+            throw errorAt(name + " はサーバー内だけで使えます。",
+                line);
+        }
+        Map<String, Object> bot = bot();
+        if (bot.containsKey("intents")) {
+            boolean has = false;
+            for (Object item : list(bot, "intents")) {
+                if ("guild_voice_states".equals(toText(item))) {
+                    has = true;
+                }
+            }
+            if (!has) {
+                throw errorAt(name + " には bot 宣言の intents に "
+                    + "guild_voice_states が必要です。", line);
+            }
+        }
+        List<String> allowed;
+        if ("join_voice".equals(name)) {
+            allowed = Arrays.asList("listen", "reason");
+        } else if ("play".equals(name)) {
+            allowed = Arrays.asList("volume", "loop");
+        } else if ("speak".equals(name)) {
+            allowed = Arrays.asList("speaker", "rate", "volume");
+        } else if ("start_recording".equals(name)) {
+            allowed = Arrays.asList("consent_notice",
+                "notice_channel", "max_seconds", "language",
+                "transcribe", "keep_recording");
+        } else if ("stop_recording".equals(name)) {
+            allowed = Arrays.asList("transcribe", "keep_recording");
+        } else {
+            allowed = new ArrayList<String>();
+        }
+        for (String key : options.keySet()) {
+            if (!allowed.contains(key)) {
+                List<String> names =
+                    new ArrayList<String>(allowed);
+                Collections.sort(names);
+                throw errorAt(name + " に " + key
+                    + " は書けません。使えるのは "
+                    + (names.isEmpty() ? "なし"
+                        : String.join("、", names))
+                    + " です。", line);
+            }
+        }
+        Object arg0 = args.isEmpty() ? null : args.get(0);
+        List<Object[]> out = new ArrayList<Object[]>();
+        if ("join_voice".equals(name)) {
+            Map<String, Object> channel = obj(arg0);
+            String channelId = channel == null ? ""
+                : str(channel, "id");
+            if (channelId.isEmpty()) {
+                throw errorAt("参加先のボイスチャンネルが"
+                    + "ありません。先にVCへ入ってから"
+                    + "実行してください。", line);
+            }
+            String kind = str(channel, "type");
+            if (!truthy(channel.get("voice"))
+                    && !"voice".equals(kind)
+                    && !"stage_voice".equals(kind)) {
+                throw errorAt("join_voice にはボイスチャンネルが"
+                    + "必要です。member.voice_channel や "
+                    + "voice_channel 型のオプションを"
+                    + "使ってください。", line);
+            }
+            boolean listen = truthy(options.get("listen"));
+            if (listen && !voiceRecordingDeclared()) {
+                throw errorAt("join_voice listen には bot 宣言の "
+                    + "voice_recording enabled が必要です。"
+                    + "音声受信は明示opt-inのときだけ"
+                    + "有効になります。", line);
+            }
+            List<Object> recordArgs = new ArrayList<Object>();
+            recordArgs.add(channelId);
+            out.add(new Object[] {voiceRecord(name, guildId,
+                channelId, recordArgs, voiceMap(
+                    "listen", Boolean.valueOf(listen),
+                    "reason", options.containsKey("reason")
+                        ? toText(options.get("reason")) : "")),
+                channel});
+            return out;
+        }
+        if ("play".equals(name) || "speak".equals(name)) {
+            if (queueCount >= 20) {
+                throw errorAt("再生キューがいっぱいです（20件まで）。"
+                    + "stop_playback で止めるか、終わるまで"
+                    + "待ってください。", line);
+            }
+            double volume = 1.0;
+            if (options.containsKey("volume")) {
+                volume = voiceNumber(options.get("volume"));
+                if (!(volume >= 0 && volume <= 2)) {
+                    throw errorAt("volume は0〜2にしてください。",
+                        line);
+                }
+            }
+            if ("play".equals(name)) {
+                String path = checkAudioPath(toText(arg0), line);
+                List<Object> recordArgs = new ArrayList<Object>();
+                recordArgs.add(path);
+                out.add(new Object[] {voiceRecord(name, guildId,
+                    null, recordArgs, voiceMap(
+                        "volume", Double.valueOf(volume),
+                        "loop", Boolean.valueOf(
+                            truthy(options.get("loop"))))),
+                    null});
+                return out;
+            }
+            double rate = 1.0;
+            if (options.containsKey("rate")) {
+                rate = voiceNumber(options.get("rate"));
+                if (!(rate >= 0.5 && rate <= 2)) {
+                    throw errorAt("rate は0.5〜2にしてください。",
+                        line);
+                }
+            }
+            Object speaker = null;
+            if (options.containsKey("speaker")
+                    && options.get("speaker") != null) {
+                double value = voiceNumber(options.get("speaker"));
+                if (value != Math.rint(value)
+                        || !(value >= 0 && value <= 10000)) {
+                    throw errorAt("speaker は0〜10000の整数に"
+                        + "してください。", line);
+                }
+                speaker = Double.valueOf(value);
+            }
+            String text = sanitizeMentionsText(
+                cleanSpeechText(toText(arg0)));
+            if (text.isEmpty()) {
+                throw errorAt("speak の文章が空です。", line);
+            }
+            Object[] limitInfo = speechLimit(environ);
+            int limit = ((Integer) limitInfo[0]).intValue();
+            String onExceed = (String) limitInfo[1];
+            int count = text.codePointCount(0, text.length());
+            List<String> chunks;
+            if (count > limit && "error".equals(onExceed)) {
+                throw errorAt("speak の文章は" + limit
+                    + "文字以内にしてください。上限は bot 宣言の "
+                    + "speech { max_chars 数値 } か環境変数 "
+                    + "SABA_TTS_MAX_CHARS で変えられ、"
+                    + "on_exceed split / truncate も選べます。",
+                    line);
+            } else if ("truncate".equals(onExceed)) {
+                chunks = Arrays.asList(count > limit
+                    ? text.substring(
+                        0, text.offsetByCodePoints(0, limit))
+                    : text);
+            } else if ("split".equals(onExceed)) {
+                chunks = splitSpeech(text, limit);
+            } else {
+                chunks = Arrays.asList(text);
+            }
+            if (queueCount + chunks.size() > 20) {
+                throw errorAt("再生キューがいっぱいです（20件まで）。"
+                    + "stop_playback で止めるか、終わるまで"
+                    + "待ってください。", line);
+            }
+            for (String chunk : chunks) {
+                List<Object> recordArgs = new ArrayList<Object>();
+                recordArgs.add(chunk);
+                out.add(new Object[] {voiceRecord(name, guildId,
+                    null, recordArgs, voiceMap(
+                        "speaker", speaker,
+                        "rate", Double.valueOf(rate),
+                        "volume", Double.valueOf(volume))),
+                    null});
+            }
+            return out;
+        }
+        if ("start_recording".equals(name)) {
+            if (!voiceRecordingDeclared()) {
+                throw errorAt("start_recording には bot 宣言の "
+                    + "voice_recording enabled が必要です。"
+                    + "録音は既定で無効です。", line);
+            }
+            String rawNotice = options.containsKey("consent_notice")
+                ? toText(options.get("consent_notice")) : "";
+            if (rawNotice.trim().isEmpty()) {
+                throw errorAt("start_recording には consent_notice が"
+                    + "必要です（例: start_recording "
+                    + "consent_notice \"録音を開始します\" "
+                    + "max_seconds 60）。参加者への告知なしに"
+                    + "録音はできません。", line);
+            }
+            String notice = sanitizeMentionsText(rawNotice.trim());
+            int count = notice.codePointCount(0, notice.length());
+            if (count < 1 || count > 500) {
+                throw errorAt("consent_notice は1〜500文字に"
+                    + "してください。", line);
+            }
+            String noticeId;
+            if (options.containsKey("notice_channel")) {
+                Map<String, Object> noticeMap =
+                    obj(options.get("notice_channel"));
+                noticeId = noticeMap != null
+                    ? str(noticeMap, "id")
+                    : toText(options.get("notice_channel")).trim();
+            } else {
+                Map<String, Object> noticeMap = obj(noticeChannel);
+                noticeId = noticeMap == null ? ""
+                    : str(noticeMap, "id");
+            }
+            if (noticeId.isEmpty()) {
+                throw errorAt("録音の告知先チャンネルがありません。"
+                    + "notice_channel で指定してください。", line);
+            }
+            double maxSeconds = 60;
+            if (options.containsKey("max_seconds")) {
+                maxSeconds = voiceNumber(options.get("max_seconds"));
+                if (maxSeconds != Math.rint(maxSeconds)
+                        || !(maxSeconds >= 1
+                            && maxSeconds <= 600)) {
+                    throw errorAt("max_seconds は1〜600の整数に"
+                        + "してください。", line);
+                }
+            }
+            String language = checkLanguage(
+                options.containsKey("language")
+                    ? toText(options.get("language")) : "", line);
+            out.add(new Object[] {voiceMap("kind", "send",
+                "text", notice, "channel", noticeId), null});
+            out.add(new Object[] {voiceRecord(name, guildId, null,
+                new ArrayList<Object>(), voiceMap(
+                    "consent_notice", notice,
+                    "notice_channel_id", noticeId,
+                    "max_seconds", Double.valueOf(maxSeconds),
+                    "language", language,
+                    "transcribe", Boolean.valueOf(
+                        truthy(options.get("transcribe"))),
+                    "keep_recording", Boolean.valueOf(
+                        truthy(options.get("keep_recording"))))),
+                null});
+            return out;
+        }
+        if ("stop_recording".equals(name)) {
+            // 💡 止める操作は宣言が無くても許可する
+            out.add(new Object[] {voiceRecord(name, guildId, null,
+                new ArrayList<Object>(), voiceMap(
+                    "transcribe", Boolean.valueOf(
+                        truthy(options.get("transcribe"))),
+                    "keep_recording", Boolean.valueOf(
+                        truthy(options.get("keep_recording"))))),
+                null});
+            return out;
+        }
+        out.add(new Object[] {voiceRecord(name, guildId, null,
+            new ArrayList<Object>(),
+            new LinkedHashMap<String, Object>()), null});
+        return out;
+    }
+
+    // 💡 Botフォルダ内相対パスを検査する（Python版mediaと同等）
+    private static String validateRelativePath(String text,
+            String what, int line) {
+        String raw = text.trim().replace('\\', '/');
+        if (raw.contains("://") || raw.startsWith("http:")
+                || raw.startsWith("https:")) {
+            throw errorAt(what + " ではURLを使えません。"
+                + "Botフォルダへ置いたファイルの相対パスを"
+                + "指定してください。", line);
+        }
+        List<String> parts = new ArrayList<String>();
+        for (String part : raw.split("/")) {
+            if (!part.isEmpty() && !".".equals(part)) {
+                parts.add(part);
+            }
+        }
+        if (parts.isEmpty() || raw.startsWith("/")
+                || raw.startsWith("~") || parts.contains("..")
+                || parts.get(0).contains(":")) {
+            throw errorAt(what + " のパスはBotフォルダ内の"
+                + "相対パスにしてください"
+                + "（例: assets/cat.png）。", line);
+        }
+        String path = String.join("/", parts);
+        String suffix = "";
+        int dot = path.lastIndexOf('.');
+        if (dot >= 0) {
+            suffix = path.substring(dot)
+                .toLowerCase(java.util.Locale.ROOT);
+        }
+        if (Arrays.asList(".exe", ".dll", ".bat", ".cmd", ".sh",
+                ".ps1", ".msi", ".com", ".scr", ".jar", ".app",
+                ".dmg", ".vbs", ".js", ".html", ".htm")
+                .contains(suffix)) {
+            throw errorAt(what + " では実行形式のファイル（"
+                + suffix + "）を扱えません。", line);
+        }
+        if (!Arrays.asList(".flac", ".m4a", ".mp3", ".ogg",
+                ".opus", ".wav", ".webm").contains(suffix)) {
+            throw errorAt(what + " に使えるのは.flac、.m4a、"
+                + ".mp3、.ogg、.opus、.wav、.webm ファイルです。",
+                line);
+        }
+        return path;
+    }
+
+    // 📌 音声系組み込みを正規化する（host_callの引数列を返す）
+    private List<Object> normalizeVoiceBuiltin(String name,
+            List<Object> args, int line) {
+        List<Object> out = new ArrayList<Object>();
+        if ("tts_speakers".equals(name)) {
+            return out;
+        }
+        Object first = args.isEmpty() ? null : args.get(0);
+        Map<String, Object> firstMap = obj(first);
+        String raw;
+        if (firstMap != null) {
+            raw = str(firstMap, "path");
+            if (raw.isEmpty()) {
+                raw = str(firstMap, "filename");
+            }
+        } else {
+            raw = toText(first);
+        }
+        if ("transcribe_file".equals(name)) {
+            String path = validateRelativePath(raw, name, line);
+            Map<String, Object> options = args.size() > 1
+                ? obj(args.get(1)) : null;
+            String language = checkLanguage(options == null ? ""
+                : str(options, "language"), line);
+            String prompt = options == null ? ""
+                : str(options, "prompt");
+            if (prompt.codePointCount(0, prompt.length()) > 2000) {
+                throw errorAt("文字起こしの prompt は2000文字までに"
+                    + "してください。", line);
+            }
+            out.add(path);
+            out.add(voiceMap("language", language,
+                "prompt", prompt));
+            return out;
+        }
+        // 💡 delete_recording
+        if (!voiceRecordingDeclared()) {
+            throw errorAt("delete_recording には bot 宣言の "
+                + "voice_recording enabled が必要です。", line);
+        }
+        String path = validateRelativePath(raw, name, line);
+        if (!path.startsWith("recordings/")) {
+            throw errorAt("delete_recording できるのは recordings/ "
+                + "配下の録音だけです。", line);
+        }
+        out.add(path);
+        return out;
+    }
+
+    // 💡 録音レコード（項目順は仕様どおり）
+    private static Map<String, Object> recordingRecord(String path,
+            Object channel, String guildId, String guildName,
+            int memberCount) {
+        String filename = path.substring(
+            path.lastIndexOf('/') + 1);
+        return voiceMap("path", path, "filename", filename,
+            "size", Double.valueOf(44),
+            "duration_seconds", Double.valueOf(1),
+            "channel", channelSummary(channel),
+            "guild", voiceMap("id", guildId, "name", guildName),
+            "member_count", Double.valueOf(memberCount),
+            "transcribed", Boolean.FALSE,
+            "deleted", Boolean.FALSE);
+    }
+
+    // 💡 文字起こしレコード（項目順は仕様どおり）
+    private static Map<String, Object> transcriptRecord(String text,
+            String language, double durationSeconds, Object channel,
+            String guildId, String guildName) {
+        return voiceMap("text", text, "language", language,
+            "duration_seconds", Double.valueOf(durationSeconds),
+            "member", null,
+            "channel", channelSummary(channel),
+            "guild", voiceMap("id", guildId, "name", guildName),
+            "recording", null);
+    }
+
+    // 💡 サイドカー応答（状態コードと本文）
+    static class VoiceSidecarResponse {
+        final int status;
+        final String body;
+
+        VoiceSidecarResponse(int status, String body) {
+            this.status = status;
+            this.body = body == null ? "" : body;
+        }
+    }
+
+    // 💡 サイドカー通信の差し替え口（通常は実HTTP、テストで差し替える）
+    interface VoiceSidecarTransport {
+        VoiceSidecarResponse post(String url, String token,
+            String json) throws IOException, InterruptedException;
+    }
+
+    // 💡 テスト用の差し替え（nullなら実HTTPで送る）
+    VoiceSidecarTransport voiceTransport;
+
+    // 💡 環境変数を読む（environ優先、無ければ実環境）
+    private String voiceEnv(String name) {
+        if (environ.containsKey(name)) {
+            return environ.get(name);
+        }
+        return System.getenv(name);
+    }
+
+    // 🔐 サイドカー接続先とトークンを環境変数から読む
+    // 💡 接続先の既定は http://127.0.0.1:8791（経路は付けない）
+    private String[] voiceSidecarConfig(int line) {
+        String rawUrl = voiceEnv("SABA_VOICE_SIDECAR_URL");
+        String url = rawUrl == null || rawUrl.trim().isEmpty()
+            ? "http://127.0.0.1:8791" : rawUrl.trim();
+        URI uri;
+        try {
+            uri = URI.create(url);
+        } catch (IllegalArgumentException e) {
+            uri = null;
+        }
+        String hostName = uri == null ? null : uri.getHost();
+        boolean local = "localhost".equalsIgnoreCase(
+                hostName == null ? "" : hostName)
+            || "127.0.0.1".equals(hostName)
+            || "::1".equals(hostName)
+            || "[::1]".equals(hostName);
+        String path = uri == null ? null : uri.getPath();
+        if (uri == null || !"http".equals(uri.getScheme()) || !local
+                || uri.getUserInfo() != null
+                || uri.getFragment() != null
+                || uri.getQuery() != null
+                || (path != null && !path.isEmpty())) {
+            throw errorAt("音声サイドカーの接続先は "
+                + "http://127.0.0.1:8791 のようなlocalhostのURLに"
+                + "してください。", line);
+        }
+        String token = voiceEnv("SABA_VOICE_SIDECAR_TOKEN");
+        if (token == null || token.trim().isEmpty()) {
+            throw errorAt("環境変数 SABA_VOICE_SIDECAR_TOKEN が"
+                + "設定されていません。", line);
+        }
+        return new String[] {url, token.trim()};
+    }
+
+    // 🔐 音声サイドカーへ要求を送る（bearerトークン必須・localhost限定）
+    // 💡 エラー応答はサイドカーの日本語文をそのまま返す
+    private Map<String, Object> voiceSidecarRequest(String method,
+            String path, Map<String, Object> payload, int line) {
+        String[] config = voiceSidecarConfig(line);
+        String url = config[0] + path;
+        String token = config[1];
+        String json = payload == null ? "" : Json.write(payload);
+        VoiceSidecarResponse response;
+        try {
+            if (voiceTransport != null
+                    && "POST".equals(method)) {
+                response = voiceTransport.post(url, token, json);
+            } else {
+                HttpClient client = HttpClient.newBuilder()
+                    .version(HttpClient.Version.HTTP_1_1)
+                    .proxy(HttpClient.Builder.NO_PROXY)
+                    .connectTimeout(Duration.ofSeconds(5))
+                    .followRedirects(HttpClient.Redirect.NEVER)
+                    .build();
+                HttpRequest.Builder builder = HttpRequest
+                    .newBuilder(URI.create(url))
+                    .timeout(Duration.ofSeconds(120))
+                    .header("Authorization", "Bearer " + token)
+                    .header("User-Agent", "SabaLang/0.37.0")
+                    .header("Content-Type", "application/json");
+                if ("POST".equals(method)) {
+                    builder.POST(HttpRequest.BodyPublishers
+                        .ofString(json, StandardCharsets.UTF_8));
+                } else {
+                    builder.GET();
+                }
+                HttpResponse<String> sent = client.send(
+                    builder.build(),
+                    HttpResponse.BodyHandlers.ofString(
+                        StandardCharsets.UTF_8));
+                response = new VoiceSidecarResponse(
+                    sent.statusCode(), sent.body());
+            }
+        } catch (IOException e) {
+            throw errorAt("音声サイドカーへ接続できませんでした。"
+                + "saba voice-sidecar が起動しているか、"
+                + "SABA_VOICE_SIDECAR_URL が正しいか"
+                + "確認してください。", line);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw errorAt("音声サイドカーへ接続できませんでした。"
+                + "saba voice-sidecar が起動しているか、"
+                + "SABA_VOICE_SIDECAR_URL が正しいか"
+                + "確認してください。", line);
+        }
+        String body = response.body;
+        if (body.length() > 1024 * 1024) {
+            body = body.substring(0, 1024 * 1024);
+        }
+        Map<String, Object> map = null;
+        try {
+            map = obj(Json.parse(body));
+        } catch (RuntimeException ignored) {
+            // 💡 JSONでない応答は下の状態判定で扱う
+        }
+        boolean ok = map != null
+            && Boolean.TRUE.equals(map.get("ok"));
+        if (response.status < 200 || response.status >= 300
+                || !ok) {
+            String detail = map == null ? "" : str(map, "error");
+            if (!detail.trim().isEmpty()) {
+                throw errorAt(detail.replace(token, "***"), line);
+            }
+            throw errorAt("音声サイドカーがエラーを返しました"
+                + "（HTTP " + response.status + "）。", line);
+        }
+        return map;
+    }
+
+    // 🔐 正規アクションをサイドカーへ委譲する（kindを除いた本文）
+    private Map<String, Object> delegateVoiceAction(
+            Map<String, Object> record, int line) {
+        Map<String, Object> payload = voiceMap(
+            "name", record.get("name"),
+            "guild_id", record.get("guild_id"),
+            "channel_id", record.get("channel_id"),
+            "args", record.get("args"),
+            "options", record.get("options"));
+        return voiceSidecarRequest("POST", "/v1/voice", payload,
+            line);
+    }
+
+    // 💡 音声イベントを取得する（長ポーリング）
+    Map<String, Object> fetchVoiceEvents(long since,
+            double waitSeconds) {
+        return voiceSidecarRequest("GET",
+            "/v1/voice/events?since=" + since
+                + "&wait_seconds=" + waitSeconds, null, 0);
+    }
+
+    // 💡 サーバーのvoice状態を取り出す（ホスト提供分を採用）
+    Map<String, Object> voiceStatusFor(String guildId,
+            Object provided) {
+        Map<String, Object> status = voiceStatuses.get(guildId);
+        if (status != null) {
+            return status;
+        }
+        status = initialVoiceStatus();
+        Map<String, Object> providedMap = obj(provided);
+        if (providedMap != null
+                && providedMap.containsKey("connected")) {
+            status.putAll(providedMap);
+            double count = asFloat(status.get("queue_count"));
+            if (count > 0) {
+                List<String> queue = new ArrayList<String>();
+                for (int i = 0; i < (int) count; i++) {
+                    queue.add("");
+                }
+                voiceQueues.put(guildId, queue);
+            }
+        }
+        voiceStatuses.put(guildId, status);
+        return status;
+    }
+
+    // 💡 サイドカー応答の状態で写しを更新する
+    void updateVoiceStatus(String guildId, Object provided) {
+        Map<String, Object> providedMap = obj(provided);
+        if (providedMap == null) {
+            return;
+        }
+        Map<String, Object> status = voiceStatusFor(guildId, null);
+        status.putAll(providedMap);
+        double count = asFloat(status.get("queue_count"));
+        List<String> queue = voiceQueues.get(guildId);
+        if (queue == null) {
+            queue = new ArrayList<String>();
+            voiceQueues.put(guildId, queue);
+        }
+        while (queue.size() > (int) Math.max(0, count)) {
+            queue.remove(queue.size() - 1);
+        }
+        while (queue.size() < (int) Math.max(0, count)) {
+            queue.add("");
+        }
+    }
+
+    // 📌 音声操作を実行する（dry-runは記録、実接続はサイドカー委譲）
+    private void runVoiceAction(String name, List<Object> args,
+            Map<String, Object> options,
+            Map<String, Object> scope, int line) {
+        Map<String, Object> context = obj(scope.get("__context__"));
+        if (context == null) {
+            context = new LinkedHashMap<String, Object>();
+        }
+        Map<String, Object> guild = obj(context.get("guild"));
+        String guildId = guild == null ? "" : str(guild, "id");
+        Map<String, Object> status =
+            voiceStatusFor(guildId, context.get("voice"));
+        List<String> queue = voiceQueues.get(guildId);
+        if (queue == null) {
+            queue = new ArrayList<String>();
+            voiceQueues.put(guildId, queue);
+        }
+        boolean live = host != null && !dryRun;
+        // 💡 dry-runでは実環境を読まない
+        Map<String, String> speechEnviron = null;
+        if (live) {
+            speechEnviron = new LinkedHashMap<String, String>();
+            String value = voiceEnv("SABA_TTS_MAX_CHARS");
+            if (value != null) {
+                speechEnviron.put("SABA_TTS_MAX_CHARS", value);
+            }
+        }
+        List<Object[]> results = normalizeVoiceAction(name,
+            guildId, args, options, context.get("channel"),
+            queue.size(), speechEnviron, line);
+        for (Object[] result : results) {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> record =
+                (Map<String, Object>) result[0];
+            if ("send".equals(str(record, "kind"))) {
+                // 💡 録音の告知は開始前に通常送信する
+                if (live) {
+                    Map<String, Object> sent =
+                        host.hostMessage(record, context);
+                    if (sent == null) {
+                        actions.add(record);
+                    }
+                } else {
+                    actions.add(record);
+                }
+                continue;
+            }
+            if (live) {
+                host.flushActions();
+                Map<String, Object> data =
+                    delegateVoiceAction(record, line);
+                applyVoiceAction(status, queue, record, result[1]);
+                if (data != null && data.containsKey("status")) {
+                    updateVoiceStatus(guildId, data.get("status"));
+                }
+            } else {
+                actions.add(record);
+                applyVoiceAction(status, queue, record, result[1]);
+            }
+        }
+    }
+
+    // 📌 音声系組み込みを実行する
+    // 💡 dry-runはhost_call記録と決定的な戻り値、実接続は委譲
+    private Object voiceBuiltin(String name, List<Object> args,
+            Map<String, Object> context, int line) {
+        List<Object> normalized =
+            normalizeVoiceBuiltin(name, args, line);
+        Map<String, Object> guild = obj(context.get("guild"));
+        String guildId = guild == null ? "" : str(guild, "id");
+        if (host != null && !dryRun) {
+            host.flushActions();
+            Map<String, Object> payload = voiceMap(
+                "name", name,
+                "guild_id", "tts_speakers".equals(name)
+                        || guildId.isEmpty() ? null : guildId,
+                "channel_id", null,
+                "args", normalized,
+                "options", new LinkedHashMap<String, Object>());
+            Map<String, Object> data = voiceSidecarRequest(
+                "POST", "/v1/voice", payload, line);
+            if ("tts_speakers".equals(name)) {
+                Object speakers = data == null ? null
+                    : data.get("speakers");
+                return speakers == null
+                    ? new ArrayList<Object>() : speakers;
+            }
+            if ("delete_recording".equals(name)) {
+                return Boolean.valueOf(data != null
+                    && truthy(data.get("deleted")));
+            }
+            return data == null ? null : data.get("transcript");
+        }
+        actions.add(voiceMap("kind", "host_call", "name", name,
+            "args", normalized));
+        if ("tts_speakers".equals(name)) {
+            return new ArrayList<Object>();
+        }
+        if ("delete_recording".equals(name)) {
+            return Boolean.TRUE;
+        }
+        Map<String, Object> options = normalized.size() > 1
+            ? obj(normalized.get(1)) : null;
+        return transcriptRecord("（偽Discordの文字起こし）",
+            options == null ? "" : str(options, "language"), 0,
+            context.get("channel"), guildId,
+            guild == null ? "" : str(guild, "name"));
     }
 
     private Map<String, Object> internalMap(String key) {
@@ -3458,12 +4541,214 @@ public class SabaVm {
     }
 
     // 📌 ホスト組み込みの共通入口
+    // 💡 store列挙・集計。Python実接続と同じ意味論で、範囲・項目・
+    // shared振り分け・現在サーバー絞り込みを行う
+    Object storeAggregate(String name, List<Object> args,
+            Map<String, Object> ctx, int line) {
+        String scopeName;
+        String fieldName;
+        int limit = 0;
+        if ("top_members".equals(name)) {
+            scopeName = "member";
+            fieldName = args.isEmpty() ? "" : toText(args.get(0));
+            Object rawLimit = args.size() > 1 ? args.get(1) : null;
+            if (!(rawLimit instanceof Number)
+                    || ((Number) rawLimit).doubleValue()
+                        != Math.floor(
+                            ((Number) rawLimit).doubleValue())
+                    || ((Number) rawLimit).doubleValue() < 1
+                    || ((Number) rawLimit).doubleValue() > 100) {
+                throw errorAt(
+                    "top_members の件数は1〜100にしてください。",
+                    line);
+            }
+            limit = ((Number) rawLimit).intValue();
+        } else {
+            scopeName = args.isEmpty() ? "" : toText(args.get(0));
+            fieldName = args.size() > 1
+                ? toText(args.get(1)) : "";
+        }
+        if (!"guild".equals(scopeName)
+                && !"member".equals(scopeName)
+                && !"global".equals(scopeName)) {
+            throw errorAt(
+                "store の範囲は guild、member、global の"
+                    + "どれかです。", line);
+        }
+        Map<String, Object> decl = null;
+        for (Object stValue : list(ir, "stores")) {
+            Map<String, Object> st = obj(stValue);
+            if (st != null && scopeName.equals(str(st, "scope"))) {
+                decl = st;
+                break;
+            }
+        }
+        if (decl == null) {
+            throw errorAt(
+                "store " + scopeName + " の宣言が必要です。", line);
+        }
+        Map<String, Object> fieldDecl = null;
+        List<String> fieldNames = new ArrayList<String>();
+        for (Object fValue : list(decl, "fields")) {
+            Map<String, Object> field = obj(fValue);
+            if (field == null) {
+                continue;
+            }
+            fieldNames.add(str(field, "name"));
+            if (fieldName.equals(str(field, "name"))) {
+                fieldDecl = field;
+            }
+        }
+        if (fieldDecl == null) {
+            throw errorAt(scopeName + "_store に項目 " + fieldName
+                + " がありません。使えるのは "
+                + String.join("、", fieldNames) + " です。", line);
+        }
+        Map<String, Object> data = truthy(fieldDecl.get("shared"))
+            ? sharedData : storeData;
+        Map<String, Object> guild = obj(ctx.get("guild"));
+        String guildId = guild == null
+            ? "" : toText(guild.get("id"));
+        List<Map<String, Object>> rows =
+            new ArrayList<Map<String, Object>>();
+        for (Map.Entry<String, Object> entry : data.entrySet()) {
+            Map<String, Object> bucket = obj(entry.getValue());
+            if (bucket == null || !bucket.containsKey(fieldName)) {
+                continue;
+            }
+            String key = entry.getKey();
+            Map<String, Object> row =
+                new LinkedHashMap<String, Object>();
+            if ("member".equals(scopeName)) {
+                if (!key.startsWith("member:")) {
+                    continue;
+                }
+                String scopeId = key.substring("member:".length());
+                int splitAt = scopeId.indexOf(':');
+                String savedGuild = splitAt >= 0
+                    ? scopeId.substring(0, splitAt) : scopeId;
+                String memberId = splitAt >= 0
+                    ? scopeId.substring(splitAt + 1) : "";
+                if (!guildId.isEmpty()
+                        && !savedGuild.equals(guildId)) {
+                    continue;
+                }
+                row.put("id", scopeId);
+                row.put("guild_id", savedGuild);
+                row.put("member_id", memberId);
+            } else if ("guild".equals(scopeName)) {
+                if (!key.startsWith("guild:")) {
+                    continue;
+                }
+                String scopeId = key.substring("guild:".length());
+                row.put("id", scopeId);
+                row.put("guild_id", scopeId);
+            } else {
+                if (!"global".equals(key)) {
+                    continue;
+                }
+                row.put("id", "global");
+            }
+            row.put("value", cloneValue(bucket.get(fieldName)));
+            rows.add(row);
+        }
+        if ("store_count".equals(name)) {
+            return Double.valueOf(rows.size());
+        }
+        if ("store_sum".equals(name)) {
+            double total = 0;
+            for (Map<String, Object> row : rows) {
+                Object value = row.get("value");
+                if (value != null) {
+                    total += asFloat(value);
+                }
+            }
+            return Double.valueOf(total);
+        }
+        if ("store_entries".equals(name)) {
+            rows.sort((a, b) -> toText(a.get("id"))
+                .compareTo(toText(b.get("id"))));
+            return new ArrayList<Object>(rows);
+        }
+        // 💡 top_members: 数値の大きい順、同点はメンバーID順
+        if (!"number".equals(str(fieldDecl, "type"))) {
+            throw errorAt(
+                "top_members は数値の項目だけに使えます。", line);
+        }
+        if (guildId.isEmpty()) {
+            throw errorAt(
+                "top_members はサーバー内だけで使えます。", line);
+        }
+        rows.sort((a, b) -> {
+            double left = asFloat(a.get("value"));
+            double right = asFloat(b.get("value"));
+            if (left != right) {
+                return Double.compare(right, left);
+            }
+            return toText(a.get("member_id"))
+                .compareTo(toText(b.get("member_id")));
+        });
+        List<Object> result = new ArrayList<Object>();
+        int count = Math.min(limit, rows.size());
+        for (int i = 0; i < count; i++) {
+            Map<String, Object> row = rows.get(i);
+            String memberId = toText(row.get("member_id"));
+            Map<String, Object> member = null;
+            if (guild != null) {
+                for (Object mValue : list(guild, "members")) {
+                    Map<String, Object> candidate = obj(mValue);
+                    if (candidate != null && memberId.equals(
+                            toText(candidate.get("id")))) {
+                        member = candidate;
+                        break;
+                    }
+                }
+            }
+            if (member == null) {
+                for (String key : new String[] {"member", "author"}) {
+                    Map<String, Object> candidate =
+                        obj(ctx.get(key));
+                    if (candidate != null && memberId.equals(
+                            toText(candidate.get("id")))) {
+                        member = candidate;
+                        break;
+                    }
+                }
+            }
+            String display = "";
+            String mention = "";
+            if (member != null) {
+                display = toText(member.get("display_name"));
+                if (display.isEmpty()) {
+                    display = toText(member.get("name"));
+                }
+                mention = toText(member.get("mention"));
+            }
+            Map<String, Object> out =
+                new LinkedHashMap<String, Object>();
+            out.put("rank", Double.valueOf(i + 1));
+            out.put("member_id", memberId);
+            out.put("name", display.isEmpty() ? memberId : display);
+            out.put("mention", mention.isEmpty()
+                ? "<@" + memberId + ">" : mention);
+            out.put("value", row.get("value"));
+            out.put("member", member == null
+                ? null : cloneValue(member));
+            result.add(out);
+        }
+        return result;
+    }
+
+
     Object hostBuiltin(String name, List<Object> args,
             Map<String, Object> scope, Map<String, Object> expr) {
         int line = lineOf(expr);
         Map<String, Object> ctx = obj(scope.get("__context__"));
         if (ctx == null) {
             ctx = new LinkedHashMap<String, Object>();
+        }
+        if (isVoiceBuiltin(name)) {
+            return voiceBuiltin(name, args, ctx, line);
         }
         if ("env".equals(name) || "env_list".equals(name)) {
             String envName = envName(name, args, line);
@@ -3803,47 +5088,7 @@ public class SabaVm {
                 || "store_sum".equals(name)
                 || "store_count".equals(name)
                 || "top_members".equals(name)) {
-            List<Object> rows = new ArrayList<Object>();
-            for (Map.Entry<String, Object> e
-                    : storeData.entrySet()) {
-                Map<String, Object> bucket = obj(e.getValue());
-                if (bucket == null) {
-                    continue;
-                }
-                Map<String, Object> row =
-                    new LinkedHashMap<String, Object>();
-                row.put("id", e.getKey());
-                for (Map.Entry<String, Object> field
-                        : bucket.entrySet()) {
-                    row.put(field.getKey(),
-                        cloneValue(field.getValue()));
-                }
-                rows.add(row);
-            }
-            if ("store_count".equals(name)) {
-                return Double.valueOf(rows.size());
-            }
-            if ("store_sum".equals(name)) {
-                String field = args.isEmpty()
-                    ? "" : toText(args.get(args.size() - 1));
-                double total = 0;
-                for (Object rowValue : rows) {
-                    Map<String, Object> row = obj(rowValue);
-                    Object value = row == null
-                        ? null : row.get(field);
-                    if (value != null) {
-                        double parsed = asFloat(value);
-                        if (Double.isNaN(parsed)) {
-                            throw errorAt(name
-                                + " の対象は数値にしてください。",
-                                line);
-                        }
-                        total += parsed;
-                    }
-                }
-                return Double.valueOf(total);
-            }
-            return rows;
+            return storeAggregate(name, args, ctx, line);
         }
         // 💡 create_*等の残りホスト効果
         if (host != null) {
@@ -4482,7 +5727,7 @@ public class SabaVm {
             cleanHttpHeaders(options.get("headers"), line);
         headers.putAll(httpEnvHeaders(options, line));
         if (!headers.containsKey("User-Agent")) {
-            headers.put("User-Agent", "SabaLang/0.36.0");
+            headers.put("User-Agent", "SabaLang/0.37.0");
         }
         if (!headers.containsKey("Accept")) {
             headers.put("Accept",
@@ -6052,6 +7297,22 @@ public class SabaVm {
         }
 
         private String parseString() {
+            // 💡 エスケープが無い文字列は切り出しだけで済ませる
+            int start = pos + 1;
+            int end = text.indexOf('"', start);
+            if (end >= 0) {
+                boolean escaped = false;
+                for (int i = start; i < end; i++) {
+                    if (text.charAt(i) == '\\') {
+                        escaped = true;
+                        break;
+                    }
+                }
+                if (!escaped) {
+                    pos = end + 1;
+                    return text.substring(start, end);
+                }
+            }
             StringBuilder b = new StringBuilder();
             pos += 1;
             while (pos < text.length()) {
@@ -7355,8 +8616,19 @@ public class SabaVm {
                 asList(permissions) != null
                     ? new ArrayList<Object>(asList(permissions))
                     : new ArrayList<Object>());
-            out.put("voice_channel", member == null ? null
-                : member.get("voice_channel"));
+            Object voiceChannel = member == null ? null
+                : member.get("voice_channel");
+            if (voiceChannel instanceof String
+                    && !((String) voiceChannel).isEmpty()) {
+                Map<String, Object> rawChannel =
+                    channelCache.get((String) voiceChannel);
+                voiceChannel = rawChannel != null
+                    ? channelRecord(rawChannel, null)
+                    : voiceMap("id", voiceChannel, "name", "",
+                        "type", "voice", "voice", Boolean.TRUE,
+                        "members", new ArrayList<Object>());
+            }
+            out.put("voice_channel", voiceChannel);
             if (member != null) {
                 out.put("nick", member.get("nick"));
             }
@@ -7417,6 +8689,10 @@ public class SabaVm {
             out.put("id", id);
             out.put("name", name);
             out.put("type", channelTypeName(raw.get("type")));
+            out.put("voice", Boolean.valueOf(
+                "voice".equals(out.get("type"))
+                    || "stage".equals(out.get("type"))
+                    || "stage_voice".equals(out.get("type"))));
             out.put("kind", "channel");
             out.put("guild_id", raw.get("guild_id") != null
                 ? toText(raw.get("guild_id")) : guildId);
@@ -7779,6 +9055,7 @@ public class SabaVm {
                 : botPermissionsFor(guildId);
             bot.put("permissions", permissionNames(botBits));
             context.put("bot", bot);
+            context.put("voice", initialVoiceStatus());
             context.put("guild", guildRecord(guildId));
             Map<String, Object> channelRaw = channelId == null
                 ? null : channelCache.get(channelId);
@@ -10220,6 +11497,14 @@ public class SabaVm {
         }
 
         @Override
+        public void flushActions() {
+            if (currentHolder != null) {
+                executeChannelActions(currentHolder,
+                    vm.drainActions());
+            }
+        }
+
+        @Override
         public Map<String, Object> hostMessage(
                 Map<String, Object> action,
                 Map<String, Object> context) {
@@ -12098,6 +13383,141 @@ public class SabaVm {
         }
 
 
+        // 💡 音声を使うBotかどうか（IR全体を一度だけ走査する）
+        private Boolean voiceUsed;
+        private boolean voicePolling;
+
+        private boolean usesVoice() {
+            if (voiceUsed != null) {
+                return voiceUsed.booleanValue();
+            }
+            String text = Json.write(vm.ir);
+            boolean used = false;
+            for (String name : Arrays.asList("join_voice",
+                    "leave_voice", "play", "speak",
+                    "pause_playback", "resume_playback",
+                    "stop_playback", "start_recording",
+                    "stop_recording", "tts_speakers",
+                    "transcribe_file", "delete_recording",
+                    "playback_end", "recording_end",
+                    "transcription")) {
+                if (text.contains("\"" + name + "\"")) {
+                    used = true;
+                }
+            }
+            voiceUsed = Boolean.valueOf(used);
+            return used;
+        }
+
+        private boolean hasHandler(String event) {
+            for (Object value : list(vm.ir, "handlers")) {
+                Map<String, Object> handler = obj(value);
+                if (handler != null
+                        && event.equals(str(handler, "event"))) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // 💡 イベント開始時に音声状態を取り直す
+        // 💡 取得できない場合は写しを保ち、操作時点で明示する
+        private void refreshVoiceStatus(String guildId) {
+            if (!usesVoice() || guildId == null
+                    || !guildId.matches("[0-9]+")) {
+                return;
+            }
+            try {
+                Map<String, Object> data = vm.voiceSidecarRequest(
+                    "POST", "/v1/voice", voiceMap(
+                        "name", "voice_status",
+                        "guild_id", guildId,
+                        "channel_id", null,
+                        "args", new ArrayList<Object>(),
+                        "options",
+                        new LinkedHashMap<String, Object>()), 0);
+                if (data != null && data.containsKey("status")) {
+                    synchronized (vm) {
+                        vm.updateVoiceStatus(guildId,
+                            data.get("status"));
+                    }
+                }
+            } catch (RuntimeException ignored) {
+                // 💡 写しを保つ
+            }
+        }
+
+        // 💡 音声イベント取得スレッドを始める
+        private void startVoiceEventPolling() {
+            if (voicePolling
+                    || (!hasHandler("playback_end")
+                        && !hasHandler("recording_end")
+                        && !hasHandler("transcription"))) {
+                return;
+            }
+            voicePolling = true;
+            Thread thread = new Thread(() -> {
+                long since = 0;
+                while (!shuttingDown) {
+                    try {
+                        Map<String, Object> data =
+                            vm.fetchVoiceEvents(since, 20);
+                        if (data != null) {
+                            since = (long) asFloat(
+                                data.get("next_seq"));
+                            for (Object value
+                                    : list(data, "events")) {
+                                Map<String, Object> event =
+                                    obj(value);
+                                if (event == null) {
+                                    continue;
+                                }
+                                String name = str(event, "event");
+                                if (!hasHandler(name)) {
+                                    continue;
+                                }
+                                String guildId = toText(
+                                    event.get("guild_id"));
+                                String channelId = toText(
+                                    event.get("channel_id"));
+                                EventContext holder = baseContext(
+                                    guildId.isEmpty() ? null
+                                        : guildId,
+                                    channelId.isEmpty() ? null
+                                        : channelId,
+                                    null, null);
+                                if (event.containsKey("track")) {
+                                    holder.context.put("track",
+                                        event.get("track"));
+                                }
+                                if (event.containsKey("recording")) {
+                                    holder.context.put("recording",
+                                        event.get("recording"));
+                                }
+                                if (event.containsKey(
+                                        "transcript")) {
+                                    holder.context.put("transcript",
+                                        event.get("transcript"));
+                                }
+                                fireEvent(name, holder);
+                            }
+                        }
+                    } catch (RuntimeException e) {
+                        logError("音声イベント取得に失敗しました: "
+                            + e.getMessage());
+                        try {
+                            Thread.sleep(5000);
+                        } catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                            return;
+                        }
+                    }
+                }
+            });
+            thread.setDaemon(true);
+            thread.start();
+        }
+
         // 📌 Gatewayイベント配線
         private void fireEvent(String event, EventContext holder) {
             boolean any = false;
@@ -12111,6 +13531,7 @@ public class SabaVm {
             if (!any) {
                 return;
             }
+            refreshVoiceStatus(holder.guildId);
             List<Object> actions;
             synchronized (vm) {
                 currentHolder = holder;
@@ -12360,37 +13781,64 @@ public class SabaVm {
                             : toText(payload.get("channel_id"));
                         EventContext holder = eventHolder(guildId,
                             channelId, user, member);
+                        // 💡 before/afterは音声状態の形（仕様どおり）
+                        java.util.function.Function<Object,
+                            Map<String, Object>> stateOf = channelIdValue -> {
+                            Map<String, Object> state =
+                                new LinkedHashMap<String, Object>();
+                            String cid = channelIdValue == null
+                                ? "" : toText(channelIdValue);
+                            Object channelValue = null;
+                            if (!cid.isEmpty()) {
+                                Map<String, Object> rawChannel =
+                                    channelCache.get(cid);
+                                channelValue = rawChannel != null
+                                    ? channelRecord(rawChannel,
+                                        guildId)
+                                    : voiceMap("id", cid,
+                                        "name", "", "type", "voice",
+                                        "voice", Boolean.TRUE,
+                                        "members",
+                                        new ArrayList<Object>());
+                            }
+                            state.put("channel", channelValue);
+                            return state;
+                        };
                         Map<String, Object> before =
-                            new LinkedHashMap<String, Object>();
-                        before.put("channel", beforeChannel);
-                        before.put("channel_id", beforeChannel);
+                            stateOf.apply(beforeChannel);
+                        before.put("self_mute", Boolean.FALSE);
+                        before.put("self_deaf", Boolean.FALSE);
+                        before.put("mute", Boolean.FALSE);
+                        before.put("deaf", Boolean.FALSE);
+                        before.put("streaming", Boolean.FALSE);
+                        before.put("video", Boolean.FALSE);
+                        before.put("suppress", Boolean.FALSE);
+                        before.put("requested_to_speak_at", "");
                         Map<String, Object> after =
-                            new LinkedHashMap<String, Object>();
-                        after.put("channel",
-                            payload.get("channel_id"));
-                        after.put("channel_id",
-                            payload.get("channel_id"));
-                        after.put("mute",
-                            Boolean.TRUE.equals(payload.get("mute")));
-                        after.put("deaf",
-                            Boolean.TRUE.equals(payload.get("deaf")));
+                            stateOf.apply(payload.get("channel_id"));
                         after.put("self_mute", Boolean.TRUE.equals(
                             payload.get("self_mute")));
                         after.put("self_deaf", Boolean.TRUE.equals(
                             payload.get("self_deaf")));
-                        after.put("self_stream", Boolean.TRUE.equals(
+                        after.put("mute",
+                            Boolean.TRUE.equals(payload.get("mute")));
+                        after.put("deaf",
+                            Boolean.TRUE.equals(payload.get("deaf")));
+                        after.put("streaming", Boolean.TRUE.equals(
                             payload.get("self_stream")));
-                        after.put("self_video", Boolean.TRUE.equals(
+                        after.put("video", Boolean.TRUE.equals(
                             payload.get("self_video")));
+                        after.put("suppress", Boolean.TRUE.equals(
+                            payload.get("suppress")));
+                        after.put("requested_to_speak_at",
+                            payload.get("request_to_speak_timestamp")
+                                == null ? ""
+                                : toText(payload.get(
+                                    "request_to_speak_timestamp")));
                         holder.context.put("before", before);
                         holder.context.put("after", after);
-                        Map<String, Object> voice =
-                            new LinkedHashMap<String, Object>();
-                        voice.put("channel",
-                            payload.get("channel_id"));
-                        voice.put("before", before);
-                        voice.put("after", after);
-                        holder.context.put("voice", voice);
+                        holder.context.put("channel",
+                            after.get("channel"));
                         fireEvent("voice_state", holder);
                         return;
                     }
@@ -12852,6 +14300,7 @@ public class SabaVm {
                 actions = vm.drainActions();
             }
             executeChannelActions(holder, actions);
+            startVoiceEventPolling();
             startSchedules();
             armReminders(null);
         }
@@ -13994,15 +15443,31 @@ public class SabaVm {
                 "id", "dry-run-role", "name", "テスト",
                 "mention", "@テスト", "position", Double.valueOf(0),
                 "color", "#000000");
+            // 💡 音声の決定的文脈。実行者はVC参加済み、Botは未参加
+            List<Object> voiceMembers = new ArrayList<Object>();
+            voiceMembers.add(mapOf(
+                "id", "dry-run-member", "name", "テスト",
+                "display_name", "テスト", "mention", "@テスト",
+                "bot", Boolean.FALSE, "roles", new ArrayList<Object>(),
+                "role_ids", new ArrayList<Object>(),
+                "permissions", new ArrayList<Object>()));
+            Map<String, Object> voiceChannel = mapOf(
+                "id", "dry-run-voice-channel", "name", "テスト",
+                "type", "voice", "voice", Boolean.TRUE,
+                "parent_id", null, "mention", "#テスト",
+                "position", Double.valueOf(1), "topic", "",
+                "overwrites", new ArrayList<Object>(),
+                "members", voiceMembers);
             Map<String, Object> member = mapOf(
                 "id", "dry-run-member", "name", "テスト",
                 "display_name", "テスト", "mention", "@テスト",
                 "bot", Boolean.FALSE, "roles", new ArrayList<Object>(),
                 "role_ids", new ArrayList<Object>(),
                 "permissions", new ArrayList<Object>(),
-                "voice_channel", null, "content", "おはよう");
+                "voice_channel", voiceChannel, "content", "おはよう");
             List<Object> guildChannels = new ArrayList<Object>();
             guildChannels.add(channel);
+            guildChannels.add(voiceChannel);
             List<Object> guildRoles = new ArrayList<Object>();
             guildRoles.add(role);
             List<Object> guildMembers = new ArrayList<Object>();
@@ -14051,8 +15516,14 @@ public class SabaVm {
                 "invite", mapOf("code", "dry-run",
                     "uses", Double.valueOf(0), "channel", channel,
                     "inviter", member),
-                "voice", mapOf("channel", null, "before", null,
-                    "after", null),
+                "voice", initialVoiceStatus(),
+                "track", mapOf("title", "テスト", "kind", "speak"),
+                "recording", recordingRecord(
+                    "recordings/recording-1.wav", voiceChannel,
+                    "dry-run-guild", "テスト", 1),
+                "transcript", transcriptRecord(
+                    "（偽Discordの文字起こし）", "ja", 1, channel,
+                    "dry-run-guild", "テスト"),
                 "target", mapOf("id", "dry-run-target",
                     "name", "テスト", "display_name", "テスト",
                     "content", "引用元"));
@@ -14067,8 +15538,34 @@ public class SabaVm {
                     "channel_delete", "channel_create",
                     "channel_update", "role_create", "role_delete",
                     "role_update", "reaction_add",
-                    "reaction_remove")) {
-                vm.runHandler(event, ctx, null);
+                    "reaction_remove", "playback_end",
+                    "recording_end", "transcription")) {
+                Map<String, Object> eventCtx = ctx;
+                if ("voice_state".equals(event)) {
+                    eventCtx =
+                        new LinkedHashMap<String, Object>(ctx);
+                    eventCtx.put("before", voiceMap(
+                        "channel", null,
+                        "self_mute", Boolean.FALSE,
+                        "self_deaf", Boolean.FALSE,
+                        "mute", Boolean.FALSE,
+                        "deaf", Boolean.FALSE,
+                        "streaming", Boolean.FALSE,
+                        "video", Boolean.FALSE,
+                        "suppress", Boolean.FALSE,
+                        "requested_to_speak_at", ""));
+                    eventCtx.put("after", voiceMap(
+                        "channel", voiceChannel,
+                        "self_mute", Boolean.FALSE,
+                        "self_deaf", Boolean.FALSE,
+                        "mute", Boolean.FALSE,
+                        "deaf", Boolean.FALSE,
+                        "streaming", Boolean.FALSE,
+                        "video", Boolean.FALSE,
+                        "suppress", Boolean.FALSE,
+                        "requested_to_speak_at", ""));
+                }
+                vm.runHandler(event, eventCtx, null);
             }
             for (Object cmdValue : list(ir, "commands")) {
                 Map<String, Object> cmd = obj(cmdValue);
@@ -14081,7 +15578,9 @@ public class SabaVm {
                     Map<String, Object> o = obj(oValue);
                     if (o != null
                             && Boolean.TRUE.equals(o.get("required"))) {
-                        options.put(str(o, "name"), "テスト");
+                        options.put(str(o, "name"),
+                            "voice_channel".equals(str(o, "type"))
+                                ? voiceChannel : "テスト");
                     }
                 }
                 List<String> path = new ArrayList<String>();
@@ -14111,7 +15610,9 @@ public class SabaVm {
                     Map<String, Object> o = obj(oValue);
                     if (o != null
                             && Boolean.TRUE.equals(o.get("required"))) {
-                        options.put(str(o, "name"), "テスト");
+                        options.put(str(o, "name"),
+                            "voice_channel".equals(str(o, "type"))
+                                ? voiceChannel : "テスト");
                     }
                 }
                 vm.runPrefixCommand(str(cmd, "name"), options, ctx);

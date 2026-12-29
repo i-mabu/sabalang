@@ -172,8 +172,13 @@ type VM struct {
 	commandIndex    map[string]map[string]interface{}
 	handlerIndex    map[string][]map[string]interface{}
 	// 💡 IR v5ホスト境界の状態（dry-run・実接続・決定的応答）
-	dryRun         bool
-	host           hostBoundary
+	dryRun bool
+	host   hostBoundary
+	// 💡 音声状態はサーバーごとに保持し、voice.* へ反映する
+	voiceStatuses map[string]*ordered
+	voiceQueues   map[string][]string
+	// 💡 storeビューは使い回す（毎イベントの再生成を避ける）
+	storeViews     map[string]interface{}
 	hostCounter    int
 	messageCounter int
 	lastMessage    interface{}
@@ -622,6 +627,13 @@ func (vm *VM) storeFor(scopeName string,
 	} else if scopeName != "global" {
 		key = "member:" + gid + ":" + mid
 	}
+	viewKey := scopeName + ":" + key
+	if vm.storeViews == nil {
+		vm.storeViews = map[string]interface{}{}
+	}
+	if cached, exists := vm.storeViews[viewKey]; exists {
+		return cached, nil
+	}
 	bucket := &storeBucket{ordered: newOrdered(),
 		targets: map[string]map[string]interface{}{}}
 	for _, fv := range list(decl, "fields") {
@@ -648,7 +660,68 @@ func (vm *VM) storeFor(scopeName string,
 		bucket.set(name, target[name])
 		bucket.targets[name] = target
 	}
+	vm.storeViews[viewKey] = bucket
 	return bucket, nil
+}
+
+// 💡 サーバーごとの音声状態（voice.connected 等の実体）
+func (vm *VM) voiceStatusFor(guildID string,
+	provided interface{}) *ordered {
+	if vm.voiceStatuses == nil {
+		vm.voiceStatuses = map[string]*ordered{}
+		vm.voiceQueues = map[string][]string{}
+	}
+	if status, exists := vm.voiceStatuses[guildID]; exists {
+		return status
+	}
+	status := initialVoiceStatus()
+	queue := []string{}
+	if record := obj(provided); record != nil {
+		if _, exists := record["connected"]; exists {
+			// 💡 ホストが渡した実状態の写しを初期値として採用する
+			for _, key := range status.keys {
+				if value, exists := record[key]; exists {
+					status.set(key, wrapLists(cloneValue(value)))
+				}
+			}
+			if count, ok := voiceNumber(
+				status.get("queue_count")); ok {
+				for i := 0; i < int(count); i++ {
+					queue = append(queue, "")
+				}
+			}
+		}
+	}
+	vm.voiceStatuses[guildID] = status
+	vm.voiceQueues[guildID] = queue
+	return status
+}
+
+// 💡 サイドカー応答のstatusで写しを更新する
+func (vm *VM) updateVoiceStatus(guildID string,
+	provided interface{}) {
+	record := obj(provided)
+	if record == nil {
+		return
+	}
+	status := vm.voiceStatusFor(guildID, nil)
+	for _, key := range initialVoiceStatus().keys {
+		if value, exists := record[key]; exists {
+			status.set(key, wrapLists(cloneValue(value)))
+		}
+	}
+	queue := vm.voiceQueues[guildID]
+	wanted := 0
+	if count, ok := voiceNumber(status.get("queue_count")); ok {
+		wanted = int(count)
+	}
+	for len(queue) > wanted {
+		queue = queue[:len(queue)-1]
+	}
+	for len(queue) < wanted {
+		queue = append(queue, "")
+	}
+	vm.voiceQueues[guildID] = queue
 }
 
 func (vm *VM) scope(
@@ -658,6 +731,11 @@ func (vm *VM) scope(
 		scope[k] = v
 	}
 	scope["__context__"] = context
+	guildID := ""
+	if guild := obj(context["guild"]); guild != nil {
+		guildID = toText(guild["id"])
+	}
+	scope["voice"] = vm.voiceStatusFor(guildID, context["voice"])
 	for _, st := range vm.ir.Stores {
 		bucket, err := vm.storeFor(str(st, "scope"), context,
 			nil, nil)
@@ -1602,6 +1680,11 @@ func (vm *VM) expr(expr map[string]interface{},
 			}
 		}
 		if m := obj(target); m != nil {
+			// 💡 実フィールド（voice.queue_count等）を優先し、
+			// 無いときだけ *_count を一覧の件数として補う
+			if value, ok := m[name]; ok {
+				return value, nil
+			}
 			if strings.HasSuffix(name, "_count") {
 				base := strings.TrimSuffix(name, "_count") + "s"
 				if items, ok := listItems(m[base]); ok {
@@ -2397,9 +2480,30 @@ func runDryRun(vm *VM) error {
 		"voice_state", "thread_create", "invite_create",
 		"channel_delete", "channel_create", "channel_update",
 		"role_create", "role_delete", "role_update",
-		"reaction_add", "reaction_remove",
+		"reaction_add", "reaction_remove", "playback_end",
+		"recording_end", "transcription",
 	} {
-		if err := vm.runHandler(event, ctx, ""); err != nil {
+		eventCtx := ctx
+		if event == "voice_state" {
+			eventCtx = map[string]interface{}{}
+			for k, v := range ctx {
+				eventCtx[k] = v
+			}
+			voiceState := newOrdered(
+				"channel", nil, "self_mute", false,
+				"self_deaf", false, "mute", false,
+				"deaf", false, "streaming", false,
+				"video", false, "suppress", false,
+				"requested_to_speak_at", "")
+			eventCtx["before"] = voiceState
+			after := newOrdered()
+			for _, key := range voiceState.keys {
+				after.set(key, voiceState.get(key))
+			}
+			after.set("channel", ctx["voice_channel"])
+			eventCtx["after"] = after
+		}
+		if err := vm.runHandler(event, eventCtx, ""); err != nil {
 			return err
 		}
 	}
@@ -2408,7 +2512,11 @@ func runDryRun(vm *VM) error {
 		for _, ov := range list(cmd, "options") {
 			o := obj(ov)
 			if o["required"] == true {
-				options[str(o, "name")] = "テスト"
+				if str(o, "type") == "voice_channel" {
+					options[str(o, "name")] = ctx["voice_channel"]
+				} else {
+					options[str(o, "name")] = "テスト"
+				}
 			}
 		}
 		var path []string
@@ -2434,7 +2542,11 @@ func runDryRun(vm *VM) error {
 		for _, ov := range list(cmd, "options") {
 			o := obj(ov)
 			if o["required"] == true {
-				options[str(o, "name")] = "テスト"
+				if str(o, "type") == "voice_channel" {
+					options[str(o, "name")] = ctx["voice_channel"]
+				} else {
+					options[str(o, "name")] = "テスト"
+				}
 			}
 		}
 		if err := vm.runPrefixCommand(

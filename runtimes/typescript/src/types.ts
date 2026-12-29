@@ -411,6 +411,14 @@ export interface IrBot {
   http_max_bytes?: number | null;
   /** IR v5: leave_guildを許可するか。 */
   guild_leave?: boolean;
+  /** IR v5: 録音・音声受信を許可するか（既定は無効）。 */
+  voice_recording?: boolean | {enabled?: boolean};
+  /** IR v5: speakの文字数上限（speech宣言）。 */
+  speech_max_chars?: number;
+  /** IR v5: speak上限超過時の扱い（error/truncate/split）。 */
+  speech_on_exceed?: string;
+  /** speech宣言の入れ子形（平坦形とどちらか一方）。 */
+  speech?: {max_chars?: number; on_exceed?: string};
 }
 
 /** on ready / on message等のハンドラ。 */

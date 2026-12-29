@@ -12,7 +12,7 @@ Discordbot専用言語。拡張子は `.saba`、コマンドは `saba` です。
 
 | 項目 | 内容 |
 |---|---|
-| バージョン | v0.36.0 |
+| バージョン | v0.37.0 |
 | 状態 | 第21段階（実接続の堅牢化） |
 | 実装 | Python 3.11+ |
 | ライセンス | MIT |
@@ -89,7 +89,7 @@ python3 -m pip --version
 実Discordへ接続できる形で入れるおすすめは `pipx` です。
 
 ```bash
-pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.36.0"
+pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.37.0"
 
 > PyPIとVS Codeマーケットプレイスへの公開準備は整えたが、公開そのものはまだ行っていない。手順は [PUBLISHING.md](PUBLISHING.md)。公開後は `pipx install "sabalang[discord]"` と `code --install-extension i-mabu.sabalang` で導入できる。
 saba --version
@@ -98,7 +98,7 @@ saba --version
 `uv` を使っている場合は次でも同じです。
 
 ```bash
-uv tool install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.36.0"
+uv tool install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.37.0"
 ```
 
 リポジトリを手元に置いて開発する場合は、仮想環境の中で次を使います。
@@ -1278,6 +1278,29 @@ on message {
   }
 }
 ```
+
+
+### 他言語実行系と音声サイドカー
+
+音声操作は全7言語実行系（Python・Node.js・TypeScript・Go・
+C#・Java・Rust）で同じ意味論です。dry-runでは正規アクション
+（フィールド順・既定値・エラー文を `VOICE_SIDECAR.md` で固定）を
+記録し、voice状態の遷移もそろいます。実接続では、Python実行系は
+ネイティブに処理し、他言語実行系は共通の音声サイドカーへ委譲します。
+
+```bash
+# 💡 サイドカーはBot1体につき1プロセス。トークンは環境変数だけから読む
+SABA_VOICE_SIDECAR_TOKEN="..." DISCORD_TOKEN="..." saba voice-sidecar
+# 💡 実行系側にも同じトークンを渡す（接続先の既定は http://127.0.0.1:8791）
+SABA_VOICE_SIDECAR_TOKEN="..." node runtimes/node/saba-vm.mjs bot.ir.json
+```
+
+サイドカーはlocalhost限定・bearerトークン必須で、操作名
+ホワイトリスト、サーバー/チャンネル検証、録音の二重opt-in
+（bot宣言と `SABA_VOICE_RECORDING_ENABLED=1`）を再検査します。
+再生・録音ファイルは `SABA_AUDIO_DIR` の共有フォルダ基準の
+相対パスです。仕様の正本は `VOICE_SIDECAR.md` です。
+実Discord接続での目視確認は未実施です。
 
 ## 乱数・リスト・関数・集計・履歴（第7段階）
 

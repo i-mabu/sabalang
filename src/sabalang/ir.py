@@ -366,12 +366,10 @@ def _stmt(stmt: Any) -> dict[str, Any]:
                 if stmt.channel is not None else None,
                 "line": stmt.line}
     if isinstance(stmt, ast.ActionStmt):
-        # 💡 音声操作はP2方針決定まで黙って落とさず明示エラーにする
-        if stmt.kind in {"join_voice", "leave_voice", "play",
-                         "speak", "pause_playback",
-                         "resume_playback", "stop_playback",
-                         "start_recording", "stop_recording"}:
-            raise _unsupported(stmt)
+        # 💡 音声操作も action として保持する。実接続は各実行系が
+        # 💡 共通の音声サイドカーへ委譲し、安全機構の宣言
+        # 💡 （speech・voice_recording等）は bot へ保持済み。
+        # 💡 正規形と委譲手順は VOICE_SIDECAR.md が正本
         return {"op": "action", "name": stmt.kind,
                 "args": [_expr(a) for a in stmt.args],
                 "options": _options(stmt.options),
