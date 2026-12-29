@@ -4,29 +4,101 @@
 package main
 
 /*
-#cgo LDFLAGS: -l:libsqlite3.so.0
+#cgo LDFLAGS: -ldl
 #include <stdlib.h>
 #include <string.h>
+#include <dlfcn.h>
 typedef struct sqlite3 sqlite3;
 typedef struct sqlite3_stmt sqlite3_stmt;
-int sqlite3_open(const char *filename, sqlite3 **db);
-int sqlite3_close(sqlite3 *db);
-int sqlite3_exec(sqlite3 *db, const char *sql,
-	int (*callback)(void*,int,char**,char**), void *arg, char **errmsg);
-void sqlite3_free(void *p);
-int sqlite3_prepare_v2(sqlite3 *db, const char *sql, int nbyte,
-	sqlite3_stmt **stmt, const char **tail);
-int sqlite3_step(sqlite3_stmt *stmt);
-int sqlite3_finalize(sqlite3_stmt *stmt);
-int sqlite3_bind_text(sqlite3_stmt *stmt, int idx,
-	const char *text, int n, void (*destructor)(void*));
-const unsigned char *sqlite3_column_text(sqlite3_stmt *stmt, int col);
-const char *sqlite3_errmsg(sqlite3 *db);
-int sqlite3_reset(sqlite3_stmt *stmt);
-int sqlite3_clear_bindings(sqlite3_stmt *stmt);
+// 💡 libsqlite3.so.0はdlopenで読み、リンク時の開発パッケージを不要にする。
+// 💡 -l:libsqlite3.so.0形式は新しいGoのcgoフラグ許可リストで弾かれるため使わない
+static void *saba_sqlite_handle;
+static int (*p_sqlite3_open)(const char *, sqlite3 **);
+static int (*p_sqlite3_close)(sqlite3 *);
+static int (*p_sqlite3_exec)(sqlite3 *, const char *,
+	int (*)(void*,int,char**,char**), void *, char **);
+static void (*p_sqlite3_free)(void *);
+static int (*p_sqlite3_prepare_v2)(sqlite3 *, const char *, int,
+	sqlite3_stmt **, const char **);
+static int (*p_sqlite3_step)(sqlite3_stmt *);
+static int (*p_sqlite3_finalize)(sqlite3_stmt *);
+static int (*p_sqlite3_bind_text)(sqlite3_stmt *, int,
+	const char *, int, void (*)(void*));
+static const unsigned char *(*p_sqlite3_column_text)(
+	sqlite3_stmt *, int);
+static const char *(*p_sqlite3_errmsg)(sqlite3 *);
+static int (*p_sqlite3_reset)(sqlite3_stmt *);
+static int (*p_sqlite3_clear_bindings)(sqlite3_stmt *);
+// 💡 必要な記号をすべて解決できた場合だけ1を返す
+static int saba_sqlite_load(void) {
+	if (saba_sqlite_handle) return 1;
+	void *handle = dlopen("libsqlite3.so.0", RTLD_NOW);
+	if (!handle) return 0;
+	p_sqlite3_open = dlsym(handle, "sqlite3_open");
+	p_sqlite3_close = dlsym(handle, "sqlite3_close");
+	p_sqlite3_exec = dlsym(handle, "sqlite3_exec");
+	p_sqlite3_free = dlsym(handle, "sqlite3_free");
+	p_sqlite3_prepare_v2 = dlsym(handle, "sqlite3_prepare_v2");
+	p_sqlite3_step = dlsym(handle, "sqlite3_step");
+	p_sqlite3_finalize = dlsym(handle, "sqlite3_finalize");
+	p_sqlite3_bind_text = dlsym(handle, "sqlite3_bind_text");
+	p_sqlite3_column_text = dlsym(handle, "sqlite3_column_text");
+	p_sqlite3_errmsg = dlsym(handle, "sqlite3_errmsg");
+	p_sqlite3_reset = dlsym(handle, "sqlite3_reset");
+	p_sqlite3_clear_bindings =
+		dlsym(handle, "sqlite3_clear_bindings");
+	if (!p_sqlite3_open || !p_sqlite3_close || !p_sqlite3_exec ||
+		!p_sqlite3_free || !p_sqlite3_prepare_v2 ||
+		!p_sqlite3_step || !p_sqlite3_finalize ||
+		!p_sqlite3_bind_text || !p_sqlite3_column_text ||
+		!p_sqlite3_errmsg || !p_sqlite3_reset ||
+		!p_sqlite3_clear_bindings) {
+		dlclose(handle);
+		return 0;
+	}
+	saba_sqlite_handle = handle;
+	return 1;
+}
+static int sqlite3_open(const char *filename, sqlite3 **db) {
+	if (!saba_sqlite_load()) return 1;
+	return p_sqlite3_open(filename, db);
+}
+static int sqlite3_close(sqlite3 *db) {
+	return p_sqlite3_close(db);
+}
+static int sqlite3_exec(sqlite3 *db, const char *sql,
+	int (*callback)(void*,int,char**,char**), void *arg,
+	char **errmsg) {
+	return p_sqlite3_exec(db, sql, callback, arg, errmsg);
+}
+static void sqlite3_free(void *p) { p_sqlite3_free(p); }
+static int sqlite3_prepare_v2(sqlite3 *db, const char *sql,
+	int nbyte, sqlite3_stmt **stmt, const char **tail) {
+	return p_sqlite3_prepare_v2(db, sql, nbyte, stmt, tail);
+}
+static int sqlite3_step(sqlite3_stmt *stmt) {
+	return p_sqlite3_step(stmt);
+}
+static int sqlite3_finalize(sqlite3_stmt *stmt) {
+	return p_sqlite3_finalize(stmt);
+}
+static const unsigned char *sqlite3_column_text(
+	sqlite3_stmt *stmt, int col) {
+	return p_sqlite3_column_text(stmt, col);
+}
+static const char *sqlite3_errmsg(sqlite3 *db) {
+	if (!db || !p_sqlite3_errmsg) return "libsqlite3がありません";
+	return p_sqlite3_errmsg(db);
+}
+static int sqlite3_reset(sqlite3_stmt *stmt) {
+	return p_sqlite3_reset(stmt);
+}
+static int sqlite3_clear_bindings(sqlite3_stmt *stmt) {
+	return p_sqlite3_clear_bindings(stmt);
+}
 static int bind_text_transient(sqlite3_stmt *stmt, int idx,
 	const char *text, int n) {
-	return sqlite3_bind_text(stmt, idx, text, n,
+	return p_sqlite3_bind_text(stmt, idx, text, n,
 		(void (*)(void *))-1);
 }
 */

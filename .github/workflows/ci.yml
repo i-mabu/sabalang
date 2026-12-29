@@ -241,7 +241,8 @@ jobs:
           cache: npm
           cache-dependency-path: runtimes/typescript/package-lock.json
       - name: Compile IR sample
-        run: PYTHONPATH=src python -m sabalang.cli compile examples/ir-bot.saba --out /tmp/ir-bot.ir.json
+        run: |
+          PYTHONPATH=src python -m sabalang.cli compile examples/ir-bot.saba --out /tmp/ir-bot.ir.json
           PYTHONPATH=src python -m sabalang.cli compile examples/ir-v5-bot.saba --out /tmp/ir-v5-bot.ir.json
       - name: Run TypeScript runtime
         working-directory: runtimes/typescript
@@ -280,7 +281,8 @@ jobs:
         with:
           node-version: "22"
       - name: Compile IR sample
-        run: PYTHONPATH=src python -m sabalang.cli compile examples/ir-bot.saba --out /tmp/ir-bot.ir.json
+        run: |
+          PYTHONPATH=src python -m sabalang.cli compile examples/ir-bot.saba --out /tmp/ir-bot.ir.json
           PYTHONPATH=src python -m sabalang.cli compile examples/ir-v5-bot.saba --out /tmp/ir-v5-bot.ir.json
       # 💡 外部依存なし（標準ライブラリのみ）でビルドできること
       - name: Build C# runtime
@@ -333,7 +335,8 @@ jobs:
         with:
           node-version: "22"
       - name: Compile IR sample
-        run: PYTHONPATH=src python -m sabalang.cli compile examples/ir-bot.saba --out /tmp/ir-bot.ir.json
+        run: |
+          PYTHONPATH=src python -m sabalang.cli compile examples/ir-bot.saba --out /tmp/ir-bot.ir.json
           PYTHONPATH=src python -m sabalang.cli compile examples/ir-v5-bot.saba --out /tmp/ir-v5-bot.ir.json
       # 💡 外部依存なし（JDK標準ライブラリのみ）でコンパイルできること
       - name: Compile Java runtime
@@ -383,7 +386,8 @@ jobs:
         with:
           node-version: "22"
       - name: Compile IR sample
-        run: PYTHONPATH=src python -m sabalang.cli compile examples/ir-bot.saba --out /tmp/ir-bot.ir.json
+        run: |
+          PYTHONPATH=src python -m sabalang.cli compile examples/ir-bot.saba --out /tmp/ir-bot.ir.json
           PYTHONPATH=src python -m sabalang.cli compile examples/ir-v5-bot.saba --out /tmp/ir-v5-bot.ir.json
       # 💡 dry-run単体は外部クレートなしでビルドできること
       - name: Build Rust dry-run runtime
