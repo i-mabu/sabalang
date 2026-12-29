@@ -1,110 +1,45 @@
 // 📌 中間表現のTypeScript実行系（VM）
 // 💡 意味論とdry-runアクション形式はNode.js実行系
-// （runtimes/node/saba-vm.mjs）とそろえる。
-// 安全機構: 任意コード実行・無制限ファイル/ネットワーク・
-// プロセス起動・環境変数/トークン読み取りの逃げ道は入れない。
-// トークンは実接続時にランタイムだけが環境から読む（discord.ts）。
-import {existsSync, readFileSync, writeFileSync} from 'node:fs';
-import {IR_FORMAT, MAX_STEPS, SUPPORTED_IR_VERSIONS} from './types.js';
+// （runtimes/node/saba-vm.mjs）と同一に保つ。IR v5の
+// ホスト境界（env・http・Discord操作・session・招待・添付・
+// 共有store）もPython参照実装と同じ意味論で扱う。
+// 内部はIRのJSON動的値をそのまま扱うため型検査を止め、
+// 公開APIの型はtypes.tsと各export署名で示す。
+// @ts-nocheck
+import {
+  chmodSync, existsSync, mkdirSync, readFileSync, renameSync,
+  statSync, writeFileSync,
+} from 'node:fs';
+import {createRequire} from 'node:module';
+import {dirname, resolve, sep} from 'node:path';
+import {Worker} from 'node:worker_threads';
+import {IR_FORMAT, MAX_STEPS, SUPPORTED_IR_VERSIONS}
+  from './types.js';
+import {isSecretEnvName} from './restrictions.js';
 import type {
-  Action,
-  ButtonPayload,
-  EmbedPayload,
-  HistoryEntry,
-  IrContext,
-  IrExpr,
-  IrPayload,
-  IrProgram,
-  IrStmt,
-  MessageAction,
-  MessagePayload,
-  PollPayload,
-  SelectPayload,
-  ReminderRecord,
-  Value,
+  Action, IrContext, IrProgram, ReminderRecord, Value,
 } from './types.js';
+
+export {isSecretEnvName};
+
+/** ホスト組み込み・actionの受け口（実接続側が渡す）。 */
+export type HostCallback = (
+  name: string,
+  args: Value[],
+  extra: {options?: Record<string, Value>; payload?: Value},
+  line: number,
+) => Value;
 
 /** IrVmのホスト向け設定。プログラムからは見えない。 */
 export interface IrVmOptions {
-  /**
-   * store・history・未実行リマインダーの保存先ファイル。
-   * ホストが指定した場合だけ実行系が読み書きする。
-   */
+  /** Bot専用storeの保存先（JSONまたはSQLite）。 */
   storePath?: string | null;
-}
-
-// 💡 メンション無効化は全実行系で共通の安全側既定値
-function neutralizeMentions(text: string, allow: string[] = []): string {
-  if (!allow.includes('everyone')) {
-    text = text.replaceAll('@everyone', '@ everyone');
-  }
-  if (!allow.includes('here') && !allow.includes('everyone')) {
-    text = text.replaceAll('@here', '@ here');
-  }
-  return text;
-}
-
-class Stop extends Error {}
-class Break extends Error {}
-class Continue extends Error {}
-class ThrowValue extends Error {
-  readonly value: Value;
-  constructor(value: Value) {
-    super('throw');
-    this.value = value;
-  }
-}
-class ReturnValue extends Error {
-  readonly value: Value;
-  constructor(value: Value) {
-    super('return');
-    this.value = value;
-  }
-}
-
-// 💡 打ち間違いの候補（近い名前が1件だけある場合）
-function suggestion(name: string, candidates: string[]): string {
-  const dist = (a: string, b: string): number => {
-    const dp: number[][] = Array.from({length: a.length + 1}, (_, i) => [
-      i,
-      ...Array<number>(b.length).fill(0),
-    ]);
-    for (let j = 0; j <= b.length; j += 1) dp[0]![j] = j;
-    for (let i = 1; i <= a.length; i += 1) {
-      for (let j = 1; j <= b.length; j += 1) {
-        dp[i]![j] = Math.min(
-          dp[i - 1]![j]! + 1,
-          dp[i]![j - 1]! + 1,
-          dp[i - 1]![j - 1]! + (a[i - 1] === b[j - 1] ? 0 : 1),
-        );
-      }
-    }
-    return dp[a.length]![b.length]!;
-  };
-  const close = [...new Set(candidates)].filter(
-    (c) => dist(name, c) <= Math.max(1, name.length / 3),
-  );
-  return close.length === 1 ? `もしかして ${close[0]} ですか。` : '';
-}
-
-// 💡 値の文字列化（Python実行系とそろえる）
-function toText(value: Value): string {
-  if (value === null || value === undefined) return '';
-  return String(value);
-}
-
-// 💡 プロトタイプ汚染とコンストラクタ経由の逃げ道を塞ぐ
-const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-
-function isRecord(value: Value): value is Record<string, Value> {
-  return typeof value === 'object' && value !== null;
-}
-
-function readKey(target: Value, name: string): Value {
-  if (target === null || target === undefined) return null;
-  if (FORBIDDEN_KEYS.has(name)) return null;
-  const value = (target as Record<string, Value>)[name];
-  return value ?? null;
+  /** 共有項目とenv上書きの保存先。 */
+  sharedStorePath?: string | null;
+  /** 実接続のホスト受け口。dry-runでは渡さない。 */
+  host?: HostCallback | null;
+  /** 実環境。ホストが明示した場合だけ読む。 */
+  environ?: Record<string, string | undefined>;
 }
 
 /**
@@ -112,12 +47,12 @@ function readKey(target: Value, name: string): Value {
  * 古い実行系が新しいIRを黙って誤実行しないようにする。
  */
 export function parseIr(data: unknown): IrProgram {
-  if (!isRecord(data)) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
     throw new Error(
       '中間表現を読めません。saba compile で作り直してください。',
     );
   }
-  const ir = data as unknown as IrProgram;
+  const ir = data as IrProgram;
   if (ir.format !== IR_FORMAT) {
     throw new Error(`中間表現の形式が違います: ${String(ir.format)}`);
   }
@@ -131,13 +66,1031 @@ export function parseIr(data: unknown): IrProgram {
   return ir;
 }
 
-/** IRを実行するVM。アクションを積み、ホストがDiscordへ反映する。 */
+function neutralizeMentions(text, allow = []) {
+  if (!allow.includes("everyone")) {
+    text = text.replaceAll("@everyone", "@ everyone");
+  }
+  if (!allow.includes("here") && !allow.includes("everyone")) {
+    text = text.replaceAll("@here", "@ here");
+  }
+  return text;
+}
+
+
+
+export function embedRecord(embed) {
+  const text = (value) => value == null ? "" : String(value);
+  const color = typeof embed?.color === "number"
+    ? "#" + (embed.color & 0xffffff).toString(16)
+      .padStart(6, "0").toUpperCase() : "";
+  const fields = (embed?.fields ?? []).map((field) => ({
+    name: text(field.name), value: text(field.value),
+    inline: Boolean(field.inline),
+  }));
+  const stamp = embed?.timestamp;
+  return {
+    title: text(embed?.title),
+    description: text(embed?.description),
+    url: text(embed?.url),
+    type: text(embed?.data?.type ?? embed?.type),
+    color,
+    timestamp: stamp instanceof Date ? stamp.toISOString()
+      : text(stamp),
+    footer: text(embed?.footer?.text),
+    footer_icon: text(embed?.footer?.iconURL ??
+      embed?.footer?.icon_url),
+    author: text(embed?.author?.name),
+    author_url: text(embed?.author?.url),
+    author_icon: text(embed?.author?.iconURL ??
+      embed?.author?.icon_url),
+    thumbnail: text(embed?.thumbnail?.url),
+    thumbnail_width: Number(embed?.thumbnail?.width ?? 0),
+    thumbnail_height: Number(embed?.thumbnail?.height ?? 0),
+    image: text(embed?.image?.url),
+    image_width: Number(embed?.image?.width ?? 0),
+    image_height: Number(embed?.image?.height ?? 0),
+    video: text(embed?.video?.url),
+    provider: text(embed?.provider?.name),
+    provider_url: text(embed?.provider?.url),
+    fields,
+    field_count: fields.length,
+  };
+}
+
+
+class Stop extends Error {}
+class Break extends Error {}
+class Continue extends Error {}
+class ThrowValue extends Error {
+  constructor(value) { super("throw"); this.value = value; }
+}
+// 💡 打ち間違いの候補（近い名前が1件だけある場合）
+function suggestion(name, candidates) {
+  const dist = (a, b) => {
+    const dp = Array.from({ length: a.length + 1 },
+      (_, i) => [i, ...Array(b.length).fill(0)]);
+    for (let j = 0; j <= b.length; j += 1) dp[0][j] = j;
+    for (let i = 1; i <= a.length; i += 1) {
+      for (let j = 1; j <= b.length; j += 1) {
+        dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1,
+          dp[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      }
+    }
+    return dp[a.length][b.length];
+  };
+  const close = [...new Set(candidates)]
+    .filter((c) => dist(name, c) <= Math.max(1, name.length / 3));
+  return close.length === 1 ? `もしかして ${close[0]} ですか。` : "";
+}
+class ReturnValue extends Error {
+  constructor(value) { super("return"); this.value = value; }
+}
+
+// 💡 日本語エラー（純粋組み込みの汎用エラーと区別する印付き）
+export function sabaError(message, line = null) {
+  const error = new Error(
+    line == null ? message : `${message}（${line}行目）`);
+  error.saba = true;
+  return error;
+}
+
+// 💡 値の文字列化（Python実行系とそろえる）
+function pyRepr(value) {
+  if (value === null || value === undefined) return "None";
+  if (value === true) return "True";
+  if (value === false) return "False";
+  if (typeof value === "string") {
+    return `'${value.replaceAll("\\", "\\\\")
+      .replaceAll("'", "\\'").replaceAll("\n", "\\n")
+      .replaceAll("\r", "\\r").replaceAll("\t", "\\t")}'`;
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map(pyRepr).join(", ")}]`;
+  }
+  if (typeof value === "object") {
+    const items = Object.entries(value)
+      .map(([k, v]) => `${pyRepr(k)}: ${pyRepr(v)}`);
+    return `{${items.join(", ")}}`;
+  }
+  return String(value);
+}
+export function toText(value) {
+  if (value === null || value === undefined) return "";
+  if (value === true) return "true";
+  if (value === false) return "false";
+  if (typeof value === "object") return pyRepr(value);
+  return String(value);
+}
+
+// 💡 Pythonの真偽判定（空リスト・空レコードも偽）
+function pyTruthy(value) {
+  if (value === null || value === undefined || value === false) {
+    return false;
+  }
+  if (typeof value === "number") return value !== 0;
+  if (typeof value === "string" || Array.isArray(value)) {
+    return value.length > 0;
+  }
+  if (typeof value === "object") {
+    return Object.keys(value).length > 0;
+  }
+  return Boolean(value);
+}
+
+// 💡 Pythonの型名（型エラーの文面用）
+function pyType(value) {
+  if (value === null || value === undefined) return "NoneType";
+  if (typeof value === "boolean") return "bool";
+  if (typeof value === "number") {
+    return Number.isInteger(value) ? "int" : "float";
+  }
+  if (typeof value === "string") return "str";
+  if (Array.isArray(value)) return "list";
+  return "dict";
+}
+function isNumberLike(value) {
+  return typeof value === "number" || typeof value === "boolean";
+}
+function numValue(value) {
+  return typeof value === "boolean" ? (value ? 1 : 0) : value;
+}
+
+// 💡 Pythonの等値（リスト・レコードは中身で比べる）
+function pyEqual(left, right) {
+  if (isNumberLike(left) && isNumberLike(right)) {
+    return numValue(left) === numValue(right);
+  }
+  if (Array.isArray(left) && Array.isArray(right)) {
+    return left.length === right.length &&
+      left.every((v, i) => pyEqual(v, right[i]));
+  }
+  if (left && right && typeof left === "object" &&
+      typeof right === "object" &&
+      !Array.isArray(left) && !Array.isArray(right)) {
+    const keys = Object.keys(left);
+    return keys.length === Object.keys(right).length &&
+      keys.every((k) => Object.hasOwn(right, k) &&
+        pyEqual(left[k], right[k]));
+  }
+  return left === right;
+}
+
+// 💡 Pythonの比較（型が合わない組み合わせはエラー）
+function pyCompare(op, left, right) {
+  const comparable = (isNumberLike(left) && isNumberLike(right)) ||
+    (typeof left === "string" && typeof right === "string") ||
+    (Array.isArray(left) && Array.isArray(right));
+  if (!comparable) {
+    throw new Error(
+      `'${op}' not supported between instances of ` +
+      `'${pyType(left)}' and '${pyType(right)}'`);
+  }
+  if (Array.isArray(left)) {
+    for (let i = 0; i < Math.min(left.length, right.length);
+        i += 1) {
+      if (!pyEqual(left[i], right[i])) {
+        return pyCompare(op, left[i], right[i]);
+      }
+    }
+    return pyCompare(op, left.length, right.length);
+  }
+  const a = numValue(left);
+  const b = numValue(right);
+  if (op === "<") return a < b;
+  if (op === "<=") return a <= b;
+  if (op === ">") return a > b;
+  return a >= b;
+}
+
+// 💡 Pythonの算術（文字列・リストの連結と繰り返しを含む）
+function pyBinary(op, left, right) {
+  const fail = () => {
+    throw new Error(
+      `unsupported operand type(s) for ${op}: ` +
+      `'${pyType(left)}' and '${pyType(right)}'`);
+  };
+  if (op === "+") {
+    if (isNumberLike(left) && isNumberLike(right)) {
+      return numValue(left) + numValue(right);
+    }
+    if (typeof left === "string" && typeof right === "string") {
+      return left + right;
+    }
+    if (Array.isArray(left) && Array.isArray(right)) {
+      return [...left, ...right];
+    }
+    fail();
+  }
+  if (op === "*") {
+    if (isNumberLike(left) && isNumberLike(right)) {
+      return numValue(left) * numValue(right);
+    }
+    const repeat = (items, count) => {
+      if (!Number.isInteger(numValue(count))) fail();
+      const n = Math.max(0, numValue(count));
+      if (typeof items === "string") return items.repeat(n);
+      return Array.from({length: n}, () => items).flat();
+    };
+    if ((typeof left === "string" || Array.isArray(left)) &&
+        isNumberLike(right)) return repeat(left, right);
+    if (isNumberLike(left) &&
+        (typeof right === "string" || Array.isArray(right))) {
+      return repeat(right, left);
+    }
+    fail();
+  }
+  if (!isNumberLike(left) || !isNumberLike(right)) fail();
+  const a = numValue(left);
+  const b = numValue(right);
+  if (op === "-") return a - b;
+  if (op === "/") {
+    if (b === 0) throw new Error("division by zero");
+    return a / b;
+  }
+  if (op === "%") {
+    if (b === 0) throw new Error("integer division or modulo by zero");
+    return ((a % b) + b) % b;
+  }
+  throw sabaError(`中間表現の演算子に対応していません: ${op}`);
+}
+
+// 💡 プロトタイプ汚染を避けて自前の項目として書く
+function setKey(target, key, value) {
+  if (key === "__proto__" || key === "constructor" ||
+      key === "prototype") {
+    Object.defineProperty(target, key, {
+      value, writable: true, enumerable: true, configurable: true});
+  } else {
+    target[key] = value;
+  }
+}
+function getKey(target, key) {
+  if (target === null || target === undefined) return null;
+  if (typeof target === "object" &&
+      (key === "__proto__" || key === "constructor" ||
+       key === "prototype") &&
+      !Object.hasOwn(target, key)) {
+    return null;
+  }
+  const value = target[key];
+  return value === undefined ? null : value;
+}
+
+// 📌 IR v5のホスト境界（Python版HOST_BUILTINSと同じ一覧）
+export const HOST_BUILTINS = new Set([
+  "env", "env_list", "env_set", "env_clear", "env_list_add",
+  "env_list_remove", "env_list_reset",
+  "http_get", "http_post", "http_put", "http_patch",
+  "http_delete", "http_head", "http_request",
+  "find_channel", "find_role", "find_member", "fetch_member",
+  "search_members", "list_members", "role_members", "list_roles",
+  "search_roles", "list_channels", "search_channels",
+  "list_categories", "fetch_message", "fetch_messages",
+  "search_messages", "purge_messages", "create_channel",
+  "create_role", "create_dm", "open_dm", "create_invite",
+  "list_invites", "create_webhook", "list_webhooks",
+  "create_thread", "create_forum_post", "list_threads",
+  "find_thread", "create_forum_tag", "list_forum_tags",
+  "start_stage", "stage_instance", "create_scheduled_event",
+  "list_scheduled_events", "find_scheduled_event",
+  "fetch_audit_logs", "create_automod_rule",
+  "list_automod_rules", "create_emoji", "list_emojis",
+  "find_emoji", "create_sticker", "list_stickers",
+  "find_sticker", "create_soundboard_sound",
+  "list_soundboard_sounds", "find_soundboard_sound",
+  "local_file", "spoiler_file", "download_attachment",
+  "first_attachment", "reaction_users", "list_reaction_users",
+  "guild_emoji", "emoji_mention", "has_permission",
+  "has_any_permission", "has_all_permissions",
+  "member_permissions", "bot_permissions", "has_role",
+  "has_any_role", "has_all_roles", "is_owner",
+  "is_administrator", "is_bot_owner", "bot_owner_ids",
+  "list_channel_overwrites", "channel_overwrite",
+  "session_set", "session_get", "session_exists",
+  "session_delete", "session_keys", "invite_join",
+  "invite_leave", "invite_snapshot", "invite_stats",
+  "invite_stats_for", "store_entries", "store_sum",
+  "store_count", "top_members",
+]);
+
+// 💡 アクションへ載せる安全な要約（秘密値の垂れ流し防止）
+function hostSummary(value) {
+  if (Array.isArray(value)) return value.map(hostSummary);
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (["token", "authorization", "bearer", "secret"]
+          .includes(k)) continue;
+      setKey(out, k, hostSummary(v));
+    }
+    return out;
+  }
+  if (value === null || ["string", "number", "boolean"]
+      .includes(typeof value)) return value;
+  return toText(value);
+}
+
+// 📌 環境変数の上書き状態（Python版env_configと同じ形）
+function emptyEnvOverride() {
+  return {has_set: false, set: "", add: [], remove: []};
+}
+function normalizeEnvOverride(raw) {
+  if (raw === null || raw === undefined) return emptyEnvOverride();
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const hasSet = raw.has_set ?? false;
+  const value = raw.set ?? "";
+  const add = raw.add ?? [];
+  const remove = raw.remove ?? [];
+  if (typeof hasSet !== "boolean" || typeof value !== "string" ||
+      value.length > 4000) return null;
+  for (const items of [add, remove]) {
+    if (!Array.isArray(items) || items.length > 1000 ||
+        items.some((item) => typeof item !== "string" || !item ||
+          item.length > 200)) return null;
+  }
+  const uniqueAdd = [...new Set(add)];
+  const uniqueRemove = [...new Set(remove)]
+    .filter((item) => !uniqueAdd.includes(item));
+  return {has_set: hasSet, set: value,
+    add: uniqueAdd, remove: uniqueRemove};
+}
+function parseEnvList(value) {
+  return String(value ?? "").trim().split(/[,\s]+/).filter(Boolean);
+}
+function effectiveEnvList(base, state) {
+  const removed = new Set(state.remove ?? []);
+  const result = [...new Set(base)]
+    .filter((item) => !removed.has(item));
+  for (const item of state.add ?? []) {
+    if (!result.includes(item)) result.push(item);
+  }
+  return result;
+}
+
+// 📌 外部HTTP通信（Python版http_clientと同じ安全側の既定値）
+// 🔐 https既定・許可ホストだけ・IP直接指定とローカル宛先は拒否。
+// 🔐 allow_localのループバック完全一致だけが例外
+const HTTP_METHODS = new Set(
+  ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"]);
+const HTTP_HOST_NAME =
+  /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/;
+const HTTP_FORBIDDEN_HEADERS = new Set([
+  "host", "content-length", "connection", "transfer-encoding",
+  "proxy-authorization", "proxy-connection", "te", "trailer",
+  "upgrade", "expect"]);
+
+function hostAllowed(host, patterns) {
+  const lowered = host.trim().toLowerCase().replace(/\.$/, "");
+  for (const pattern of patterns ?? []) {
+    const entry = String(pattern).trim().toLowerCase();
+    if (entry.startsWith("*.")) {
+      if (lowered.endsWith(entry.slice(1)) &&
+          lowered !== entry.slice(2)) return true;
+    } else if (lowered === entry) return true;
+  }
+  return false;
+}
+
+// 💡 IPアドレスかどうかと種類（IPv4・IPv6の簡易判定）
+function parseIp(host) {
+  const v4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (v4) {
+    const parts = v4.slice(1).map(Number);
+    if (parts.some((p) => p > 255)) return null;
+    return {version: 4, parts, text: parts.join(".")};
+  }
+  if (host.includes(":")) {
+    // 💡 IPv6は圧縮形を展開して判定する
+    let text = host.toLowerCase();
+    const zone = text.indexOf("%");
+    if (zone >= 0) text = text.slice(0, zone);
+    const halves = text.split("::");
+    if (halves.length > 2) return null;
+    const expand = (part) => part === "" ? [] : part.split(":");
+    let groups;
+    if (halves.length === 2) {
+      const left = expand(halves[0]);
+      const right = expand(halves[1]);
+      if (left.length + right.length > 7) return null;
+      groups = [...left,
+        ...Array(8 - left.length - right.length).fill("0"),
+        ...right];
+    } else {
+      groups = expand(text);
+      if (groups.length !== 8) return null;
+    }
+    const values = [];
+    for (const group of groups) {
+      if (group.includes(".")) {
+        const tail = parseIp(group);
+        if (!tail || tail.version !== 4) return null;
+        values.push((tail.parts[0] << 8) | tail.parts[1],
+          (tail.parts[2] << 8) | tail.parts[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(group)) return null;
+        values.push(Number.parseInt(group, 16));
+      }
+    }
+    if (values.length !== 8) return null;
+    return {version: 6, parts: values, text: host.toLowerCase()};
+  }
+  return null;
+}
+function isLoopbackIp(ip) {
+  if (!ip) return false;
+  if (ip.version === 4) return ip.parts[0] === 127;
+  return ip.parts.every((p, i) => p === (i === 7 ? 1 : 0));
+}
+function isPublicIp(ip) {
+  if (!ip) return false;
+  if (ip.version === 6) {
+    const [a, b] = ip.parts;
+    // 🔐 グローバルユニキャスト2000::/3だけ。文書用2001:db8::/32と
+    // 🔐 IPv4埋め込み形は公開先として扱わない
+    if ((a & 0xe000) !== 0x2000) return false;
+    if (a === 0x2001 && b === 0x0db8) return false;
+    return true;
+  }
+  const [a, b, c] = ip.parts;
+  if (a === 0 || a === 10 || a === 127) return false;
+  if (a === 100 && b >= 64 && b <= 127) return false;
+  if (a === 169 && b === 254) return false;
+  if (a === 172 && b >= 16 && b <= 31) return false;
+  if (a === 192 && b === 0 && c === 0) return false;
+  if (a === 192 && b === 0 && c === 2) return false;
+  if (a === 192 && b === 88 && c === 99) return false;
+  if (a === 192 && b === 168) return false;
+  if (a === 198 && (b === 18 || b === 19)) return false;
+  if (a === 198 && b === 51 && c === 100) return false;
+  if (a === 203 && b === 0 && c === 113) return false;
+  if (a >= 224) return false;
+  return true;
+}
+function parseAllowLocal(entry) {
+  const text = String(entry).trim().toLowerCase();
+  if (!text || text.includes("*") || text.includes("/") ||
+      text.includes("@")) return null;
+  let host;
+  let portText;
+  if (text.startsWith("[")) {
+    const closing = text.indexOf("]");
+    if (closing < 0 || text[closing + 1] !== ":") return null;
+    host = text.slice(1, closing);
+    portText = text.slice(closing + 2);
+  } else {
+    const at = text.lastIndexOf(":");
+    if (at < 0) return null;
+    host = text.slice(0, at);
+    portText = text.slice(at + 1);
+  }
+  if (!/^\d+$/.test(portText)) return null;
+  const port = Number(portText);
+  if (port < 1 || port > 65535) return null;
+  host = host.replace(/\.$/, "");
+  if (host === "localhost") return [host, port];
+  const ip = parseIp(host);
+  if (!ip || !isLoopbackIp(ip)) return null;
+  return [ip.version === 6 ? "::1" : ip.text, port];
+}
+function localAllowed(host, port, entries) {
+  let lowered = host.trim().toLowerCase().replace(/\.$/, "");
+  const ip = parseIp(lowered);
+  if (ip && ip.version === 6 && isLoopbackIp(ip)) lowered = "::1";
+  else if (ip) lowered = ip.text;
+  return (entries ?? []).some((entry) => {
+    const parsed = parseAllowLocal(entry);
+    return parsed && parsed[0] === lowered && parsed[1] === port;
+  });
+}
+function isLocalHost(host) {
+  if (host === "localhost" || host.endsWith(".localhost")) {
+    return true;
+  }
+  return isLoopbackIp(parseIp(host));
+}
+
+// 💡 URLの形と送信先を検査する（dry-runでも必ず行う）
+export function validateHttpUrl(url, allowHosts, allowHttp = false,
+    line = null, allowLocal = []) {
+  const fail = (message) => {
+    throw sabaError(message, line);
+  };
+  if (typeof url !== "string" || !url.trim() || url.length > 2048) {
+    fail("http のURLは2048文字以内の文字列にしてください。");
+  }
+  if (/[\x00-\x1f]/.test(url)) {
+    fail("http のURLに制御文字は使えません。");
+  }
+  let parts;
+  try {
+    parts = new URL(url.trim());
+  } catch {
+    fail("http のURLは https:// で始めてください。");
+  }
+  const scheme = parts.protocol.replace(/:$/, "").toLowerCase();
+  if (!["https", "http"].includes(scheme)) {
+    fail("http のURLは https:// で始めてください。");
+  }
+  if (parts.username || parts.password) {
+    fail("http のURLに認証情報を埋め込めません。");
+  }
+  const host = parts.hostname.toLowerCase().replace(/\.$/, "")
+    .replace(/^\[(.*)\]$/, "$1");
+  if (!host) fail("http のURLにホストがありません。");
+  const port = parts.port === "" ? null : Number(parts.port);
+  if (port !== null && (!Number.isInteger(port) ||
+      port < 0 || port > 65535)) {
+    fail("http のURLのポートが正しくありません。");
+  }
+  const expectedPort = scheme === "https" ? 443 : 80;
+  const effectivePort = port ?? expectedPort;
+  if (isLocalHost(host)) {
+    if (localAllowed(host, effectivePort, allowLocal)) return parts;
+    fail("http の送信先にローカルなホストは使えません。" +
+      "同一マシンのサービスへつなぐ場合は、bot 宣言の " +
+      "http に allow_local \"127.0.0.1:11434\" のように" +
+      "ホスト:ポートを明示してください" +
+      "（許可したポート以外へは送れません）。");
+  }
+  if (scheme === "http" && !allowHttp) {
+    fail("http:// は既定で使えません。bot 宣言の http に " +
+      "allow_http を書いた場合だけ使えます。");
+  }
+  if ([".local", ".internal", ".home", ".lan"]
+      .some((suffix) => host.endsWith(suffix))) {
+    fail("http の送信先にローカルなホストは使えません。");
+  }
+  if (parseIp(host)) {
+    fail("http の送信先はIPアドレスではなく、許可した" +
+      "ホスト名で書いてください。同一マシンへは " +
+      "allow_local でループバックを指定してください。");
+  }
+  if (!HTTP_HOST_NAME.test(host)) {
+    fail("http のホスト名が正しくありません。");
+  }
+  if (!(allowHosts ?? []).length) {
+    fail("外部HTTPを使うには、bot 宣言に http { allow " +
+      "\"api.example.com\" } のように許可先が必要です。");
+  }
+  if (!hostAllowed(host, allowHosts)) {
+    fail(`http の送信先 ${host} は許可されていません。` +
+      "bot 宣言の http allow へ追加してください。");
+  }
+  if (port !== null && port !== expectedPort) {
+    fail(`http のポートは ${expectedPort} だけ使えます。`);
+  }
+  return parts;
+}
+
+function cleanHttpHeaders(raw, line) {
+  const headers = {};
+  if (raw === null || raw === undefined) return headers;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw sabaError("http の headers はレコードにしてください。", line);
+  }
+  if (Object.keys(raw).length > 20) {
+    throw sabaError("http の headers は20件までです。", line);
+  }
+  for (const [key, value] of Object.entries(raw)) {
+    const name = String(key).trim();
+    const text = toText(value);
+    if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name)) {
+      throw sabaError(
+        `http のヘッダー名 ${name} が正しくありません。`, line);
+    }
+    if (HTTP_FORBIDDEN_HEADERS.has(name.toLowerCase())) {
+      throw sabaError(`http のヘッダー ${name} は指定できません。`, line);
+    }
+    if (text.length > 4096 || /[\x00-\x1f]/.test(text)) {
+      throw sabaError(
+        "http のヘッダー値が長すぎるか、制御文字を" +
+        "含んでいます。", line);
+    }
+    headers[name] = text;
+  }
+  return headers;
+}
+
+// 🔐 認証ヘッダーは環境変数からだけ作り、値は外へ出さない
+function envHttpHeaders(options, environ, line) {
+  const headers = {};
+  const namePattern = /^[A-Z][A-Z0-9_]{0,63}$/;
+  if (options.bearer_env !== null &&
+      options.bearer_env !== undefined) {
+    const name = String(options.bearer_env);
+    if (!namePattern.test(name)) {
+      throw sabaError(
+        "bearer_env には環境変数名（大文字・数字・_）を" +
+        "書いてください。", line);
+    }
+    const value = environ[name] ?? "";
+    if (!value) {
+      throw sabaError(`環境変数 ${name} が設定されていません。`, line);
+    }
+    headers.Authorization = `Bearer ${value}`;
+  }
+  if (options.header_env !== null &&
+      options.header_env !== undefined) {
+    const raw = options.header_env;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw) ||
+        Object.keys(raw).length > 5) {
+      throw sabaError(
+        "header_env は {\"X-Api-Key\": \"ENV_NAME\"} の" +
+        "レコードにしてください。", line);
+    }
+    for (const [headerName, envName] of Object.entries(raw)) {
+      const envText = String(envName);
+      if (!namePattern.test(envText)) {
+        throw sabaError(
+          "header_env の値には環境変数名を書いてください。", line);
+      }
+      const value = environ[envText] ?? "";
+      if (!value) {
+        throw sabaError(
+          `環境変数 ${envText} が設定されていません。`, line);
+      }
+      Object.assign(headers,
+        cleanHttpHeaders({[headerName]: value}, line));
+    }
+  }
+  return headers;
+}
+
+// 💡 送信前の検査を済ませたリクエスト記述を返す
+function prepareHttpRequest(method, url, options, bot, environ, line) {
+  const opts = {...(options ?? {})};
+  const allowedKeys = new Set([
+    "headers", "body", "json", "timeout", "max_bytes",
+    "follow_redirects", "bearer_env", "header_env", "query"]);
+  for (const key of Object.keys(opts)) {
+    if (!allowedKeys.has(key)) {
+      throw sabaError(
+        `http のオプションに ${key} は書けません。使えるのは ` +
+        [...allowedKeys].sort().join("、") + " です。", line);
+    }
+  }
+  const verb = String(method).toUpperCase();
+  if (!HTTP_METHODS.has(verb)) {
+    throw sabaError(
+      "http のメソッドは GET、POST、PUT、PATCH、DELETE、" +
+      "HEAD のどれかです。", line);
+  }
+  const parts = validateHttpUrl(url, bot.http_allow_hosts ?? [],
+    Boolean(bot.http_allow_http), line, bot.http_allow_local ?? []);
+  const timeout = opts.timeout ?? bot.http_timeout ?? 5.0;
+  if (typeof timeout !== "number" || !(timeout >= 0.1 &&
+      timeout <= 30)) {
+    throw sabaError("http の timeout は0.1〜30秒にしてください。", line);
+  }
+  const maxBytes = opts.max_bytes ?? bot.http_max_bytes ?? 262144;
+  if (typeof maxBytes !== "number" ||
+      !Number.isInteger(maxBytes) ||
+      maxBytes < 1024 || maxBytes > 1048576) {
+    throw sabaError(
+      "http の max_bytes は1024〜1048576にしてください。", line);
+  }
+  const headers = cleanHttpHeaders(opts.headers, line);
+  Object.assign(headers, envHttpHeaders(opts, environ, line));
+  headers["User-Agent"] ??= "SabaLang/0.36.0";
+  headers.Accept ??= "application/json, text/plain, */*";
+  let body = null;
+  if ("json" in opts && "body" in opts) {
+    throw sabaError(
+      "http の body と json はどちらか1つだけ書けます。", line);
+  }
+  if ("json" in opts) {
+    body = JSON.stringify(opts.json ?? null);
+    headers["Content-Type"] ??= "application/json";
+  } else if ("body" in opts && opts.body !== null &&
+      opts.body !== undefined) {
+    if (typeof opts.body !== "string") {
+      throw sabaError(
+        "http の body は文字列にしてください。レコードは " +
+        "json に書いてください。", line);
+    }
+    body = opts.body;
+  }
+  if (body !== null &&
+      Buffer.byteLength(body, "utf-8") > 65536) {
+    throw sabaError(
+      "http の送信内容は65536バイトまでにしてください。", line);
+  }
+  if (["GET", "HEAD"].includes(verb) && body !== null) {
+    throw sabaError(
+      `http の ${verb} には body / json を書けません。`, line);
+  }
+  let target = parts.pathname || "/";
+  let queryText = parts.search.replace(/^\?/, "");
+  if (opts.query !== null && opts.query !== undefined) {
+    if (!opts.query || typeof opts.query !== "object" ||
+        Array.isArray(opts.query) ||
+        Object.keys(opts.query).length > 20) {
+      throw sabaError("http の query はレコードにしてください。", line);
+    }
+    const extra = new URLSearchParams();
+    for (const [k, v] of Object.entries(opts.query)) {
+      if (v !== null && v !== undefined) extra.set(k, toText(v));
+    }
+    queryText = [queryText, extra.toString()].filter(Boolean).join("&");
+  }
+  if (queryText) target = `${target}?${queryText}`;
+  const host = parts.hostname.toLowerCase().replace(/\.$/, "")
+    .replace(/^\[(.*)\]$/, "$1");
+  return {
+    method: verb,
+    url: String(url).trim(),
+    scheme: parts.protocol.replace(/:$/, ""),
+    host,
+    port: parts.port === "" ?
+      (parts.protocol === "https:" ? 443 : 80) : Number(parts.port),
+    target,
+    headers,
+    body,
+    timeout,
+    maxBytes,
+    followRedirects: Boolean(opts.follow_redirects),
+    local: isLocalHost(host),
+  };
+}
+
+// 💡 同期VMから実通信するためのワーカー（解決済みIPへ直接つなぐ）
+// 🔐 名前解決したIPが公開先でなければ送らず、TLS検証は元の名前で行う
+const HTTP_WORKER_SOURCE = `
+const {workerData} = require("node:worker_threads");
+const dns = require("node:dns");
+const http = require("node:http");
+const https = require("node:https");
+const req = workerData.request;
+const view = new Int32Array(workerData.buffer);
+const bytes = new Uint8Array(workerData.buffer);
+function finish(payload) {
+  const text = Buffer.from(JSON.stringify(payload), "utf-8");
+  bytes.set(text.subarray(0, bytes.length - 8), 8);
+  Atomics.store(view, 1, Math.min(text.length, bytes.length - 8));
+  Atomics.store(view, 0, 1);
+  Atomics.notify(view, 0);
+}
+function fail(message) { finish({error: message}); }
+function isPublic(text) {
+  if (text.includes(":")) {
+    const head = text.toLowerCase().split(":")[0];
+    const value = head === "" ? 0 : Number.parseInt(head, 16);
+    if ((value & 0xe000) !== 0x2000) return false;
+    if (value === 0x2001 &&
+        text.toLowerCase().startsWith("2001:db8")) return false;
+    return true;
+  }
+  const p = text.split(".").map(Number);
+  const a = p[0], b = p[1], c = p[2];
+  if (a === 0 || a === 10 || a === 127) return false;
+  if (a === 100 && b >= 64 && b <= 127) return false;
+  if (a === 169 && b === 254) return false;
+  if (a === 172 && b >= 16 && b <= 31) return false;
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return false;
+  if (a === 192 && b === 88 && c === 99) return false;
+  if (a === 192 && b === 168) return false;
+  if (a === 198 && (b === 18 || b === 19)) return false;
+  if (a === 198 && b === 51 && c === 100) return false;
+  if (a === 203 && b === 0 && c === 113) return false;
+  return a < 224;
+}
+function isLoopback(text) {
+  return text === "::1" || text.startsWith("127.");
+}
+const deadline = Date.now() + req.timeout * 1000;
+function send(address, family) {
+  const remaining = Math.max(100, deadline - Date.now());
+  const headers = {...req.headers};
+  let hostHeader = req.host.includes(":") &&
+    !req.host.startsWith("[") ? "[" + req.host + "]" : req.host;
+  const defaultPort = req.scheme === "https" ? 443 : 80;
+  if (req.port !== defaultPort) hostHeader += ":" + req.port;
+  headers.Host = hostHeader;
+  headers.Connection = "close";
+  const body = req.body === null ? null :
+    Buffer.from(req.body, "utf-8");
+  if (body !== null) headers["Content-Length"] = String(body.length);
+  const transport = req.scheme === "https" ? https : http;
+  const request = transport.request({
+    hostname: req.host,
+    port: req.port,
+    path: req.target,
+    method: req.method,
+    headers,
+    servername: req.host,
+    lookup: (hostname, options, callback) => {
+      if (options && options.all) {
+        callback(null, [{address, family}]);
+      } else callback(null, address, family);
+    },
+    timeout: remaining,
+  }, (response) => {
+    const chunks = [];
+    let total = 0;
+    response.on("data", (chunk) => {
+      total += chunk.length;
+      if (total > req.maxBytes) {
+        request.destroy();
+        fail("http の応答が上限（" + req.maxBytes +
+          "バイト）を超えました。max_bytes を上げるか、" +
+          "取得範囲を絞ってください。");
+        return;
+      }
+      chunks.push(chunk);
+    });
+    response.on("end", () => {
+      const responseHeaders = {};
+      for (const [k, v] of Object.entries(response.headers)) {
+        responseHeaders[k.toLowerCase()] =
+          Array.isArray(v) ? v.join(", ") : String(v ?? "");
+      }
+      finish({
+        status: response.statusCode,
+        headers: responseHeaders,
+        body: Buffer.concat(chunks).toString("base64"),
+      });
+    });
+  });
+  request.on("timeout", () => {
+    request.destroy();
+    fail("http の通信がタイムアウトしました。");
+  });
+  request.on("error", (error) => {
+    if (Date.now() >= deadline) {
+      fail("http の通信がタイムアウトしました。");
+    } else {
+      fail("http の通信に失敗しました（" +
+        (error && error.name ? error.name : "不明") +
+        "）。送信先とネットワークを確認してください。");
+    }
+  });
+  if (body !== null) request.write(body);
+  request.end();
+}
+if (/^[0-9.]+$/.test(req.host) || req.host.includes(":")) {
+  send(req.host, req.host.includes(":") ? 6 : 4);
+} else {
+  dns.lookup(req.host, {all: true, verbatim: true},
+    (error, addresses) => {
+      if (error || !addresses || addresses.length === 0) {
+        fail("http の送信先 " + req.host +
+          " を解決できませんでした。");
+        return;
+      }
+      for (const entry of addresses) {
+        const ok = req.local ? isLoopback(entry.address)
+          : isPublic(entry.address);
+        if (!ok) {
+          fail(req.local
+            ? "http の送信先がループバック以外へ解決された" +
+              "ため送りませんでした（SSRF対策）。"
+            : "http の送信先がプライベート・ループバック等の" +
+              "アドレスのため送りませんでした（SSRF対策）。");
+          return;
+        }
+      }
+      send(addresses[0].address, addresses[0].family);
+    });
+}
+`;
+
+function httpSendOnce(request, line) {
+  const capacity = request.maxBytes * 2 + 262144;
+  const buffer = new SharedArrayBuffer(capacity);
+  const view = new Int32Array(buffer);
+  const worker = new Worker(HTTP_WORKER_SOURCE, {
+    eval: true,
+    workerData: {request, buffer},
+  });
+  worker.unref();
+  const waitMs = Math.ceil(request.timeout * 1000) + 2000;
+  const result = Atomics.wait(view, 0, 0, waitMs);
+  if (result === "timed-out") {
+    void worker.terminate();
+    throw sabaError("http の通信がタイムアウトしました。", line);
+  }
+  const length = Atomics.load(view, 1);
+  const text = Buffer.from(
+    new Uint8Array(buffer, 8, length)).toString("utf-8");
+  void worker.terminate();
+  let payload;
+  try {
+    payload = JSON.parse(text);
+  } catch {
+    throw sabaError(
+      "http の通信に失敗しました（不明）。" +
+      "送信先とネットワークを確認してください。", line);
+  }
+  if (payload.error) throw sabaError(payload.error, line);
+  return {
+    status: payload.status,
+    headers: payload.headers ?? {},
+    body: Buffer.from(payload.body ?? "", "base64"),
+  };
+}
+
+function httpResponseRecord(status, headers, body, url) {
+  const text = body.toString("utf-8");
+  let parsed = null;
+  const contentType = headers["content-type"] ?? "";
+  if (contentType.includes("json") ||
+      ["{", "["].includes(text.trimStart().charAt(0))) {
+    try {
+      parsed = text.trim() ? JSON.parse(text) : null;
+    } catch {
+      parsed = null;
+    }
+  }
+  return {
+    status,
+    ok: status >= 200 && status < 300,
+    headers,
+    text,
+    json: parsed,
+    url,
+    bytes: body.length,
+  };
+}
+
+// 💡 検査して送信し、応答レコードを返す（リダイレクト先も再検査）
+function performHttpRequest(method, url, options, bot, environ, line) {
+  let request = prepareHttpRequest(
+    method, url, options, bot, environ, line);
+  const deadline = Date.now() + request.timeout * 1000;
+  for (let redirects = 0; redirects <= 3; redirects += 1) {
+    const {status, headers, body} = httpSendOnce(request, line);
+    const location = headers.location ?? "";
+    if (![301, 302, 303, 307, 308].includes(status) ||
+        !location || !request.followRedirects) {
+      return httpResponseRecord(status, headers, body, request.url);
+    }
+    if (redirects >= 3) {
+      throw sabaError(
+        "http のリダイレクトが3回を超えました。", line);
+    }
+    const nextUrl = new URL(location, request.url).toString();
+    let nextMethod = request.method;
+    const nextOptions = {
+      headers: Object.fromEntries(
+        Object.entries(request.headers).filter(([k]) =>
+          !["authorization", "cookie"].includes(k.toLowerCase()))),
+      timeout: Math.max((deadline - Date.now()) / 1000, 0.1),
+      max_bytes: request.maxBytes,
+      follow_redirects: true,
+    };
+    if (status === 303 ||
+        ([301, 302].includes(status) &&
+         !["GET", "HEAD"].includes(nextMethod))) {
+      nextMethod = "GET";
+    } else if (request.body !== null) {
+      nextOptions.body = request.body;
+    }
+    request = prepareHttpRequest(
+      nextMethod, nextUrl, nextOptions, bot, {}, line);
+  }
+  throw sabaError("http のリダイレクトが多すぎます。", line);
+}
+
 // 💡 純粋な組み込み（文字列・数値・レコード・リスト）
 const PURE_MISSING = Symbol("pure-missing");
-function pureBuiltin(name: string, args: Value[]): Value | typeof PURE_MISSING {
-  const t = (v: Value): string => toText(v);
-  const n = (v: Value): number => Number(v);
-  const roundHalf = (v: number, d: number): number => {
+function pureBuiltin(name, args, state) {
+  const t = (v) => toText(v);
+  // 💡 数値化はPythonのfloat()に寄せ、nullやレコードは弾く
+  const n = (v) => {
+    if (typeof v === "boolean") return v ? 1 : 0;
+    if (typeof v === "number") return v;
+    if (typeof v === "string" && v.trim() !== "") {
+      const parsed = Number(v.trim().replaceAll("_", ""));
+      if (!Number.isNaN(parsed)) return parsed;
+    }
+    throw new Error("number conversion failed");
+  };
+  const rec = (v) => {
+    if (!v || typeof v !== "object" || Array.isArray(v)) {
+      throw new Error("record required");
+    }
+    return v;
+  };
+  const seq = (v) => {
+    if (Array.isArray(v)) return v;
+    if (typeof v === "string") return [...v];
+    throw new Error("sequence required");
+  };
+  // 💡 dry-runでは乱数の種と現在時刻を固定し、実行系や
+  // 実行時刻でアクション列がぶれないようにする
+  const nextRandom = () => {
+    state.rngState = (state.rngState + 0x6D2B79F5) >>> 0;
+    let value = state.rngState;
+    value = Math.imul(value ^ (value >>> 15), value | 1);
+    value ^= value + Math.imul(value ^ (value >>> 7), value | 61);
+    return ((value ^ (value >>> 14)) >>> 0) / 4294967296;
+  };
+  const currentMoment = () => state.dryRun
+    ? new Date(Date.UTC(2026, 0, 1)) : new Date();
+  const defaultZone = state.ir?.bot?.timezone || "Asia/Tokyo";
+  const roundHalf = (v, d) => {
     const f = 10 ** d;
     const r = Math.floor(Math.abs(v) * f + 0.5) / f;
     const signed = v < 0 ? -r : r;
@@ -158,17 +1111,32 @@ function pureBuiltin(name: string, args: Value[]): Value | typeof PURE_MISSING {
           t(args[0]).slice(1).toLowerCase() : PURE_MISSING;
     case "reverse_text":
       return args.length === 1 ? [...t(args[0])].reverse().join("") : PURE_MISSING;
-    case "lines":
-      return args.length === 1 ? t(args[0]).split(/\r\n|\r|\n/).slice(0, 10000) : PURE_MISSING;
+    case "lines": {
+      if (args.length !== 1) return PURE_MISSING;
+      const text = t(args[0]);
+      if (text === "") return [];
+      const rows = text.split(
+        /\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]/);
+      if (/[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]$/.test(text)) {
+        rows.pop();
+      }
+      return rows.slice(0, 10000);
+    }
     case "words":
       return args.length === 1 ? t(args[0]).split(/\s+/).filter(Boolean).slice(0, 10000) : PURE_MISSING;
     case "is_blank": return args.length === 1 ? !t(args[0]).trim() : PURE_MISSING;
     case "starts_with": return args.length === 2 ? t(args[0]).startsWith(t(args[1])) : PURE_MISSING;
     case "ends_with": return args.length === 2 ? t(args[0]).endsWith(t(args[1])) : PURE_MISSING;
-    case "index_of": case "find_text":
-      return args.length === 2 ? t(args[0]).indexOf(t(args[1])) : PURE_MISSING;
-    case "last_index_of":
-      return args.length === 2 ? t(args[0]).lastIndexOf(t(args[1])) : PURE_MISSING;
+    case "index_of": case "find_text": {
+      if (args.length !== 2) return PURE_MISSING;
+      const at = t(args[0]).indexOf(t(args[1]));
+      return at < 0 ? -1 : [...t(args[0]).slice(0, at)].length;
+    }
+    case "last_index_of": {
+      if (args.length !== 2) return PURE_MISSING;
+      const at = t(args[0]).lastIndexOf(t(args[1]));
+      return at < 0 ? -1 : [...t(args[0]).slice(0, at)].length;
+    }
     case "remove_prefix": {
       if (args.length !== 2) return PURE_MISSING;
       const [a, b] = [t(args[0]), t(args[1])];
@@ -181,40 +1149,42 @@ function pureBuiltin(name: string, args: Value[]): Value | typeof PURE_MISSING {
     }
     case "count_text": {
       if (args.length !== 2) return PURE_MISSING;
-      if (!t(args[1])) throw new Error("count_text の2番目が空です。");
+      if (!t(args[1])) throw sabaError("count_text の2番目が空です。");
       return t(args[0]).split(t(args[1])).length - 1;
     }
     case "replace": {
       if (args.length !== 3) return PURE_MISSING;
-      if (!t(args[1])) throw new Error("replace の2番目が空です。");
+      if (!t(args[1])) throw sabaError("replace の2番目が空です。");
       const r = t(args[0]).split(t(args[1])).join(t(args[2]));
-      if (r.length > 100000) throw new Error("replace の結果が長すぎます。");
+      if (r.length > 100000) throw sabaError("replace の結果が長すぎます。");
       return r;
     }
     case "split": {
       if (args.length === 1) return t(args[0]).split(/\s+/).filter(Boolean).slice(0, 10000);
       if (args.length !== 2) return PURE_MISSING;
-      if (!t(args[1])) throw new Error("split の区切りが空です。");
+      if (!t(args[1])) throw sabaError("split の区切りが空です。");
       const parts = t(args[0]).split(t(args[1]));
-      if (parts.length > 10000) throw new Error("split の結果は10000件までです。");
+      if (parts.length > 10000) throw sabaError("split の結果は10000件までです。");
       return parts;
     }
     case "substring": case "slice_text": {
       if (args.length < 2 || args.length > 3) return PURE_MISSING;
-      const s = t(args[0]);
+      const chars = [...t(args[0])];
       let start = Math.trunc(n(args[1]));
-      let end = args.length > 2 ? Math.trunc(n(args[2])) : s.length;
-      if (start < 0) start += s.length;
-      if (end < 0) end += s.length;
-      start = Math.min(Math.max(start, 0), s.length);
-      end = Math.min(Math.max(end, 0), s.length);
-      return end >= start ? s.slice(start, end) : "";
+      let end = args.length > 2 ? Math.trunc(n(args[2]))
+        : chars.length;
+      if (start < 0) start += chars.length;
+      if (end < 0) end += chars.length;
+      start = Math.min(Math.max(start, 0), chars.length);
+      end = Math.min(Math.max(end, 0), chars.length);
+      return end >= start ? chars.slice(start, end).join("") : "";
     }
     case "repeat_text": {
       if (args.length !== 2) return PURE_MISSING;
       const c = Math.trunc(n(args[1]));
-      if (c < 0 || c > 10000 || t(args[0]).length * c > 100000) {
-        throw new Error("repeat_text の結果は100000文字までです。");
+      if (c < 0 || c > 10000 ||
+          [...t(args[0])].length * c > 100000) {
+        throw sabaError("repeat_text の結果は100000文字までです。");
       }
       return t(args[0]).repeat(c);
     }
@@ -222,27 +1192,35 @@ function pureBuiltin(name: string, args: Value[]): Value | typeof PURE_MISSING {
       if (args.length < 2 || args.length > 3) return PURE_MISSING;
       const width = Math.trunc(n(args[1]));
       const fill = args.length > 2 ? t(args[2]) : " ";
-      if (width < 0 || width > 10000 || fill.length !== 1) {
-        throw new Error(`${name} の幅は0〜10000、埋める文字は1文字にしてください。`);
+      if (width < 0 || width > 10000 || [...fill].length !== 1) {
+        throw sabaError(`${name} の幅は0〜10000、埋める文字は1文字にしてください。`);
       }
+      const text = t(args[0]);
+      const missing = Math.max(0, width - [...text].length);
       return name === "pad_left"
-        ? t(args[0]).padStart(width, fill)
-        : t(args[0]).padEnd(width, fill);
+        ? fill.repeat(missing) + text
+        : text + fill.repeat(missing);
     }
     case "truncate_text": {
       if (args.length < 2 || args.length > 3) return PURE_MISSING;
-      const s = t(args[0]); const limit = Math.trunc(n(args[1]));
+      const chars = [...t(args[0])];
+      const limit = Math.trunc(n(args[1]));
       const suffix = args.length > 2 ? t(args[2]) : "…";
-      if (s.length <= limit) return s;
-      if (limit <= suffix.length) return suffix.slice(0, limit);
-      return s.slice(0, limit - suffix.length) + suffix;
+      const suffixChars = [...suffix];
+      if (chars.length <= limit) return t(args[0]);
+      if (limit <= suffixChars.length) {
+        return suffixChars.slice(0, limit).join("");
+      }
+      return chars.slice(0, limit - suffixChars.length).join("") +
+        suffix;
     }
     case "parse_number": case "to_number": {
       if (args.length !== 1) return PURE_MISSING;
       if (typeof args[0] === "number") return args[0];
-      const v = Number(t(args[0]).trim().replaceAll(",", ""));
+      const v = n(t(args[0]).trim().replaceAll(",", ""));
       if (!Number.isFinite(v)) {
-        throw new Error(`${name} で数値にできませんでした: ${t(args[0]).slice(0, 50)}`);
+        throw sabaError(
+          `${name} の結果が有限の数値ではありません。`);
       }
       return Number.isInteger(v) ? Math.trunc(v) : v;
     }
@@ -251,8 +1229,10 @@ function pureBuiltin(name: string, args: Value[]): Value | typeof PURE_MISSING {
     case "format_number": {
       if (args.length < 1 || args.length > 2) return PURE_MISSING;
       const d = args.length > 1 ? Math.trunc(n(args[1])) : 0;
-      return n(args[0]).toLocaleString("en-US",
-        {minimumFractionDigits: d, maximumFractionDigits: d});
+      // 💡 Pythonの書式と同じ偶数丸めにする
+      return new Intl.NumberFormat("en-US", {
+        minimumFractionDigits: d, maximumFractionDigits: d,
+        roundingMode: "halfEven"}).format(n(args[0]));
     }
     case "abs_number": return args.length === 1 ? Math.abs(n(args[0])) : PURE_MISSING;
     case "floor_number": return args.length === 1 ? Math.floor(n(args[0])) : PURE_MISSING;
@@ -264,8 +1244,12 @@ function pureBuiltin(name: string, args: Value[]): Value | typeof PURE_MISSING {
     case "percent": case "format_percent": {
       if (args.length < 1 || args.length > 2) return PURE_MISSING;
       const d = args.length > 1 ? Math.trunc(n(args[1])) : 1;
-      const v = roundHalf(n(args[0]) * 100, d);
-      return d <= 0 ? `${Math.trunc(v)}%` : `${v.toFixed(d)}%`;
+      const v = new Intl.NumberFormat("en-US", {
+        minimumFractionDigits: Math.max(d, 0),
+        maximumFractionDigits: Math.max(d, 0),
+        useGrouping: false, roundingMode: "halfEven",
+      }).format(n(args[0]) * 100);
+      return `${v}%`;
     }
     case "clamp_number":
       return args.length === 3
@@ -274,41 +1258,45 @@ function pureBuiltin(name: string, args: Value[]): Value | typeof PURE_MISSING {
       return args.length === 2 ? Math.min(n(args[0]), n(args[1])) : PURE_MISSING;
     case "max_number":
       return args.length === 2 ? Math.max(n(args[0]), n(args[1])) : PURE_MISSING;
-    case "keys": return args.length === 1 ? Object.keys(args[0] as Record<string, Value>) : PURE_MISSING;
+    case "keys": return args.length === 1 ? Object.keys(rec(args[0])) : PURE_MISSING;
     case "values": case "dict_values":
-      return args.length === 1 ? Object.values(args[0] as Record<string, Value>) : PURE_MISSING;
+      return args.length === 1 ? Object.values(rec(args[0])) : PURE_MISSING;
     case "entries": case "dict_entries":
       return args.length === 1
-        ? Object.entries(args[0] as Record<string, Value>).map(([key, value]) => ({key, value}))
+        ? Object.entries(rec(args[0]))
+            .map(([key, value]) => ({key, value}))
         : PURE_MISSING;
     case "dict_get": case "get_value":
       return args.length >= 2 && args.length <= 3
-        ? ((args[0] as Record<string, Value>)[t(args[1])] ?? (args.length > 2 ? args[2] : null))
+        ? (getKey(rec(args[0]), t(args[1])) ??
+            (args.length > 2 ? args[2] : null))
         : PURE_MISSING;
     case "dict_set": case "set_value":
       if (args.length !== 3) return PURE_MISSING;
-      (args[0] as Record<string, Value>)[t(args[1])] = args[2];
+      setKey(rec(args[0]), t(args[1]), args[2]);
       return args[0];
     case "dict_remove": case "remove_key": case "delete_key": {
       if (args.length !== 2) return PURE_MISSING;
-      const v = (args[0] as Record<string, Value>)[t(args[1])] ?? null;
-      delete (args[0] as Record<string, Value>)[t(args[1])];
+      const v = getKey(rec(args[0]), t(args[1]));
+      delete args[0][t(args[1])];
       return v;
     }
     case "dict_has": case "has_key":
-      return args.length === 2 ? Object.hasOwn(args[0] as Record<string, Value>, t(args[1])) : PURE_MISSING;
+      return args.length === 2
+        ? Object.hasOwn(rec(args[0]), t(args[1])) : PURE_MISSING;
     case "dict_merge": case "merge_records": case "merge":
-      return args.length === 2 ? {...(args[0] as Record<string, Value>), ...(args[1] as Record<string, Value>)} : PURE_MISSING;
+      return args.length === 2
+        ? {...rec(args[0]), ...rec(args[1])} : PURE_MISSING;
     case "dict_from_entries": {
       if (args.length !== 1) return PURE_MISSING;
-      const record: Record<string, Value> = {};
-      for (const item of args[0] as Value[]) {
-        if (item && typeof item === 'object' && !Array.isArray(item) && 'key' in item) {
-          record[toText((item as Record<string, Value>).key)] = (item as Record<string, Value>).value ?? null;
+      const record = {};
+      for (const item of args[0]) {
+        if (item && typeof item === "object" && "key" in item) {
+          setKey(record, toText(item.key), item.value ?? null);
         } else if (Array.isArray(item) && item.length === 2) {
-          record[toText(item[0])] = item[1];
+          setKey(record, toText(item[0]), item[1]);
         } else {
-          throw new Error("dict_from_entries には key と value を持つレコードのリストが必要です。");
+          throw sabaError("dict_from_entries には key と value を持つレコードのリストが必要です。");
         }
       }
       return record;
@@ -316,34 +1304,39 @@ function pureBuiltin(name: string, args: Value[]): Value | typeof PURE_MISSING {
     case "range": {
       if (args.length < 1 || args.length > 3) return PURE_MISSING;
       const nums = args.map((a) => Math.trunc(n(a)));
-      const [start = 0, end = 0, step = 1] = nums.length === 1
+      const [start, end, step] = nums.length === 1
         ? [0, nums[0], 1]
         : nums.length === 2 ? [nums[0], nums[1], 1] : nums;
-      if (step === 0) throw new Error("range の刻みは0にできません。");
-      const result: Value[] = [];
+      if (step === 0) throw sabaError("range の刻みは0にできません。");
+      const result = [];
       for (let i = start; step > 0 ? i < end : i > end; i += step) {
         result.push(i);
-        if (result.length > 10000) throw new Error("range は10000件までです。");
+        if (result.length > 10000) throw sabaError("range は10000件までです。");
       }
       return result;
     }
-    case "enumerate":
-      return args.length === 1
-        ? (args[0] as Value[]).map((value, index) => ({index, value})) : PURE_MISSING;
+    case "enumerate": {
+      if (args.length !== 1) return PURE_MISSING;
+      const items = Array.isArray(args[0]) ? args[0]
+        : typeof args[0] === "string" ? [...args[0]]
+        : Object.keys(rec(args[0]));
+      return items.map((value, index) => ({index, value}));
+    }
     case "sort_list": case "sorted_list": {
       if (args.length < 1 || args.length > 2) return PURE_MISSING;
-      const items = [...(args[0] as Value[])];
-      items.sort((a, b) => ((a as number) < (b as number) ? -1 : (a as number) > (b as number) ? 1 : 0));
-      if (args.length > 1 && args[1]) items.reverse();
+      const items = [...seq(args[0])];
+      items.sort((a, b) => pyCompare("<", a, b) ? -1
+        : pyCompare(">", a, b) ? 1 : 0);
+      if (args.length > 1 && pyTruthy(args[1])) items.reverse();
       return items;
     }
     case "reverse_list": case "reversed_list":
-      return args.length === 1 ? [...(args[0] as Value[])].reverse() : PURE_MISSING;
+      return args.length === 1 ? [...seq(args[0])].reverse() : PURE_MISSING;
     case "unique_list": case "unique": {
       if (args.length !== 1) return PURE_MISSING;
-      const result: Value[] = [];
-      for (const item of args[0] as Value[]) {
-        if (!result.some((r) => JSON.stringify(r) === JSON.stringify(item))) {
+      const result = [];
+      for (const item of seq(args[0])) {
+        if (!result.some((r) => pyEqual(r, item))) {
           result.push(item);
         }
       }
@@ -351,88 +1344,190 @@ function pureBuiltin(name: string, args: Value[]): Value | typeof PURE_MISSING {
     }
     case "join":
       return args.length >= 1 && args.length <= 2
-        ? (args[0] as Value[]).map((v) => toText(v))
+        ? seq(args[0]).map((v) => toText(v))
             .join(args.length > 1 ? t(args[1]) : "、")
         : PURE_MISSING;
     case "first": case "last":
-      return args.length === 1
-        ? ((args[0] as Value[]).length ? (name === 'first' ? (args[0] as Value[])[0] : (args[0] as Value[])[(args[0] as Value[]).length - 1]) : null)
-        : PURE_MISSING;
+      if (args.length !== 1) return PURE_MISSING;
+      const items = seq(args[0]);
+      return items.length
+        ? (name === "first" ? items[0] : items[items.length - 1])
+        : null;
     case "sum": {
       if (args.length !== 1) return PURE_MISSING;
-      const total = (args[0] as Value[]).reduce((acc: number, v: Value) => acc + n(v), 0);
+      const total = seq(args[0]).reduce(
+        (acc, v) => pyBinary("+", acc, v), 0);
       return Number.isInteger(total) ? Math.trunc(total) : total;
     }
 
+    case "random_int": {
+      if (args.length !== 2) return PURE_MISSING;
+      const low = n(args[0]);
+      const high = n(args[1]);
+      if (!Number.isInteger(low) || !Number.isInteger(high)) {
+        throw sabaError("random_int の引数は整数にしてください。");
+      }
+      if (low > high) {
+        throw sabaError(
+          "random_int は小さい順に書いてください" +
+          "（例: random_int(1, 6)）。");
+      }
+      return Math.floor(low + nextRandom() * (high - low + 1));
+    }
+    case "random_number": {
+      if (args.length !== 0 && args.length !== 2) {
+        return PURE_MISSING;
+      }
+      if (!args.length) return nextRandom();
+      const low = n(args[0]);
+      const high = n(args[1]);
+      if (low > high) {
+        throw sabaError(
+          "random_number は小さい順に書いてください。");
+      }
+      return low + nextRandom() * (high - low);
+    }
+    case "chance": {
+      if (args.length !== 1) return PURE_MISSING;
+      const probability = n(args[0]);
+      if (!(probability >= 0 && probability <= 1)) {
+        throw sabaError(
+          "chance は0〜1の割合で書いてください" +
+          "（例: chance(0.05)）。");
+      }
+      return nextRandom() < probability;
+    }
+    case "choice": case "random_choice": {
+      if (args.length !== 1) return PURE_MISSING;
+      if (!Array.isArray(args[0])) {
+        throw sabaError(`${name} の引数はリストにしてください。`);
+      }
+      if (!args[0].length) {
+        throw sabaError(`${name} のリストが空です。`);
+      }
+      return args[0][Math.floor(nextRandom() * args[0].length)];
+    }
+    case "shuffle": {
+      if (args.length !== 1) return PURE_MISSING;
+      if (!Array.isArray(args[0])) {
+        throw sabaError("shuffle の引数はリストにしてください。");
+      }
+      const items = [...args[0]];
+      for (let index = items.length - 1; index > 0; index -= 1) {
+        const other = Math.floor(nextRandom() * (index + 1));
+        [items[index], items[other]] = [items[other], items[index]];
+      }
+      return items;
+    }
     case "now": case "now_text": case "today": case "current_time": {
       if (args.length > 1) return PURE_MISSING;
-      const record = datetimeRecord(new Date(),
-        args.length ? t(args[0]) : "Asia/Tokyo");
+      const record = datetimeRecord(currentMoment(),
+        args.length ? t(args[0]) : defaultZone);
       if (name === "now") return record;
       if (name === "now_text") return record.iso;
       return name === "today" ? record.date : record.time;
     }
     case "timestamp":
       return args.length === 0
-        ? Math.floor(Date.now() / 1000)
+        ? Math.floor(currentMoment().getTime() / 1000)
         : args.length === 1
-          ? Math.floor(parseMoment(args[0]).getTime() / 1000)
+          ? Math.floor(parseMoment(args[0], defaultZone).getTime() / 1000)
           : PURE_MISSING;
     case "date_parts": case "parse_datetime":
       return args.length >= 1 && args.length <= 2
         ? datetimeRecord(parseMoment(args[0],
-            args.length > 1 ? t(args[1]) : "Asia/Tokyo"),
-            args.length > 1 ? t(args[1]) : "Asia/Tokyo")
+            args.length > 1 ? t(args[1]) : defaultZone),
+            args.length > 1 ? t(args[1]) : defaultZone)
         : PURE_MISSING;
     case "format_datetime": {
       if (args.length < 2 || args.length > 3) return PURE_MISSING;
-      const zone = args.length > 2 ? t(args[2]) : "Asia/Tokyo";
-      const record = datetimeRecord(parseMoment(args[0], zone), zone);
-      const pad = (v: Value, w = 2) => String(v).padStart(w, "0");
-      return t(args[1])
-        .replaceAll("%Y", String(record.year))
-        .replaceAll("%y", pad(Number(record.year) % 100))
-        .replaceAll("%m", pad(record.month))
-        .replaceAll("%d", pad(record.day))
-        .replaceAll("%H", pad(record.hour))
-        .replaceAll("%M", pad(record.minute))
-        .replaceAll("%S", pad(record.second))
-        .replaceAll("%%", "%");
+      const zone = args.length > 2 ? t(args[2]) : defaultZone;
+      const pattern = t(args[1]);
+      if ([...pattern].length > 100) {
+        throw sabaError(
+          "format_datetime の形式は100文字までです。");
+      }
+      const allowed = new Set("YymdHMSjUWwAaBbBpPzZ%");
+      for (const match of pattern.matchAll(/%(.)/gs)) {
+        if (!allowed.has(match[1])) {
+          throw sabaError(
+            `format_datetime で %${match[1]} は使えません。`);
+        }
+      }
+      const moment = parseMoment(args[0], zone);
+      const record = datetimeRecord(moment, zone);
+      const pad = (v, w = 2) => String(v).padStart(w, "0");
+      const dayOfYear = Math.floor(
+        (Date.UTC(record.year, record.month - 1, record.day) -
+         Date.UTC(record.year, 0, 0)) / 86400000);
+      const weekdaySunday = record.weekday % 7;
+      const weekNumber = (firstDay) => {
+        // 💡 %Uは日曜始まり、%Wは月曜始まりの週番号
+        const jan1 = new Date(Date.UTC(record.year, 0, 1));
+        const jan1Weekday = firstDay === 0
+          ? jan1.getUTCDay() : (jan1.getUTCDay() + 6) % 7;
+        return Math.floor((dayOfYear + jan1Weekday - 1) / 7);
+      };
+      const monthNames = ["January", "February", "March", "April",
+        "May", "June", "July", "August", "September", "October",
+        "November", "December"];
+      const weekdayNames = ["Monday", "Tuesday", "Wednesday",
+        "Thursday", "Friday", "Saturday", "Sunday"];
+      const hour12 = record.hour % 12 === 0 ? 12 : record.hour % 12;
+      const offset = record.iso.slice(-6);
+      const values = {
+        Y: String(record.year), y: pad(record.year % 100),
+        m: pad(record.month), d: pad(record.day),
+        H: pad(record.hour), M: pad(record.minute),
+        S: pad(record.second), j: pad(dayOfYear, 3),
+        U: pad(weekNumber(0)), W: pad(weekNumber(1)),
+        w: String(weekdaySunday),
+        A: weekdayNames[record.weekday - 1],
+        a: weekdayNames[record.weekday - 1].slice(0, 3),
+        B: monthNames[record.month - 1],
+        b: monthNames[record.month - 1].slice(0, 3),
+        p: record.hour < 12 ? "AM" : "PM",
+        P: record.hour < 12 ? "am" : "pm",
+        I: pad(hour12),
+        z: offset.replace(":", ""), Z: zone, "%": "%",
+      };
+      return pattern.replace(/%(.)/gs,
+        (_, code) => values[code] ?? `%${code}`);
     }
     case "add_seconds": case "add_minutes":
     case "add_hours": case "add_days": {
       if (args.length < 2 || args.length > 3) return PURE_MISSING;
       const factor = {add_seconds: 1, add_minutes: 60,
         add_hours: 3600, add_days: 86400}[name];
-      const zone = args.length > 2 ? t(args[2]) : "Asia/Tokyo";
+      const zone = args.length > 2 ? t(args[2]) : defaultZone;
       const shifted = new Date(parseMoment(args[0], zone).getTime() +
-        n(args[1]) * (factor ?? 1) * 1000);
+        n(args[1]) * factor * 1000);
       return datetimeRecord(shifted, zone).iso;
     }
     case "seconds_between": case "minutes_between":
     case "hours_between": case "days_between":
     case "is_before": case "is_after": {
       if (args.length !== 2) return PURE_MISSING;
-      const first = parseMoment(args[0]);
-      const second = parseMoment(args[1]);
+      const first = parseMoment(args[0], defaultZone);
+      const second = parseMoment(args[1], defaultZone);
       if (name === "is_before") return first < second;
       if (name === "is_after") return first > second;
       const factor = {seconds_between: 1, minutes_between: 60,
         hours_between: 3600, days_between: 86400}[name];
-      const value = (second.getTime() - first.getTime()) / 1000 / (factor ?? 1);
+      const value = (second - first) / 1000 / factor;
       return Number.isInteger(value) ? Math.trunc(value) : value;
     }
     case "weekday": case "weekday_name": case "is_today": {
       if (args.length < 1 || args.length > 2) return PURE_MISSING;
-      const zone = args.length > 1 ? t(args[1]) : "Asia/Tokyo";
+      const zone = args.length > 1 ? t(args[1]) : defaultZone;
       const record = datetimeRecord(parseMoment(args[0], zone), zone);
       if (name === "weekday") return record.weekday;
       if (name === "weekday_name") return record.weekday_name;
-      return record.date === datetimeRecord(new Date(), zone).date;
+      return record.date === datetimeRecord(currentMoment(), zone).date;
     }
     case "time_until":
       return args.length === 1
-        ? Math.trunc((parseMoment(args[0]).getTime() - Date.now()) / 1000)
+        ? Math.trunc((parseMoment(args[0], defaultZone) - currentMoment().getTime()) / 1000)
         : PURE_MISSING;
     case "duration_text": {
       if (args.length !== 1) return PURE_MISSING;
@@ -457,8 +1552,8 @@ function pureBuiltin(name: string, args: Value[]): Value | typeof PURE_MISSING {
 
 
 // 💡 日時レコード（Python版と同じ項目）
-function datetimeRecord(moment: Date, zone: string): Record<string, Value> {
-  const parts: Record<string, string> = {};
+function datetimeRecord(moment, zone) {
+  const parts = {};
   for (const part of new Intl.DateTimeFormat("en-CA", {
     timeZone: zone, year: "numeric", month: "2-digit",
     day: "2-digit", hour: "2-digit", minute: "2-digit",
@@ -471,7 +1566,7 @@ function datetimeRecord(moment: Date, zone: string): Record<string, Value> {
     Sat: "saturday", Sun: "sunday"};
   const weekdayNumbers = {monday: 1, tuesday: 2, wednesday: 3,
     thursday: 4, friday: 5, saturday: 6, sunday: 7};
-  const weekdayName = weekdayNames[parts.weekday as keyof typeof weekdayNames];
+  const weekdayName = weekdayNames[parts.weekday];
   const date = `${parts.year}-${parts.month}-${parts.day}`;
   const time = `${parts.hour}:${parts.minute}:${parts.second}`;
   // 💡 isoのオフセットはUTCとの差から求める
@@ -488,20 +1583,38 @@ function datetimeRecord(moment: Date, zone: string): Record<string, Value> {
     year: Number(parts.year), month: Number(parts.month),
     day: Number(parts.day), hour: Number(parts.hour),
     minute: Number(parts.minute), second: Number(parts.second),
-    weekday: weekdayNumbers[weekdayName as keyof typeof weekdayNumbers],
+    weekday: weekdayNumbers[weekdayName],
     weekday_name: weekdayName,
     timestamp: Math.floor(moment.getTime() / 1000),
     timezone: zone,
   };
 }
-function parseMoment(value: Value, zone = 'Asia/Tokyo'): Date {
+function parseMoment(value, zone = "Asia/Tokyo") {
   if (value && typeof value === "object") {
-    value = (value as Record<string, Value>).timestamp ?? (value as Record<string, Value>).iso ?? (value as Record<string, Value>).date ?? value;
+    value = value.timestamp ?? value.iso ?? value.date ?? value;
   }
   if (typeof value === "number") return new Date(value * 1000);
   const text = toText(value).trim();
-  if (/^\d{4}-\d{2}-\d{2}$/.test(text)) {
-    return new Date(`${text}T00:00:00+09:00`);
+  // 💡 日付だけ・オフセットなし日時は、実行環境のタイムゾーン
+  // ではなく指定タイムゾーンで解釈してPython実行系とそろえる
+  const local = text.match(
+    /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?)?$/);
+  if (local) {
+    const wanted = Date.UTC(
+      Number(local[1]), Number(local[2]) - 1, Number(local[3]),
+      Number(local[4] ?? 0), Number(local[5] ?? 0),
+      Number(local[6] ?? 0));
+    let moment = wanted;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const record = datetimeRecord(new Date(moment), zone);
+      const shown = Date.UTC(
+        record.year, record.month - 1, record.day,
+        record.hour, record.minute, record.second);
+      const adjusted = wanted - (shown - moment);
+      if (adjusted === moment) break;
+      moment = adjusted;
+    }
+    return new Date(moment);
   }
   const parsed = new Date(text);
   if (Number.isNaN(parsed.getTime())) {
@@ -510,292 +1623,482 @@ function parseMoment(value: Value, zone = 'Asia/Tokyo'): Date {
   return parsed;
 }
 
+// 📌 storeの保存先（JSONとSQLite、共有先への振り分け）
+// 💡 .db / .sqlite / .sqlite3指定時はPython版と同じ表を使う
+function isSqlitePath(path) {
+  return /\.(db|sqlite|sqlite3)$/i.test(String(path));
+}
+function openSqlite(path) {
+  let DatabaseSync;
+  try {
+    ({DatabaseSync} = createRequire(import.meta.url)("node:sqlite"));
+  } catch {
+    throw sabaError(
+      "SQLite storeには node:sqlite が使えるNode.jsが" +
+      "必要です。Node.jsを更新するか、JSONの保存先を" +
+      "指定してください。", 1);
+  }
+  try {
+    mkdirSync(dirname(resolve(path)), {recursive: true});
+    const db = new DatabaseSync(path);
+    db.exec("PRAGMA journal_mode=WAL");
+    db.exec("PRAGMA busy_timeout=5000");
+    // 💡 Python版SqliteStoreと同じ表・索引を用意する
+    db.exec(
+      "CREATE TABLE IF NOT EXISTS sabalang_store (" +
+      "scope TEXT NOT NULL, scope_id TEXT NOT NULL, " +
+      "field TEXT NOT NULL, value TEXT NOT NULL, " +
+      "updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, " +
+      "PRIMARY KEY (scope, scope_id, field))");
+    db.exec(
+      "CREATE TABLE IF NOT EXISTS sabalang_history (" +
+      "id INTEGER PRIMARY KEY AUTOINCREMENT, " +
+      "name TEXT NOT NULL, guild_id TEXT NOT NULL, " +
+      "member_id TEXT NOT NULL, data TEXT NOT NULL, " +
+      "created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)");
+    db.exec(
+      "CREATE TABLE IF NOT EXISTS sabalang_reminders (" +
+      "id INTEGER PRIMARY KEY AUTOINCREMENT, " +
+      "name TEXT NOT NULL, due_at REAL NOT NULL, " +
+      "guild_id TEXT NOT NULL DEFAULT '', " +
+      "channel_id TEXT NOT NULL DEFAULT '', " +
+      "member_id TEXT NOT NULL DEFAULT '', " +
+      "guild_name TEXT NOT NULL DEFAULT '', " +
+      "channel_name TEXT NOT NULL DEFAULT '', " +
+      "member_name TEXT NOT NULL DEFAULT '', " +
+      "payload TEXT NOT NULL DEFAULT '{}', " +
+      "status TEXT NOT NULL DEFAULT 'pending', " +
+      "created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)");
+    db.exec(
+      "CREATE TABLE IF NOT EXISTS sabalang_shared_schema (" +
+      "scope TEXT NOT NULL, field TEXT NOT NULL, " +
+      "type_name TEXT NOT NULL, default_value TEXT NOT NULL, " +
+      "PRIMARY KEY (scope, field))");
+    db.exec(
+      "CREATE INDEX IF NOT EXISTS sabalang_history_lookup " +
+      "ON sabalang_history (name, guild_id, member_id, id)");
+    db.exec(
+      "CREATE INDEX IF NOT EXISTS sabalang_reminders_due " +
+      "ON sabalang_reminders (status, due_at, id)");
+    for (const suffix of ["", "-wal", "-shm"]) {
+      try {
+        chmodSync(path + suffix, 0o600);
+      } catch {
+        // 💡 権限を絞れない環境ではそのまま進める
+      }
+    }
+    return db;
+  } catch (error) {
+    if (error.saba) throw error;
+    throw sabaError(
+      `store の保存先 ${path} を開けませんでした。` +
+      "書き込める場所を指定してください。", 1);
+  }
+}
+function sqliteEntries(db, scope, field) {
+  const rows = db.prepare(
+    "SELECT scope_id, value FROM sabalang_store " +
+    "WHERE scope=? AND field=?").all(scope, field);
+  return rows.map((row) => {
+    try {
+      return [row.scope_id, JSON.parse(row.value)];
+    } catch {
+      throw sabaError(
+        `store の保存内容が壊れています。（${scope}.${field}）`, 1);
+    }
+  });
+}
+function sqliteSet(db, scope, scopeId, field, value) {
+  db.prepare(
+    "INSERT INTO sabalang_store (scope, scope_id, field, value) " +
+    "VALUES (?, ?, ?, ?) " +
+    "ON CONFLICT(scope, scope_id, field) " +
+    "DO UPDATE SET value=excluded.value, " +
+    "updated_at=CURRENT_TIMESTAMP")
+    .run(scope, scopeId, field, JSON.stringify(value ?? null));
+}
+function loadJsonStore(path) {
+  if (!path || !existsSync(path)) return {};
+  let loaded;
+  try {
+    loaded = JSON.parse(readFileSync(path, "utf-8"));
+  } catch {
+    throw sabaError(
+      "storeの保存ファイルを読めません。" +
+      "壊れている場合は退避してから再実行してください。", 1);
+  }
+  return loaded && typeof loaded === "object" &&
+    !Array.isArray(loaded) ? loaded : {};
+}
+function saveJsonStore(path, data) {
+  mkdirSync(dirname(resolve(path)), {recursive: true});
+  const tmp = `${path}.tmp`;
+  writeFileSync(tmp, JSON.stringify(data), "utf-8");
+  renameSync(tmp, path);
+}
 
 export class IrVm {
   readonly ir: IrProgram;
   actions: Action[] = [];
   steps = 0;
-  pendingReminders: ReminderRecord[];
-  storeData: Record<string, Value>;
-
-  private readonly functions: Map<string, {params: string[]; body: IrStmt[]}>;
-  private readonly storePath: string | null;
-  private readonly histories: Record<string, HistoryEntry[]>;
-
-  constructor(ir: IrProgram, options: IrVmOptions = {}) {
-    this.ir = parseIr(ir);
-    this.functions = new Map((this.ir.functions ?? []).map((f) => [f.name, f]));
+  dryRun = false;
+  pendingReminders: ReminderRecord[] = [];
+  storeData: Record<string, Value> = {};
+  sharedData: Record<string, Value> = {};
+  host: HostCallback | null = null;
+  environ: Record<string, string | undefined> = {};
+  messageCounter = 0;
+  // 💡 第2引数は保存先パスか、ホスト向け設定レコード
+  constructor(ir: IrProgram,
+      options: IrVmOptions | string | null = null) {
+    if (ir.format !== IR_FORMAT) {
+      throw new Error(`中間表現の形式が違います: ${ir.format}`);
+    }
+    if (!SUPPORTED_IR_VERSIONS.includes(ir.version)) {
+      throw new Error(
+        `中間表現の版に対応していません: ${ir.version}` +
+        `（対応: ${SUPPORTED_IR_VERSIONS.join(", ")}）。` +
+        "saba compile で作り直してください。");
+    }
+    this.ir = ir;
+    this.actions = [];
+    this.steps = 0;
+    this.dryRun = false;
+    this.rngState = Math.floor(Math.random() * 4294967296) >>> 0;
+    this.functions = new Map(
+      (ir.functions ?? []).map((f) => [f.name, f]));
+    // 💡 ホスト向け設定。プログラムからは場所も値も見えない
+    const opts = typeof options === "string" || options === null
+      ? {storePath: options} : options;
+    this.storePath = opts.storePath ?? null;
+    this.sharedStorePath = opts.sharedStorePath ?? null;
+    this.host = opts.host ?? null;
+    // 💡 dry-runの既定は空。実環境はホストが明示した場合だけ読む
+    this.environ = {...(opts.environ ?? {})};
+    this.hostCounter = 0;
+    this.messageCounter = 0;
+    this.lastMessage = null;
     // 💡 storeは実行系が保持する。保存先はホスト指定時のみ
-    this.storePath = options.storePath ?? null;
-    this.storeData = {};
-    if (this.storePath && existsSync(this.storePath)) {
-      try {
-        const parsed: unknown = JSON.parse(
-          readFileSync(this.storePath, 'utf-8'),
-        );
-        if (!isRecord(parsed)) throw new Error('not an object');
-        this.storeData = parsed;
-      } catch {
-        throw new Error(
-          'storeの保存ファイルを読めません。' +
-            '壊れている場合は退避してから再実行してください。',
-        );
-      }
-    }
+    this.storeData = this.storePath &&
+        isSqlitePath(this.storePath)
+      ? this.loadSqlite(this.storePath)
+      : loadJsonStore(this.storePath);
     // 💡 履歴と未実行リマインダーもホスト指定ファイルへ残す
-    if (!isRecord(this.storeData['__histories__'])) {
-      this.storeData['__histories__'] = {};
+    if (!this.storeData.__histories__ ||
+        typeof this.storeData.__histories__ !== "object") {
+      this.storeData.__histories__ = {};
     }
-    this.histories = this.storeData['__histories__'] as Record<
-      string,
-      HistoryEntry[]
-    >;
-    if (!Array.isArray(this.storeData['__reminders__'])) {
-      this.storeData['__reminders__'] = [];
+    this.histories = this.storeData.__histories__;
+    if (!Array.isArray(this.storeData.__reminders__)) {
+      this.storeData.__reminders__ = [];
     }
-    this.pendingReminders = this.storeData['__reminders__'] as ReminderRecord[];
+    this.pendingReminders = this.storeData.__reminders__;
+    this.sharedData = this.sharedStorePath &&
+        isSqlitePath(this.sharedStorePath)
+      ? this.loadSqlite(this.sharedStorePath)
+      : loadJsonStore(this.sharedStorePath);
   }
 
-  private storeFor(
-    scopeName: string,
-    context: IrContext,
-    memberId: Value = null,
-    guildId: Value = null,
-  ): Record<string, Value> {
-    const decl = (this.ir.stores ?? []).find((st) => st.scope === scopeName);
-    if (!decl) {
-      throw new Error(
-        `${scopeName} のstoreが宣言されていません。` +
-          `store ${scopeName} { ... } を追加してください。`,
-      );
-    }
-    const guild = isRecord(context['guild']) ? context['guild'] : null;
-    const member = isRecord(context['member']) ? context['member'] : null;
-    const author = isRecord(context['author']) ? context['author'] : null;
-    const gid = guildId ?? guild?.['id'] ?? 'dry-run-guild';
-    const mid =
-      memberId ?? member?.['id'] ?? author?.['id'] ?? 'dry-run-member';
-    const key =
-      scopeName === 'global'
-        ? 'global'
-        : scopeName === 'guild'
-          ? `guild:${String(gid)}`
-          : `member:${String(gid)}:${String(mid)}`;
-    if (!isRecord(this.storeData[key])) this.storeData[key] = {};
-    const bucket = this.storeData[key] as Record<string, Value>;
-    for (const f of decl.fields) {
-      if (!(f.name in bucket)) {
-        bucket[f.name] = f.has_default
-          ? structuredClone(f.default ?? null)
-          : null;
+  // 💡 Python版storeと同じ sabalang_store 表を読む
+  loadSqlite(path) {
+    const db = openSqlite(path);
+    try {
+      const data = {};
+      // 💡 宣言済み項目と内部領域だけを読み、他Botの項目は壊さない
+      for (const decl of this.ir.stores ?? []) {
+        for (const field of decl.fields ?? []) {
+          for (const [scopeId, value] of
+              sqliteEntries(db, decl.scope, field.name)) {
+            const key = decl.scope === "global" ? "global"
+              : `${decl.scope}:${scopeId}`;
+            (data[key] ??= {})[field.name] = value;
+          }
+        }
       }
+      for (const name of this.ir.bot?.env_override ?? []) {
+        const rows = sqliteEntries(db, "env_override", "state")
+          .filter(([scopeId]) => scopeId === name);
+        const state = normalizeEnvOverride(
+          rows.length ? rows[0][1] : null);
+        if (state === null) {
+          throw sabaError(
+            `環境変数 ${name} の上書き状態が壊れています。`, 1);
+        }
+        (data.__env_override__ ??= {})[name] = state;
+      }
+      return data;
+    } finally {
+      db.close();
+    }
+  }
+
+  // 💡 Python版storeと同じ表へ書き戻す（共有項目は共有先へ）
+  saveSqlite(path, data, shared) {
+    const db = openSqlite(path);
+    try {
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        for (const decl of this.ir.stores ?? []) {
+          for (const field of decl.fields ?? []) {
+            if (Boolean(field.shared) !== shared) continue;
+            const prefix = `${decl.scope}:`;
+            for (const [key, bucket] of Object.entries(data)) {
+              if (!bucket || typeof bucket !== "object" ||
+                  Array.isArray(bucket)) continue;
+              let scopeId;
+              if (decl.scope === "global") {
+                if (key !== "global") continue;
+                scopeId = "global";
+              } else if (key.startsWith(prefix)) {
+                scopeId = key.slice(prefix.length);
+              } else continue;
+              if (field.name in bucket) {
+                sqliteSet(db, decl.scope, scopeId, field.name,
+                  bucket[field.name]);
+              }
+            }
+          }
+        }
+        if (shared) {
+          for (const [name, state] of Object.entries(
+              data.__env_override__ ?? {})) {
+            const normalized = normalizeEnvOverride(state);
+            if (normalized === null) {
+              throw sabaError(
+                `環境変数 ${name} の上書き状態が壊れています。`, 1);
+            }
+            sqliteSet(db, "env_override", name, "state", normalized);
+          }
+        }
+        db.exec("COMMIT");
+      } catch (error) {
+        try {
+          db.exec("ROLLBACK");
+        } catch {
+          // 💡 取引が既に終わっている場合はそのまま伝える
+        }
+        throw error;
+      }
+    } finally {
+      db.close();
+    }
+  }
+
+  storeFor(scopeName, context, memberId = null, guildId = null) {
+    const decl = (this.ir.stores ?? [])
+      .find((st) => st.scope === scopeName);
+    if (!decl) {
+      throw sabaError(
+        `${scopeName} のstoreが宣言されていません。` +
+        `store ${scopeName} { ... } を追加してください。`, 1);
+    }
+    const guild = context.guild && typeof context.guild === "object"
+      ? context.guild : {};
+    const member = (context.member &&
+        typeof context.member === "object" ? context.member : null) ??
+      (context.author && typeof context.author === "object"
+        ? context.author : {});
+    const gid = guildId ?? guild.id ?? "dry-run-guild";
+    const mid = memberId ?? member.id ?? "dry-run-member";
+    const key = scopeName === "global" ? "global"
+      : scopeName === "guild" ? `guild:${gid}`
+      : `member:${gid}:${mid}`;
+    // 💡 shared項目は共有先、他はBot専用先へ振り分ける。
+    // 💡 実接続で共有先が無い場合は黙って分断せず止める
+    if ((decl.fields ?? []).some((f) => f.shared) &&
+        !this.sharedStorePath && this.host !== null) {
+      throw sabaError(
+        "共有storeの保存先が指定されていません。" +
+        "SABA_SHARED_STORE_PATH で、共有するBot全員に" +
+        "同じSQLiteファイルを指定してください。", 1);
+    }
+    // 💡 項目ごとに振り分けるビュー（代入は実体へ書き戻す）
+    const bucket = {};
+    for (const f of decl.fields ?? []) {
+      const data = f.shared ? this.sharedData : this.storeData;
+      const target = data[key] ??= {};
+      if (!(f.name in target)) {
+        target[f.name] = f.has_default
+          ? structuredClone(f.default ?? null) : null;
+      }
+      Object.defineProperty(bucket, f.name, {
+        enumerable: true,
+        configurable: true,
+        get: () => target[f.name],
+        set: (value) => {
+          target[f.name] = value;
+        },
+      });
     }
     return bucket;
   }
 
-  private scope(context: IrContext): Record<string, Value> {
-    const scope: Record<string, Value> = {
-      ...context,
-      __context__: context,
-    };
+  scope(context) {
+    const scope = { ...context, __context__: context };
     for (const st of this.ir.stores ?? []) {
       scope[`${st.scope}_store`] = this.storeFor(st.scope, context);
     }
     return scope;
   }
 
-  private saveStore(): void {
-    if (this.storePath) {
-      writeFileSync(this.storePath, JSON.stringify(this.storeData), 'utf-8');
+  saveStore() {
+    if (this.sharedStorePath) {
+      if (isSqlitePath(this.sharedStorePath)) {
+        this.saveSqlite(this.sharedStorePath, this.sharedData, true);
+      } else {
+        saveJsonStore(this.sharedStorePath, this.sharedData);
+      }
+    }
+    if (!this.storePath) return;
+    if (isSqlitePath(this.storePath)) {
+      this.saveSqlite(this.storePath, this.storeData, false);
+    } else {
+      saveJsonStore(this.storePath, this.storeData);
     }
   }
 
-  /** ready / message / button等のハンドラを実行する。 */
-  runHandler(
-    event: string,
-    context: IrContext,
-    targetId: string | null = null,
-  ): Action[] {
+  runHandler(event, context, targetId = null) {
     for (const handler of this.ir.handlers ?? []) {
       if (handler.event !== event) continue;
-      if (targetId !== null && handler.target_id !== targetId) continue;
+      if (targetId !== null && handler.target_id !== targetId) {
+        continue;
+      }
       this.runBody(handler.body, this.scope(context));
     }
     this.saveStore();
     return this.actions;
   }
 
-  /** モーダル送信ハンドラを実行する。valuesは入力欄の値。 */
-  runModal(
-    modalId: string,
-    values: Record<string, Value>,
-    context: IrContext,
-  ): Action[] {
-    return this.runHandler('modal', {...context, ...values}, modalId);
+  runModal(modalId, values, context) {
+    return this.runHandler("modal", { ...context, ...values },
+      modalId);
   }
 
-  /** scheduleを1件実行する。周期実行はホスト側の責務。 */
-  runSchedule(name: string, context: IrContext): Action[] {
+  runSchedule(name, context) {
     const sc = (this.ir.schedules ?? []).find((x) => x.name === name);
     if (!sc) {
-      throw new Error(
-        `scheduleがありません: ${name}。` +
-          suggestion(
-            name,
-            (this.ir.schedules ?? []).map((x) => x.name),
-          ),
-      );
+      throw new Error(`scheduleがありません: ${name}。` +
+        suggestion(name,
+          (this.ir.schedules ?? []).map((x) => x.name)));
     }
     this.runBody(sc.body, this.scope(context));
     this.saveStore();
     return this.actions;
   }
 
-  /** スラッシュコマンドを実行する。nameは"point show"形式も可。 */
-  runCommand(
-    name: string,
-    options: Record<string, Value>,
-    context: IrContext,
-  ): Action[] {
-    const cmd = (this.ir.commands ?? []).find(
-      (c) => (c.path ?? [c.name]).join(' ') === name || c.name === name,
-    );
+  runCommand(name, options, context) {
+    const cmd = (this.ir.commands ?? []).find((c) =>
+      (c.path ?? [c.name]).join(" ") === name || c.name === name);
     if (!cmd) {
-      throw new Error(
-        `コマンドがありません: ${name}。` +
-          suggestion(
-            name,
-            (this.ir.commands ?? []).map((c) => (c.path ?? [c.name]).join(' ')),
-          ),
-      );
+      throw new Error(`コマンドがありません: ${name}。` +
+        suggestion(name, (this.ir.commands ?? [])
+          .map((c) => (c.path ?? [c.name]).join(" "))));
     }
     const scope = this.scope(context);
     for (const opt of cmd.options ?? []) {
       if (opt.name in options) scope[opt.name] = options[opt.name];
-      else if (opt.has_default) scope[opt.name] = opt.default ?? null;
+      else if (opt.has_default) scope[opt.name] = opt.default;
+      // 💡 任意オプションはnullとして参照できる（Python版と同じ）
+      else scope[opt.name] = null;
     }
     this.runBody(cmd.body, scope);
     this.saveStore();
     return this.actions;
   }
 
-  /** コンテキストメニューを実行する。kindはcontext_user等。 */
-  runContextMenu(
-    name: string,
-    context: IrContext,
-    kind: string | null = null,
-  ): Action[] {
-    const cmd = (this.ir.context_menus ?? []).find(
-      (c) => c.name === name && (kind === null || c.kind === kind),
-    );
+  runContextMenu(name, context, kind = null) {
+    const cmd = (this.ir.context_menus ?? []).find((c) =>
+      c.name === name && (kind === null || c.kind === kind));
     if (!cmd) {
-      throw new Error(
-        `コンテキストメニューがありません: ${name}。` +
-          suggestion(
-            name,
-            (this.ir.context_menus ?? []).map((c) => c.name),
-          ),
-      );
+      throw new Error(`コンテキストメニューがありません: ${name}。` +
+        suggestion(name,
+          (this.ir.context_menus ?? []).map((c) => c.name)));
     }
     this.runBody(cmd.body, this.scope(context));
     this.saveStore();
     return this.actions;
   }
 
-  /** プレフィックスコマンドを実行する。別名でも引ける。 */
-  runPrefixCommand(
-    name: string,
-    options: Record<string, Value>,
-    context: IrContext,
-  ): Action[] {
-    const cmd = (this.ir.prefix_commands ?? []).find(
-      (c) => c.name === name || (c.aliases ?? []).includes(name),
-    );
+  runPrefixCommand(name, options, context) {
+    const cmd = (this.ir.prefix_commands ?? []).find((c) =>
+      c.name === name || (c.aliases ?? []).includes(name));
     if (!cmd) {
-      const names: string[] = [];
+      const names = [];
       for (const c of this.ir.prefix_commands ?? []) {
         names.push(c.name, ...(c.aliases ?? []));
       }
       throw new Error(
         `プレフィックスコマンドがありません: ${name}。` +
-          suggestion(name, names),
-      );
+        suggestion(name, names));
     }
     const scope = this.scope(context);
-    for (const opt of cmd.options ?? []) {
+    for (const opt of cmd.options) {
       if (opt.name in options) scope[opt.name] = options[opt.name];
-      else if (opt.has_default) scope[opt.name] = opt.default ?? null;
+      else if (opt.has_default) scope[opt.name] = opt.default;
     }
     this.runBody(cmd.body, scope);
     this.saveStore();
     return this.actions;
   }
 
-  /** reminder本体を実行する。遅延の管理はホスト側の責務。 */
-  runReminder(name: string, args: Value[], context: IrContext): Action[] {
-    const decl = (this.ir.reminders ?? []).find((r) => r.name === name);
+  runReminder(name, args, context) {
+    const decl = (this.ir.reminders ?? [])
+      .find((r) => r.name === name);
     if (!decl) {
-      throw new Error(
-        `reminderがありません: ${name}。` +
-          suggestion(
-            name,
-            (this.ir.reminders ?? []).map((r) => r.name),
-          ),
-      );
+      throw new Error(`reminderがありません: ${name}。` +
+        suggestion(name,
+          (this.ir.reminders ?? []).map((r) => r.name)));
     }
     const scope = this.scope(context);
     (decl.params ?? []).forEach((param, i) => {
-      scope[param] = args[i] ?? null;
+      scope[param] = args[i];
     });
     this.runBody(decl.body, scope);
     this.saveStore();
     return this.actions;
   }
 
-  private payload(
-    payload: IrPayload | null | undefined,
-    scope: Record<string, Value>,
-  ): MessagePayload | null {
+  payload(payload, scope) {
     if (!payload) return null;
     const allow = payload.allow_mentions ?? [];
-    const embeds: EmbedPayload[] = (payload.embeds ?? []).map((embed) => {
-      const item: Record<string, Value> = {};
+    const embeds = (payload.embeds ?? []).map((embed) => {
+      const item = {};
       for (const [key, value] of embed.items ?? []) {
         const evaluated = this.expr(value, scope);
-        item[key] =
-          typeof evaluated === 'string'
-            ? neutralizeMentions(evaluated, allow)
-            : evaluated;
+        item[key] = typeof evaluated === "string"
+          ? neutralizeMentions(evaluated, allow) : evaluated;
       }
-      // 💡 fieldsはitemsの後に置き、JSONの項目順をNode.js版とそろえる
-      (item as EmbedPayload).fields = (embed.fields ?? []).map((f) => ({
-        name: neutralizeMentions(toText(this.expr(f.name, scope)), allow),
-        value: neutralizeMentions(toText(this.expr(f.value, scope)), allow),
+      item.fields = (embed.fields ?? []).map((f) => ({
+        name: neutralizeMentions(
+          toText(this.expr(f.name, scope)), allow),
+        value: neutralizeMentions(
+          toText(this.expr(f.value, scope)), allow),
         inline: Boolean(f.inline),
       }));
-      return item as EmbedPayload;
+      return item;
     });
-    const buttons: ButtonPayload[] = (payload.buttons ?? []).map((button) => ({
+    const buttons = (payload.buttons ?? []).map((button) => ({
       id: button.id,
-      label: neutralizeMentions(toText(this.expr(button.label, scope)), allow),
-      style: button.style ?? 'primary',
+      label: neutralizeMentions(
+        toText(this.expr(button.label, scope)), allow),
+      style: button.style ?? "primary",
       url: button.url ? this.expr(button.url, scope) : null,
       emoji: button.emoji ? this.expr(button.emoji, scope) : null,
       disabled: Boolean(button.disabled),
       persistent: Boolean(button.persistent),
     }));
-    const selects: SelectPayload[] = (payload.selects ?? []).map((sel) => ({
-      id: sel.id,
-      kind: sel.kind ?? 'string',
+    const selects = (payload.selects ?? []).map((sel) => ({
+      id: sel.id, kind: sel.kind ?? "string",
       placeholder: sel.placeholder
-        ? neutralizeMentions(toText(this.expr(sel.placeholder, scope)), allow)
-        : null,
+        ? neutralizeMentions(
+          toText(this.expr(sel.placeholder, scope)), allow) : null,
       options: (sel.options ?? []).map((o) => ({
         value: this.expr(o.value, scope),
-        label: neutralizeMentions(toText(this.expr(o.label, scope)), allow),
+        label: neutralizeMentions(
+          toText(this.expr(o.label, scope)), allow),
         description: o.description
-          ? neutralizeMentions(toText(this.expr(o.description, scope)), allow)
-          : null,
+          ? neutralizeMentions(
+            toText(this.expr(o.description, scope)), allow) : null,
         emoji: o.emoji ? this.expr(o.emoji, scope) : null,
         default: Boolean(o.default),
       })),
@@ -806,77 +2109,59 @@ export class IrVm {
       channel_types: sel.channel_types ?? [],
       default: sel.default ? this.expr(sel.default, scope) : null,
     }));
-    const poll: PollPayload | null = payload.poll
-      ? {
-          question: payload.poll.question
-            ? neutralizeMentions(
-                toText(this.expr(payload.poll.question, scope)),
-                allow,
-              )
-            : null,
-          answers: (payload.poll.answers ?? []).map((a) => ({
-            text: neutralizeMentions(toText(this.expr(a.text, scope)), allow),
-            emoji: a.emoji ? this.expr(a.emoji, scope) : null,
-          })),
-          duration_hours: payload.poll.duration_hours
-            ? this.expr(payload.poll.duration_hours, scope)
-            : null,
-          multiple: Boolean(payload.poll.multiple),
-        }
-      : null;
+    const poll = payload.poll ? {
+      question: payload.poll.question
+        ? neutralizeMentions(
+          toText(this.expr(payload.poll.question, scope)), allow)
+        : null,
+      answers: (payload.poll.answers ?? []).map((a) => ({
+        text: neutralizeMentions(
+          toText(this.expr(a.text, scope)), allow),
+        emoji: a.emoji ? this.expr(a.emoji, scope) : null,
+      })),
+      duration_hours: payload.poll.duration_hours
+        ? this.expr(payload.poll.duration_hours, scope) : null,
+      multiple: Boolean(payload.poll.multiple),
+    } : null;
     return {
       content: payload.content
-        ? neutralizeMentions(toText(this.expr(payload.content, scope)), allow)
-        : null,
-      embeds,
-      buttons,
-      selects,
-      poll,
+        ? neutralizeMentions(
+          toText(this.expr(payload.content, scope)), allow) : null,
+      embeds, buttons, selects, poll,
       reference: payload.reference
-        ? this.expr(payload.reference, scope)
-        : null,
-      stickers: (payload.stickers ?? []).map((st) => this.expr(st, scope)),
-      media_urls: (payload.media_urls ?? []).map(
-        ([kind, url]): [string, string] => [
-          kind,
-          toText(this.expr(url, scope)),
-        ],
-      ),
+        ? this.expr(payload.reference, scope) : null,
+      stickers: (payload.stickers ?? [])
+        .map((st) => this.expr(st, scope)),
+      media_urls: (payload.media_urls ?? [])
+        .map(([kind, url]) => [kind, toText(this.expr(url, scope))]),
       pages: (payload.pages ?? []).map((page) => ({
         content: page.content
-          ? neutralizeMentions(toText(this.expr(page.content, scope)), allow)
-          : null,
-        embeds:
-          this.payload(
-            {embeds: page.embeds ?? [], allow_mentions: allow},
-            scope,
-          )?.embeds ?? [],
+          ? neutralizeMentions(
+            toText(this.expr(page.content, scope)), allow) : null,
+        embeds: this.payload(
+          {embeds: page.embeds ?? [], allow_mentions: allow},
+          scope).embeds,
       })),
       timeout: payload.timeout ?? null,
       owner_only: Boolean(payload.owner_only),
       silent: Boolean(payload.silent),
       allow_mentions: allow,
-      allow_targets: (payload.allow_targets ?? []).map((t) =>
-        this.expr(t, scope),
-      ),
+      allow_targets: (payload.allow_targets ?? [])
+        .map((t) => this.expr(t, scope)),
+      // 💡 添付はホスト境界の記述子だけを載せる
+      attachments: (payload.attachments ?? [])
+        .map((a) => hostSummary(this.expr(a, scope))),
+      clear_attachments: Boolean(payload.clear_attachments),
     };
   }
 
-  private messageAction(
-    kind: MessageAction['kind'],
-    stmt: {value?: IrExpr | null; payload?: IrPayload | null},
-    scope: Record<string, Value>,
-  ): MessageAction {
+  messageAction(kind, stmt, scope) {
     const payload = this.payload(stmt.payload, scope);
-    const text =
-      payload?.content ??
+    const text = payload?.content ??
       (stmt.value
-        ? neutralizeMentions(
-            toText(this.expr(stmt.value, scope)),
-            payload?.allow_mentions ?? [],
-          )
-        : '');
-    const action: MessageAction = {kind, text};
+        ? neutralizeMentions(toText(this.expr(stmt.value, scope)),
+          payload?.allow_mentions ?? []) : "");
+    const action = { kind, text };
     if (payload) {
       action.payload = payload;
       action.embeds = payload.embeds;
@@ -888,7 +2173,7 @@ export class IrVm {
     return action;
   }
 
-  private runBody(body: IrStmt[], scope: Record<string, Value>): void {
+  runBody(body, scope) {
     try {
       for (const stmt of body) this.stmt(stmt, scope);
     } catch (e) {
@@ -896,65 +2181,59 @@ export class IrVm {
     }
   }
 
-  // 💡 命令数上限。ループの周回も数え、空のwhileでも止める
-  private countStep(line: number | undefined): void {
+  stmt(stmt, scope) {
     this.steps += 1;
     if (this.steps > MAX_STEPS) {
       throw new Error(
         `実行が長すぎるため止めました（命令数上限 ${MAX_STEPS}）。` +
-          `ループの条件を確認してください。（${line ?? 1}行目）`,
-      );
+        `ループの条件を確認してください。（${stmt.line ?? 1}行目）`);
     }
-  }
-
-  private stmt(stmt: IrStmt, scope: Record<string, Value>): void {
-    this.countStep(stmt.line);
     switch (stmt.op) {
-      case 'reply': {
-        const action = this.messageAction('reply', stmt, scope);
+      case "reply": {
+        const action = this.messageAction("reply", stmt, scope);
         action.ephemeral = Boolean(stmt.ephemeral);
         this.actions.push(action);
+        this.lastMessage = this.messageRecord(action);
         break;
       }
-      case 'log':
+      case "log":
         this.actions.push({
-          kind: 'log',
+          kind: "log",
           text: toText(this.expr(stmt.value, scope)),
-          level: stmt.level ?? 'info',
+          level: stmt.level ?? "info",
         });
         break;
-      case 'if': {
-        const branch = this.expr(stmt.condition, scope) ? stmt.then : stmt.else;
+      case "if": {
+        const branch = pyTruthy(this.expr(stmt.condition, scope))
+          ? stmt.then : stmt.else;
         for (const s of branch) this.stmt(s, scope);
         break;
       }
-      case 'let':
-        scope[stmt.name] = this.expr(stmt.value, scope);
+      case "let":
+        setKey(scope, stmt.name, this.expr(stmt.value, scope));
         break;
-      case 'assign':
-        scope[stmt.name] = this.applyAssign(
-          scope[stmt.name],
-          this.expr(stmt.value, scope),
-          stmt.assign_op ?? '=',
-        );
+      case "assign":
+        setKey(scope, stmt.name, this.applyAssign(
+          getKey(scope, stmt.name),
+          this.expr(stmt.value, scope), stmt.assign_op ?? "="));
         break;
-      case 'assign_property': {
+      case "assign_property": {
         const target = this.expr(stmt.target, scope);
-        if (!isRecord(target) || FORBIDDEN_KEYS.has(stmt.name)) {
-          throw new Error(
-            '保存先が見つかりません。storeの項目へ代入してください。',
-          );
+        if (!target || typeof target !== "object" ||
+            Array.isArray(target) ||
+            ["__proto__", "constructor", "prototype"]
+              .includes(stmt.name)) {
+          throw sabaError("保存先が見つかりません。" +
+            "storeの項目へ代入してください。", stmt.line ?? 1);
         }
-        target[stmt.name] = this.applyAssign(
-          target[stmt.name],
-          this.expr(stmt.value, scope),
-          stmt.assign_op ?? '=',
-        );
+        setKey(target, stmt.name, this.applyAssign(
+          getKey(target, stmt.name),
+          this.expr(stmt.value, scope), stmt.assign_op ?? "="));
         break;
       }
-      case 'reset': {
+      case "reset": {
         const target = this.expr(stmt.target.target, scope);
-        let fallback: Value = null;
+        let fallback = null;
         for (const st of this.ir.stores ?? []) {
           for (const f of st.fields) {
             if (f.name === stmt.target.name && f.has_default) {
@@ -962,95 +2241,83 @@ export class IrVm {
             }
           }
         }
-        if (isRecord(target) && !FORBIDDEN_KEYS.has(stmt.target.name)) {
-          target[stmt.target.name] = fallback;
+        if (target && typeof target === "object" &&
+            !Array.isArray(target)) {
+          setKey(target, stmt.target.name, fallback);
         }
         break;
       }
-      case 'show_modal': {
-        const modal = (this.ir.modals ?? []).find((m) => m.id === stmt.modal);
+      case "show_modal": {
+        const modal = (this.ir.modals ?? [])
+          .find((m) => m.id === stmt.modal);
         if (!modal) {
-          throw new Error(
-            `モーダルがありません: ${stmt.modal}。` +
-              suggestion(
-                stmt.modal,
-                (this.ir.modals ?? []).map((m) => m.id),
-              ),
-          );
+          throw new Error(`モーダルがありません: ${stmt.modal}。` +
+            suggestion(stmt.modal,
+              (this.ir.modals ?? []).map((m) => m.id)));
         }
         this.actions.push({
-          kind: 'show_modal',
-          modal: stmt.modal,
-          title: modal.title ?? '',
-          fields: modal.fields ?? [],
-          defaults: stmt.defaults ? this.expr(stmt.defaults, scope) : null,
+          kind: "show_modal", modal: stmt.modal,
+          title: modal.title ?? "", fields: modal.fields ?? [],
+          defaults: stmt.defaults
+            ? this.expr(stmt.defaults, scope) : null,
         });
         break;
       }
-      case 'send': {
+      case "send": {
         const channel = this.expr(stmt.channel, scope);
-        const action = this.messageAction('send', stmt, scope);
-        action.channel = isRecord(channel)
-          ? (channel['id'] ?? channel['name'])
-          : toText(channel);
+        const action = this.messageAction("send", stmt, scope);
+        action.channel = channel && typeof channel === "object" &&
+            !Array.isArray(channel)
+          ? (channel.id ?? channel.name) : toText(channel);
         this.actions.push(action);
+        this.lastMessage = this.messageRecord(action);
         break;
       }
-      case 'update':
-      case 'followup': {
+      case "update":
+      case "followup": {
         const action = this.messageAction(stmt.op, stmt, scope);
         action.ephemeral = Boolean(stmt.ephemeral);
         this.actions.push(action);
+        this.lastMessage = this.messageRecord(action);
         break;
       }
-      case 'remind': {
-        const record: ReminderRecord = {
+      case "remind": {
+        const record = {
           id: String(this.pendingReminders.length + 1),
           name: stmt.name,
           args: (stmt.args ?? []).map((a) => this.expr(a, scope)),
           delay_seconds: stmt.delay_seconds
-            ? this.expr(stmt.delay_seconds, scope)
-            : null,
-          at_text: stmt.at_text ? this.expr(stmt.at_text, scope) : null,
+            ? this.expr(stmt.delay_seconds, scope) : null,
+          at_text: stmt.at_text
+            ? this.expr(stmt.at_text, scope) : null,
         };
         this.pendingReminders.push(record);
-        this.actions.push({kind: 'remind', ...record});
+        this.actions.push({ kind: "remind", ...record });
         break;
       }
-      case 'defer':
+      case "defer":
         this.actions.push({
-          kind: 'defer',
-          ephemeral: Boolean(stmt.ephemeral),
+          kind: "defer", ephemeral: Boolean(stmt.ephemeral),
           thinking: Boolean(stmt.thinking),
         });
         break;
-      case 'disable_components':
-        this.actions.push({kind: 'disable_components'});
+      case "disable_components":
+        this.actions.push({ kind: "disable_components" });
         break;
-      case 'break':
-        throw new Break();
-      case 'continue':
-        throw new Continue();
-      case 'throw':
+      case "break": throw new Break();
+      case "continue": throw new Continue();
+      case "throw":
         throw new ThrowValue(this.expr(stmt.value, scope));
-      case 'try':
+      case "try":
         try {
           for (const st of stmt.body) this.stmt(st, scope);
         } catch (e) {
-          if (
-            e instanceof Stop ||
-            e instanceof ReturnValue ||
-            e instanceof Break ||
-            e instanceof Continue ||
-            !stmt.has_catch
-          ) {
-            throw e;
-          }
+          if (e instanceof Stop || e instanceof ReturnValue ||
+              e instanceof Break || e instanceof Continue ||
+              !stmt.has_catch) throw e;
           if (stmt.catch_name) {
-            scope[stmt.catch_name] =
-              e instanceof ThrowValue
-                ? e.value
-                : String(e instanceof Error ? e.message : e);
+            setKey(scope, stmt.catch_name, e instanceof ThrowValue
+              ? e.value : String(e.message ?? e));
           }
           for (const st of stmt.catch_body) this.stmt(st, scope);
         } finally {
@@ -1059,25 +2326,33 @@ export class IrVm {
           }
         }
         break;
-      case 'stop':
-        throw new Stop();
-      case 'return':
-        throw new ReturnValue(stmt.value ? this.expr(stmt.value, scope) : null);
-      case 'for': {
+      case "stop": throw new Stop();
+      case "return":
+        throw new ReturnValue(
+          stmt.value ? this.expr(stmt.value, scope) : null);
+      case "for": {
         const iterable = this.expr(stmt.iterable, scope);
-        const entries: Array<[string, Value]> | Value[] = Array.isArray(
-          iterable,
-        )
-          ? iterable
-          : Object.entries(isRecord(iterable) ? iterable : {});
+        const isDict = iterable && typeof iterable === "object" &&
+          !Array.isArray(iterable);
+        const entries = Array.isArray(iterable) ? iterable
+          : typeof iterable === "string" ? [...iterable]
+          : isDict ? Object.entries(iterable)
+          : (() => {
+              throw new Error(
+                `'${pyType(iterable)}' object is not iterable`);
+            })();
         for (const item of entries) {
-          this.countStep(stmt.line);
-          if (Array.isArray(iterable)) {
-            scope[stmt.name] = item;
+          if (isDict) {
+            setKey(scope, stmt.name, item[0]);
+            if (stmt.value_name) {
+              setKey(scope, stmt.value_name, item[1]);
+            }
           } else {
-            const [key, value] = item as [string, Value];
-            scope[stmt.name] = key;
-            if (stmt.value_name) scope[stmt.value_name] = value;
+            setKey(scope, stmt.name, item);
+          }
+          // 💡 空の本体でも命令数上限で止まるように数える
+          if ((stmt.body ?? []).length === 0) {
+            this.countStep(stmt.line);
           }
           try {
             for (const st of stmt.body) this.stmt(st, scope);
@@ -1088,9 +2363,11 @@ export class IrVm {
         }
         break;
       }
-      case 'while':
-        while (this.expr(stmt.condition, scope)) {
-          this.countStep(stmt.line);
+      case "while":
+        while (pyTruthy(this.expr(stmt.condition, scope))) {
+          if ((stmt.body ?? []).length === 0) {
+            this.countStep(stmt.line);
+          }
           try {
             for (const st of stmt.body) this.stmt(st, scope);
           } catch (e) {
@@ -1099,318 +2376,455 @@ export class IrVm {
           }
         }
         break;
-      case 'assign_index': {
+      case "assign_index": {
         const target = this.expr(stmt.target, scope);
         const index = this.expr(stmt.index, scope);
-        if (!target || typeof target !== 'object') {
-          throw new Error(
-            '代入先が見つかりません。レコードかリストへ代入してください。',
-          );
+        if (!target || typeof target !== "object") {
+          throw sabaError("代入先が見つかりません。" +
+            "レコードかリストへ代入してください。", stmt.line ?? 1);
         }
-        const record = target as Record<string, Value>;
-        record[String(index)] = this.applyAssign(
-          record[String(index)],
-          this.expr(stmt.value, scope),
-          stmt.assign_op ?? '=',
-        );
+        const value = this.expr(stmt.value, scope);
+        if (Array.isArray(target)) {
+          const at = typeof index === "number" && index < 0
+            ? target.length + index : index;
+          const current = Number.isInteger(at) &&
+              at >= 0 && at < target.length ? target[at] : null;
+          const next = this.applyAssign(
+            current, value, stmt.assign_op ?? "=");
+          if (!Number.isInteger(at) || at < 0 ||
+              at >= target.length) {
+            throw new Error("list assignment index out of range");
+          }
+          target[at] = next;
+        } else if (["__proto__", "constructor", "prototype"]
+            .includes(String(index))) {
+          throw sabaError("代入先が見つかりません。" +
+            "レコードかリストへ代入してください。", stmt.line ?? 1);
+        } else {
+          setKey(target, String(index), this.applyAssign(
+            getKey(target, String(index)), value,
+            stmt.assign_op ?? "="));
+        }
         break;
       }
-      case 'edit_message': {
+      case "edit_message": {
         const target = this.expr(stmt.target, scope);
-        const action = this.messageAction('edit_message', stmt, scope);
-        action.target =
-          target && typeof target === 'object' && !Array.isArray(target)
-            ? ((target as Record<string, Value>).id ??
-              (target as Record<string, Value>).name)
-            : toText(target);
+        const action = this.messageAction("edit_message", stmt, scope);
+        action.target = target && typeof target === "object" &&
+            !Array.isArray(target)
+          ? (target.id ?? target.name) : toText(target);
         this.actions.push(action);
         break;
       }
-      case 'typing': {
-        const channel = stmt.channel ? this.expr(stmt.channel, scope) : null;
+      case "typing": {
+        const channel = stmt.channel
+          ? this.expr(stmt.channel, scope) : null;
         this.actions.push({
-          kind: 'typing',
-          channel:
-            channel && typeof channel === 'object' && !Array.isArray(channel)
-              ? ((channel as Record<string, Value>).id ??
-                (channel as Record<string, Value>).name)
-              : channel !== null
-                ? toText(channel)
-                : null,
+          kind: "typing",
+          channel: channel && typeof channel === "object" &&
+              !Array.isArray(channel)
+            ? (channel.id ?? channel.name)
+            : channel !== null ? toText(channel) : null,
         });
         break;
       }
-      case 'expr':
+      case "action":
+        this.runAction(stmt, scope);
+        break;
+      case "expr":
         this.expr(stmt.value, scope);
         break;
-      default: {
-        const unknown = stmt as {op: string; line?: number};
+      default:
         throw new Error(
-          `中間表現の命令に対応していません: ${unknown.op}` +
-            `（${unknown.line ?? 1}行目）`,
-        );
-      }
+          `中間表現の命令に対応していません: ${stmt.op}` +
+          `（${stmt.line ?? 1}行目）`);
     }
   }
 
-  private applyAssign(current: Value, value: Value, op: string): Value {
-    if (op === '=') return value;
-    const base = (current ?? 0) as number;
-    const operand = value as number;
-    if (op === '+=') return base + operand;
-    if (op === '-=') return base - operand;
-    if (op === '*=') return base * operand;
-    if (op === '/=') return base / operand;
-    throw new Error(`代入演算子に対応していません: ${op}`);
+  // 💡 命令数上限。空ループの周回も数えて止める
+  countStep(line) {
+    this.steps += 1;
+    if (this.steps > MAX_STEPS) {
+      throw sabaError(
+        `実行が長すぎるため止めました（命令数上限 ${MAX_STEPS}）。` +
+        "ループの条件を確認してください。", line ?? 1);
+    }
   }
 
-  private expr(expr: IrExpr, scope: Record<string, Value>): Value {
+  applyAssign(current, value, op) {
+    if (op === "=") return value;
+    const base = current ?? 0;
+    if (op === "+=") return pyBinary("+", base, value);
+    if (op === "-=") return pyBinary("-", base, value);
+    if (op === "*=") return pyBinary("*", base, value);
+    if (op === "/=") return pyBinary("/", base, value);
+    throw sabaError(`代入演算子に対応していません: ${op}`, 1);
+  }
+
+  // 💡 send等の戻り値（決定的なメッセージ記録）
+  messageRecord(action) {
+    this.messageCounter += 1;
+    return {
+      id: `dry-run-message-${this.messageCounter}`,
+      content: action.text ?? "",
+      channel_id: action.channel ?? null,
+      embeds: action.embeds ?? [],
+      attachments: action.payload?.attachments ?? [],
+    };
+  }
+
+  // 💡 ロール保持判定（文脈のroles/role_idsを実判定する）
+  hasRole(target, args, name = "has_role") {
+    if (!target || typeof target !== "object" ||
+        Array.isArray(target)) return false;
+    const held = new Set();
+    for (const role of Array.isArray(target.roles)
+        ? target.roles : []) {
+      held.add(toText(role && typeof role === "object" &&
+        !Array.isArray(role) ? role.id : role));
+    }
+    for (const role of Array.isArray(target.role_ids)
+        ? target.role_ids : []) held.add(toText(role));
+    const wanted = args.map((a) => toText(
+      a && typeof a === "object" && !Array.isArray(a) ? a.id : a));
+    return name === "has_all_roles"
+      ? wanted.every((w) => held.has(w))
+      : wanted.some((w) => held.has(w));
+  }
+
+  // 💡 権限判定（administratorは全権限として扱う）
+  hasPermission(target, args, name = "has_permission") {
+    if (!target || typeof target !== "object" ||
+        Array.isArray(target)) return false;
+    const held = new Set(
+      (Array.isArray(target.permissions) ? target.permissions : [])
+        .map(toText));
+    if (held.has("administrator")) return true;
+    const wanted = args.map(toText);
+    return name === "has_all_permissions"
+      ? wanted.every((w) => held.has(w))
+      : wanted.some((w) => held.has(w));
+  }
+
+  // 💡 Discord操作文。実接続はホスト、dry-runはaction記録
+  runAction(stmt, scope) {
+    const name = stmt.name;
+    const line = stmt.line ?? 1;
+    if (name === "leave_guild" && !this.ir.bot?.guild_leave) {
+      throw sabaError(
+        "leave_guild には bot 宣言の guild_leave enabled " +
+        "が必要です。", line);
+    }
+    const args = (stmt.args ?? [])
+      .map((a) => this.expr(a, scope));
+    const options = Object.fromEntries(
+      Object.entries(stmt.options ?? {})
+        .map(([k, v]) => [k, this.expr(v, scope)]));
+    const payload = stmt.payload
+      ? this.payload(stmt.payload, scope) : null;
+    if (this.host !== null) {
+      this.host(`action:${name}`, args, {options, payload}, line);
+      return;
+    }
+    this.actions.push({
+      kind: "action", name,
+      args: hostSummary(args),
+      options: hostSummary(options),
+    });
+  }
+
+  expr(expr, scope) {
     switch (expr.kind) {
-      case 'literal':
-        return expr.value;
-      case 'template':
-        return expr.parts
-          .map((p) => (typeof p === 'string' ? p : toText(this.expr(p, scope))))
-          .join('');
-      case 'var':
-        if (!(expr.name in scope)) {
-          throw new Error(
-            `知らない名前です: ${expr.name}。` +
-              suggestion(
-                expr.name,
-                Object.keys(scope).filter((k) => !k.startsWith('__')),
-              ) +
-              `（${expr.line ?? 1}行目）`,
-          );
+      case "message_effect":
+        this.stmt(expr.stmt, scope);
+        return this.lastMessage;
+      case "literal": return expr.value;
+      case "template":
+        return expr.parts.map((p) =>
+          typeof p === "string" ? p : toText(this.expr(p, scope))
+        ).join("");
+      case "var":
+        if (!Object.hasOwn(scope, expr.name)) {
+          throw sabaError(`知らない名前です: ${expr.name}。` +
+            suggestion(expr.name, Object.keys(scope)
+              .filter((k) => !k.startsWith("__"))),
+            expr.line ?? 1);
         }
         return scope[expr.name];
-      case 'record':
-        return Object.fromEntries(
-          expr.items.map(([k, v]) => [k, this.expr(v, scope)]),
-        );
-      case 'method': {
+      case "record":
+        return Object.fromEntries(expr.items.map(
+          ([k, v]) => [k, this.expr(v, scope)]));
+      case "method": {
         const target = this.expr(expr.target, scope);
         const args = expr.args.map((a) => this.expr(a, scope));
+        if (["has_role", "has_any_role", "has_all_roles"]
+            .includes(expr.name)) {
+          return this.hasRole(target, args, expr.name);
+        }
+        if (["has_permission", "has_any_permission",
+             "has_all_permissions"].includes(expr.name)) {
+          return this.hasPermission(target, args, expr.name);
+        }
         // 💡 ホストが明示的に渡した自前の関数だけ呼ぶ。
         // guild.channel("名前")等はdry-runでは名前を保持する
-        if (
-          isRecord(target) &&
-          !FORBIDDEN_KEYS.has(expr.name) &&
-          Object.hasOwn(target, expr.name) &&
-          typeof target[expr.name] === 'function'
-        ) {
-          const fn = target[expr.name] as (...args: Value[]) => Value;
-          return fn(...args);
+        if (target && typeof target === "object" &&
+            !Array.isArray(target) &&
+            Object.hasOwn(target, expr.name) &&
+            typeof target[expr.name] === "function") {
+          return target[expr.name](...args);
         }
         const label = args.length ? toText(args[0]) : expr.name;
-        return {id: label, name: label, kind: expr.name};
+        return { id: label, name: label, kind: expr.name };
       }
-      case 'property': {
+      case "property": {
         const target = this.expr(expr.target, scope);
-        return readKey(target, expr.name);
+        if (["length", "count", "size"].includes(expr.name) &&
+            (typeof target === "string" || Array.isArray(target) ||
+             (target && typeof target === "object"))) {
+          return typeof target === "string"
+            ? [...target].length
+            : Array.isArray(target) ? target.length
+            : Object.keys(target).length;
+        }
+        if (target && typeof target === "object" &&
+            !Array.isArray(target)) {
+          if (expr.name.endsWith("_count")) {
+            const rows = getKey(
+              target, `${expr.name.slice(0, -6)}s`);
+            return Array.isArray(rows) ? rows.length : 0;
+          }
+          return getKey(target, expr.name);
+        }
+        return null;
       }
-      case 'unary': {
+      case "unary": {
         const value = this.expr(expr.operand, scope);
-        if (expr.op === 'not') return !value;
-        if (expr.op === 'exists') {
+        if (expr.op === "not") return !pyTruthy(value);
+        if (expr.op === "exists") {
           return value !== null && value !== undefined;
         }
-        return -(value as number);
+        if (!isNumberLike(value)) {
+          throw new Error(
+            `bad operand type for unary -: '${pyType(value)}'`);
+        }
+        return -numValue(value);
       }
-      case 'binary':
-        return this.binary(expr, scope);
-      case 'list':
+      case "binary": return this.binary(expr, scope);
+      case "list":
         return expr.items.map((i) => this.expr(i, scope));
-      case 'index': {
+      case "index": {
         const target = this.expr(expr.target, scope);
         const index = this.expr(expr.index, scope);
-        if (target === null || target === undefined) return null;
-        if (typeof index === 'string' && FORBIDDEN_KEYS.has(index)) {
-          return null;
+        if (Array.isArray(target) || typeof target === "string") {
+          const items = Array.isArray(target)
+            ? target : [...target];
+          const at = typeof index === "number" && index < 0
+            ? items.length + index : index;
+          if (!Number.isInteger(at) || at < 0 ||
+              at >= items.length) {
+            throw new Error(
+              `${Array.isArray(target) ? "list" : "string"} ` +
+              "index out of range");
+          }
+          return items[at];
         }
-        return (target as Record<string, Value>)[String(index)] ?? null;
-      }
-      case 'call':
-        return this.call(expr, scope);
-      default: {
-        const unknown = expr as {kind: string; line?: number};
+        if (target && typeof target === "object") {
+          if (!Object.hasOwn(target, String(index))) {
+            throw new Error(pyRepr(String(index)));
+          }
+          return getKey(target, String(index));
+        }
         throw new Error(
-          `中間表現の式に対応していません: ${unknown.kind}` +
-            `（${unknown.line ?? 1}行目）`,
-        );
+          `'${pyType(target)}' object is not subscriptable`);
       }
+      case "call": return this.call(expr, scope);
+      default:
+        throw sabaError(
+          `中間表現の式に対応していません: ${expr.kind}`,
+          expr.line ?? 1);
     }
   }
 
-  private binary(
-    expr: {op: string; left: IrExpr; right: IrExpr},
-    scope: Record<string, Value>,
-  ): Value {
-    if (expr.op === 'and') {
-      return (
-        Boolean(this.expr(expr.left, scope)) &&
-        Boolean(this.expr(expr.right, scope))
-      );
+  binary(expr, scope) {
+    if (expr.op === "and") {
+      return pyTruthy(this.expr(expr.left, scope)) &&
+        pyTruthy(this.expr(expr.right, scope));
     }
-    if (expr.op === 'or') {
-      return (
-        Boolean(this.expr(expr.left, scope)) ||
-        Boolean(this.expr(expr.right, scope))
-      );
+    if (expr.op === "or") {
+      return pyTruthy(this.expr(expr.left, scope)) ||
+        pyTruthy(this.expr(expr.right, scope));
     }
     const left = this.expr(expr.left, scope);
     const right = this.expr(expr.right, scope);
-    const l = left as number;
-    const r = right as number;
     switch (expr.op) {
-      case '==':
-        return left === right;
-      case '!=':
-        return left !== right;
-      case '<':
-        return l < r;
-      case '<=':
-        return l <= r;
-      case '>':
-        return l > r;
-      case '>=':
-        return l >= r;
-      case '+':
-        return l + r;
-      case '-':
-        return l - r;
-      case '*':
-        return l * r;
-      case '/':
-        return l / r;
-      case '%':
-        return l % r;
-      case 'contains':
-        return (left as {includes: (v: Value) => boolean}).includes(right);
-      case 'in': {
-        const container = right as {
-          includes?: (v: Value) => boolean;
-        } | null;
-        return (
-          container?.includes?.(left) ??
-          Object.hasOwn(isRecord(right) ? right : {}, String(left))
-        );
-      }
+      case "==": return pyEqual(left, right);
+      case "!=": return !pyEqual(left, right);
+      case "<": case "<=": case ">": case ">=":
+        return pyCompare(expr.op, left, right);
+      case "+": case "-": case "*": case "/": case "%":
+        return pyBinary(expr.op, left, right);
+      case "contains": return this.contains(left, right);
+      case "in": return this.contains(right, left);
       default:
-        throw new Error(`中間表現の演算子に対応していません: ${expr.op}`);
+        throw sabaError(
+          `中間表現の演算子に対応していません: ${expr.op}`,
+          expr.line ?? 1);
     }
   }
 
-  private call(
-    expr: {name: string; args: IrExpr[]},
-    scope: Record<string, Value>,
-  ): Value {
+  // 💡 contains / in（文字列・リスト・レコードで意味が変わる）
+  contains(container, item) {
+    if (typeof container === "string") {
+      if (typeof item !== "string") {
+        throw new Error(
+          "'in <string>' requires string as left operand, " +
+          `not ${pyType(item)}`);
+      }
+      return container.includes(item);
+    }
+    if (Array.isArray(container)) {
+      return container.some((v) => pyEqual(v, item));
+    }
+    if (container && typeof container === "object") {
+      return Object.hasOwn(container, String(item));
+    }
+    throw new Error(
+      `argument of type '${pyType(container)}' is not iterable`);
+  }
+
+  call(expr, scope) {
     const args = expr.args.map((a) => this.expr(a, scope));
-    if ((expr.name === 'append' || expr.name === 'push') && args.length === 2) {
-      (args[0] as Value[]).push(args[1]);
+    if ((expr.name === "append" || expr.name === "push") &&
+        args.length === 2) {
+      if (!Array.isArray(args[0])) {
+        throw new Error(
+          `'${pyType(args[0])}' object has no attribute 'append'`);
+      }
+      args[0].push(args[1]);
       return args[0];
     }
-    if ((expr.name === 'len' || expr.name === 'count') && args.length === 1) {
-      const target = args[0] as {length?: number};
-      return target.length ?? Object.keys(args[0] as object).length;
+    if ((expr.name === "len" || expr.name === "count") &&
+        args.length === 1) {
+      if (args[0] === null || args[0] === undefined) return 0;
+      if (typeof args[0] === "string") return [...args[0]].length;
+      if (Array.isArray(args[0])) return args[0].length;
+      if (typeof args[0] === "object") {
+        return Object.keys(args[0]).length;
+      }
+      throw new Error(
+        `object of type '${pyType(args[0])}' has no len()`);
     }
-    if (
-      (expr.name === 'member_store_for' || expr.name === 'guild_store_for') &&
-      args.length === 1
-    ) {
+    if ((expr.name === "member_store_for" ||
+         expr.name === "guild_store_for") && args.length === 1) {
       const target = args[0];
-      const tid = isRecord(target) ? target['id'] : target;
-      const context = isRecord(scope['__context__'])
-        ? (scope['__context__'] as IrContext)
-        : {};
-      return expr.name === 'member_store_for'
-        ? this.storeFor('member', context, tid)
-        : this.storeFor('guild', context, null, tid);
+      const tid = target && typeof target === "object" &&
+          !Array.isArray(target) ? target.id : target;
+      const context = scope.__context__ ?? {};
+      return expr.name === "member_store_for"
+        ? this.storeFor("member", context, tid)
+        : this.storeFor("guild", context, null, tid);
     }
-    if (expr.name === 'text' && args.length === 1) {
+    if (expr.name === "text" && args.length === 1) {
       return toText(args[0]);
     }
-    if (expr.name === 'number' && args.length === 1) {
-      return Number(args[0]);
+    if (expr.name === "number" && args.length === 1) {
+      return this.toNumber(args[0]);
     }
-    if (expr.name === 'integer' && args.length === 1) {
-      return Math.trunc(Number(args[0]));
+    if (expr.name === "integer" && args.length === 1) {
+      return Math.trunc(this.toNumber(args[0]));
     }
-    if (expr.name === 'append_record' && args.length === 3) {
+
+    if (expr.name === "append_record" && args.length === 3) {
       const [historyName, member, record] = args;
-      const decl = (this.ir.histories ?? []).find(
-        (h) => h.name === historyName,
-      );
+      const decl = (this.ir.histories ?? [])
+        .find((h) => h.name === historyName);
       if (!decl) {
-        throw new Error(`履歴 ${String(historyName)} が宣言されていません。`);
+        throw sabaError(
+          `履歴 ${historyName} が宣言されていません。`,
+          expr.line ?? 1);
       }
-      const key = String(historyName);
-      const entries = (this.histories[key] ??= []);
+      const entries = this.histories[historyName] ??= [];
       entries.push({
-        member_id: isRecord(member) ? member['id'] : member,
+        member_id: member && typeof member === "object" &&
+            !Array.isArray(member) ? member.id : member,
         record: structuredClone(record),
       });
       const limit = decl.limit || 10000;
       entries.splice(0, Math.max(0, entries.length - limit));
       return null;
     }
-    if (
-      (expr.name === 'recent_records' || expr.name === 'count_records') &&
-      args.length >= 1
-    ) {
-      const historyName = String(args[0]);
-      let member: Value = args[2] ?? null;
-      if (expr.name === 'count_records' && args.length === 2) {
+    if ((expr.name === "recent_records" ||
+         expr.name === "count_records") && args.length >= 1) {
+      const historyName = args[0];
+      let member = args[2] ?? null;
+      if (expr.name === "count_records" && args.length === 2) {
         member = args[1];
       }
-      const memberId = isRecord(member) ? member['id'] : member;
-      const entries = (this.histories[historyName] ?? []).filter(
-        (e) => member === null || e.member_id === memberId,
-      );
-      if (expr.name === 'count_records') return entries.length;
-      const limit = Number(args[1] ?? 20);
-      return entries
-        .slice(-limit)
-        .reverse()
+      const memberId = member && typeof member === "object" &&
+          !Array.isArray(member) ? member.id : member;
+      const entries = (this.histories[historyName] ?? [])
+        .filter((e) => member === null ||
+          e.member_id === memberId);
+      if (expr.name === "count_records") return entries.length;
+      const limit = Math.trunc(Number(args[1] ?? 20));
+      return entries.slice(-limit).reverse()
         .map((e) => structuredClone(e.record));
     }
-    if (expr.name === 'reminder_count' && args.length === 0) {
+    if (expr.name === "reminder_count" && args.length === 0) {
       return this.pendingReminders.length;
     }
-    if (expr.name === 'schedule_reminder' && args.length >= 2) {
-      const decl = (this.ir.reminders ?? []).find((r) => r.name === args[0]);
+    if (expr.name === "schedule_reminder" && args.length >= 2) {
+      const decl = (this.ir.reminders ?? [])
+        .find((r) => r.name === args[0]);
       if (!decl) {
-        throw new Error(`reminder ${String(args[0])} が宣言されていません。`);
+        throw sabaError(
+          `reminder ${args[0]} が宣言されていません。`,
+          expr.line ?? 1);
       }
-      const values = isRecord(args[2]) ? args[2] : {};
-      const record: ReminderRecord = {
+      const values = args[2] && typeof args[2] === "object" &&
+          !Array.isArray(args[2]) ? args[2] : {};
+      const record = {
         id: String(this.pendingReminders.length + 1),
-        name: String(args[0]),
+        name: args[0],
         args: (decl.params ?? []).map((p) => values[p] ?? null),
-        delay_seconds: args[1],
-        at_text: null,
+        delay_seconds: args[1], at_text: null,
       };
       this.pendingReminders.push(record);
       return record.id;
     }
-    if (expr.name === 'cancel_reminder' && args.length === 1) {
+    if (expr.name === "cancel_reminder" && args.length === 1) {
       const before = this.pendingReminders.length;
-      this.pendingReminders = this.pendingReminders.filter(
-        (r) => String(r.id) !== String(args[0]),
-      );
-      this.storeData['__reminders__'] = this.pendingReminders;
+      this.pendingReminders = this.pendingReminders
+        .filter((r) => String(r.id) !== String(args[0]));
+      this.storeData.__reminders__ = this.pendingReminders;
       return this.pendingReminders.length !== before;
     }
-    if (expr.name === 'list_reminders' && args.length === 0) {
+    if (expr.name === "list_reminders" && args.length === 0) {
       return structuredClone(this.pendingReminders);
     }
-    const pure = pureBuiltin(expr.name, args);
+    if (HOST_BUILTINS.has(expr.name)) {
+      return this.hostBuiltin(
+        expr.name, args, scope, expr.line ?? 1);
+    }
+    let pure;
+    try {
+      pure = pureBuiltin(expr.name, args, this);
+    } catch (error) {
+      // 💡 特定エラー以外はPython版と同じ汎用文面へそろえる
+      if (error.saba) {
+        throw sabaError(error.message.replace(/（\d+行目）$/, ""),
+          expr.line ?? 1);
+      }
+      throw sabaError(
+        `${expr.name} の引数が正しくありません。`,
+        expr.line ?? 1);
+    }
     if (pure !== PURE_MISSING) return pure;
     const fn = this.functions.get(expr.name);
     if (fn) {
-      const inner: Record<string, Value> = {...scope};
+      const inner = { ...scope };
       fn.params.forEach((p, i) => {
-        inner[p] = args[i] ?? null;
+        setKey(inner, p, args[i] ?? null);
       });
       try {
         for (const s of fn.body) this.stmt(s, inner);
@@ -1422,25 +2836,511 @@ export class IrVm {
     }
     throw new Error(
       `中間表現の組み込みに対応していません: ${expr.name}。` +
-        suggestion(expr.name, [
-          'append',
-          'len',
-          'count',
-          'text',
-          'number',
-          'integer',
-          'member_store_for',
-          'guild_store_for',
-          'append_record',
-          'recent_records',
-          'count_records',
-          'reminder_count',
-          'schedule_reminder',
-          'cancel_reminder',
-          'list_reminders',
-          ...this.functions.keys(),
-        ]) +
-        'Python版ではそのまま実行できます。',
-    );
+      suggestion(expr.name, ["append", "len", "count", "text",
+        "number", "integer", "member_store_for",
+        "guild_store_for", "append_record", "recent_records",
+        "count_records", "reminder_count", "schedule_reminder",
+        "cancel_reminder", "list_reminders", "trim", "strip", "lower", "upper", "title_case", "capitalize", "reverse_text", "lines", "words", "is_blank", "starts_with", "ends_with", "index_of", "find_text", "last_index_of", "remove_prefix", "remove_suffix", "count_text", "replace", "split", "substring", "slice_text", "repeat_text", "pad_left", "pad_right", "truncate_text", "parse_number", "to_number", "to_text", "to_string", "format_number", "round_number", "floor_number", "ceil_number", "abs_number", "percent", "format_percent", "clamp_number", "min_number", "max_number", "keys", "values", "dict_values", "entries", "dict_entries", "dict_get", "get_value", "dict_set", "set_value", "dict_remove", "remove_key", "delete_key", "dict_has", "has_key", "dict_merge", "merge_records", "merge", "dict_from_entries", "range", "enumerate", "sort_list", "sorted_list", "reverse_list", "reversed_list", "unique_list", "unique", "join", "first", "last", "sum",
+        "random_int", "random_number", "chance", "choice",
+        "random_choice", "shuffle",
+        ...HOST_BUILTINS, ...this.functions.keys()]) +
+      "Python版ではそのまま実行できます。");
+  }
+
+  // 💡 number() / integer() の数値化（Pythonのfloat()に寄せる）
+  toNumber(value) {
+    if (typeof value === "boolean") return value ? 1 : 0;
+    if (typeof value === "number") return value;
+    if (typeof value === "string" && value.trim() !== "") {
+      const parsed = Number(value.trim().replaceAll("_", ""));
+      if (!Number.isNaN(parsed)) return parsed;
+    }
+    throw new Error(
+      `could not convert string to float: ${pyRepr(toText(value))}`);
+  }
+
+  // 🔐 env許可・秘密名検査
+  envName(name, args, line) {
+    const envName = args[0];
+    if (typeof envName !== "string" || !envName) {
+      throw sabaError(
+        `${name} の1番目は環境変数名の固定文字列に` +
+        "してください。", line);
+    }
+    if (isSecretEnvName(envName)) {
+      throw sabaError(
+        `環境変数 ${envName} は秘密情報らしい名前のため` +
+        "読めません。", line);
+    }
+    if (!(this.ir.bot?.env_allow ?? []).includes(envName)) {
+      throw sabaError(
+        `環境変数 ${envName} は bot 宣言の env allow に` +
+        "ありません。", line);
+    }
+    return envName;
+  }
+
+  // 💡 env上書き状態。共有先が無い実接続では止める
+  envState(envName, line) {
+    if (!(this.ir.bot?.env_override ?? []).includes(envName)) {
+      return null;
+    }
+    if (!this.sharedStorePath && !this.dryRun) {
+      throw sabaError(
+        `環境変数 ${envName} の上書き保存先が指定されて` +
+        "いません。SABA_SHARED_STORE_PATH で共有先を" +
+        "指定してください。", line);
+    }
+    const raw = (this.sharedData.__env_override__ ??= {})[envName];
+    const state = normalizeEnvOverride(raw);
+    if (state === null) {
+      throw sabaError(
+        `環境変数 ${envName} の上書き状態が壊れています。`, line);
+    }
+    return state;
+  }
+
+  // 📌 ホスト組み込みの共通入口（Python参照実装と同じ順序・戻り値）
+  hostBuiltin(name, args, scope, line) {
+    const bot = this.ir.bot ?? {};
+    const ctx = scope.__context__ ?? {};
+    if (name === "env" || name === "env_list") {
+      const envName = this.envName(name, args, line);
+      const fallback = args.length > 1 ? toText(args[1]) : "";
+      const state = this.envState(envName, line);
+      const value = state !== null && state.has_set
+        ? String(state.set ?? "")
+        : (this.environ[envName] ?? fallback);
+      if (name === "env") return value;
+      const base = parseEnvList(value);
+      return state !== null ? effectiveEnvList(base, state) : base;
+    }
+    if (["env_set", "env_clear", "env_list_add",
+         "env_list_remove", "env_list_reset"].includes(name)) {
+      const envName = this.envName(name, args, line);
+      const state = this.envState(envName, line);
+      if (state === null) {
+        throw sabaError(
+          `環境変数 ${envName} は上書きが許可されて` +
+          "いません。", line);
+      }
+      const value = args.length > 1 ? toText(args[1]) : "";
+      if (name === "env_set") {
+        state.has_set = true;
+        state.set = value;
+      } else if (name === "env_clear") {
+        state.has_set = false;
+        state.set = "";
+      } else if (name === "env_list_reset") {
+        Object.assign(state, emptyEnvOverride());
+      } else if (name === "env_list_add") {
+        if (!state.add.includes(value)) state.add.push(value);
+        state.remove = state.remove.filter((v) => v !== value);
+      } else {
+        if (!state.remove.includes(value)) state.remove.push(value);
+        state.add = state.add.filter((v) => v !== value);
+      }
+      (this.sharedData.__env_override__ ??= {})[envName] = state;
+      return null;
+    }
+    if (name.startsWith("http_")) {
+      let method = name === "http_get" ? "GET"
+        : name === "http_post" ? "POST"
+        : name.slice(5).toUpperCase();
+      let url = args.length ? toText(args[0]) : "";
+      let options = args.length > 1 && args[1] &&
+          typeof args[1] === "object" && !Array.isArray(args[1])
+        ? args[1] : {};
+      if (name === "http_request") {
+        method = args.length ? toText(args[0]).toUpperCase() : "GET";
+        url = args.length > 1 ? toText(args[1]) : "";
+        options = args.length > 2 && args[2] &&
+            typeof args[2] === "object" && !Array.isArray(args[2])
+          ? args[2] : {};
+      }
+      // 🔐 許可ホスト検証はdry-runでも必ず行う
+      validateHttpUrl(url, bot.http_allow_hosts ?? [],
+        Boolean(bot.http_allow_http), line,
+        bot.http_allow_local ?? []);
+      if (this.host !== null) {
+        const handled = this.host(name, args, {}, line);
+        if (handled !== undefined) return handled;
+      }
+      if (!this.dryRun) {
+        return performHttpRequest(
+          method, url, options, bot, this.environ, line);
+      }
+      this.actions.push({
+        kind: "host_call", name,
+        args: [url, hostSummary(options)],
+      });
+      return {ok: true, status: 200, json: {}, text: "",
+        headers: {}, url, bytes: 0};
+    }
+    if (["session_set", "session_get", "session_exists",
+         "session_delete", "session_keys"].includes(name)) {
+      const sessions = this.storeData.__sessions__ ??= {};
+      const key = args.length ? toText(args[0]) : "";
+      if (name === "session_set") {
+        setKey(sessions, key,
+          structuredClone(args.length > 1 ? args[1] : null));
+        return null;
+      }
+      if (name === "session_get") {
+        return structuredClone(Object.hasOwn(sessions, key)
+          ? sessions[key]
+          : (args.length > 1 ? args[1] : null));
+      }
+      if (name === "session_exists") {
+        return Object.hasOwn(sessions, key);
+      }
+      if (name === "session_delete") {
+        if (!Object.hasOwn(sessions, key)) return false;
+        delete sessions[key];
+        return true;
+      }
+      return Object.keys(sessions).sort();
+    }
+    if (name.startsWith("invite_")) {
+      const invites = this.storeData.__invites__ ??= {};
+      if (name === "invite_snapshot") {
+        const guild = args.length ? args[0] : (ctx.guild ?? {});
+        const rows = guild && typeof guild === "object" &&
+            !Array.isArray(guild) && Array.isArray(guild.invites)
+          ? guild.invites : [];
+        const guildId = guild && typeof guild === "object"
+          ? guild.id : null;
+        setKey(invites, toText(guildId), structuredClone(rows));
+        return rows;
+      }
+      if (name === "invite_join" || name === "invite_leave") {
+        const record = {
+          member: hostSummary(args.length ? args[0] : null),
+          invite: hostSummary(args.length > 1 ? args[1] : null),
+        };
+        (invites[name] ??= []).push(record);
+        return record;
+      }
+      const rows = invites.invite_join ?? [];
+      return {joins: rows.length,
+        leaves: (invites.invite_leave ?? []).length,
+        records: rows};
+    }
+    if (["has_permission", "has_any_permission",
+         "has_all_permissions"].includes(name)) {
+      return this.hasPermission(
+        args.length ? args[0] : null, args.slice(1), name);
+    }
+    if (["has_role", "has_any_role", "has_all_roles"]
+        .includes(name)) {
+      return this.hasRole(
+        args.length ? args[0] : null, args.slice(1), name);
+    }
+    if (name === "member_permissions") {
+      const target = args.length ? args[0] : {};
+      return target && typeof target === "object" &&
+          !Array.isArray(target) &&
+          Array.isArray(target.permissions)
+        ? [...target.permissions] : [];
+    }
+    if (name === "bot_permissions") {
+      return [...(ctx.bot?.permissions ?? [])];
+    }
+    if (name === "is_owner") {
+      const guild = ctx.guild ?? {};
+      const target = args.length ? args[0] : (ctx.author ?? {});
+      return toText(target && typeof target === "object" &&
+        !Array.isArray(target) ? target.id : target) ===
+        toText(guild.owner_id);
+    }
+    if (name === "is_administrator") {
+      return this.hasPermission(
+        args.length ? args[0] : ctx.author, ["administrator"]);
+    }
+    if (name === "is_bot_owner" || name === "bot_owner_ids") {
+      const owners = (bot.owner_ids ?? []).map(toText);
+      const ownerEnv = bot.owner_env ?? "";
+      if (ownerEnv && !isSecretEnvName(ownerEnv)) {
+        owners.push(...parseEnvList(this.environ[ownerEnv] ?? ""));
+      }
+      if (name === "bot_owner_ids") return owners;
+      const target = args.length ? args[0] : (ctx.author ?? {});
+      return owners.includes(toText(
+        target && typeof target === "object" &&
+        !Array.isArray(target) ? target.id : target));
+    }
+    if (["find_channel", "find_role", "find_member",
+         "fetch_member", "find_thread", "find_emoji",
+         "find_sticker", "find_scheduled_event",
+         "find_soundboard_sound"].includes(name)) {
+      const guild = args.length && args[0] &&
+          typeof args[0] === "object" && !Array.isArray(args[0])
+        ? args[0] : (ctx.guild ?? {});
+      const wanted = args.length > 1 ? toText(args[1]) : "";
+      if (!wanted) return null;
+      const key = {find_channel: "channels", find_role: "roles",
+        find_member: "members", fetch_member: "members",
+        find_thread: "threads"}[name] ?? "channels";
+      const rows = guild && typeof guild === "object" &&
+          Array.isArray(guild[key]) ? guild[key] : [];
+      for (const row of rows) {
+        if (row && typeof row === "object" &&
+            !Array.isArray(row) &&
+            [toText(row.id), toText(row.name)].includes(wanted)) {
+          return row;
+        }
+      }
+      if (this.host !== null) {
+        return this.host(name, args, {}, line) ?? null;
+      }
+      return null;
+    }
+    if (name.startsWith("list_") || name.startsWith("search_") ||
+        name === "role_members" || name === "reaction_users") {
+      if (this.host !== null) {
+        const handled = this.host(name, args, {}, line);
+        if (handled !== undefined) return handled;
+      }
+      const guild = ctx.guild ?? {};
+      const key = {list_channels: "channels",
+        search_channels: "channels", list_categories: "channels",
+        list_roles: "roles", search_roles: "roles",
+        list_members: "members", search_members: "members",
+        list_invites: "invites", list_threads: "threads"}[name];
+      const rows = key && guild && typeof guild === "object" &&
+          Array.isArray(guild[key]) ? [...guild[key]] : [];
+      if (name === "list_channel_overwrites") {
+        const channel = args.length ? args[0] : {};
+        return channel && typeof channel === "object" &&
+            !Array.isArray(channel) &&
+            Array.isArray(channel.overwrites)
+          ? [...channel.overwrites] : [];
+      }
+      return rows;
+    }
+    if (name === "channel_overwrite") {
+      const channel = args.length ? args[0] : {};
+      const wanted = args.length > 1 ? toText(args[1]) : "";
+      const rows = channel && typeof channel === "object" &&
+          !Array.isArray(channel) &&
+          Array.isArray(channel.overwrites)
+        ? channel.overwrites : [];
+      for (const row of rows) {
+        if (row && typeof row === "object" &&
+            toText(row.id) === wanted) return row;
+      }
+      return null;
+    }
+    if (["fetch_message", "fetch_messages", "search_messages",
+         "first_attachment"].includes(name)) {
+      if (this.host !== null) {
+        const handled = this.host(name, args, {}, line);
+        if (handled !== undefined) return handled;
+      }
+      const message = ctx.message ?? {};
+      if (name === "fetch_messages" ||
+          name === "search_messages") return [message];
+      if (name === "first_attachment") {
+        const rows = Array.isArray(message.attachments)
+          ? message.attachments : [];
+        return rows.length ? rows[0] : null;
+      }
+      return message;
+    }
+    if (["local_file", "spoiler_file", "download_attachment"]
+        .includes(name)) {
+      if (this.host !== null) {
+        const handled = this.host(name, args, {}, line);
+        if (handled !== undefined) return handled;
+      }
+      const raw = args.length ? args[0] : "";
+      const label = raw && typeof raw === "object" &&
+          !Array.isArray(raw)
+        ? toText(raw.name || raw.filename || raw.url)
+        : toText(raw);
+      const filename = label.replaceAll("\\", "/")
+        .replace(/\/+$/, "").split("/").pop() || "file";
+      return {id: "dry-run-attachment", name: filename,
+        filename, url: label, size: 0,
+        spoiler: name === "spoiler_file"};
+    }
+    if (["store_entries", "store_sum", "store_count",
+         "top_members"].includes(name)) {
+      const rows = [];
+      for (const [key, bucket] of Object.entries(this.storeData)) {
+        if (bucket && typeof bucket === "object" &&
+            !Array.isArray(bucket)) {
+          rows.push({id: key, ...structuredClone(bucket)});
+        }
+      }
+      if (name === "store_count") return rows.length;
+      if (name === "store_sum") {
+        const field = args.length ? toText(args[args.length - 1])
+          : "";
+        return rows.reduce((total, row) =>
+          total + Number(row[field] || 0), 0);
+      }
+      return rows;
+    }
+    // 💡 create_*等の残りホスト効果
+    if (this.host !== null) {
+      const handled = this.host(name, args, {}, line);
+      if (handled !== undefined) return handled;
+    }
+    this.hostCounter += 1;
+    this.actions.push({
+      kind: "host_call", name, args: hostSummary(args)});
+    return {
+      id: `dry-run-${name}-${this.hostCounter}`,
+      name: args.length ? toText(args[args.length - 1]) : name,
+      code: `dry-run-${this.hostCounter}`,
+      url: `https://discord.com/dry-run/${name}`,
+    };
+  }
+
+  // 💡 オートコンプリート候補（関数を実評価する）
+  runAutocomplete(functionName, args, context) {
+    const fn = this.functions.get(functionName);
+    if (!fn) {
+      throw sabaError(
+        `オートコンプリート関数がありません: ${functionName}`, 1);
+    }
+    const scope = this.scope(context);
+    fn.params.forEach((param, i) => {
+      setKey(scope, param, args[i] ?? null);
+    });
+    try {
+      for (const stmt of fn.body) this.stmt(stmt, scope);
+    } catch (error) {
+      if (error instanceof ReturnValue) {
+        return Array.isArray(error.value) ? [...error.value] : [];
+      }
+      throw error;
+    }
+    return [];
+  }
+
+  // 💡 per_guild scheduleを参加ギルドごとに実行する
+  runSchedulePerGuild(name, guilds, baseContext) {
+    const decl = (this.ir.schedules ?? [])
+      .find((sc) => sc.name === name);
+    if (!decl) {
+      throw sabaError(`scheduleがありません: ${name}`, 1);
+    }
+    if (!decl.per_guild) {
+      return this.runSchedule(name, baseContext);
+    }
+    for (const guild of guilds) {
+      const ctx = {...baseContext, guild};
+      this.runBody(decl.body, this.scope(ctx));
+    }
+    this.saveStore();
+    return this.actions;
+  }
+
+  // 💡 dry-run: 他実行系と同じ順序・文脈で一通り実行する
+  runDryRun() {
+    this.dryRun = true;
+    this.rngState = 42;
+    // 🔐 dry-runでは実環境を読まない
+    this.environ = {};
+    const ctx = dryRunContext();
+    this.runHandler("ready", ctx);
+    this.runHandler("message", ctx);
+    // 💡 IR v5: イベント系ハンドラも決定的文脈で一通り実行する
+    for (const event of ["guild_join", "member_join",
+        "member_leave", "member_update", "message_edit",
+        "message_delete", "message_bulk_delete", "voice_state",
+        "thread_create", "invite_create", "channel_delete",
+        "channel_create", "channel_update", "role_create",
+        "role_delete", "role_update", "reaction_add",
+        "reaction_remove"]) {
+      this.runHandler(event, ctx);
+    }
+    for (const cmd of this.ir.commands ?? []) {
+      const options = {};
+      for (const o of cmd.options ?? []) {
+        if (o.required) options[o.name] = "テスト";
+      }
+      this.runCommand((cmd.path ?? [cmd.name]).join(" "),
+        options, ctx);
+    }
+    for (const cmd of this.ir.context_menus ?? []) {
+      this.runContextMenu(cmd.name, ctx, cmd.kind ?? null);
+    }
+    for (const cmd of this.ir.prefix_commands ?? []) {
+      const options = {};
+      for (const o of cmd.options ?? []) {
+        if (o.required) options[o.name] = "テスト";
+      }
+      this.runPrefixCommand(cmd.name, options, ctx);
+    }
+    for (const handler of this.ir.handlers ?? []) {
+      if (handler.event === "button" ||
+          handler.event === "select") {
+        const componentCtx = {
+          ...ctx,
+          selected: "テスト",
+          values: ["テスト"],
+          component: {id: handler.target_id ?? null},
+        };
+        this.runHandler(handler.event, componentCtx,
+          handler.target_id ?? null);
+      }
+    }
+    for (const modal of this.ir.modals ?? []) {
+      const values = {};
+      for (const f of modal.fields ?? []) {
+        values[f.name] = ["capacity", "count", "number", "amount"]
+          .some((suffix) => f.name.endsWith(suffix))
+          ? "1" : "テスト";
+      }
+      this.runModal(modal.id, values, ctx);
+    }
+    for (const sc of this.ir.schedules ?? []) {
+      this.runSchedule(sc.name, ctx);
+    }
+    for (const decl of this.ir.reminders ?? []) {
+      this.runReminder(decl.name,
+        (decl.params ?? []).map(() => "テスト"), ctx);
+    }
+    return this.actions;
   }
 }
+
+// 💡 dry-runで使う固定コンテキスト（Python参照実装と同じ）
+export function dryRunContext(): IrContext {
+  const channel = {id: "dry-run-channel", name: "テスト",
+    type: "text", parent_id: null, mention: "#テスト",
+    position: 0, topic: "", overwrites: []};
+  const role = {id: "dry-run-role", name: "テスト",
+    mention: "@テスト", position: 0, color: "#000000"};
+  const member = {id: "dry-run-member", name: "テスト",
+    display_name: "テスト", mention: "@テスト", bot: false,
+    roles: [], role_ids: [], permissions: [],
+    voice_channel: null, content: "おはよう"};
+  const guild = {id: "dry-run-guild", name: "テスト",
+    channels: [channel], roles: [role], members: [member],
+    owner_id: "dry-run-member"};
+  const message = {id: "dry-run-message", content: "おはよう",
+    author: member, channel, channel_id: channel.id,
+    guild_id: guild.id, attachments: [], embeds: [], roles: [],
+    role_ids: [], permissions: [], display_name: "テスト",
+    name: "テスト", mention: "@テスト", embed_count: 0,
+    attachment_count: 0, position: 0, created_at: "2026-01-01"};
+  return {
+    bot: {id: "dry-run-bot", ping: 0, uptime: 0, permissions: []},
+    guild, member, author: member, user: member, message,
+    messages: [message], selected: "テスト", values: ["テスト"],
+    message_count: 1,
+    emoji: {id: "dry-run-emoji", name: "テスト"},
+    reaction: {emoji: "テスト", count: 1},
+    before: message, after: message,
+    channel, thread: channel,
+    invite: {code: "dry-run", uses: 0, channel, inviter: member},
+    voice: {channel: null, before: null, after: null},
+    target: {id: "dry-run-target", name: "テスト",
+      display_name: "テスト", content: "引用元"},
+  };
+}
+

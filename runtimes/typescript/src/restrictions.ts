@@ -90,8 +90,23 @@ function envList(name: string): string[] {
     .filter(Boolean);
 }
 
-// 🔐 秘密らしい環境変数名は所有者指定に使わない
-function isSecretEnvName(name: string): boolean {
+// 🔐 秘密らしい環境変数名は所有者指定にもenv読み取りにも使わない
+/** 秘密らしい環境変数名かどうか（Python版env_configと同じ）。 */
+export function isSecretEnvName(name: string): boolean {
+  if (
+    [
+      'DATABASE_URL',
+      'REDIS_URL',
+      'AMQP_URL',
+      'MONGODB_URI',
+      'MONGO_URL',
+      'MYSQL_URL',
+      'POSTGRES_URL',
+      'POSTGRESQL_URL',
+    ].includes(name.toUpperCase())
+  ) {
+    return true;
+  }
   const parts = new Set([
     'TOKEN',
     'SECRET',
@@ -291,16 +306,30 @@ function optionJson(option: NonNullable<IrCommand['options']>[number]) {
     mentionable: 9,
     attachment: 11,
   };
-  return {
+  const entry: Record<string, unknown> = {
     name: option.name,
     description: option.description || option.name,
     type: types[option.type ?? 'string'] ?? 3,
     required: Boolean(option.required),
-    choices: (option.choices ?? []).map((choice) => ({
+  };
+  // 💡 autocompleteとchoicesは併用できない
+  if (option.autocomplete) {
+    entry['autocomplete'] = true;
+  } else {
+    entry['choices'] = (option.choices ?? []).map((choice) => ({
       name: choice.name,
       value: choice.value,
-    })),
-  };
+    }));
+  }
+  if (option.minimum != null) entry['minValue'] = option.minimum;
+  if (option.maximum != null) entry['maxValue'] = option.maximum;
+  if (option.min_length != null) {
+    entry['minLength'] = option.min_length;
+  }
+  if (option.max_length != null) {
+    entry['maxLength'] = option.max_length;
+  }
+  return entry;
 }
 
 // 💡 contexts・installs・guild_only・権限を表示制御へ反映する
