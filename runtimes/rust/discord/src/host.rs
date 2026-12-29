@@ -1661,7 +1661,7 @@ impl HostBoundary for LiveHost {
             execute_action_free(&self.state, &mut target, action);
         self.put_target(target);
         let (channel_id, message_id) =
-            outcome.map_err(Flow::Error)?;
+            outcome.map_err(flow_error)?;
         let embeds = action
             .get("embeds")
             .unwrap_or_else(|| Value::list(Vec::new()));

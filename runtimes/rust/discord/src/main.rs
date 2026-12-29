@@ -5090,4 +5090,99 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
+    // 🧪 添字とcatchの意味論（本体・Python参照実装とそろえる）
+    #[test]
+    fn index_and_catch_semantics() {
+        let caught = |body: &str| {
+            format!(
+                r#"{{"op":"try","line":1,"has_catch":true,
+                "catch_name":"error","body":[{}],
+                "catch_body":[{{"op":"log","value":
+                {{"kind":"template","parts":[
+                {{"kind":"property","name":"message","target":
+                {{"kind":"var","name":"error"}}}},"/",
+                {{"kind":"property","name":"line","target":
+                {{"kind":"var","name":"error"}}}}]}}}}],
+                "finally_body":[]}}"#,
+                body
+            )
+        };
+        let idx = |target: &str, index: &str, line: u32| {
+            format!(
+                r#"{{"kind":"index","line":{},"target":{},
+                "index":{}}}"#,
+                line, target, index
+            )
+        };
+        let lit = |value: &str| {
+            format!(r#"{{"kind":"literal","value":{}}}"#, value)
+        };
+        let expr = |value: String, line: u32| {
+            format!(
+                r#"{{"op":"expr","line":{},"value":{}}}"#,
+                line, value
+            )
+        };
+        let list = format!(
+            r#"{{"kind":"list","items":[{},{}]}}"#,
+            lit("10"),
+            lit("20")
+        );
+        let record = format!(
+            r#"{{"kind":"record","items":[["a",{}]]}}"#,
+            lit("1")
+        );
+        let stmts = vec![
+            // 💡 範囲外・欠けたキー・null対象は日本語エラーで受けられる
+            caught(&expr(idx(&list, &lit("5"), 11), 11)),
+            caught(&expr(idx(&record, &lit("\"b\""), 12), 12)),
+            caught(&expr(idx(&lit("null"), &lit("0"), 13), 13)),
+            // 💡 throw文字列・throwレコードはerror.messageへ入る
+            caught(&format!(
+                r#"{{"op":"throw","line":14,"value":{}}}"#,
+                lit("\"やばい\"")
+            )),
+            caught(&format!(
+                r#"{{"op":"throw","line":15,"value":
+                {{"kind":"record","items":[["message",{}]]}}}}"#,
+                lit("\"内側\"")
+            )),
+            caught(&expr(idx(&list, &lit("0.5"), 16), 16)),
+            caught(&expr(idx(&record, &lit("0"), 17), 17)),
+            caught(&expr(idx(&lit("\"あい\""), &lit("-3"), 18), 18)),
+            // 💡 負の添字は巻き戻し、文字列はコードポイント単位
+            format!(
+                r#"{{"op":"log","value":{}}}"#,
+                idx(&list, &lit("-1"), 1)
+            ),
+            format!(
+                r#"{{"op":"log","value":{}}}"#,
+                idx(&lit("\"あ𐮷い\""), &lit("1"), 1)
+            ),
+        ];
+        let body = format!("[{}]", stmts.join(","));
+        let mut vm = host_vm("", &body, "[]");
+        run_dry_run(&mut vm).expect("dry-runできる");
+        let out = actions_json(&vm);
+        for want in [
+            "\"text\":\"添字 5 は範囲外です（2件）。/11\"",
+            "\"text\":\"レコードにキー b がありません。/12\"",
+            "\"text\":\"添字を使えるのはリスト・文字列・レコードです。/13\"",
+            "\"text\":\"やばい/14\"",
+            "\"text\":\"内側/15\"",
+            "\"text\":\"添字は整数にしてください。/16\"",
+            "\"text\":\"レコードのキーは文字列にしてください。/17\"",
+            "\"text\":\"添字 -3 は範囲外です（2件）。/18\"",
+            "\"text\":\"20\"",
+            "\"text\":\"𐮷\"",
+        ] {
+            assert!(
+                out.contains(want),
+                "{} がありません: {}",
+                want,
+                out
+            );
+        }
+    }
 }

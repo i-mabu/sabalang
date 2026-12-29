@@ -408,7 +408,11 @@ class Stop extends Error {}
 class Break extends Error {}
 class Continue extends Error {}
 class ThrowValue extends Error {
-  constructor(value) { super("throw"); this.value = value; }
+  constructor(value, line = null) {
+    super("throw");
+    this.value = value;
+    this.line = line;
+  }
 }
 // 💡 打ち間違いの候補（近い名前が1件だけある場合）
 function suggestion(name, candidates) {
@@ -437,7 +441,26 @@ function sabaError(message, line = null) {
   const error = new Error(
     line == null ? message : `${message}（${line}行目）`);
   error.saba = true;
+  // 💡 catchのlineへ渡すため行番号を別に保持する
+  error.line = line;
   return error;
+}
+
+// 💡 catch変数へ入れるエラーレコード（本体と同じ形）
+function catchRecord(error, tryLine) {
+  if (error instanceof ThrowValue) {
+    const value = error.value;
+    const message = value && typeof value === "object" &&
+        !Array.isArray(value) && Object.hasOwn(value, "message")
+      ? toText(value.message) : toText(value);
+    return {message, line: error.line ?? tryLine ?? 1,
+      filename: ""};
+  }
+  return {
+    message: String(error?.message ?? error),
+    line: error?.line ?? tryLine ?? 1,
+    filename: "",
+  };
 }
 
 // 💡 値の文字列化（Python実行系とそろえる）
@@ -2582,7 +2605,8 @@ export class IrVm {
       case "break": throw new Break();
       case "continue": throw new Continue();
       case "throw":
-        throw new ThrowValue(this.expr(stmt.value, scope));
+        throw new ThrowValue(
+          this.expr(stmt.value, scope), stmt.line ?? null);
       case "try":
         try {
           for (const st of stmt.body) this.stmt(st, scope);
@@ -2591,8 +2615,8 @@ export class IrVm {
               e instanceof Break || e instanceof Continue ||
               !stmt.has_catch) throw e;
           if (stmt.catch_name) {
-            setKey(scope, stmt.catch_name, e instanceof ThrowValue
-              ? e.value : String(e.message ?? e));
+            setKey(scope, stmt.catch_name,
+              catchRecord(e, stmt.line ?? null));
           }
           for (const st of stmt.catch_body) this.stmt(st, scope);
         } finally {
@@ -2890,27 +2914,39 @@ export class IrVm {
       case "index": {
         const target = this.expr(expr.target, scope);
         const index = this.expr(expr.index, scope);
+        // 💡 添字エラーは本体と同じ文面で、行番号は別に保持する
+        const failIndex = (message) => {
+          const error = new Error(message);
+          error.line = expr.line ?? null;
+          throw error;
+        };
+        if (target && typeof target === "object" &&
+            !Array.isArray(target)) {
+          if (typeof index !== "string") {
+            failIndex("レコードのキーは文字列にしてください。");
+          }
+          if (!Object.hasOwn(target, index)) {
+            failIndex(`レコードにキー ${index} がありません。`);
+          }
+          return getKey(target, index);
+        }
         if (Array.isArray(target) || typeof target === "string") {
+          if (typeof index !== "number" ||
+              !Number.isInteger(index)) {
+            failIndex("添字は整数にしてください。");
+          }
+          // 💡 文字列はコードポイント単位で数える
           const items = Array.isArray(target)
             ? target : [...target];
-          const at = typeof index === "number" && index < 0
-            ? items.length + index : index;
-          if (!Number.isInteger(at) || at < 0 ||
-              at >= items.length) {
-            throw new Error(
-              `${Array.isArray(target) ? "list" : "string"} ` +
-              "index out of range");
+          const at = index < 0 ? items.length + index : index;
+          if (at < 0 || at >= items.length) {
+            failIndex(
+              `添字 ${index} は範囲外です（${items.length}件）。`);
           }
           return items[at];
         }
-        if (target && typeof target === "object") {
-          if (!Object.hasOwn(target, String(index))) {
-            throw new Error(pyRepr(String(index)));
-          }
-          return getKey(target, String(index));
-        }
-        throw new Error(
-          `'${pyType(target)}' object is not subscriptable`);
+        failIndex("添字を使えるのはリスト・文字列・レコードです。");
+        break;
       }
       case "call": return this.call(expr, scope);
       default:

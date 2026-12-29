@@ -560,3 +560,52 @@ test("Gatewayとaction実行", async () => {
   await listeners.get("guildCreate")(guild);
   assert.deepEqual(calls, [["send", "ようこそ"], ["leave"]]);
 });
+
+// 🧪 添字とcatchの意味論（本体・Python参照実装とそろえる）
+test("添字とcatch", () => {
+  const idx = (target, index, line) =>
+    ({kind: "index", target, index, line});
+  const list = (...items) =>
+    ({kind: "list", items: items.map(lit), line: 1});
+  const record = (items) => ({kind: "record", items, line: 1});
+  const prop = (name) =>
+    ({kind: "property", name, target: vr("error"), line: 1});
+  const caught = (body) => ({
+    op: "try", line: 1, body, has_catch: true,
+    catch_name: "error",
+    catch_body: [logStmt({kind: "template", line: 1,
+      parts: [prop("message"), "/", prop("line")]})],
+    finally_body: [],
+  });
+  const exprStmt = (value, line) => ({op: "expr", value, line});
+  const ir = baseIr({handlers: [handler("ready", [
+    // 💡 範囲外・欠けたキー・null対象は日本語エラーで受けられる
+    caught([exprStmt(idx(list(10, 20), lit(5), 11), 11)]),
+    caught([exprStmt(
+      idx(record([["a", lit(1)]]), lit("b"), 12), 12)]),
+    caught([exprStmt(idx(lit(null), lit(0), 13), 13)]),
+    // 💡 throw文字列・throwレコードはerror.messageへ入る
+    caught([{op: "throw", value: lit("やばい"), line: 14}]),
+    caught([{op: "throw", line: 15,
+      value: record([["message", lit("内側")]])}]),
+    caught([exprStmt(idx(list(1), lit(0.5), 16), 16)]),
+    caught([exprStmt(
+      idx(record([["a", lit(1)]]), lit(0), 17), 17)]),
+    caught([exprStmt(idx(lit("あい"), lit(-3), 18), 18)]),
+    // 💡 負の添字は巻き戻し、文字列はコードポイント単位
+    logStmt(idx(list(10, 20), lit(-1), 1)),
+    logStmt(idx(lit("あ𐮷い"), lit(1), 1)),
+  ])]});
+  assert.deepEqual(runDryRun(ir).map((a) => a.text), [
+    "添字 5 は範囲外です（2件）。/11",
+    "レコードにキー b がありません。/12",
+    "添字を使えるのはリスト・文字列・レコードです。/13",
+    "やばい/14",
+    "内側/15",
+    "添字は整数にしてください。/16",
+    "レコードのキーは文字列にしてください。/17",
+    "添字 -3 は範囲外です（2件）。/18",
+    "20",
+    "𐮷",
+  ]);
+});

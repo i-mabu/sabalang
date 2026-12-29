@@ -696,25 +696,45 @@ fn write_json_string(text: &str, out: &mut String) {
 // 📌 制御の流れとエラー
 #[derive(Debug)]
 enum Flow {
-    Error(String),
+    // 💡 行番号はcatchのlineへ渡す（文面には付けない）
+    Error {
+        message: String,
+        line: Option<usize>,
+    },
     Stop,
     Break,
     Continue,
     Return(Value),
-    Throw(Value),
+    Throw {
+        value: Value,
+        line: Option<usize>,
+    },
+}
+
+// 💡 行番号なしの実行時エラーを作る
+fn flow_error(message: String) -> Flow {
+    Flow::Error {
+        message,
+        line: None,
+    }
 }
 
 type VmResult<T> = Result<T, Flow>;
 
 // 💡 日本語エラーで止める
 fn fail<T>(message: String) -> VmResult<T> {
-    Err(Flow::Error(message))
+    Err(flow_error(message))
+}
+
+// 💡 行番号付きの日本語エラーで止める（catchのline用）
+fn fail_at<T>(message: String, line: Option<usize>) -> VmResult<T> {
+    Err(Flow::Error { message, line })
 }
 
 // 💡 終了時に表示する文にする
 fn flow_message(flow: &Flow) -> String {
     match flow {
-        Flow::Error(message) => message.clone(),
+        Flow::Error { message, .. } => message.clone(),
         Flow::Stop => "stopで止まりました。".to_string(),
         Flow::Break => "breakはループの中で使ってください。".to_string(),
         Flow::Continue => {
@@ -723,10 +743,32 @@ fn flow_message(flow: &Flow) -> String {
         Flow::Return(_) => {
             "returnは関数の中で使ってください。".to_string()
         }
-        Flow::Throw(value) => {
+        Flow::Throw { value, .. } => {
             format!("throwされた値です: {}", to_text(value))
         }
     }
+}
+
+// 💡 catch変数へ入れるエラーレコード（本体と同じ形）
+fn catch_record(flow: &Flow, try_line: usize) -> Value {
+    let (message, line) = match flow {
+        Flow::Throw { value, line } => {
+            let message = match value.get("message") {
+                Some(inner) if value.is_object() => to_text(&inner),
+                _ => to_text(value),
+            };
+            (message, line.unwrap_or(try_line))
+        }
+        Flow::Error { message, line } => {
+            (message.clone(), line.unwrap_or(try_line))
+        }
+        _ => (flow_message(flow), try_line),
+    };
+    Value::object(vec![
+        ("message".to_string(), Value::Str(message)),
+        ("line".to_string(), Value::Num(line as f64)),
+        ("filename".to_string(), Value::Str(String::new())),
+    ])
 }
 
 // 📌 IRの項目を読む補助
@@ -755,6 +797,14 @@ fn line_of(value: &Value) -> usize {
     match field(value, "line").as_num() {
         Some(line) if line >= 1.0 => line as usize,
         _ => 1,
+    }
+}
+
+// 💡 行番号を読む（無ければNone。catchでtry文の行へ落とす）
+fn raw_line_of(value: &Value) -> Option<usize> {
+    match field(value, "line").as_num() {
+        Some(line) if line >= 1.0 => Some(line as usize),
+        _ => None,
     }
 }
 
@@ -2329,34 +2379,30 @@ impl Vm {
                 let value = self
                     .eval_field(stmt, "value", scope)?
                     .unwrap_or(Value::Null);
-                Err(Flow::Throw(value))
+                Err(Flow::Throw {
+                    value,
+                    line: raw_line_of(stmt),
+                })
             }
             "try" => {
                 let body = list_field(stmt, "body");
                 let mut pending: VmResult<()> =
                     self.run_stmts(&body, scope);
                 if let Err(flow) = &pending {
-                    let flow = match flow {
+                    let caught = match flow {
                         Flow::Stop
                         | Flow::Return(_)
                         | Flow::Break
                         | Flow::Continue => None,
-                        Flow::Throw(value) => Some(Ok(value.clone())),
-                        Flow::Error(message) => {
-                            Some(Err(message.clone()))
+                        Flow::Throw { .. } | Flow::Error { .. } => {
+                            Some(catch_record(flow, line_of(stmt)))
                         }
                     };
-                    if let Some(caught) = flow {
+                    if let Some(value) = caught {
                         if bool_field(stmt, "has_catch") {
                             let catch_name =
                                 str_field(stmt, "catch_name");
                             if !catch_name.is_empty() {
-                                let value = match caught {
-                                    Ok(value) => value,
-                                    Err(message) => {
-                                        Value::Str(message)
-                                    }
-                                };
                                 scope_set(scope, &catch_name, value);
                             }
                             let catch_body =
@@ -2642,49 +2688,95 @@ impl Vm {
                 let index = self
                     .eval_field(expr, "index", scope)?
                     .unwrap_or(Value::Null);
+                // 💡 添字エラーは本体と同じ文面で、行番号は別に保持する
+                let line = raw_line_of(expr);
                 match &target {
-                    Value::List(_) => {
+                    Value::Object(_) => {
+                        let Value::Str(key) = &index else {
+                            return fail_at(
+                                "レコードのキーは文字列に\
+                                 してください。"
+                                    .to_string(),
+                                line,
+                            );
+                        };
+                        match target.get(key) {
+                            Some(value) => Ok(value),
+                            None => fail_at(
+                                format!(
+                                    "レコードにキー {} が\
+                                     ありません。",
+                                    key
+                                ),
+                                line,
+                            ),
+                        }
+                    }
+                    Value::List(_) | Value::Str(_) => {
+                        // 💡 真偽値は添字に使えない（数値だけ受ける）
+                        let raw = match index.as_num() {
+                            Some(number)
+                                if number.is_finite()
+                                    && number.fract() == 0.0 =>
+                            {
+                                number
+                            }
+                            _ => {
+                                return fail_at(
+                                    "添字は整数にしてください。"
+                                        .to_string(),
+                                    line,
+                                )
+                            }
+                        };
+                        // 💡 文字列はコードポイント（chars）単位
+                        let chars: Vec<char> = match &target {
+                            Value::Str(text) => {
+                                text.chars().collect()
+                            }
+                            _ => Vec::new(),
+                        };
                         let items = target.items();
-                        let raw = index.as_num().unwrap_or(0.0) as i64;
-                        let position = if raw < 0 {
-                            items.len() as i64 + raw
+                        let length = if matches!(
+                            target,
+                            Value::Str(_)
+                        ) {
+                            chars.len()
                         } else {
-                            raw
+                            items.len()
                         };
-                        if position < 0
-                            || position >= items.len() as i64
+                        if raw < -(length as f64)
+                            || raw >= length as f64
                         {
-                            return fail(format!(
-                                "範囲外です: {}",
-                                raw
-                            ));
+                            return fail_at(
+                                format!(
+                                    "添字 {} は範囲外です\
+                                     （{}件）。",
+                                    format_number(raw),
+                                    length
+                                ),
+                                line,
+                            );
                         }
-                        Ok(items[position as usize].clone())
-                    }
-                    Value::Str(text) => {
-                        let chars: Vec<char> = text.chars().collect();
-                        let raw = index.as_num().unwrap_or(0.0) as i64;
-                        let position = if raw < 0 {
-                            chars.len() as i64 + raw
+                        let mut position = raw as i64;
+                        if position < 0 {
+                            position += length as i64;
+                        }
+                        if matches!(target, Value::Str(_)) {
+                            Ok(Value::Str(
+                                chars[position as usize]
+                                    .to_string(),
+                            ))
                         } else {
-                            raw
-                        };
-                        if position < 0
-                            || position >= chars.len() as i64
-                        {
-                            return fail(format!(
-                                "範囲外です: {}",
-                                raw
-                            ));
+                            Ok(items[position as usize].clone())
                         }
-                        Ok(Value::Str(
-                            chars[position as usize].to_string(),
-                        ))
                     }
-                    Value::Object(_) => Ok(target
-                        .get(&to_text(&index))
-                        .unwrap_or(Value::Null)),
-                    _ => Ok(Value::Null),
+                    _ => fail_at(
+                        "添字を使えるのはリスト・文字列・\
+                         レコードです。"
+                            .to_string(),
+                        line,
+                    ),
                 }
             }
             "binary" => self.binary(expr, scope),
@@ -5772,7 +5864,7 @@ fn save_json_store(path: &Path, data: &Value) -> VmResult<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|_| {
-                Flow::Error(format!(
+                flow_error(format!(
                     "store保存先のフォルダを作れません: {}",
                     parent.display()
                 ))
@@ -5787,10 +5879,10 @@ fn save_json_store(path: &Path, data: &Value) -> VmResult<()> {
             }
         }
     }
-    let text = to_json(data).map_err(Flow::Error)?;
+    let text = to_json(data).map_err(flow_error)?;
     let tmp = path.with_extension("tmp");
     fs::write(&tmp, text).map_err(|_| {
-        Flow::Error(format!(
+        flow_error(format!(
             "store保存先へ書けません: {}",
             path.display()
         ))
@@ -5804,7 +5896,7 @@ fn save_json_store(path: &Path, data: &Value) -> VmResult<()> {
         );
     }
     fs::rename(&tmp, path).map_err(|_| {
-        Flow::Error(format!(
+        flow_error(format!(
             "store保存先へ書けません: {}",
             path.display()
         ))
@@ -5972,10 +6064,10 @@ fn sqlite_open(
             let _ = fs::create_dir_all(parent);
         }
     }
-    let sqlite = sqlite_ffi::load().map_err(Flow::Error)?;
+    let sqlite = sqlite_ffi::load().map_err(flow_error)?;
     let c_path = CString::new(path.to_string_lossy().as_bytes())
         .map_err(|_| {
-            Flow::Error("store保存先のパスが不正です。".to_string())
+            flow_error("store保存先のパスが不正です。".to_string())
         })?;
     let mut db: *mut std::ffi::c_void = std::ptr::null_mut();
     let rc = unsafe { (sqlite.open)(c_path.as_ptr(), &mut db) };
@@ -6277,7 +6369,7 @@ fn sqlite_save(
                                  field_name: &str,
                                  value: &Value|
              -> VmResult<()> {
-                let raw = to_json(value).map_err(Flow::Error)?;
+                let raw = to_json(value).map_err(flow_error)?;
                 for (index, text) in
                     [scope, scope_id, field_name, raw.as_str()]
                         .iter()

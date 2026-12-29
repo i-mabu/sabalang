@@ -110,11 +110,51 @@ func (o *ordered) MarshalJSON() ([]byte, error) {
 type flow struct {
 	kind  string
 	value interface{}
+	line  int
 }
 
 // 💡 制御の流れをerrorとして運ぶための表示
 func (f *flow) Error() string {
 	return "flow: " + f.kind
+}
+
+// 📌 行番号付きの実行時エラー（catchのlineへ渡す）
+type sabaError struct {
+	message string
+	line    int
+}
+
+// 💡 エラー文面そのままを返す
+func (e *sabaError) Error() string {
+	return e.message
+}
+
+// 💡 catch変数へ入れるエラーレコード（本体と同じ形）
+func catchRecord(err error, tryLine int) *ordered {
+	if f, ok := err.(*flow); ok && f.kind == "throw" {
+		message := ""
+		if record := obj(f.value); record != nil {
+			if inner, exists := record["message"]; exists {
+				message = toText(inner)
+			} else {
+				message = toText(f.value)
+			}
+		} else {
+			message = toText(f.value)
+		}
+		line := f.line
+		if line <= 0 {
+			line = tryLine
+		}
+		return newOrdered("message", message,
+			"line", float64(line), "filename", "")
+	}
+	line := tryLine
+	if e, ok := err.(*sabaError); ok && e.line > 0 {
+		line = e.line
+	}
+	return newOrdered("message", err.Error(),
+		"line", float64(line), "filename", "")
 }
 
 // 📌 IRを実行する仮想機械
@@ -1258,7 +1298,8 @@ func (vm *VM) stmt(stmt map[string]interface{},
 		if err != nil {
 			return err
 		}
-		return &flow{kind: "throw", value: v}
+		return &flow{kind: "throw", value: v,
+			line: int(asFloat(stmt["line"]))}
 	case "try":
 		err := func() error {
 			for _, sv := range list(stmt, "body") {
@@ -1276,11 +1317,7 @@ func (vm *VM) stmt(stmt map[string]interface{},
 				return err
 			}
 			if name := str(stmt, "catch_name"); name != "" {
-				if f, ok := err.(*flow); ok {
-					scope[name] = f.value
-				} else {
-					scope[name] = err.Error()
-				}
+				scope[name] = catchRecord(err, exprLine(stmt))
 			}
 			for _, sv := range list(stmt, "catch_body") {
 				if e := vm.stmt(obj(sv), scope); e != nil {
@@ -1607,29 +1644,67 @@ func (vm *VM) expr(expr map[string]interface{},
 		if err != nil {
 			return nil, err
 		}
-		if items, ok := listItems(target); ok {
-			i := truncInt(toNumber(index))
-			if i < 0 {
-				i += len(items)
-			}
-			if i < 0 || i >= len(items) {
-				return nil, nil
-			}
-			return items[i], nil
-		}
-		if text, ok := target.(string); ok {
-			runes := []rune(text)
-			i := truncInt(toNumber(index))
-			if i < 0 || i >= len(runes) {
-				return nil, nil
-			}
-			return string(runes[i]), nil
+		// 💡 添字エラーは本体と同じ文面で、行番号は別に保持する
+		line := int(asFloat(expr["line"]))
+		failIndex := func(message string) (interface{}, error) {
+			return nil, &sabaError{message: message, line: line}
 		}
 		if obj(target) != nil {
-			value, _ := objectGet(target, toText(index))
+			key, ok := index.(string)
+			if !ok {
+				return failIndex(
+					"レコードのキーは文字列にしてください。")
+			}
+			value, exists := objectGet(target, key)
+			if !exists {
+				return failIndex(fmt.Sprintf(
+					"レコードにキー %s がありません。", key))
+			}
 			return value, nil
 		}
-		return nil, nil
+		items, isList := listItems(target)
+		text, isText := target.(string)
+		if isList || isText {
+			// 💡 真偽値は添字に使えない（数値型だけ受ける）
+			var number float64
+			switch t := index.(type) {
+			case float64:
+				number = t
+			case int:
+				number = float64(t)
+			case int64:
+				number = float64(t)
+			default:
+				return failIndex("添字は整数にしてください。")
+			}
+			if math.IsNaN(number) || math.IsInf(number, 0) ||
+				number != math.Trunc(number) {
+				return failIndex("添字は整数にしてください。")
+			}
+			// 💡 文字列はコードポイント（rune）単位で数える
+			length := len(items)
+			var runes []rune
+			if isText {
+				runes = []rune(text)
+				length = len(runes)
+			}
+			if number < float64(-length) ||
+				number >= float64(length) {
+				return failIndex(fmt.Sprintf(
+					"添字 %s は範囲外です（%d件）。",
+					jsNumberText(number), length))
+			}
+			at := int(number)
+			if at < 0 {
+				at += length
+			}
+			if isText {
+				return string(runes[at]), nil
+			}
+			return items[at], nil
+		}
+		return failIndex(
+			"添字を使えるのはリスト・文字列・レコードです。")
 	case "binary":
 		return vm.binary(expr, scope)
 	case "call":
