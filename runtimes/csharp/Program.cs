@@ -9,8 +9,9 @@
 // 他実行系と共通。任意コード実行、無制限のファイル／
 // ネットワーク、プロセス起動、環境変数の読み取りへの
 // 逃げ道は作らない。読む環境変数はホスト指定の
-// SABA_IR_STORE_PATHと、実接続時のみランタイムだけが読む
-// DISCORD_TOKENだけ。接続先はdiscord.com系に固定する。
+// SABA_IR_STORE_PATH／SABA_SHARED_STORE_PATHと、実接続時のみ
+// ランタイムだけが読むDISCORD_TOKENだけ。IR v5のenv/httpは
+// bot宣言の許可範囲だけで扱い、秘密名は拒否する。
 // 使い方:
 //   dotnet run --project runtimes/csharp -- bot.ir.json --dry-run
 //   DISCORD_TOKEN=... dotnet run --project runtimes/csharp -- bot.ir.json
@@ -47,6 +48,8 @@ internal sealed class Value
     public string Text { get; }
     public List<Value> Items { get; }
     public List<KeyValuePair<string, Value>> Fields { get; }
+    // 💡 shared storeの書き戻し用フック（複製には引き継がない）
+    internal Action<string, Value>? OnSet { get; set; }
 
     private Value(ValueKind kind, bool boolValue, double number,
         string text, List<Value>? items,
@@ -135,10 +138,12 @@ internal sealed class Value
             {
                 Fields[i] =
                     new KeyValuePair<string, Value>(name, value);
+                OnSet?.Invoke(name, value);
                 return;
             }
         }
         Fields.Add(new KeyValuePair<string, Value>(name, value));
+        OnSet?.Invoke(name, value);
     }
 
     // 💡 深い複製（自己参照などの深すぎる値はエラーにする）
@@ -647,23 +652,45 @@ internal sealed class Scope
 }
 
 // 📌 中間表現の実行系本体
-internal sealed class Vm
+internal sealed partial class Vm
 {
     // 💡 安全機構: 命令数上限は全実行系で共通
     private const int MaxSteps = 10000;
     // 💡 安全機構: ユーザー関数の再帰の深さ上限
     private const int MaxCallDepth = 256;
     private static readonly int[] SupportedVersions =
-        new int[] { 1, 2, 3, 4 };
+        new int[] { 1, 2, 3, 4, 5 };
 
     private readonly Value _ir;
     private readonly Dictionary<string, Value> _functions;
-    private readonly Value _storeData;
+    internal readonly Value _storeData;
+    internal readonly Value _sharedData;
     private readonly string? _storePath;
-    private readonly Value _histories;
+    private readonly string? _sharedStorePath;
     private readonly Value _pendingReminders;
     private int _steps;
     private int _callDepth;
+    // 💡 IR v5: dry-run・ホスト境界・乱数・現在時刻
+    internal bool DryRun { get; set; }
+    internal IHost? Host { get; set; }
+    internal Dictionary<string, string> Environ { get; set; } =
+        new Dictionary<string, string>();
+    internal long RngState { get; set; } =
+        (long)System.Security.Cryptography.RandomNumberGenerator
+            .GetInt32(int.MaxValue);
+    internal int HostCounter { get; set; }
+    internal int MessageCounter { get; set; }
+    internal Value? LastMessage { get; set; }
+    internal bool InMessageEffect { get; set; }
+    internal string? StorePath { get { return _storePath; } }
+    internal string? SharedStorePath
+    {
+        get { return _sharedStorePath; }
+    }
+    internal Value BotDecl
+    {
+        get { return Util.Field(_ir, "bot") ?? Value.NewRecord(); }
+    }
 
     public List<Value> Actions { get; } = new List<Value>();
     public Value Ir
@@ -698,7 +725,8 @@ internal sealed class Vm
         SaveStore();
     }
 
-    public Vm(Value ir, string? storePath = null)
+    public Vm(Value ir, string? storePath = null,
+        string? sharedStorePath = null)
     {
         Value? format = Util.Field(ir, "format");
         if (format == null || format.Kind != ValueKind.Text ||
@@ -725,7 +753,7 @@ internal sealed class Vm
         {
             throw new SabaException(
                 "中間表現の版に対応していません: " +
-                Display(version) + "（対応: 1, 2, 3, 4）。" +
+                Display(version) + "（対応: 1, 2, 3, 4, 5）。" +
                 "saba compile で作り直してください。");
         }
         _ir = ir;
@@ -744,10 +772,17 @@ internal sealed class Vm
         _storePath = string.IsNullOrEmpty(storePath)
             ? null
             : storePath;
-        _storeData = LoadStore();
-        _histories = EnsureBucket("__histories__", ValueKind.Record);
-        _pendingReminders =
-            EnsureBucket("__reminders__", ValueKind.List);
+        _sharedStorePath = string.IsNullOrEmpty(sharedStorePath)
+            ? null
+            : sharedStorePath;
+        _storeData = LoadStoreData(_storePath, false);
+        _sharedData = LoadStoreData(_sharedStorePath, true);
+        EnsureBucket(_storeData, "__histories__",
+            ValueKind.Record);
+        EnsureBucket(_sharedData, "__histories__",
+            ValueKind.Record);
+        _pendingReminders = EnsureBucket(_storeData,
+            "__reminders__", ValueKind.List);
     }
 
     // 💡 エラー表示用の値
@@ -757,15 +792,23 @@ internal sealed class Vm
     }
 
     // 💡 storeの保存ファイルを読む（壊れていたら止める）
-    private Value LoadStore()
+    private Value LoadStoreData(string? path, bool shared)
     {
-        if (_storePath == null || !File.Exists(_storePath))
+        if (path == null)
+        {
+            return Value.NewRecord();
+        }
+        if (IsSqlitePath(path))
+        {
+            return SqliteStore.Load(this, path, shared);
+        }
+        if (!File.Exists(path))
         {
             return Value.NewRecord();
         }
         try
         {
-            string text = File.ReadAllText(_storePath, Encoding.UTF8);
+            string text = File.ReadAllText(path, Encoding.UTF8);
             using JsonDocument document = JsonDocument.Parse(text);
             Value loaded = Util.FromJson(document.RootElement);
             if (loaded.Kind != ValueKind.Record)
@@ -786,23 +829,36 @@ internal sealed class Vm
         }
     }
 
+    internal static bool IsSqlitePath(string? path)
+    {
+        if (path == null)
+        {
+            return false;
+        }
+        string lower = path.ToLowerInvariant();
+        return lower.EndsWith(".db", StringComparison.Ordinal) ||
+            lower.EndsWith(".sqlite", StringComparison.Ordinal) ||
+            lower.EndsWith(".sqlite3", StringComparison.Ordinal);
+    }
+
     // 💡 storeが読めないときの案内
-    private static string StoreReadError()
+    internal static string StoreReadError()
     {
         return "storeの保存ファイルを読めません。" +
             "壊れている場合は退避してから再実行してください。";
     }
 
     // 💡 store内の履歴・リマインダーの入れ物を用意する
-    private Value EnsureBucket(string name, ValueKind kind)
+    private static Value EnsureBucket(Value data, string name,
+        ValueKind kind)
     {
-        Value? existing = _storeData.Get(name);
+        Value? existing = data.Get(name);
         if (existing == null)
         {
             Value created = kind == ValueKind.List
                 ? Value.NewList()
                 : Value.NewRecord();
-            _storeData.Set(name, created);
+            data.Set(name, created);
             return created;
         }
         if (existing.Kind != kind)
@@ -810,6 +866,58 @@ internal sealed class Vm
             throw new SabaException(StoreReadError());
         }
         return existing;
+    }
+
+    internal Value HistoriesFor(string historyName)
+    {
+        bool shared = false;
+        foreach (Value history in Util.ArrField(_ir, "histories"))
+        {
+            if (Util.StrField(history, "name") == historyName)
+            {
+                shared = Util.BoolField(history, "shared");
+            }
+        }
+        return EnsureBucket(shared ? _sharedData : _storeData,
+            "__histories__", ValueKind.Record);
+    }
+
+    internal bool HasSharedState()
+    {
+        if (Util.ArrField(BotDecl, "env_override").Count > 0)
+        {
+            return true;
+        }
+        foreach (Value store in Util.ArrField(_ir, "stores"))
+        {
+            foreach (Value field in Util.ArrField(store, "fields"))
+            {
+                if (Util.BoolField(field, "shared"))
+                {
+                    return true;
+                }
+            }
+        }
+        foreach (Value history in Util.ArrField(_ir, "histories"))
+        {
+            if (Util.BoolField(history, "shared"))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    internal void ValidateSharedStore()
+    {
+        if (!DryRun && Host != null && HasSharedState() &&
+            _sharedStorePath == null)
+        {
+            throw new SabaException(
+                "shared項目・共有履歴・env overrideには" +
+                "SABA_SHARED_STORE_PATHの指定が必要です。" +
+                "共有storeの保存先を設定してください。");
+        }
     }
 
     // 💡 storeの実体を文脈（サーバー・メンバー）ごとに用意する
@@ -845,31 +953,58 @@ internal sealed class Vm
             : scopeName == "guild"
                 ? "guild:" + gid
                 : "member:" + gid + ":" + mid;
-        Value? bucket = _storeData.Get(key);
-        if (bucket == null)
+        Value privateBucket = EnsureBucket(_storeData, key,
+            ValueKind.Record);
+        Value sharedBucket = EnsureBucket(_sharedData, key,
+            ValueKind.Record);
+        HashSet<string> sharedFields = new HashSet<string>();
+        foreach (Value field in Util.ArrField(decl, "fields"))
         {
-            bucket = Value.NewRecord();
-            _storeData.Set(key, bucket);
+            if (Util.BoolField(field, "shared"))
+            {
+                sharedFields.Add(Util.StrField(field, "name"));
+            }
         }
-        else if (bucket.Kind != ValueKind.Record)
+        if (sharedFields.Count > 0 && Host != null && !DryRun &&
+            _sharedStorePath == null)
         {
-            throw new SabaException(StoreReadError());
+            throw new SabaException(
+                "shared項目にはSABA_SHARED_STORE_PATHの" +
+                "指定が必要です。共有storeの保存先を" +
+                "設定してください。");
         }
+        Value view = Value.NewRecord();
         foreach (Value field in Util.ArrField(decl, "fields"))
         {
             string name = Util.StrField(field, "name");
-            if (name.Length == 0 || bucket.Has(name))
+            if (name.Length == 0)
             {
                 continue;
             }
-            Value? fallback = Util.BoolField(field, "has_default")
-                ? Util.Field(field, "default")
-                : null;
-            bucket.Set(name, fallback == null
-                ? Value.Null
-                : fallback.DeepClone());
+            Value bucket = sharedFields.Contains(name)
+                ? sharedBucket
+                : privateBucket;
+            if (!bucket.Has(name))
+            {
+                Value? fallback = Util.BoolField(field,
+                        "has_default")
+                    ? Util.Field(field, "default")
+                    : null;
+                bucket.Set(name, fallback == null
+                    ? Value.Null
+                    : fallback.DeepClone());
+            }
+            view.Fields.Add(new KeyValuePair<string, Value>(
+                name, bucket.Get(name)!));
         }
-        return bucket;
+        view.OnSet = (name, value) =>
+        {
+            Value bucket = sharedFields.Contains(name)
+                ? sharedBucket
+                : privateBucket;
+            bucket.Set(name, value);
+        };
+        return view;
     }
 
     // 💡 文脈からサーバー・メンバーのIDを読む
@@ -916,20 +1051,32 @@ internal sealed class Vm
     // 💡 保存先が指定されている場合だけstoreを書き戻す
     private void SaveStore()
     {
-        if (_storePath == null)
+        SaveStoreData(_storePath, _storeData, false);
+        SaveStoreData(_sharedStorePath, _sharedData, true);
+    }
+
+    private void SaveStoreData(string? path, Value data,
+        bool shared)
+    {
+        if (path == null)
         {
             return;
         }
-        string tmpPath = _storePath + ".tmp";
+        if (IsSqlitePath(path))
+        {
+            SqliteStore.Save(this, path, data, shared);
+            return;
+        }
+        string tmpPath = path + ".tmp";
         try
         {
             string? directory = Path.GetDirectoryName(
-                Path.GetFullPath(_storePath));
+                Path.GetFullPath(path));
             if (!string.IsNullOrEmpty(directory))
             {
                 Directory.CreateDirectory(directory);
             }
-            JsonNode? json = Util.ToJson(_storeData);
+            JsonNode? json = Util.ToJson(data);
             string text = json == null
                 ? "{}"
                 : json.ToJsonString(JsonOptions());
@@ -939,7 +1086,7 @@ internal sealed class Vm
                 File.SetUnixFileMode(tmpPath,
                     UnixFileMode.UserRead | UnixFileMode.UserWrite);
             }
-            File.Move(tmpPath, _storePath, true);
+            File.Move(tmpPath, path, true);
         }
         catch (Exception ex) when (
             ex is IOException || ex is UnauthorizedAccessException)
@@ -999,6 +1146,61 @@ internal sealed class Vm
         return Actions;
     }
 
+    // 💡 制限判定を挟めるようハンドラ宣言1件だけ実行する
+    public List<Value> RunHandlerDecl(Value handler,
+        Dictionary<string, Value> context)
+    {
+        RunBody(Util.ArrField(handler, "body"), MakeScope(context));
+        SaveStore();
+        return Actions;
+    }
+
+    // 💡 autocomplete関数を評価する
+    public Value RunAutocomplete(string functionName,
+        List<Value> args, Dictionary<string, Value> context)
+    {
+        Value function;
+        if (!_functions.TryGetValue(functionName, out function))
+        {
+            throw new SabaException(
+                "autocomplete関数がありません: " + functionName);
+        }
+        Scope scope = MakeScope(context);
+        Value result = CallFunction(functionName, function, args,
+            scope, function);
+        SaveStore();
+        return result;
+    }
+
+    // 💡 per_guild scheduleをギルドごとに実行する
+    public List<Value> RunSchedulePerGuild(string name,
+        List<Value> guilds, Dictionary<string, Value> context)
+    {
+        Value? schedule = null;
+        foreach (Value candidate in Util.ArrField(_ir, "schedules"))
+        {
+            if (Util.StrField(candidate, "name") == name)
+            {
+                schedule = candidate;
+            }
+        }
+        if (schedule == null || !Util.BoolField(schedule,
+                "per_guild") || guilds.Count == 0)
+        {
+            return RunSchedule(name, context);
+        }
+        foreach (Value guild in guilds)
+        {
+            Dictionary<string, Value> copy =
+                new Dictionary<string, Value>(context);
+            copy["guild"] = guild;
+            RunBody(Util.ArrField(schedule, "body"),
+                MakeScope(copy));
+        }
+        SaveStore();
+        return Actions;
+    }
+
     // 💡 モーダル送信を実行する（入力値は名前で参照できる）
     public List<Value> RunModal(string modalId,
         Dictionary<string, Value> values,
@@ -1050,7 +1252,7 @@ internal sealed class Vm
                 continue;
             }
             Scope scope = MakeScope(context);
-            ApplyOptions(command, options, scope);
+            ApplyOptions(command, options, scope, true);
             RunBody(Util.ArrField(command, "body"), scope);
             SaveStore();
             return Actions;
@@ -1075,7 +1277,8 @@ internal sealed class Vm
 
     // 💡 オプション値を実行範囲へ入れる
     private static void ApplyOptions(Value command,
-        Dictionary<string, Value> options, Scope scope)
+        Dictionary<string, Value> options, Scope scope,
+        bool slash = false)
     {
         foreach (Value option in Util.ArrField(command, "options"))
         {
@@ -1095,6 +1298,10 @@ internal sealed class Vm
                 scope.Vars[name] = fallback == null
                     ? Value.Null
                     : fallback.DeepClone();
+            }
+            else if (slash)
+            {
+                scope.Vars[name] = Value.Null;
             }
         }
     }
@@ -1453,6 +1660,16 @@ internal sealed class Vm
             Util.BoolField(raw, "silent")));
         payload.Set("allow_mentions", allowValues);
         payload.Set("allow_targets", targets);
+        Value attachments = Value.NewList();
+        foreach (Value attachmentExpr in
+            Util.ArrField(raw, "attachments"))
+        {
+            attachments.Items.Add(
+                HostSummary(Expr(attachmentExpr, scope)));
+        }
+        payload.Set("attachments", attachments);
+        payload.Set("clear_attachments", Value.FromBool(
+            Util.BoolField(raw, "clear_attachments")));
         return payload;
     }
 
@@ -1525,6 +1742,84 @@ internal sealed class Vm
         return action;
     }
 
+    // 💡 ホストへ渡す要約（秘密らしいキーは落とす）
+    internal static Value HostSummary(Value value)
+    {
+        if (value.Kind == ValueKind.Record)
+        {
+            Value outRecord = Value.NewRecord();
+            foreach (KeyValuePair<string, Value> field in
+                value.Fields)
+            {
+                if (field.Key == "token" ||
+                    field.Key == "authorization" ||
+                    field.Key == "bearer" ||
+                    field.Key == "secret")
+                {
+                    continue;
+                }
+                outRecord.Set(field.Key, HostSummary(field.Value));
+            }
+            return outRecord;
+        }
+        if (value.Kind == ValueKind.List)
+        {
+            Value outList = Value.NewList();
+            foreach (Value item in value.Items)
+            {
+                outList.Items.Add(HostSummary(item));
+            }
+            return outList;
+        }
+        if (value.Kind == ValueKind.Null ||
+            value.Kind == ValueKind.Bool ||
+            value.Kind == ValueKind.Number ||
+            value.Kind == ValueKind.Text)
+        {
+            return value;
+        }
+        return Value.FromText(Util.ToText(value));
+    }
+
+    private Value MessageRecord(Value action)
+    {
+        MessageCounter++;
+        Value record = Value.NewRecord();
+        record.Set("id", Value.FromText(
+            "dry-run-message-" + MessageCounter));
+        record.Set("content",
+            Value.FromText(Util.StrField(action, "text")));
+        Value? channel = Util.Field(action, "channel");
+        record.Set("channel_id", channel == null
+            ? Value.FromText("dry-run-channel")
+            : Value.FromText(Util.ToText(channel)));
+        Value? embeds = Util.Field(action, "embeds");
+        record.Set("embeds", embeds == null
+            ? Value.NewList()
+            : embeds.DeepClone());
+        Value? payload = Util.Field(action, "payload");
+        Value? attachments = Util.Field(payload, "attachments");
+        record.Set("attachments", attachments == null
+            ? Value.NewList()
+            : attachments.DeepClone());
+        return record;
+    }
+
+    private void RecordMessage(Value action, Scope scope)
+    {
+        if (Host != null && !DryRun && InMessageEffect)
+        {
+            Value? sent = Host.HostMessage(action, scope.Context);
+            if (sent != null)
+            {
+                LastMessage = sent;
+                return;
+            }
+        }
+        Actions.Add(action);
+        LastMessage = MessageRecord(action);
+    }
+
     // 💡 本体を実行する（stopで終わる）
     private void RunBody(List<Value> body, Scope scope)
     {
@@ -1568,7 +1863,7 @@ internal sealed class Vm
                 Value action = MessageAction(op, stmt, scope);
                 action.Set("ephemeral", Value.FromBool(
                     Util.BoolField(stmt, "ephemeral")));
-                Actions.Add(action);
+                RecordMessage(action, scope);
                 break;
             }
             case "log":
@@ -1593,7 +1888,7 @@ internal sealed class Vm
                 Value action = MessageAction("send", stmt, scope);
                 action.Set("channel",
                     Value.FromText(TargetLabel(channel)));
-                Actions.Add(action);
+                RecordMessage(action, scope);
                 break;
             }
             case "show_modal":
@@ -1913,6 +2208,59 @@ internal sealed class Vm
                 Expr(valueExpr, scope);
                 break;
             }
+            case "action":
+            {
+                string actionName = Util.StrField(stmt, "name");
+                if (actionName == "leave_guild" &&
+                    !Util.BoolField(BotDecl, "guild_leave"))
+                {
+                    throw Util.ErrorAt(
+                        "leave_guild には bot 宣言の " +
+                        "guild_leave enabled が必要です。", stmt);
+                }
+                List<Value> args = new List<Value>();
+                foreach (Value argExpr in
+                    Util.ArrField(stmt, "args"))
+                {
+                    args.Add(Expr(argExpr, scope));
+                }
+                Value options = Value.NewRecord();
+                Value? rawOptions = Util.Field(stmt, "options");
+                if (rawOptions != null &&
+                    rawOptions.Kind == ValueKind.Record)
+                {
+                    foreach (KeyValuePair<string, Value> field in
+                        rawOptions.Fields)
+                    {
+                        options.Set(field.Key,
+                            Expr(field.Value, scope));
+                    }
+                }
+                Value? actionPayload =
+                    Payload(Util.Field(stmt, "payload"), scope);
+                if (Host != null && !DryRun)
+                {
+                    Host.HostAction(actionName, args, options,
+                        actionPayload ?? Value.NewRecord(),
+                        scope.Context, Util.LineOf(stmt));
+                }
+                else
+                {
+                    Value action = Value.NewRecord();
+                    action.Set("kind", Value.FromText("action"));
+                    action.Set("name",
+                        Value.FromText(actionName));
+                    Value summaryArgs = Value.NewList();
+                    foreach (Value arg in args)
+                    {
+                        summaryArgs.Items.Add(HostSummary(arg));
+                    }
+                    action.Set("args", summaryArgs);
+                    action.Set("options", HostSummary(options));
+                    Actions.Add(action);
+                }
+                break;
+            }
             default:
                 throw Util.ErrorAt(
                     "中間表現の命令に対応していません: " + op, stmt);
@@ -2197,16 +2545,30 @@ internal sealed class Vm
             {
                 Value targetExpr = Util.Field(expr, "target")
                     ?? Value.Null;
-                Expr(targetExpr, scope);
+                Value target = Expr(targetExpr, scope);
                 List<Value> args = EvalArgs(expr, scope);
+                string methodName = Util.StrField(expr, "name");
+                if (methodName == "has_role" ||
+                    methodName == "has_any_role" ||
+                    methodName == "has_all_roles")
+                {
+                    return Value.FromBool(HasRole(target, args,
+                        methodName));
+                }
+                if (methodName == "has_permission" ||
+                    methodName == "has_any_permission" ||
+                    methodName == "has_all_permissions")
+                {
+                    return Value.FromBool(HasPermission(target,
+                        args, methodName));
+                }
                 string label = args.Count > 0
                     ? Util.ToText(args[0])
-                    : Util.StrField(expr, "name");
+                    : methodName;
                 Value result = Value.NewRecord();
                 result.Set("id", Value.FromText(label));
                 result.Set("name", Value.FromText(label));
-                result.Set("kind", Value.FromText(
-                    Util.StrField(expr, "name")));
+                result.Set("kind", Value.FromText(methodName));
                 return result;
             }
             case "property":
@@ -2215,11 +2577,8 @@ internal sealed class Vm
                     ?? Value.Null;
                 Value target = Expr(targetExpr, scope);
                 string name = Util.StrField(expr, "name");
-                if (target.Kind == ValueKind.Record)
-                {
-                    return target.Get(name) ?? Value.Null;
-                }
-                if (name == "length" || name == "count")
+                if (name == "length" || name == "count" ||
+                    name == "size")
                 {
                     if (target.Kind == ValueKind.List)
                     {
@@ -2230,8 +2589,58 @@ internal sealed class Vm
                         return Value.FromNumber(
                             Util.RuneCount(target.Text));
                     }
+                    if (target.Kind == ValueKind.Record)
+                    {
+                        return Value.FromNumber(
+                            target.Fields.Count);
+                    }
+                }
+                if (target.Kind == ValueKind.Record)
+                {
+                    Value? found = target.Get(name);
+                    if (found != null)
+                    {
+                        return found;
+                    }
+                    if (name.EndsWith("_count",
+                            StringComparison.Ordinal))
+                    {
+                        string listName = name.Substring(0,
+                            name.Length - "_count".Length) + "s";
+                        Value? list = target.Get(listName);
+                        return Value.FromNumber(
+                            list != null &&
+                            list.Kind == ValueKind.List
+                                ? list.Items.Count
+                                : 0);
+                    }
+                    return Value.Null;
                 }
                 return Value.Null;
+            }
+            case "message_effect":
+            {
+                Value inner = Util.Field(expr, "stmt") ??
+                    Util.Field(expr, "value") ?? Value.Null;
+                bool previous = InMessageEffect;
+                InMessageEffect = true;
+                try
+                {
+                    if (inner.Kind == ValueKind.Record &&
+                        Util.Field(inner, "op") != null)
+                    {
+                        Stmt(inner, scope);
+                    }
+                    else
+                    {
+                        Expr(inner, scope);
+                    }
+                }
+                finally
+                {
+                    InMessageEffect = previous;
+                }
+                return LastMessage ?? Value.Null;
             }
             case "unary":
             {
@@ -2573,8 +2982,19 @@ internal sealed class Vm
         {
             return _pendingReminders.DeepClone();
         }
+        if (IsHostBuiltin(name) || IsHttpBuiltin(name) ||
+            IsEnvBuiltin(name))
+        {
+            return HostBuiltin(name, args, scope, expr);
+        }
+        Value? random = RandomBuiltin(name, args, expr);
+        if (random != null)
+        {
+            return random;
+        }
         // 💡 純粋組み込み（文字列・数値・レコード・リスト・日時）
-        Value? pure = PureBuiltins.TryCall(name, args);
+        Value? pure = PureBuiltins.TryCall(name, args,
+            NowInstant(), BotTimezone());
         if (pure != null)
         {
             return pure;
@@ -2609,8 +3029,17 @@ internal sealed class Vm
             "dict_from_entries", "range", "enumerate",
             "sort_list", "sorted_list", "reverse_list",
             "reversed_list", "unique_list", "unique", "join",
-            "first", "last", "sum",
+            "first", "last", "sum", "now", "now_text", "today",
+            "current_time", "timestamp", "date_parts",
+            "parse_datetime", "format_datetime", "add_seconds",
+            "add_minutes", "add_hours", "add_days",
+            "seconds_between", "minutes_between", "hours_between",
+            "days_between", "is_before", "is_after", "weekday",
+            "weekday_name", "is_today", "time_until",
+            "duration_text", "random_int", "random_number",
+            "chance", "choice", "random_choice", "shuffle",
         };
+        known.AddRange(HostBuiltinNames);
         known.AddRange(_functions.Keys);
         throw new SabaException(
             "中間表現の組み込みに対応していません: " + name + "。" +
@@ -2637,11 +3066,12 @@ internal sealed class Vm
                 "履歴 " + historyName +
                 " が宣言されていません。", expr);
         }
-        Value? entries = _histories.Get(historyName);
+        Value histories = HistoriesFor(historyName);
+        Value? entries = histories.Get(historyName);
         if (entries == null)
         {
             entries = Value.NewList();
-            _histories.Set(historyName, entries);
+            histories.Set(historyName, entries);
         }
         else if (entries.Kind != ValueKind.List)
         {
@@ -2686,7 +3116,7 @@ internal sealed class Vm
                 ? member.Get("id") ?? Value.Null
                 : member;
         List<Value> entries = new List<Value>();
-        Value? all = _histories.Get(historyName);
+        Value? all = HistoriesFor(historyName).Get(historyName);
         if (all != null && all.Kind == ValueKind.List)
         {
             foreach (Value entry in all.Items)
@@ -2868,7 +3298,16 @@ internal static partial class Program
             // 💡 保存先はホスト指定のみ
             string? storePath = Environment.GetEnvironmentVariable(
                 "SABA_IR_STORE_PATH");
-            vm = new Vm(ir, storePath);
+            string? sharedStorePath =
+                Environment.GetEnvironmentVariable(
+                    "SABA_SHARED_STORE_PATH");
+            vm = new Vm(ir, storePath, sharedStorePath);
+            vm.DryRun = dryRun;
+            if (dryRun)
+            {
+                vm.RngState = 42;
+                vm.Environ = new Dictionary<string, string>();
+            }
         }
         catch (SabaException ex)
         {
@@ -2959,12 +3398,25 @@ internal static partial class Program
         }
     }
 
-    // 💡 dry-run: 他実行系と同じ順序で1件ずつ実行する
+    // 💡 dry-run: Python版run_dry_runと同じ順序で実行する
     private static void RunDryRun(Vm vm)
     {
         Dictionary<string, Value> context = DryRunContext();
         vm.RunHandler("ready", context);
         vm.RunHandler("message", context);
+        string[] events =
+        {
+            "guild_join", "member_join", "member_leave",
+            "member_update", "message_edit", "message_delete",
+            "message_bulk_delete", "voice_state", "thread_create",
+            "invite_create", "channel_delete", "channel_create",
+            "channel_update", "role_create", "role_delete",
+            "role_update", "reaction_add", "reaction_remove",
+        };
+        foreach (string eventName in events)
+        {
+            vm.RunHandler(eventName, context);
+        }
         foreach (Value command in Util.ArrField(vm.Ir, "commands"))
         {
             List<string> path = new List<string>();
@@ -2989,14 +3441,43 @@ internal static partial class Program
             vm.RunPrefixCommand(Util.StrField(command, "name"),
                 RequiredOptions(command), context);
         }
+        foreach (Value handler in Util.ArrField(vm.Ir, "handlers"))
+        {
+            string eventName = Util.StrField(handler, "event");
+            if (eventName != "button" && eventName != "select")
+            {
+                continue;
+            }
+            Dictionary<string, Value> componentContext =
+                new Dictionary<string, Value>(context);
+            Value selected = Value.FromText("テスト");
+            Value values = Value.NewList();
+            values.Items.Add(Value.FromText("テスト"));
+            componentContext["selected"] = selected;
+            componentContext["values"] = values;
+            Value component = Value.NewRecord();
+            component.Set("id", Value.FromText(
+                Util.StrField(handler, "target_id")));
+            componentContext["component"] = component;
+            vm.RunHandlerDecl(handler, componentContext);
+        }
         foreach (Value modal in Util.ArrField(vm.Ir, "modals"))
         {
             Dictionary<string, Value> values =
                 new Dictionary<string, Value>();
             foreach (Value field in Util.ArrField(modal, "fields"))
             {
-                values[Util.StrField(field, "name")] =
-                    Value.FromText("テスト");
+                string fieldName = Util.StrField(field, "name");
+                bool numeric = fieldName.EndsWith("capacity",
+                        StringComparison.Ordinal) ||
+                    fieldName.EndsWith("count",
+                        StringComparison.Ordinal) ||
+                    fieldName.EndsWith("number",
+                        StringComparison.Ordinal) ||
+                    fieldName.EndsWith("amount",
+                        StringComparison.Ordinal);
+                values[fieldName] = Value.FromText(
+                    numeric ? "1" : "テスト");
             }
             vm.RunModal(Util.StrField(modal, "id"), values, context);
         }
@@ -3034,41 +3515,126 @@ internal static partial class Program
         return options;
     }
 
-    // 💡 dry-runの文脈（他実行系とそろえる）
+    private static Value RecordOf(params object?[] pairs)
+    {
+        Value record = Value.NewRecord();
+        for (int i = 0; i + 1 < pairs.Length; i += 2)
+        {
+            record.Set((string)pairs[i]!, (Value)pairs[i + 1]!);
+        }
+        return record;
+    }
+
+    private static Value ListOf(params Value[] items)
+    {
+        Value list = Value.NewList();
+        list.Items.AddRange(items);
+        return list;
+    }
+
+    // 💡 dry-runの文脈（Python版run_dry_runとそろえる）
     private static Dictionary<string, Value> DryRunContext()
     {
-        Value bot = Value.NewRecord();
-        bot.Set("ping", Value.FromNumber(0));
-        bot.Set("uptime", Value.FromNumber(0));
-        Value guild = Value.NewRecord();
-        guild.Set("id", Value.FromText("dry-run-guild"));
-        Value member = Value.NewRecord();
-        member.Set("id", Value.FromText("dry-run-member"));
-        member.Set("mention", Value.FromText("@テスト"));
-        Value author = Value.NewRecord();
-        author.Set("id", Value.FromText("dry-run-member"));
-        author.Set("mention", Value.FromText("@テスト"));
-        Value messageAuthor = Value.NewRecord();
-        messageAuthor.Set("bot", Value.FromBool(false));
-        Value message = Value.NewRecord();
-        message.Set("content", Value.FromText("おはよう"));
-        message.Set("author", messageAuthor);
-        Value channel = Value.NewRecord();
-        channel.Set("id", Value.FromText("dry-run-channel"));
-        Value target = Value.NewRecord();
-        target.Set("id", Value.FromText("dry-run-target"));
-        target.Set("name", Value.FromText("テスト"));
-        target.Set("display_name", Value.FromText("テスト"));
-        target.Set("content", Value.FromText("引用元"));
+        Value channel = RecordOf(
+            "id", Value.FromText("dry-run-channel"),
+            "name", Value.FromText("テスト"),
+            "type", Value.FromText("text"),
+            "parent_id", Value.Null,
+            "mention", Value.FromText("#テスト"),
+            "position", Value.FromNumber(0),
+            "topic", Value.FromText(""),
+            "overwrites", Value.NewList());
+        Value role = RecordOf(
+            "id", Value.FromText("dry-run-role"),
+            "name", Value.FromText("テスト"),
+            "mention", Value.FromText("@テスト"),
+            "position", Value.FromNumber(0),
+            "color", Value.FromText("#000000"));
+        Value member = RecordOf(
+            "id", Value.FromText("dry-run-member"),
+            "name", Value.FromText("テスト"),
+            "display_name", Value.FromText("テスト"),
+            "mention", Value.FromText("@テスト"),
+            "bot", Value.FromBool(false),
+            "roles", Value.NewList(),
+            "role_ids", Value.NewList(),
+            "permissions", Value.NewList(),
+            "voice_channel", Value.Null,
+            "content", Value.FromText("おはよう"));
+        Value guild = RecordOf(
+            "id", Value.FromText("dry-run-guild"),
+            "name", Value.FromText("テスト"),
+            "channels", ListOf(channel),
+            "roles", ListOf(role),
+            "members", ListOf(member),
+            "owner_id", Value.FromText("dry-run-member"));
+        Value message = RecordOf(
+            "id", Value.FromText("dry-run-message"),
+            "content", Value.FromText("おはよう"),
+            "author", member,
+            "channel", channel,
+            "channel_id", Value.FromText("dry-run-channel"),
+            "guild_id", Value.FromText("dry-run-guild"),
+            "attachments", Value.NewList(),
+            "embeds", Value.NewList(),
+            "roles", Value.NewList(),
+            "role_ids", Value.NewList(),
+            "permissions", Value.NewList(),
+            "display_name", Value.FromText("テスト"),
+            "name", Value.FromText("テスト"),
+            "mention", Value.FromText("@テスト"),
+            "embed_count", Value.FromNumber(0),
+            "attachment_count", Value.FromNumber(0),
+            "position", Value.FromNumber(0),
+            "created_at", Value.FromText("2026-01-01"));
+        Value bot = RecordOf(
+            "id", Value.FromText("dry-run-bot"),
+            "ping", Value.FromNumber(0),
+            "uptime", Value.FromNumber(0),
+            "permissions", Value.NewList());
+        Value emoji = RecordOf(
+            "id", Value.FromText("dry-run-emoji"),
+            "name", Value.FromText("テスト"));
+        Value reaction = RecordOf(
+            "emoji", Value.FromText("テスト"),
+            "count", Value.FromNumber(1));
+        Value invite = RecordOf(
+            "code", Value.FromText("dry-run"),
+            "uses", Value.FromNumber(0),
+            "channel", channel,
+            "inviter", member);
+        Value voice = RecordOf(
+            "channel", Value.Null,
+            "before", Value.Null,
+            "after", Value.Null);
+        Value target = RecordOf(
+            "id", Value.FromText("dry-run-target"),
+            "name", Value.FromText("テスト"),
+            "display_name", Value.FromText("テスト"),
+            "content", Value.FromText("引用元"));
+        Value values = ListOf(Value.FromText("テスト"));
         return new Dictionary<string, Value>
         {
             { "bot", bot },
             { "guild", guild },
             { "member", member },
-            { "author", author },
+            { "author", member },
+            { "user", member },
             { "message", message },
+            { "messages", ListOf(message) },
+            { "selected", Value.FromText("テスト") },
+            { "values", values },
+            { "message_count", Value.FromNumber(1) },
+            { "emoji", emoji },
+            { "reaction", reaction },
+            { "before", message },
+            { "after", message },
             { "channel", channel },
+            { "thread", channel },
+            { "invite", invite },
+            { "voice", voice },
             { "target", target },
+            { "role", role },
         };
     }
 }

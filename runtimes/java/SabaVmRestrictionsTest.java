@@ -32,7 +32,7 @@ public class SabaVmRestrictionsTest {
 
     public static void main(String[] args) {
         String raw = "{"
-            + "\"format\":\"sabalang-ir\",\"version\":4,"
+            + "\"format\":\"sabalang-ir\",\"version\":5,"
             + "\"bot\":{\"name\":\"test\",\"intents\":[],"
             + "\"owner_ids\":[\"111111111111111111\"]},"
             + "\"handlers\":[],\"stores\":[],\"schedules\":[],"
@@ -125,6 +125,13 @@ public class SabaVmRestrictionsTest {
         check("32".equals(
                 groupEntry.get("default_member_permissions")),
             "group権限が登録へ反映されていない");
+        // 🔐 IR v5: 秘密らしい環境変数名の判定
+        check(SabaVm.isSecretEnvName("SABA_API_TOKEN"),
+            "TOKENを含む名前が秘密判定でない");
+        check(SabaVm.isSecretEnvName("DATABASE_URL"),
+            "DATABASE_URLが秘密判定でない");
+        check(!SabaVm.isSecretEnvName("SABA_ALLOWED_GUILD_IDS"),
+            "通常の名前が秘密判定された");
         System.out.println("Java restrictions: " + checks + " checks");
     }
 }

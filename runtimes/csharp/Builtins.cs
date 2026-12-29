@@ -84,6 +84,14 @@ internal static class PureBuiltins
     // 💡 純粋組み込みを呼ぶ（対応外はnull）
     public static Value? TryCall(string name, List<Value> args)
     {
+        return TryCall(name, args, DateTimeOffset.UtcNow,
+            "Asia/Tokyo");
+    }
+
+    // 💡 現在時刻を注入できる版（dry-run固定時刻用）
+    public static Value? TryCall(string name, List<Value> args,
+        DateTimeOffset now, string defaultZone)
+    {
         switch (name)
         {
             case "trim":
@@ -671,7 +679,7 @@ internal static class PureBuiltins
                     ? Math.Truncate(total)
                     : total);
             default:
-                return TryCallDateTime(name, args);
+                return TryCallDateTime(name, args, now, defaultZone);
         }
     }
 
@@ -882,7 +890,8 @@ internal static class PureBuiltins
 
     // 💡 日時の組み込み（対応外はnull）
     private static Value? TryCallDateTime(string name,
-        List<Value> args)
+        List<Value> args, DateTimeOffset now,
+        string defaultZone)
     {
         switch (name)
         {
@@ -895,8 +904,8 @@ internal static class PureBuiltins
                     return null;
                 }
                 Value nowRecord = DateTimeRecord(
-                    DateTimeOffset.UtcNow,
-                    args.Count > 0 ? T(args[0]) : "Asia/Tokyo");
+                    now,
+                    args.Count > 0 ? T(args[0]) : defaultZone);
                 if (name == "now")
                 {
                     return nowRecord;
@@ -911,8 +920,7 @@ internal static class PureBuiltins
                 if (args.Count == 0)
                 {
                     return Num(Math.Floor(
-                        DateTimeOffset.UtcNow
-                            .ToUnixTimeMilliseconds() / 1000.0));
+                        now.ToUnixTimeMilliseconds() / 1000.0));
                 }
                 return args.Count == 1
                     ? Num(Math.Floor(ParseMoment(args[0])
@@ -926,7 +934,7 @@ internal static class PureBuiltins
                 }
                 string partsZone = args.Count > 1
                     ? T(args[1])
-                    : "Asia/Tokyo";
+                    : defaultZone;
                 return DateTimeRecord(
                     ParseMoment(args[0], partsZone), partsZone);
             case "format_datetime":
@@ -936,7 +944,7 @@ internal static class PureBuiltins
                 }
                 string formatZone = args.Count > 2
                     ? T(args[2])
-                    : "Asia/Tokyo";
+                    : defaultZone;
                 Value formatRecord = DateTimeRecord(
                     ParseMoment(args[0], formatZone), formatZone);
                 return Str(FormatDateTime(T(args[1]), formatRecord));
@@ -955,7 +963,7 @@ internal static class PureBuiltins
                         : name == "add_hours" ? 3600 : 86400;
                 string addZone = args.Count > 2
                     ? T(args[2])
-                    : "Asia/Tokyo";
+                    : defaultZone;
                 DateTimeOffset shifted = ParseMoment(args[0], addZone)
                     .AddSeconds(N(args[1]) * factor);
                 return DateTimeRecord(shifted, addZone).Get("iso")!;
@@ -998,7 +1006,7 @@ internal static class PureBuiltins
                 }
                 string weekdayZone = args.Count > 1
                     ? T(args[1])
-                    : "Asia/Tokyo";
+                    : defaultZone;
                 Value weekdayRecord = DateTimeRecord(
                     ParseMoment(args[0], weekdayZone), weekdayZone);
                 if (name == "weekday")
@@ -1010,7 +1018,7 @@ internal static class PureBuiltins
                     return weekdayRecord.Get("weekday_name")!;
                 }
                 Value todayRecord = DateTimeRecord(
-                    DateTimeOffset.UtcNow, weekdayZone);
+                    now, weekdayZone);
                 return Value.FromBool(
                     T(weekdayRecord.Get("date")!) ==
                     T(todayRecord.Get("date")!));
@@ -1018,7 +1026,7 @@ internal static class PureBuiltins
                 return args.Count == 1
                     ? Num(Math.Truncate(
                         (ParseMoment(args[0]) -
-                            DateTimeOffset.UtcNow).TotalSeconds))
+                            now).TotalSeconds))
                     : null;
             case "duration_text":
                 if (args.Count != 1)

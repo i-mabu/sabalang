@@ -49,6 +49,13 @@ internal sealed class InteractionInfo
     public string Token { get; set; } = "";
     public bool Replied { get; set; }
     public bool Deferred { get; set; }
+    public string? ChannelId { get; set; }
+    public string? GuildId { get; set; }
+    public string? UserId { get; set; }
+    public string? MessageId { get; set; }
+    public bool Component { get; set; }
+    public bool DeferredUpdate { get; set; }
+    public bool OriginalEdited { get; set; }
 }
 
 // 📌 1イベント分の文脈（変数と送信先）
@@ -59,11 +66,13 @@ internal sealed class EventContext
     public string? ChannelId { get; set; }
     public string? GuildId { get; set; }
     public string? MessageId { get; set; }
+    public string? UserId { get; set; }
+    public ActorContext? Actor { get; set; }
     public InteractionInfo? Interaction { get; set; }
 }
 
 // 📌 Discord Bot本体（Gateway受信とREST送信）
-internal sealed class DiscordBot
+internal sealed partial class DiscordBot : IHost
 {
     // 💡 REST接続先はdiscord.comに固定する
     private const string ApiBase = "https://discord.com/api/v10";
@@ -106,6 +115,21 @@ internal sealed class DiscordBot
     private int _pingMs;
     private bool _schedulesStarted;
     private bool _firstReadyDone;
+    // 💡 IR v5: 文脈拡充とGatewayイベント用のキャッシュ
+    private readonly Dictionary<string, JsonElement> _guildCache =
+        new Dictionary<string, JsonElement>();
+    private readonly Dictionary<string, JsonElement>
+        _channelCache = new Dictionary<string, JsonElement>();
+    private readonly Dictionary<string, JsonElement>
+        _memberCache = new Dictionary<string, JsonElement>();
+    private readonly Dictionary<string, JsonElement>
+        _messageCache = new Dictionary<string, JsonElement>();
+    private readonly HashSet<string> _readyGuildIds =
+        new HashSet<string>();
+    private bool _readyReceived;
+    private EventContext? _currentContext;
+    private ActorContext? _currentActor;
+    private Connection? _currentConnection;
 
     public DiscordBot(Vm vm, string token)
     {
@@ -154,12 +178,35 @@ internal sealed class DiscordBot
                 _restrictedCommands.Add(command);
             }
         }
+        foreach (string key in new string[]
+            { "handlers", "schedules", "reminders" })
+        {
+            foreach (Value decl in Util.ArrField(vm.Ir, key))
+            {
+                if (CommandRestrictions.IsRestricted(decl))
+                {
+                    _restrictedCommands.Add(decl);
+                }
+            }
+        }
+        // 💡 実接続ではホスト境界と実環境をVMへ渡す
+        vm.Host = this;
+        Dictionary<string, string> environ =
+            new Dictionary<string, string>();
+        foreach (System.Collections.DictionaryEntry entry in
+            Environment.GetEnvironmentVariables())
+        {
+            environ[(string)entry.Key] =
+                entry.Value?.ToString() ?? "";
+        }
+        vm.Environ = environ;
+        vm.ValidateSharedStore();
     }
 
     // 🔐 制限判定。拒否なら案内文、実行できる場合はnull。
     // 🔐 制限なしは事前計算フラグで判定を省略する
     private string? CommandNotice(Value? command,
-        ActorContext actor)
+        ActorContext actor, bool consumeCooldown = true)
     {
         if (command == null)
         {
@@ -171,7 +218,7 @@ internal sealed class DiscordBot
             return null;
         }
         return CommandRestrictions.Notice(_vm.Ir, command,
-            actor, _cooldowns, _guildRoles);
+            actor, _cooldowns, _guildRoles, consumeCooldown);
     }
 
     // 💡 案内文のreplyアクション（メンション抑制は送信側で付く）
@@ -331,6 +378,7 @@ internal sealed class DiscordBot
             return;
         }
         _guildIds.Add(guildId);
+        CacheGuildData(data);
         JsonElement roleList;
         if (data.TryGetProperty("roles", out roleList) &&
             roleList.ValueKind == JsonValueKind.Array)
@@ -509,6 +557,7 @@ internal sealed class DiscordBot
         string baseUrl = resume ? _resumeUrl! : gatewayUrl;
         Uri uri = GatewayUri(baseUrl);
         Connection connection = new Connection();
+        _currentConnection = connection;
         using CancellationTokenSource linked =
             CancellationTokenSource.CreateLinkedTokenSource(
                 _shutdown.Token, connection.Stop.Token);
@@ -881,39 +930,7 @@ internal sealed class DiscordBot
     private async Task HandleDispatchAsync(string type,
         JsonElement data)
     {
-        switch (type)
-        {
-            case "READY":
-                await HandleReadyAsync(data);
-                break;
-            case "RESUMED":
-                Console.Error.WriteLine(
-                    "Discord接続を再開しました。");
-                break;
-            case "GUILD_CREATE":
-                CacheGuild(data);
-                break;
-            case "GUILD_DELETE":
-            {
-                string guildId = GetText(data, "id");
-                _guildIds.Remove(guildId);
-                _guildRoles.Remove(guildId);
-                _botRoles.Remove(guildId);
-                break;
-            }
-            case "GUILD_ROLE_CREATE":
-            case "GUILD_ROLE_UPDATE":
-            case "GUILD_ROLE_DELETE":
-            case "GUILD_MEMBER_UPDATE":
-                CacheRoleEvent(type, data);
-                break;
-            case "MESSAGE_CREATE":
-                await HandleMessageAsync(data);
-                break;
-            case "INTERACTION_CREATE":
-                await HandleInteractionAsync(data);
-                break;
-        }
+        await DispatchGatewayAsync(type, data);
     }
 
     // 💡 接続完了時の処理（コマンド登録・ready・定時実行）
@@ -944,16 +961,17 @@ internal sealed class DiscordBot
                 if (guildId.Length > 0)
                 {
                     _guildIds.Add(guildId);
+                    _readyGuildIds.Add(guildId);
                 }
             }
         }
         Console.Error.WriteLine(
             "Discordへ接続しました" +
             (username.Length > 0 ? ": " + username : "") + "。");
+        _readyReceived = true;
         EventContext context = BaseContext(null, null, null);
-        List<Value> actions = await RunVmAsync(
-            () => _vm.RunHandler("ready", context.Vars));
-        await ExecuteActionsAsync(actions, context);
+        context.UserId = _botUserId;
+        await FireEventAsync("ready", context);
         try
         {
             await RegisterCommandsAsync();
@@ -987,8 +1005,7 @@ internal sealed class DiscordBot
         {
             return;
         }
-        if (GetBool(author, "bot") ||
-            GetText(author, "id") == _botUserId)
+        if (GetText(author, "id") == _botUserId)
         {
             return;
         }
@@ -998,15 +1015,82 @@ internal sealed class DiscordBot
             guildId.Length > 0 ? guildId : null,
             channelId.Length > 0 ? channelId : null, data);
         context.MessageId = GetText(data, "id");
+        context.Actor = ActorFromMessage(data);
         string content = GetText(data, "content");
+        bool prefixMatched = PrefixMatched(content);
         List<Value> actions = await RunVmAsync(() =>
         {
-            _vm.RunHandler("message", context.Vars);
-            RunPrefixCommand(content, context, data);
+            if (prefixMatched)
+            {
+                RunPrefixCommand(content, context, data);
+            }
+            else
+            {
+                foreach (Value handler in Util.ArrField(_vm.Ir,
+                    "handlers"))
+                {
+                    if (Util.StrField(handler, "event") !=
+                        "message")
+                    {
+                        continue;
+                    }
+                    string? notice = HandlerNotice(handler,
+                        context);
+                    if (notice != null)
+                    {
+                        Console.Error.WriteLine(
+                            "ハンドラを省略しました: " + notice);
+                        continue;
+                    }
+                    _vm.RunHandlerDecl(handler, context.Vars);
+                }
+            }
             return _vm.Actions;
-        });
+        }, context, context.Actor);
         await ExecuteActionsAsync(actions, context);
         ArmReminders(context);
+    }
+
+    // 💡 プレフィックスに一致するかだけ確かめる
+    private bool PrefixMatched(string content)
+    {
+        Value? bot = Util.Field(_vm.Ir, "bot");
+        foreach (Value command in
+            Util.ArrField(_vm.Ir, "prefix_commands"))
+        {
+            string prefix = Util.StrField(command, "prefix");
+            if (prefix.Length == 0)
+            {
+                prefix = Util.StrField(bot, "prefix");
+            }
+            if (prefix.Length == 0 ||
+                !content.StartsWith(prefix,
+                    StringComparison.Ordinal))
+            {
+                continue;
+            }
+            string rest = content.Substring(prefix.Length).Trim();
+            if (rest.Length == 0)
+            {
+                continue;
+            }
+            string name = rest.Split(
+                new char[] { ' ', '\t', '\n', '\r' },
+                StringSplitOptions.RemoveEmptyEntries)[0];
+            if (Util.StrField(command, "name") == name)
+            {
+                return true;
+            }
+            foreach (Value alias in Util.ArrField(command,
+                "aliases"))
+            {
+                if (Util.ToText(alias) == name)
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     // 💡 プレフィックスコマンドを照合して実行する
@@ -1072,13 +1156,12 @@ internal sealed class DiscordBot
             {
                 string optionName =
                     Util.StrField(declared[i], "name");
-                if (i == declared.Count - 1)
+                if (i == declared.Count - 1 &&
+                    parts.Length > i + 1)
                 {
                     options[optionName] = Value.FromText(
-                        parts.Length > i + 1
-                            ? string.Join(" ", parts, i + 1,
-                                parts.Length - i - 1)
-                            : "");
+                        string.Join(" ", parts, i + 1,
+                            parts.Length - i - 1));
                 }
                 else if (parts.Length > i + 1)
                 {
@@ -1100,11 +1183,24 @@ internal sealed class DiscordBot
         EventContext context = BaseContext(
             guildId.Length > 0 ? guildId : null,
             channelId.Length > 0 ? channelId : null, data);
+        ActorContext actor = ActorFromInteraction(data);
+        context.Actor = actor;
+        context.UserId = actor.UserId;
         context.Interaction = new InteractionInfo
         {
             Id = GetText(data, "id"),
             Token = GetText(data, "token"),
+            ChannelId = channelId.Length > 0 ? channelId : null,
+            GuildId = guildId.Length > 0 ? guildId : null,
+            UserId = actor.UserId,
+            Component = type == 3,
         };
+        JsonElement message;
+        if (data.TryGetProperty("message", out message))
+        {
+            context.MessageId = GetText(message, "id");
+            context.Interaction.MessageId = context.MessageId;
+        }
         JsonElement payload;
         if (!data.TryGetProperty("data", out payload))
         {
@@ -1125,12 +1221,8 @@ internal sealed class DiscordBot
                     payload, context);
                 break;
             case 4:
-                // 💡 オートコンプリートは候補なしで応答する
-                await InteractionCallbackAsync(context, 8,
-                    new JsonObject
-                    {
-                        ["choices"] = new JsonArray(),
-                    });
+                await HandleAutocompleteAsync(data, payload,
+                    actor, context);
                 return;
             default:
                 Console.Error.WriteLine(
@@ -1168,7 +1260,8 @@ internal sealed class DiscordBot
                 };
             }
             return await RunVmAsync(() =>
-                _vm.RunContextMenu(name, context.Vars, kind));
+                _vm.RunContextMenu(name, context.Vars, kind),
+                context, context.Actor);
         }
         List<string> path = new List<string> { name };
         Dictionary<string, Value> options =
@@ -1189,7 +1282,8 @@ internal sealed class DiscordBot
             return new List<Value> { NoticeAction(notice) };
         }
         return await RunVmAsync(() =>
-            _vm.RunCommand(qualified, options, context.Vars));
+            _vm.RunCommand(qualified, options, context.Vars),
+            context, context.Actor);
     }
 
     // 💡 コンテキストメニューの対象を作る
@@ -1379,27 +1473,43 @@ internal sealed class DiscordBot
     {
         string customId = GetText(payload, "custom_id");
         int componentType = GetInt(payload, "component_type") ?? 0;
-        if (componentType == 2)
+        string eventName = componentType == 2 ? "button" : "select";
+        Value values = Value.NewList();
+        JsonElement rawValues;
+        if (payload.TryGetProperty("values", out rawValues) &&
+            rawValues.ValueKind == JsonValueKind.Array)
         {
-            return await RunVmAsync(() =>
-                _vm.RunHandler("button", context.Vars, customId));
-        }
-        Value selected = Value.NewList();
-        JsonElement values;
-        if (payload.TryGetProperty("values", out values) &&
-            values.ValueKind == JsonValueKind.Array)
-        {
-            foreach (JsonElement item in values.EnumerateArray())
+            foreach (JsonElement item in rawValues.EnumerateArray())
             {
-                selected.Items.Add(Util.FromJson(item));
+                values.Items.Add(Util.FromJson(item));
             }
         }
-        context.Vars["selected"] = selected;
-        context.Vars["value"] = selected.Items.Count > 0
-            ? selected.Items[0]
-            : Value.Null;
+        context.Vars["values"] = values;
+        context.Vars["selected"] = values.Items.Count > 0
+            ? values.Items[0]
+            : Value.FromText("");
+        context.Vars["value"] = context.Vars["selected"];
+        Value component = Value.NewRecord();
+        component.Set("id", Value.FromText(customId));
+        component.Set("custom_id", Value.FromText(customId));
+        context.Vars["component"] = component;
+        foreach (Value handler in Util.ArrField(_vm.Ir,
+            "handlers"))
+        {
+            if (Util.StrField(handler, "event") != eventName ||
+                Util.StrField(handler, "target_id") != customId)
+            {
+                continue;
+            }
+            string? notice = HandlerNotice(handler, context);
+            if (notice != null)
+            {
+                return new List<Value> { NoticeAction(notice) };
+            }
+        }
         return await RunVmAsync(() =>
-            _vm.RunHandler("select", context.Vars, customId));
+            _vm.RunHandler(eventName, context.Vars, customId),
+            context, context.Actor);
     }
 
     // 💡 モーダル送信を実行する
@@ -1418,8 +1528,22 @@ internal sealed class DiscordBot
                 CollectModalValues(row, values);
             }
         }
+        foreach (Value modal in Util.ArrField(_vm.Ir,
+            "modals"))
+        {
+            if (Util.StrField(modal, "id") != customId)
+            {
+                continue;
+            }
+            string? notice = HandlerNotice(modal, context);
+            if (notice != null)
+            {
+                return new List<Value> { NoticeAction(notice) };
+            }
+        }
         return await RunVmAsync(() =>
-            _vm.RunModal(customId, values, context.Vars));
+            _vm.RunModal(customId, values, context.Vars),
+            context, context.Actor);
     }
 
     // 💡 モーダルの入力値を集める
@@ -1466,21 +1590,18 @@ internal sealed class DiscordBot
             GuildId = guildId,
             ChannelId = channelId,
         };
-        Value bot = Value.NewRecord();
-        bot.Set("ping", Value.FromNumber(_pingMs));
-        bot.Set("uptime", Value.FromNumber(
-            (DateTimeOffset.UtcNow - _startedAt).TotalSeconds));
-        if (_botUserId != null)
+        context.Vars["bot"] = BotState(guildId);
+        context.Vars["guild"] = GuildRecord(guildId);
+        JsonElement channelRaw;
+        context.Vars["channel"] = channelId != null &&
+            _channelCache.TryGetValue(channelId, out channelRaw)
+            ? ChannelRecord(channelRaw, guildId)
+            : ChannelRecord(null, guildId);
+        if (channelId != null)
         {
-            bot.Set("id", Value.FromText(_botUserId));
+            context.Vars["channel"].Set("id",
+                Value.FromText(channelId));
         }
-        context.Vars["bot"] = bot;
-        Value guild = Value.NewRecord();
-        guild.Set("id", Value.FromText(guildId ?? "dm"));
-        context.Vars["guild"] = guild;
-        Value channel = Value.NewRecord();
-        channel.Set("id", Value.FromText(channelId ?? ""));
-        context.Vars["channel"] = channel;
         if (eventData != null)
         {
             JsonElement data = eventData.Value;
@@ -1497,51 +1618,38 @@ internal sealed class DiscordBot
             {
                 hasUser = data.TryGetProperty("author", out user);
             }
-            if (hasUser)
+            if (hasUser || hasMember)
             {
-                Value author = UserRecord(user);
-                context.Vars["author"] = author;
-                Value memberRecord = UserRecord(user);
-                if (hasMember)
-                {
-                    string nick = GetText(member, "nick");
-                    if (nick.Length > 0)
-                    {
-                        memberRecord.Set("display_name",
-                            Value.FromText(nick));
-                    }
-                    Value roles = Value.NewList();
-                    JsonElement roleList;
-                    if (member.TryGetProperty("roles",
-                            out roleList) &&
-                        roleList.ValueKind == JsonValueKind.Array)
-                    {
-                        foreach (JsonElement role in
-                            roleList.EnumerateArray())
-                        {
-                            roles.Items.Add(Util.FromJson(role));
-                        }
-                    }
-                    memberRecord.Set("roles", roles);
-                }
+                Value memberRecord = MemberRecord(guildId,
+                    hasMember ? member : (JsonElement?)null,
+                    hasUser ? user : (JsonElement?)null);
+                context.Vars["author"] = memberRecord;
                 context.Vars["member"] = memberRecord;
+                context.Vars["user"] = memberRecord;
+                context.UserId =
+                    Util.ToText(memberRecord.Get("id"));
+                if (guildId != null && hasMember)
+                {
+                    CacheMemberData(guildId, member);
+                }
             }
-            JsonElement authorElement;
-            if (data.TryGetProperty("author", out authorElement))
+            JsonElement messageElement;
+            if (data.TryGetProperty("message", out messageElement))
             {
-                Value message = Value.NewRecord();
-                message.Set("id",
-                    Value.FromText(GetText(data, "id")));
-                message.Set("content",
-                    Value.FromText(GetText(data, "content")));
-                message.Set("author", UserRecord(authorElement));
-                message.Set("channel_id", Value.FromText(
-                    GetText(data, "channel_id")));
-                Value embeds = EmbedList(data);
-                message.Set("embeds", embeds);
-                message.Set("embed_count",
-                    Value.FromNumber(embeds.Items.Count));
+                CacheMessageData(messageElement);
+                Value message = MessageRecord(messageElement);
                 context.Vars["message"] = message;
+                context.MessageId =
+                    Util.ToText(message.Get("id"));
+            }
+            else if (data.TryGetProperty("author", out user))
+            {
+                CacheMessageData(data);
+                Value message = MessageRecord(data);
+                context.Vars["message"] = message;
+                Value messages = Value.NewList();
+                messages.Items.Add(message);
+                context.Vars["messages"] = messages;
             }
         }
         return context;
@@ -1565,11 +1673,14 @@ internal sealed class DiscordBot
 
     // 💡 VMを排他で実行し、アクションを複製して返す
     private async Task<List<Value>> RunVmAsync(
-        Func<List<Value>> run)
+        Func<List<Value>> run, EventContext? context = null,
+        ActorContext? actor = null)
     {
         await _gate.WaitAsync(_shutdown.Token);
         try
         {
+            _currentContext = context;
+            _currentActor = actor ?? context?.Actor;
             _vm.BeginRun();
             try
             {
@@ -1591,6 +1702,29 @@ internal sealed class DiscordBot
         }
         finally
         {
+            _currentContext = null;
+            _currentActor = null;
+            _gate.Release();
+        }
+    }
+
+    // 💡 VMの値返し実行（autocomplete用）
+    private async Task<Value> RunVmValueAsync(
+        Func<Value> run, EventContext? context = null,
+        ActorContext? actor = null)
+    {
+        await _gate.WaitAsync(_shutdown.Token);
+        try
+        {
+            _currentContext = context;
+            _currentActor = actor ?? context?.Actor;
+            _vm.BeginRun();
+            return run();
+        }
+        finally
+        {
+            _currentContext = null;
+            _currentActor = null;
             _gate.Release();
         }
     }
@@ -1710,8 +1844,21 @@ internal sealed class DiscordBot
                 {
                     EventContext context =
                         BaseContext(guildId, null, null);
+                    if (perGuild && guildId != null)
+                    {
+                        string? notice = HandlerNotice(schedule,
+                            context);
+                        if (notice != null)
+                        {
+                            Console.Error.WriteLine(
+                                "scheduleを省略しました: " +
+                                notice);
+                            continue;
+                        }
+                    }
                     List<Value> actions = await RunVmAsync(
-                        () => _vm.RunSchedule(name, context.Vars));
+                        () => _vm.RunSchedule(name, context.Vars),
+                        context, context.Actor);
                     await ExecuteActionsAsync(actions, context);
                     ArmReminders(context);
                 }
@@ -1860,9 +2007,26 @@ internal sealed class DiscordBot
                 {
                     _scheduledReminders.Remove(record);
                 }
+                foreach (Value decl in Util.ArrField(_vm.Ir,
+                    "reminders"))
+                {
+                    if (Util.StrField(decl, "name") != name)
+                    {
+                        continue;
+                    }
+                    string? notice = context.GuildId == null
+                        ? null
+                        : HandlerNotice(decl, context);
+                    if (notice != null)
+                    {
+                        Console.Error.WriteLine(
+                            "reminderを省略しました: " + notice);
+                        return;
+                    }
+                }
                 List<Value> actions = await RunVmAsync(
                     () => _vm.RunReminder(name, args,
-                        context.Vars));
+                        context.Vars), context, context.Actor);
                 await ExecuteActionsAsync(actions, context);
                 ArmReminders(context);
             }
@@ -1919,15 +2083,17 @@ internal sealed class DiscordBot
                     case "remind":
                         // 💡 予約はArmRemindersで仕掛ける
                         break;
-                    default:
-                    {
-                        string text = Util.StrField(action, "text");
-                        if (text.Length > 0)
-                        {
-                            Console.WriteLine(text);
-                        }
+                    case "action":
+                    case "host_call":
+                        // 💡 実接続ではホスト経由で実行済みのはず
+                        Console.Error.WriteLine(
+                            "未実行のアクションです: " + kind);
                         break;
-                    }
+                    default:
+                        Console.Error.WriteLine(
+                            "対応していないアクションです: " +
+                            kind);
+                        break;
                 }
             }
             catch (SabaException ex)
@@ -1962,15 +2128,16 @@ internal sealed class DiscordBot
         {
             if (!interaction.Replied && !interaction.Deferred)
             {
-                await InteractionCallbackAsync(context, 4,
-                    payload);
+                await InteractionCallbackMessageAsync(context, 4,
+                    action, payload);
                 interaction.Replied = true;
             }
             else
             {
-                await RestAsync(HttpMethod.Post,
+                await RestMessageAsync(HttpMethod.Post,
                     "/webhooks/" + _applicationId + "/" +
-                    interaction.Token, payload, "返信の送信");
+                    interaction.Token, action, context, payload,
+                    "返信の送信");
                 interaction.Replied = true;
             }
             return;
@@ -1988,9 +2155,9 @@ internal sealed class DiscordBot
             }
             // 💡 チャンネル送信ではephemeralだけ外しsilentは残す
             RemoveFlags(payload, 64);
-            await RestAsync(HttpMethod.Post,
+            await RestMessageAsync(HttpMethod.Post,
                 "/channels/" + context.ChannelId + "/messages",
-                payload, "返信の送信");
+                action, context, payload, "返信の送信");
             return;
         }
         string text = Util.StrField(action, "text");
@@ -2019,15 +2186,18 @@ internal sealed class DiscordBot
         }
         if (!interaction.Replied && !interaction.Deferred)
         {
-            await InteractionCallbackAsync(context, 7, payload);
+            await InteractionCallbackMessageAsync(context, 7,
+                action, payload);
             interaction.Replied = true;
+            interaction.OriginalEdited = true;
         }
         else
         {
-            await RestAsync(new HttpMethod("PATCH"),
+            await RestMessageAsync(new HttpMethod("PATCH"),
                 "/webhooks/" + _applicationId + "/" +
                 interaction.Token + "/messages/@original",
-                payload, "メッセージの更新");
+                action, context, payload, "メッセージの更新");
+            interaction.OriginalEdited = true;
         }
     }
 
@@ -2066,9 +2236,9 @@ internal sealed class DiscordBot
             return;
         }
         JsonObject payload = DiscordMessageJson(action, context);
-        await RestAsync(HttpMethod.Post,
-            "/channels/" + channelId + "/messages", payload,
-            "メッセージの送信");
+        await RestMessageAsync(HttpMethod.Post,
+            "/channels/" + channelId + "/messages", action,
+            context, payload, "メッセージの送信");
     }
 
     // 💡 edit_messageを送る
@@ -2086,9 +2256,10 @@ internal sealed class DiscordBot
         JsonObject payload = DiscordMessageJson(action, context);
         // 🔕 編集では通知抑制フラグは付けない
         RemoveFlags(payload, 4096);
-        await RestAsync(new HttpMethod("PATCH"),
+        await RestMessageAsync(new HttpMethod("PATCH"),
             "/channels/" + context.ChannelId + "/messages/" +
-            target, payload, "メッセージの編集");
+            target, action, context, payload,
+            "メッセージの編集");
     }
 
     // 💡 typing（入力中表示）を送る
@@ -2282,11 +2453,17 @@ internal sealed class DiscordBot
                 stickerIds.Add(stickerId);
             }
         }
+        bool hasAttachments =
+            Util.ArrField(payload, "attachments").Count > 0;
         if (content.Length == 0 && embedArray.Count == 0 &&
             components.Count == 0 && pollJson == null &&
-            stickerIds.Count == 0)
+            stickerIds.Count == 0 && !hasAttachments)
         {
             content = "（内容がありません）";
+        }
+        if (Util.BoolField(payload, "clear_attachments"))
+        {
+            message["attachments"] = new JsonArray();
         }
         if (content.Length > 0)
         {
@@ -3484,6 +3661,112 @@ internal sealed class DiscordBot
         throw new SabaException(
             what + "に失敗しました（レート制限）。" +
             "しばらく待って再実行してください。");
+    }
+
+    // 💡 multipartでREST APIを呼ぶ（添付送信）
+    private async Task<JsonNode?> RestMultipartAsync(
+        HttpMethod method, string path, JsonObject payload,
+        List<AttachmentFile> files, string what)
+    {
+        for (int attempt = 0; attempt < 4; attempt++)
+        {
+            using MultipartFormDataContent form =
+                new MultipartFormDataContent();
+            form.Add(new StringContent(
+                payload.ToJsonString(Vm.JsonOptions()),
+                Encoding.UTF8, "application/json"),
+                "payload_json");
+            for (int i = 0; i < files.Count; i++)
+            {
+                ByteArrayContent content =
+                    new ByteArrayContent(files[i].Data);
+                content.Headers.ContentType =
+                    new MediaTypeHeaderValue(
+                        "application/octet-stream");
+                form.Add(content, "files[" + i + "]",
+                    files[i].Filename);
+            }
+            using HttpRequestMessage request =
+                new HttpRequestMessage(method, ApiBase + path);
+            request.Content = form;
+            using HttpResponseMessage response =
+                await _http.SendAsync(request, _shutdown.Token);
+            string text = await response.Content
+                .ReadAsStringAsync(_shutdown.Token);
+            if (response.StatusCode == (HttpStatusCode)429 &&
+                attempt < 3)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(1),
+                    _shutdown.Token);
+                continue;
+            }
+            if (!response.IsSuccessStatusCode)
+            {
+                throw new SabaException(what +
+                    "に失敗しました（HTTP " +
+                    (int)response.StatusCode + "）。");
+            }
+            if (text.Length == 0)
+            {
+                return null;
+            }
+            try
+            {
+                return JsonNode.Parse(text);
+            }
+            catch (JsonException)
+            {
+                return null;
+            }
+        }
+        throw new SabaException(what +
+            "に失敗しました（レート制限）。");
+    }
+
+    // 💡 フォーム項目付きmultipart（スタンプ作成）
+    private async Task<JsonNode?> RestFormMultipartAsync(
+        string path, JsonObject payload, AttachmentFile file,
+        string what)
+    {
+        using MultipartFormDataContent form =
+            new MultipartFormDataContent();
+        foreach (KeyValuePair<string, JsonNode?> entry in payload)
+        {
+            form.Add(new StringContent(
+                entry.Value?.GetValue<string>() ?? ""),
+                entry.Key);
+        }
+        ByteArrayContent content =
+            new ByteArrayContent(file.Data);
+        content.Headers.ContentType = new MediaTypeHeaderValue(
+            "application/octet-stream");
+        form.Add(content, "file", file.Filename);
+        using HttpRequestMessage request =
+            new HttpRequestMessage(HttpMethod.Post,
+                ApiBase + path);
+        request.Content = form;
+        using HttpResponseMessage response =
+            await _http.SendAsync(request, _shutdown.Token);
+        string text = await response.Content
+            .ReadAsStringAsync(_shutdown.Token);
+        if (!response.IsSuccessStatusCode)
+        {
+            throw new SabaException(what +
+                "に失敗しました（HTTP " +
+                (int)response.StatusCode + "）。");
+        }
+        if (text.Length == 0)
+        {
+            return null;
+        }
+        try
+        {
+            return JsonNode.Parse(text);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
     }
 
     // 💡 JSONノードの文字列項目を読む

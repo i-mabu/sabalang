@@ -154,6 +154,45 @@ public static class Program
         Check(Notice(slowJson, actor) != null,
             "クールダウン中");
 
+        // 🔐 IR v5: 秘密名・ハンドラ制限・cooldown非消費
+        Check(CommandRestrictions.IsSecretEnvName(
+            "SABA_API_TOKEN"), "TOKEN秘密判定");
+        Check(CommandRestrictions.IsSecretEnvName(
+            "DATABASE_URL"), "DATABASE_URL秘密判定");
+        Check(!CommandRestrictions.IsSecretEnvName(
+            "SABA_ALLOWED_GUILD_IDS"), "通常名は秘密でない");
+        Check(CommandRestrictions.HandlerNotice(ir,
+            Json("{\"bot_owner_only\":true}"), "222",
+            actor.UserId, 8192UL) != null,
+            "ハンドラbot_owner_only");
+        Check(CommandRestrictions.HandlerNotice(ir,
+            Json("{\"bot_owner_only\":true}"), "222",
+            "111111111111111111", 8192UL) == null,
+            "ハンドラオーナー可");
+        Check(CommandRestrictions.HandlerNotice(ir,
+            Json("{\"guild_only\":true}"), null,
+            actor.UserId, null) != null,
+            "ハンドラguild_only");
+        Check(CommandRestrictions.HandlerNotice(ir,
+            Json("{\"bot_permissions\":" +
+                "[\"ban_members\"]}"), "222",
+            actor.UserId, 8192UL) != null,
+            "ハンドラBot権限不足");
+        CooldownTracker acCooldowns = new CooldownTracker();
+        Value slowCommand = Json(slowJson);
+        Check(CommandRestrictions.Notice(ir, slowCommand, actor,
+            acCooldowns, null, false) == null,
+            "autocomplete判定1回目");
+        Check(CommandRestrictions.Notice(ir, slowCommand, actor,
+            acCooldowns, null, false) == null,
+            "autocomplete判定はcooldownを消費しない");
+        Check(CommandRestrictions.Notice(ir, slowCommand, actor,
+            acCooldowns, null, true) == null,
+            "通常実行でcooldown消費");
+        Check(CommandRestrictions.Notice(ir, slowCommand, actor,
+            acCooldowns, null, false) != null,
+            "消費後はautocompleteも拒否");
+
         if (_failures > 0)
         {
             Console.Error.WriteLine(

@@ -1,6 +1,6 @@
 # 📌 SabaLang Java実行系
 
-`.saba` を一度中間表現（IR、形式 `sabalang-ir`、対応版 1・2・3・4）へ
+`.saba` を一度中間表現（IR、形式 `sabalang-ir`、対応版 1・2・3・4・5）へ
 コンパイルし、`SabaVm.java` が同じIRを読む実行系です。
 未知の版は日本語エラーで拒否します。
 
@@ -25,9 +25,16 @@ JDK 11以降では、コンパイルせず単一ファイルのまま実行も�
 java runtimes/java/SabaVm.java /tmp/ir-bot.ir.json --dry-run
 ```
 
-dry-runはDiscordへ接続せず、ready／messageハンドラ、commands、
-context_menus、prefix_commands、modals、schedules、reminders の順に
-実行し、結果のアクション列をUTF-8のJSON 1行で標準出力へ出します。
+dry-runはDiscordへ接続せず、ready、message、イベント系
+（guild_join／member_join／member_leave／member_update／
+message_edit／message_delete／message_bulk_delete／voice_state／
+thread_create／invite_create／channel系／role系／reaction系）、
+commands（任意オプションはdefaultかnull）、context_menus、
+prefix_commands、button／selectハンドラ（selectedは「テスト」）、
+modals（capacity等で終わる項目は"1"、他は「テスト」）、
+schedules、reminders の順に実行し、結果のアクション列を
+UTF-8のJSON 1行で標準出力へ出します。Python版 `run_dry_run` と
+同じ文脈・順序で、乱数の種と現在時刻も固定します。
 アクション形式（`kind`／`text`／`ephemeral`／`payload`／`embeds`／
 `buttons`／`selects`／`poll`／`pages` 等）と、評価済みpayloadの
 キー順はNode.js実行系とそろえています。
@@ -73,7 +80,15 @@ SABA_IR_STORE_PATH=/tmp/saba-store.json \
   `pureBuiltin` と `datetimeRecord`／`parseMoment` にそろえています
 - payload: Embed、ボタン、選択メニュー（string／user／role／
   channel／mentionable）、投票、返信参照（reference）、
-  ステッカー、メディアURL、pages（実接続では最初のページを表示）
+  ステッカー、メディアURL、pages（実接続では最初のページを表示）、
+  attachments／clear_attachments（実接続ではmultipart送信）
+- IR v5ホスト境界: bot宣言のenv_allow／env_override／
+  http_allow_hosts／http_allow_local／http_allow_http／
+  http_timeout／http_max_bytes／guild_leave、env系・http系・
+  action文・message_effect、ホスト組み込み（find／fetch／list／
+  search／create系、session_*、invite_*、has_role／
+  has_permission、is_bot_owner／bot_owner_ids、local_file／
+  spoiler_file／download_attachment、store_entries等）
 - store（global／guild／member、初期値・reset・
   member_store_for／guild_store_for）、history（上限で切り詰め）、
   reminder（予約・取消・一覧・遅延実行）、モーダル表示
@@ -84,7 +99,10 @@ SABA_IR_STORE_PATH=/tmp/saba-store.json \
   再接続、切断コード別の日本語エラー、指数バックオフの再接続）
 - ready／messageCreate／interactionCreate（スラッシュコマンド、
   command_groupの入れ子、context menu、ボタン、選択メニュー、
-  モーダル送信）
+  モーダル送信、autocomplete関数評価）とGatewayイベント
+  （member／message編集・削除／voice／thread／invite／channel／
+  role／reaction／emoji／sticker／presence／typing／webhook／
+  scheduled event／AutoMod／audit log／ban等）
 - スラッシュコマンドとcontext menuの登録（全体用と
   サーバー限定用を分け、オプション型・選択肢・最小／最大・
   文字数制限・channel_types・contexts・integration_types・
@@ -94,14 +112,18 @@ SABA_IR_STORE_PATH=/tmp/saba-store.json \
   installs・channel_ids/channel_env・permissions・
   bot_permissions・bot_owner_only・クールダウン）を
   Python版と同じ意味論・案内文で判定。制限なしコマンドは
-  判定を省略
+  判定を省略。ハンドラ・schedule（per_guild）・reminder・
+  modalにもguild_only／bot_owner_only／Bot権限を判定し、
+  autocompleteはクールダウンを消費せずに全制限を判定
 - reply／followup／update／send／edit_message／typing／defer／
   show_modal／disable_components、Embed・ボタン・選択メニュー・
   投票・返信参照・メディアURL・ステッカーの送信
 - owner_onlyの部品の実行者確認と、timeout経過後の部品の無効化
   （どちらもプロセス内の記録によるため、再起動後は効きません）
 - scheduleの周期実行（intervalとdaily。dailyは宣言のタイムゾーン、
-  per_guildは参加ギルドごと）、reminderの遅延実行
+  per_guildは参加ギルドごとにBot権限を判定）、reminderの遅延実行
+- action文のREST実行（leave_guildはguild_leave宣言と現在
+  サーバー・reason必須、その他Discord操作）、set_presence
 - prefixコマンド（名前・別名、最後のオプションは残り全部を受ける）
 - store保存（`SABA_IR_STORE_PATH`）
 
@@ -119,13 +141,19 @@ SABA_IR_STORE_PATH=/tmp/saba-store.json \
   起動、環境変数読み取りの逃げ道は、中間表現の命令にも実行系の
   機能にも入れていません。
 - 読む環境変数は、実接続時の `DISCORD_TOKEN`、ホストがstore
-  保存先を指定する `SABA_IR_STORE_PATH`、制限判定で
-  owner_env・channel_envに指定されたものだけです。
-  秘密らしい名前は制限判定に使わず、値は表示しません。
-  トークンはログやエラーへ出しません。
+  保存先を指定する `SABA_IR_STORE_PATH`／
+  `SABA_SHARED_STORE_PATH`、制限判定でowner_env・channel_envに
+  指定されたもの、bot宣言env_allowで許可されたものだけです。
+  秘密らしい名前（TOKEN／SECRET／KEY等やDATABASE_URL等）は
+  envでも制限判定でも読めず、値は表示しません。dry-runでは
+  実環境を読まず空にします。トークンはログやエラーへ出しません。
 - 接続先は固定です。REST APIは `discord.com` のみ、Gatewayは
   Discord APIが返した `discord.com`／`discord.gg` 系ホストの
-  `wss` だけへ接続します。プログラムから接続先は変えられません。
+  `wss` だけへ接続します。http組み込みはbot宣言で許可した
+  ホストだけへhttpsで接続し（allow_localのホスト:ポート完全一致
+  だけ平文可、IP直接指定は拒否）、解決済みIPが公開アドレスで
+  ない場合は送りません（SSRF対策）。bearer_env等の値は
+  アクション・ログ・エラーへ出しません。
 
 ## 📌 JDAを使わない判断
 
@@ -145,11 +173,9 @@ SABA_IR_STORE_PATH=/tmp/saba-store.json \
   Node.js実行系との出力一致と、トークンなし時の日本語エラーまで
   確認済みです）
 - pagesのページ送り（実接続では最初のページの表示まで）
-- ready／message／button／select／modal以外のハンドライベント
-  （presence_update等）は受け付けません
-- オートコンプリートの候補返却（空の候補を返します）
 - owner_only／timeoutの記録はプロセス内のみ（再起動後は効きません）
-- botのpresence（ステータス・アクティビティ）表示
+- SQLite利用時はJDK 21以降（FFM）とlibsqlite3が必要
+  （それ以外はJDK 11以降で動作）
 
 ## 🧪 CIコマンド
 
