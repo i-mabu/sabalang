@@ -322,8 +322,59 @@ fn channel_record_in(raw: &Value, guild: &Value) -> Value {
             ("category", Value::Null),
         ])
     };
+    // 💡 スレッドのcategory_idは親チャンネルの所属カテゴリーです
+    // 💡 （discord.pyのThread.category_idと同じ。親チャンネルIDを入れると
+    // 💡 カテゴリー別ログ振り分けが一致しなくなります）
+    let category_id = if is_thread {
+        let from_parent = {
+            let id = field_text(&parent_raw, "parent_id");
+            if id.is_empty() {
+                field_text(&parent_raw, "category_id")
+            } else {
+                id
+            }
+        };
+        if !from_parent.is_empty() {
+            from_parent
+        } else if guild.is_object() {
+            list_field(guild, "channels")
+                .iter()
+                .find(|channel| field_text(channel, "id") == parent_id)
+                .map(|channel| field_text(channel, "parent_id"))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        }
+    } else {
+        parent_id.clone()
+    };
     let category = if is_thread {
-        Value::Null
+        if category_id.is_empty() {
+            Value::Null
+        } else if guild.is_object() {
+            list_field(guild, "channels")
+                .iter()
+                .find(|channel| field_text(channel, "id") == category_id)
+                .map(|channel| channel_record_in(channel, guild))
+                .unwrap_or_else(|| {
+                    obj(vec![
+                        ("id", text_value(&category_id)),
+                        ("name", text_value("")),
+                        ("type", text_value("category")),
+                        (
+                            "mention",
+                            text_value(&format!("<#{}>", category_id)),
+                        ),
+                    ])
+                })
+        } else {
+            obj(vec![
+                ("id", text_value(&category_id)),
+                ("name", text_value("")),
+                ("type", text_value("category")),
+                ("mention", text_value(&format!("<#{}>", category_id))),
+            ])
+        }
     } else {
         parent.clone()
     };
@@ -365,7 +416,7 @@ fn channel_record_in(raw: &Value, guild: &Value) -> Value {
             },
         ),
         // 💡 Python版category_idは文字列（無ければ空文字）
-        ("category_id", text_value(&parent_id)),
+        ("category_id", text_value(&category_id)),
         ("parent", parent),
         ("category", category),
         (
@@ -6687,6 +6738,8 @@ impl Bot {
                 let user_id = field_text(&user, "id");
                 let key = format!("{}:{}", guild_id, user_id);
                 // 💡 beforeはメンバーキャッシュ、無ければGUILD_CREATE時点のメンバー
+                // 💡 値は共有参照のため、後続のキャッシュ更新でbeforeまで
+                // 💡 書き換わらないよう深い複製で切り離します
                 let before_raw = self
                     .state
                     .borrow()
@@ -6703,6 +6756,7 @@ impl Bot {
                                 ) == user_id
                             })
                     })
+                    .map(|member| member.deep_clone())
                     .unwrap_or(Value::Null);
                 // 💡 UPDATEは部分ペイロードなのでbeforeへ重ねてafterを作る
                 let after_raw = if event == "GUILD_MEMBER_UPDATE"
@@ -6728,9 +6782,11 @@ impl Bot {
                     if event == "GUILD_MEMBER_REMOVE" {
                         state.member_cache.remove(&key);
                     } else {
+                        // 💡 guild側のメンバー更新（共有参照の書き換え）で
+                        // 💡 次回のbeforeが汚れないよう深い複製を覚えます
                         state
                             .member_cache
-                            .insert(key, after_raw.clone());
+                            .insert(key, after_raw.deep_clone());
                     }
                     // 💡 guild_cacheのメンバー一覧も追随させる
                     if let Some(guild) =
@@ -6918,7 +6974,9 @@ impl Bot {
                     }
                     let member_raw = field(data, "member");
                     if member_raw.is_object() {
-                        state.member_cache.insert(key, member_raw);
+                        state
+                            .member_cache
+                            .insert(key, member_raw.deep_clone());
                     }
                 }
                 let channel_of = |state: &Value| -> Value {
