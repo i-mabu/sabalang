@@ -3280,7 +3280,7 @@ dry-run相当をブラウザ内だけで実行できます。Discordへは接続
 
 ## 中間表現（IR）と各言語の実行系
 
-`saba compile` で `.saba` を中間表現（IR版4、JSON）へ
+`saba compile` で `.saba` を中間表現（IR版5、JSON）へ
 コンパイルし、Python・Node.js・TypeScript・Go・C#・Java・
 Rustの各実行系が同じIRを読みます。全言語でdry-runと
 実Discord接続に対応し、store・schedule・modal・

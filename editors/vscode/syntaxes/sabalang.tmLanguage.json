@@ -66,7 +66,7 @@
     "functions": {
       "patterns": [
         {
-          "match": "\\b(random_int|random_number|chance|choice|random_choice|shuffle|count|append|push|join|first|last|sum|keys|trim|strip|lower|upper|split|replace|now|today|timestamp|http_get|http_post|env|has_permission|has_role|is_owner)\\b(?=\\s*\\()",
+          "match": "\\b(random_int|random_number|chance|choice|random_choice|shuffle|count|append|push|join|first|last|sum|keys|trim|strip|lower|upper|split|replace|now|today|timestamp|http_get|http_post|http_put|http_patch|http_delete|http_head|http_request|env|env_list|env_set|env_clear|env_list_add|env_list_remove|env_list_reset|find_channel|find_role|find_member|fetch_message|fetch_messages|create_channel|create_invite|create_forum_post|list_invites|list_channel_overwrites|session_set|session_get|session_exists|session_delete|invite_join|invite_leave|invite_snapshot|invite_stats|download_attachment|local_file|has_permission|has_role|is_owner|is_bot_owner|bot_owner_ids)\\b(?=\\s*\\()",
           "name": "support.function.builtin.sabalang"
         },
         {
