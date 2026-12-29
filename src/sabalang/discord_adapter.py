@@ -535,7 +535,19 @@ class _ThreadView(_ChannelView):
     @property
     def owner(self) -> Any:
         raw_owner = getattr(self.raw, "owner", None)
-        return _MemberView(raw_owner) if raw_owner is not None else None
+        if raw_owner is not None:
+            return _MemberView(raw_owner)
+        # 💡 メンバーキャッシュに無くてもowner_idから最小形を返す
+        # 💡 （Bot自身が作ったスレッドで作った人が不明になる穴を塞ぐ）
+        owner_id = getattr(self.raw, "owner_id", None)
+        if owner_id:
+            guild = getattr(self.raw, "guild", None)
+            get_member = getattr(guild, "get_member", None)
+            member = get_member(owner_id) if callable(get_member) else None
+            if member is not None:
+                return _MemberView(member)
+            return _MemberView(SimpleNamespace(id=owner_id))
+        return None
 
 
 class _GuildView:

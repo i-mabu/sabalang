@@ -385,6 +385,43 @@ fn channel_record_in(raw: &Value, guild: &Value) -> Value {
     };
     let guild_id = field_text(raw, "guild_id");
     let channel_id = field_text(raw, "id");
+    // 💡 スレッド所有者はowner_idから解決する（メンバーキャッシュに
+    // 💡 無くてもIDだけの最小レコードを入れ、作った人が不明に
+    // 💡 ならないようにする。Bot自身が作ったスレッドも同じ）
+    let owner_id_text = field_text(raw, "owner_id");
+    let owner = if field(raw, "owner").is_object()
+        && !field_text(&field(raw, "owner"), "id").is_empty()
+    {
+        field(raw, "owner")
+    } else if owner_id_text.is_empty() {
+        Value::Null
+    } else {
+        let found = list_field(guild, "members")
+            .into_iter()
+            .find(|member| {
+                let user = field(member, "user");
+                let uid = if user.is_object() {
+                    field_text(&user, "id")
+                } else {
+                    field_text(member, "id")
+                };
+                uid == owner_id_text
+            });
+        match found {
+            Some(member) => {
+                let user = field(&member, "user");
+                if user.is_object() {
+                    member_record(&member, &user, guild)
+                } else {
+                    member.clone()
+                }
+            }
+            None => Bot::user_context(&obj(vec![(
+                "id",
+                text_value(&owner_id_text),
+            )])),
+        }
+    };
     let jump_url = if channel_id.is_empty() {
         String::new()
     } else if guild_id.is_empty() {
@@ -447,6 +484,7 @@ fn channel_record_in(raw: &Value, guild: &Value) -> Value {
             "owner_id",
             text_value(&field_text(raw, "owner_id")),
         ),
+        ("owner", owner),
         (
             "archived",
             Value::Bool(
@@ -1001,6 +1039,36 @@ fn message_record_in(raw: &Value, guild: &Value) -> Value {
         && author_raw.is_object()
     {
         member_record(&member_raw, &author_raw, guild)
+    } else if author_raw.is_object()
+        && field_text(&author_raw, "username").is_empty()
+        && !field_text(&author_raw, "id").is_empty()
+        && guild.is_object()
+    {
+        // 💡 IDだけの投稿者はギルドメンバーから名前を補う
+        // 💡 （Bot自身の投稿が名前不明になる穴を塞ぐ）
+        let author_id = field_text(&author_raw, "id");
+        let found = list_field(guild, "members")
+            .into_iter()
+            .find(|member| {
+                let user = field(member, "user");
+                let uid = if user.is_object() {
+                    field_text(&user, "id")
+                } else {
+                    field_text(member, "id")
+                };
+                uid == author_id
+            });
+        match found {
+            Some(member) => {
+                let user = field(&member, "user");
+                if user.is_object() {
+                    member_record(&member, &user, guild)
+                } else {
+                    member.clone()
+                }
+            }
+            None => Bot::user_context(&author_raw),
+        }
     } else {
         Bot::user_context(&author_raw)
     };
