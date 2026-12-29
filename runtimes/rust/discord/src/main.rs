@@ -2835,6 +2835,9 @@ impl Bot {
                         let channel = target
                             .channel_id
                             .clone()
+                            .or_else(|| {
+                                cached_channel_for_message(&message_id)
+                            })
                             .ok_or_else(|| {
                                 "編集先チャンネルが分かりません。"
                                     .to_string()
