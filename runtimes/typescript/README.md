@@ -57,7 +57,8 @@ await runDiscord(ir);
 
 ## 対応範囲
 
-- IRの版1・2・3。未知の版と違う形式は日本語エラーで拒否します。
+- IRの版1・2・3・4。未知の版と違う形式は日本語エラーで
+  拒否します。
 - dry-runは ready / message、commands、context_menus、
   prefix_commands、modals、schedules、reminders の順で実行し、
   UTF-8 JSONを1行で出します。`examples/ir-bot.saba` と
@@ -77,7 +78,16 @@ await runDiscord(ir);
 - discord.js実接続の入口（`runDiscord`）を用意しています。
   ready / messageCreate / interactionCreate、スラッシュコマンドと
   コンテキストメニューの登録、モーダル表示、定時実行、
-  リマインダーの遅延実行を含みます。
+  リマインダーの遅延実行を含みます。discord.jsは実接続時
+  だけ読み込み、dry-runとライブラリ読み込みでは読みません。
+- コマンド実行制限（guild_ids・contexts・guild_only・
+  installs・channel_ids/channel_env・permissions・
+  bot_permissions・bot_owner_only・クールダウン）は
+  Python版と同じ意味論・案内文で判定します。制限なし
+  コマンドは判定を省略します。登録時はcontexts・
+  integrationTypes・defaultMemberPermissions
+  （permissionsのみ）を反映し、guild_ids指定は指定
+  サーバーへだけ登録します。
 
 ## 安全機構
 
@@ -90,7 +100,9 @@ TypeScript実行系でもこの前提は変わりません。
   入れていません。トークンは実接続時にランタイムだけが
   環境変数 `DISCORD_TOKEN` から読み、プログラムからは
   見えません。storeの保存先もホスト指定時のみで、
-  プログラムからは場所が見えません。
+  プログラムからは場所が見えません。制限判定では
+  owner_env・channel_envで指定された環境変数だけを読み、
+  秘密らしい名前は使わず、値は表示しません。
 - メンションは許可宣言（allow_mentions）がない限り無効化し、
   実接続でも `allowedMentions` の既定は空にします。
 - 命令数上限は10000で全実行系と共通です。ループの周回も

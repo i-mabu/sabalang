@@ -1,0 +1,14 @@
+<!-- 📌 C#実行系の制限判定テスト（外部依存なし） -->
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>SabaVm.Tests</AssemblyName>
+    <RootNamespace>SabaLang.CSharpRuntime.Tests</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../csharp/SabaVm.csproj" />
+  </ItemGroup>
+</Project>

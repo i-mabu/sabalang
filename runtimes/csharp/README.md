@@ -110,8 +110,10 @@ C#実行系でもこの前提は変わりません。
 - 逃げ道なし: 任意コード実行、無制限のファイル／
   ネットワークアクセス、プロセス起動、環境変数の読み取りは、
   IRの命令にも実行系の機能にもありません。読む環境変数は
-  ホスト指定の `SABA_IR_STORE_PATH` と、実接続時のみ
-  ランタイムだけが読む `DISCORD_TOKEN` だけです。
+  ホスト指定の `SABA_IR_STORE_PATH`、実接続時のみ
+  ランタイムだけが読む `DISCORD_TOKEN`、制限判定で
+  owner_env・channel_envに指定されたものだけです。
+  秘密らしい名前は制限判定に使わず、値は表示しません。
   接続先はRESTが `discord.com` 固定、GatewayはDiscordが
   返した `wss://*.discord.gg` 系だけを許可します。
 - 安全側の既定値: メンションは許可宣言がない限り
@@ -122,6 +124,14 @@ C#実行系でもこの前提は変わりません。
   数え直します）とユーザー関数の再帰の深さ上限256で、
   無限ループや深すぎる再帰を日本語エラーで止めます。
   純粋組み込みの結果の大きさにも上限があります。
+- コマンド実行制限（guild_ids・contexts・guild_only・
+  installs・channel_ids/channel_env・permissions・
+  bot_permissions・bot_owner_only・クールダウン）は
+  Python版と同じ意味論・案内文で判定します。制限なし
+  コマンドは判定を省略します。登録時はcontexts・
+  integration_types・default_member_permissions
+  （permissionsのみ）を反映し、guild_ids指定は指定
+  サーバーへだけ登録します。
 - fail-closed: 未知のIR版・形式、未知の命令・式・演算子・
   組み込み、壊れたstore保存ファイル、トークン未設定、
   認証失敗・特権intent不足は、黙って進めず日本語エラーで
@@ -134,9 +144,8 @@ C#実行系でもこの前提は変わりません。
   Gateway／RESTの実装は入っていますが、実機確認は
   まだです。
 - pagesのページ送り操作（実接続は最初のページ表示まで）、
-  部品のtimeout・owner_only、コマンドのcooldown・
-  チャンネル制限、オートコンプリート候補の生成、
-  モーダル内のテキスト以外の部品。
+  部品のtimeout・owner_only、オートコンプリート候補の
+  生成、モーダル内のテキスト以外の部品。
 - ready / message / interaction以外のイベント
   （presence_update等）の実接続ハンドラ。
 - シャーディング（大規模Bot向けの分割接続）。
@@ -149,6 +158,7 @@ Node.js実行系と出力が一致することと、トークンなし時の
 
 ```bash
 PYTHONPATH=src python3 -m sabalang.cli compile examples/ir-bot.saba --out /tmp/ir-bot.ir.json
+dotnet run --project runtimes/csharp-tests -c Release
 dotnet build runtimes/csharp -c Release
 dotnet run --project runtimes/csharp -c Release --no-build -- /tmp/ir-bot.ir.json --dry-run > /tmp/csharp.json
 node runtimes/node/saba-vm.mjs /tmp/ir-bot.ir.json --dry-run > /tmp/node.json

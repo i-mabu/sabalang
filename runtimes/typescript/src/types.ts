@@ -378,6 +378,8 @@ export interface IrBot {
   prefix?: string;
   timezone?: string;
   reminder_restart?: string;
+  owner_ids?: string[];
+  owner_env?: string;
 }
 
 /** on ready / on message等のハンドラ。 */
@@ -443,7 +445,14 @@ export interface IrCommandGroup {
   description?: string;
   line?: number;
   permissions?: string[];
+  bot_permissions?: string[];
+  bot_owner_only?: boolean;
   guild_only?: boolean;
+  contexts?: string[] | null;
+  installs?: string[] | null;
+  guild_ids?: string[];
+  channel_ids?: string[];
+  channel_env?: string | null;
   commands?: string[];
   groups?: IrCommandGroup[];
 }

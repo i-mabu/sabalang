@@ -38,6 +38,8 @@ import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.Arrays;
 import java.util.EnumSet;
 import java.util.LinkedHashMap;
@@ -2852,6 +2854,16 @@ public class SabaVm {
             new ConcurrentHashMap<String, EventContext>();
         private final Map<String, String> componentOwners =
             new ConcurrentHashMap<String, String>();
+        // 💡 制限判定用: クールダウン・ロール表・Botロール
+        private final Map<String, List<Long>> cooldowns =
+            new ConcurrentHashMap<String, List<Long>>();
+        private final Map<String, Map<String, Long>> guildRoles =
+            new ConcurrentHashMap<String, Map<String, Long>>();
+        private final Map<String, List<String>> botRoles =
+            new ConcurrentHashMap<String, List<String>>();
+        private final Set<Map<String, Object>> restrictedCommands =
+            Collections.newSetFromMap(
+                new IdentityHashMap<Map<String, Object>, Boolean>());
         private final long startedAt = System.currentTimeMillis();
         private final java.util.concurrent.CountDownLatch done =
             new java.util.concurrent.CountDownLatch(1);
@@ -2877,6 +2889,16 @@ public class SabaVm {
         DiscordRuntime(SabaVm vm, String token) {
             this.vm = vm;
             this.token = token;
+            // 💡 制限なしコマンドの高速経路用に起動時へ事前計算する
+            for (String key : Arrays.asList("commands",
+                    "context_menus", "prefix_commands")) {
+                for (Object value : list(vm.ir, key)) {
+                    Map<String, Object> cmd = obj(value);
+                    if (cmd != null && isRestricted(cmd)) {
+                        restrictedCommands.add(cmd);
+                    }
+                }
+            }
         }
 
         // 📌 イベントの文脈（チャンネル・ギルド・実行者）
@@ -2886,6 +2908,26 @@ public class SabaVm {
             String userId;
             String messageId;
             Map<String, Object> context;
+        }
+
+        // 📌 制限判定の入力（実行者と文脈）
+        static class ActorContext {
+            String userId = "";
+            String guildId = "";
+            String channelId = "";
+            String context = "bot_dm";
+            boolean installUser;
+            Long permissions;
+            List<String> memberRoleIds = new ArrayList<String>();
+            Long botPermissions;
+            boolean botPermissionsInvalid;
+        }
+
+        // 📌 登録計画（全体用とサーバー限定用）
+        static class RegistrationPlan {
+            final List<Object> global = new ArrayList<Object>();
+            final Map<String, List<Object>> guilds =
+                new LinkedHashMap<String, List<Object>>();
         }
 
         // 📌 interactionの応答状態
@@ -3365,11 +3407,19 @@ public class SabaVm {
                 } else if ("RESUMED".equals(event)) {
                     log("Discordへ再接続しました。");
                 } else if ("GUILD_CREATE".equals(event)) {
-                    guildIds.add(toText(payload.get("id")));
+                    cacheGuild(payload);
                 } else if ("GUILD_DELETE".equals(event)) {
                     if (!Boolean.TRUE.equals(payload.get("unavailable"))) {
-                        guildIds.remove(toText(payload.get("id")));
+                        String guildId = toText(payload.get("id"));
+                        guildIds.remove(guildId);
+                        guildRoles.remove(guildId);
+                        botRoles.remove(guildId);
                     }
+                } else if ("GUILD_ROLE_CREATE".equals(event)
+                        || "GUILD_ROLE_UPDATE".equals(event)
+                        || "GUILD_ROLE_DELETE".equals(event)
+                        || "GUILD_MEMBER_UPDATE".equals(event)) {
+                    cacheRoleEvent(event, payload);
                 } else if ("MESSAGE_CREATE".equals(event)) {
                     events.execute(() -> onMessage(payload));
                 } else if ("INTERACTION_CREATE".equals(event)) {
@@ -4082,6 +4132,504 @@ public class SabaVm {
             return data;
         }
 
+
+        // 📌 コマンド実行制限（安全機構）
+        // 🔐 Python版commands.py / env_config.pyと同じ意味論で、
+        // 🔐 制限がある場合だけ判定する
+        private static Map<String, Long> permissionBits() {
+            Map<String, Long> bits =
+                new LinkedHashMap<String, Long>();
+            bits.put("create_instant_invite", 1L << 0);
+            bits.put("kick_members", 1L << 1);
+            bits.put("ban_members", 1L << 2);
+            bits.put("administrator", 1L << 3);
+            bits.put("manage_channels", 1L << 4);
+            bits.put("manage_guild", 1L << 5);
+            bits.put("add_reactions", 1L << 6);
+            bits.put("view_audit_log", 1L << 7);
+            bits.put("priority_speaker", 1L << 8);
+            bits.put("stream", 1L << 9);
+            bits.put("view_channel", 1L << 10);
+            bits.put("send_messages", 1L << 11);
+            bits.put("send_tts_messages", 1L << 12);
+            bits.put("manage_messages", 1L << 13);
+            bits.put("embed_links", 1L << 14);
+            bits.put("attach_files", 1L << 15);
+            bits.put("read_message_history", 1L << 16);
+            bits.put("mention_everyone", 1L << 17);
+            bits.put("use_external_emojis", 1L << 18);
+            bits.put("view_guild_insights", 1L << 19);
+            bits.put("connect", 1L << 20);
+            bits.put("speak", 1L << 21);
+            bits.put("mute_members", 1L << 22);
+            bits.put("deafen_members", 1L << 23);
+            bits.put("move_members", 1L << 24);
+            bits.put("use_voice_activation", 1L << 25);
+            bits.put("change_nickname", 1L << 26);
+            bits.put("manage_nicknames", 1L << 27);
+            bits.put("manage_roles", 1L << 28);
+            bits.put("manage_permissions", 1L << 28);
+            bits.put("manage_webhooks", 1L << 29);
+            bits.put("manage_emojis_and_stickers", 1L << 30);
+            bits.put("manage_expressions", 1L << 30);
+            bits.put("use_application_commands", 1L << 31);
+            bits.put("request_to_speak", 1L << 32);
+            bits.put("manage_events", 1L << 33);
+            bits.put("manage_threads", 1L << 34);
+            bits.put("create_public_threads", 1L << 35);
+            bits.put("create_private_threads", 1L << 36);
+            bits.put("use_external_stickers", 1L << 37);
+            bits.put("send_messages_in_threads", 1L << 38);
+            bits.put("use_embedded_activities", 1L << 39);
+            bits.put("moderate_members", 1L << 40);
+            bits.put("use_soundboard", 1L << 42);
+            bits.put("create_expressions", 1L << 43);
+            bits.put("create_events", 1L << 44);
+            bits.put("use_external_sounds", 1L << 45);
+            bits.put("send_voice_messages", 1L << 46);
+            bits.put("set_voice_channel_status", 1L << 48);
+            bits.put("send_polls", 1L << 49);
+            bits.put("create_polls", 1L << 49);
+            bits.put("use_external_apps", 1L << 50);
+            bits.put("pin_messages", 1L << 51);
+            bits.put("bypass_slowmode", 1L << 52);
+            return bits;
+        }
+
+        private static boolean isRestricted(Map<String, Object> cmd) {
+            return !list(cmd, "guild_ids").isEmpty()
+                || !list(cmd, "channel_ids").isEmpty()
+                || !str(cmd, "channel_env").isEmpty()
+                || !list(cmd, "permissions").isEmpty()
+                || !list(cmd, "bot_permissions").isEmpty()
+                || Boolean.TRUE.equals(cmd.get("bot_owner_only"))
+                || Boolean.TRUE.equals(cmd.get("guild_only"))
+                || asList(cmd.get("contexts")) != null
+                || asList(cmd.get("installs")) != null
+                || asFloat(cmd.get("cooldown_seconds")) > 0;
+        }
+
+        private static List<String> envList(String name) {
+            List<String> out = new ArrayList<String>();
+            String raw = System.getenv(name);
+            if (raw == null) {
+                return out;
+            }
+            for (String part : raw.split("[,\\s]+")) {
+                if (!part.isEmpty()) {
+                    out.add(part);
+                }
+            }
+            return out;
+        }
+
+        private static boolean isSecretEnvName(String name) {
+            Set<String> parts = new LinkedHashSet<String>(
+                Arrays.asList("TOKEN", "SECRET", "PASSWORD",
+                    "PASSWD", "PRIVATE", "CREDENTIAL",
+                    "CREDENTIALS", "KEY", "AUTH", "SESSION",
+                    "COOKIE", "BEARER", "DSN", "OAUTH", "JWT"));
+            for (String part : name.toUpperCase().split("_")) {
+                if (parts.contains(part)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private boolean isBotOwner(String userId) {
+            if (userId == null
+                    || !userId.matches("[0-9]{17,20}")) {
+                return false;
+            }
+            Map<String, Object> bot = obj(vm.ir.get("bot"));
+            for (Object owner : list(bot, "owner_ids")) {
+                if (userId.equals(toText(owner))) {
+                    return true;
+                }
+            }
+            String envName = str(bot, "owner_env");
+            return !envName.isEmpty()
+                && !isSecretEnvName(envName)
+                && envList(envName).contains(userId);
+        }
+
+        private static String cooldownNotice(double remaining) {
+            long wait = Math.max(1L,
+                (long) Math.ceil(remaining));
+            String text = wait >= 3600
+                ? "約" + (long) Math.ceil(wait / 3600.0) + "時間"
+                : wait >= 60
+                    ? "約" + (long) Math.ceil(wait / 60.0) + "分"
+                    : "あと" + wait + "秒";
+            return "クールダウン中です。" + text
+                + "待ってからもう一度試してください。";
+        }
+
+        private static boolean hasAll(long bits,
+                List<Object> required) {
+            if ((bits & (1L << 3)) != 0) {
+                return true;
+            }
+            Map<String, Long> table = permissionBits();
+            for (Object item : required) {
+                Long bit = table.get(toText(item));
+                if (bit == null || (bits & bit.longValue()) == 0) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static Long parseBits(Object value) {
+            if (value == null) {
+                return null;
+            }
+            try {
+                return Long.valueOf(
+                    Long.parseUnsignedLong(toText(value).trim()));
+            } catch (NumberFormatException e) {
+                return null;
+            }
+        }
+
+        private static List<String> roleIdsOf(
+                Map<String, Object> member) {
+            List<String> out = new ArrayList<String>();
+            for (Object role : list(member, "roles")) {
+                out.add(toText(role));
+            }
+            return out;
+        }
+
+        private Long permissionsFor(String guildId,
+                List<String> roleIds) {
+            Map<String, Long> roles = guildRoles.get(guildId);
+            if (roles == null) {
+                return null;
+            }
+            long bits = roles.containsKey(guildId)
+                ? roles.get(guildId).longValue() : 0L;
+            for (String roleId : roleIds) {
+                Long roleBits = roles.get(roleId);
+                if (roleBits != null) {
+                    bits |= roleBits.longValue();
+                }
+            }
+            return Long.valueOf(bits);
+        }
+
+        private Long botPermissionsFor(String guildId) {
+            List<String> roles = botRoles.get(guildId);
+            return roles == null ? null
+                : permissionsFor(guildId, roles);
+        }
+
+        private void cacheGuild(Map<String, Object> data) {
+            String guildId = toText(data.get("id"));
+            if (guildId.isEmpty()) {
+                return;
+            }
+            guildIds.add(guildId);
+            Map<String, Long> roles =
+                new ConcurrentHashMap<String, Long>();
+            for (Object value : list(data, "roles")) {
+                Map<String, Object> role = obj(value);
+                Long bits = role == null ? null
+                    : parseBits(role.get("permissions"));
+                if (role != null && bits != null
+                        && !toText(role.get("id")).isEmpty()) {
+                    roles.put(toText(role.get("id")), bits);
+                }
+            }
+            if (!roles.isEmpty()) {
+                guildRoles.put(guildId, roles);
+            }
+            if (botUserId != null) {
+                for (Object value : list(data, "members")) {
+                    Map<String, Object> member = obj(value);
+                    Map<String, Object> user = member == null
+                        ? null : obj(member.get("user"));
+                    if (user != null
+                            && botUserId.equals(toText(user.get("id")))) {
+                        botRoles.put(guildId, roleIdsOf(member));
+                    }
+                }
+            }
+        }
+
+        private void cacheRoleEvent(String event,
+                Map<String, Object> data) {
+            String guildId = toText(data.get("guild_id"));
+            if (guildId.isEmpty()) {
+                return;
+            }
+            if ("GUILD_MEMBER_UPDATE".equals(event)) {
+                Map<String, Object> user = obj(data.get("user"));
+                if (botUserId != null && user != null
+                        && botUserId.equals(toText(user.get("id")))) {
+                    botRoles.put(guildId, roleIdsOf(data));
+                }
+                return;
+            }
+            Map<String, Long> roles = guildRoles.get(guildId);
+            if (roles == null) {
+                roles = new ConcurrentHashMap<String, Long>();
+                guildRoles.put(guildId, roles);
+            }
+            if ("GUILD_ROLE_DELETE".equals(event)) {
+                roles.remove(toText(data.get("role_id")));
+                return;
+            }
+            Map<String, Object> role = obj(data.get("role"));
+            Long bits = role == null ? null
+                : parseBits(role.get("permissions"));
+            if (role != null && bits != null
+                    && !toText(role.get("id")).isEmpty()) {
+                roles.put(toText(role.get("id")), bits);
+            }
+        }
+
+        private ActorContext actorFromMessage(
+                Map<String, Object> data) {
+            ActorContext actor = new ActorContext();
+            Map<String, Object> author = obj(data.get("author"));
+            actor.userId = author == null ? ""
+                : toText(author.get("id"));
+            actor.guildId = data.get("guild_id") == null ? ""
+                : toText(data.get("guild_id"));
+            actor.channelId = toText(data.get("channel_id"));
+            actor.context = actor.guildId.isEmpty()
+                ? "bot_dm" : "guild";
+            Map<String, Object> member = obj(data.get("member"));
+            actor.memberRoleIds = roleIdsOf(member);
+            if (member != null && member.containsKey("permissions")) {
+                actor.permissions = parseBits(
+                    member.get("permissions"));
+            }
+            if (actor.permissions == null
+                    && !actor.guildId.isEmpty()) {
+                actor.permissions = permissionsFor(actor.guildId,
+                    actor.memberRoleIds);
+            }
+            if (!actor.guildId.isEmpty()) {
+                actor.botPermissions =
+                    botPermissionsFor(actor.guildId);
+            }
+            return actor;
+        }
+
+        private ActorContext actorFromInteraction(
+                Map<String, Object> data) {
+            ActorContext actor = new ActorContext();
+            actor.guildId = data.get("guild_id") == null ? ""
+                : toText(data.get("guild_id"));
+            actor.channelId = data.get("channel_id") == null ? ""
+                : toText(data.get("channel_id"));
+            Map<String, Object> member = obj(data.get("member"));
+            Map<String, Object> user = member != null
+                    && obj(member.get("user")) != null
+                ? obj(member.get("user")) : obj(data.get("user"));
+            actor.userId = user == null ? ""
+                : toText(user.get("id"));
+            actor.memberRoleIds = roleIdsOf(member);
+            if (member != null && member.containsKey("permissions")) {
+                actor.permissions = parseBits(
+                    member.get("permissions"));
+            }
+            if (data.get("context") instanceof Number) {
+                int context = (int) asFloat(data.get("context"));
+                actor.context = context == 0 ? "guild"
+                    : context == 2 ? "private_channel" : "bot_dm";
+            } else if (!actor.guildId.isEmpty()) {
+                actor.context = "guild";
+            } else {
+                Map<String, Object> channel = obj(data.get("channel"));
+                actor.context = channel != null
+                        && (int) asFloat(channel.get("type")) == 3
+                    ? "private_channel" : "bot_dm";
+            }
+            Map<String, Object> owners =
+                obj(data.get("authorizing_integration_owners"));
+            actor.installUser = owners != null
+                && owners.containsKey("1")
+                && !owners.containsKey("0");
+            if (data.containsKey("app_permissions")) {
+                actor.botPermissions = parseBits(
+                    data.get("app_permissions"));
+                actor.botPermissionsInvalid =
+                    actor.botPermissions == null;
+            }
+            return actor;
+        }
+
+        // 🔐 実行制限の判定。実行できる場合はnull
+        String commandNotice(Map<String, Object> cmd,
+                ActorContext actor) {
+            if (cmd == null || (!restrictedCommands.contains(cmd)
+                    && !actor.installUser)) {
+                return null;
+            }
+            List<Object> installs = asList(cmd.get("installs"));
+            String install = actor.installUser ? "user" : "guild";
+            boolean installAllowed = installs == null
+                ? !actor.installUser : false;
+            if (installs != null) {
+                for (Object value : installs) {
+                    if (install.equals(toText(value))) {
+                        installAllowed = true;
+                    }
+                }
+            }
+            if (!installAllowed) {
+                return actor.installUser
+                    ? "このコマンドはユーザーインストールでは使えません。"
+                    : "このコマンドはサーバーへのインストールでは使えません。";
+            }
+            List<Object> guildIds = list(cmd, "guild_ids");
+            if (!guildIds.isEmpty()) {
+                boolean found = false;
+                for (Object value : guildIds) {
+                    if (actor.guildId.equals(toText(value))) {
+                        found = true;
+                    }
+                }
+                if (!"guild".equals(actor.context) || !found) {
+                    return "このコマンドはこのサーバーでは使えません。";
+                }
+            } else if (asList(cmd.get("contexts")) != null) {
+                boolean found = false;
+                for (Object value : list(cmd, "contexts")) {
+                    if (actor.context.equals(toText(value))) {
+                        found = true;
+                    }
+                }
+                if (!found) {
+                    return "guild".equals(actor.context)
+                        ? "このコマンドはサーバー内では使えません。"
+                        : "このコマンドはサーバー内だけで使えます。";
+                }
+            } else if (Boolean.TRUE.equals(cmd.get("guild_only"))
+                    && !"guild".equals(actor.context)) {
+                return "このコマンドはサーバー内だけで使えます。";
+            }
+            List<Object> channelIds = list(cmd, "channel_ids");
+            String channelEnv = str(cmd, "channel_env");
+            if (!channelIds.isEmpty() || !channelEnv.isEmpty()) {
+                Set<String> allowed =
+                    new LinkedHashSet<String>();
+                for (Object value : channelIds) {
+                    allowed.add(toText(value));
+                }
+                if (!channelEnv.isEmpty()
+                        && !isSecretEnvName(channelEnv)) {
+                    List<String> envIds = new ArrayList<String>();
+                    for (String id : envList(channelEnv)) {
+                        if (id.matches("[0-9]+")) {
+                            envIds.add(id);
+                        }
+                    }
+                    String raw = System.getenv(channelEnv);
+                    if (!envIds.isEmpty()) {
+                        allowed = new LinkedHashSet<String>(envIds);
+                    } else if (raw != null
+                            && !raw.trim().isEmpty()) {
+                        allowed = new LinkedHashSet<String>();
+                    }
+                }
+                if (!allowed.contains(actor.channelId)) {
+                    return "このコマンドは決められたチャンネルでだけ使えます。";
+                }
+            }
+            List<Object> permissions = list(cmd, "permissions");
+            if (!permissions.isEmpty()
+                    && (!"guild".equals(actor.context)
+                        || actor.permissions == null
+                        || !hasAll(actor.permissions.longValue(),
+                            permissions))) {
+                return "このコマンドを使う権限がありません。";
+            }
+            if (Boolean.TRUE.equals(cmd.get("bot_owner_only"))
+                    && !isBotOwner(actor.userId)) {
+                return "この操作はBotのオーナーだけが使えます。";
+            }
+            List<Object> botRequired =
+                new ArrayList<Object>(permissions);
+            botRequired.addAll(list(cmd, "bot_permissions"));
+            if (!actor.guildId.isEmpty() && !botRequired.isEmpty()
+                    && (actor.botPermissionsInvalid
+                        || (actor.botPermissions != null
+                            && !hasAll(
+                                actor.botPermissions.longValue(),
+                                botRequired)))) {
+                return "Botに必要な権限がありません。"
+                    + "Botの権限とロール順位を確認してください。";
+            }
+            double seconds = asFloat(cmd.get("cooldown_seconds"));
+            if (seconds > 0) {
+                String scope = str(cmd, "cooldown_scope");
+                if (scope.isEmpty()) {
+                    scope = "user";
+                }
+                String scopeId;
+                if ("guild".equals(scope)) {
+                    scopeId = actor.guildId.isEmpty()
+                        ? "dm:" + actor.userId : actor.guildId;
+                } else if ("channel".equals(scope)) {
+                    scopeId = actor.channelId.isEmpty()
+                        ? "dm:" + actor.userId : actor.channelId;
+                } else if ("global".equals(scope)) {
+                    scopeId = "global";
+                } else {
+                    scope = "user";
+                    scopeId = actor.userId;
+                }
+                List<String> path = new ArrayList<String>();
+                for (Object part : list(cmd, "path")) {
+                    path.add(toText(part));
+                }
+                String qualified = path.isEmpty()
+                    ? str(cmd, "name") : String.join(" ", path);
+                String kind = str(cmd, "kind");
+                String key = (kind.isEmpty() ? "slash" : kind)
+                    + ":" + qualified + ":" + scope + ":" + scopeId;
+                long now = System.currentTimeMillis();
+                List<Long> uses = cooldowns.get(key);
+                if (uses == null) {
+                    uses = Collections.synchronizedList(
+                        new ArrayList<Long>());
+                    cooldowns.put(key, uses);
+                }
+                synchronized (uses) {
+                    while (!uses.isEmpty()
+                            && now - uses.get(0).longValue()
+                                >= seconds * 1000.0) {
+                        uses.remove(0);
+                    }
+                    int rate = Math.max(1,
+                        (int) asFloat(cmd.get("cooldown_rate")));
+                    if (uses.size() >= rate) {
+                        double remaining = seconds
+                            - (now - uses.get(0).longValue())
+                                / 1000.0;
+                        return cooldownNotice(
+                            Math.max(remaining, 0));
+                    }
+                    uses.add(Long.valueOf(now));
+                }
+            }
+            return null;
+        }
+
+        private static Map<String, Object> noticeAction(String text) {
+            Map<String, Object> action =
+                new LinkedHashMap<String, Object>();
+            action.put("kind", "reply");
+            action.put("text", text);
+            action.put("ephemeral", Boolean.TRUE);
+            return action;
+        }
+
         // 📌 コマンド登録
         private String truncateText(String text, int limit) {
             return text.length() <= limit
@@ -4156,9 +4704,12 @@ public class SabaVm {
             return out;
         }
 
-        private void applyContexts(Map<String, Object> out,
-                Map<String, Object> cmd) {
-            List<Object> contexts = asList(cmd.get("contexts"));
+        // 💡 contexts・installs・guild_only・権限を表示制御へ反映する
+        // 🔐 default_member_permissionsはpermissionsだけで、
+        // 🔐 bot_permissionsは登録へ出さない（Python版と同じ）
+        private void applyRegistrationRestrictions(
+                Map<String, Object> out, Map<String, Object> decl) {
+            List<Object> contexts = asList(decl.get("contexts"));
             if (contexts != null) {
                 Map<String, Integer> map =
                     new LinkedHashMap<String, Integer>();
@@ -4172,13 +4723,11 @@ public class SabaVm {
                         values.add(Double.valueOf(mapped.intValue()));
                     }
                 }
-                if (!values.isEmpty()) {
-                    out.put("contexts", values);
-                }
-            } else if (Boolean.TRUE.equals(cmd.get("guild_only"))) {
+                out.put("contexts", values);
+            } else if (Boolean.TRUE.equals(decl.get("guild_only"))) {
                 out.put("contexts", Arrays.asList(Double.valueOf(0)));
             }
-            List<Object> installs = asList(cmd.get("installs"));
+            List<Object> installs = asList(decl.get("installs"));
             if (installs != null) {
                 List<Object> values = new ArrayList<Object>();
                 for (Object value : installs) {
@@ -4188,18 +4737,29 @@ public class SabaVm {
                         values.add(Double.valueOf(1));
                     }
                 }
-                if (!values.isEmpty()) {
-                    out.put("integration_types", values);
+                out.put("integration_types", values);
+            }
+            List<Object> permissions = list(decl, "permissions");
+            if (!permissions.isEmpty()) {
+                long bits = 0L;
+                Map<String, Long> table = permissionBits();
+                for (Object value : permissions) {
+                    Long bit = table.get(toText(value));
+                    if (bit != null) {
+                        bits |= bit.longValue();
+                    }
                 }
+                out.put("default_member_permissions",
+                    Long.toUnsignedString(bits));
             }
             Map<String, Object> nameLocalizations =
-                obj(cmd.get("name_localizations"));
+                obj(decl.get("name_localizations"));
             if (nameLocalizations != null
                     && !nameLocalizations.isEmpty()) {
                 out.put("name_localizations", nameLocalizations);
             }
             Map<String, Object> descriptionLocalizations =
-                obj(cmd.get("description_localizations"));
+                obj(decl.get("description_localizations"));
             if (descriptionLocalizations != null
                     && !descriptionLocalizations.isEmpty()) {
                 out.put("description_localizations",
@@ -4207,8 +4767,104 @@ public class SabaVm {
             }
         }
 
-        private List<Object> commandJson() {
-            List<Object> top = new ArrayList<Object>();
+        private Map<String, Object> findGroup(List<String> path) {
+            List<Object> groups = list(vm.ir, "command_groups");
+            Map<String, Object> found = null;
+            for (String name : path) {
+                found = null;
+                for (Object value : groups) {
+                    Map<String, Object> group = obj(value);
+                    if (group != null
+                            && name.equals(str(group, "name"))) {
+                        found = group;
+                    }
+                }
+                if (found == null) {
+                    return null;
+                }
+                groups = list(found, "groups");
+            }
+            return found;
+        }
+
+        // 💡 旧IR向けに配下コマンドの共通制限を補う
+        private Map<String, Object> groupDecl(String name) {
+            Map<String, Object> group =
+                findGroup(Arrays.asList(name));
+            Map<String, Object> decl = group == null
+                ? new LinkedHashMap<String, Object>()
+                : new LinkedHashMap<String, Object>(group);
+            if (group != null && group.get("guild_ids") != null) {
+                return decl;
+            }
+            List<Map<String, Object>> commands =
+                new ArrayList<Map<String, Object>>();
+            for (Object value : list(vm.ir, "commands")) {
+                Map<String, Object> cmd = obj(value);
+                if (cmd == null) {
+                    continue;
+                }
+                List<Object> path = list(cmd, "path");
+                if (path.size() > 1
+                        && name.equals(toText(path.get(0)))) {
+                    commands.add(cmd);
+                }
+            }
+            if (commands.isEmpty()) {
+                return decl;
+            }
+            for (String key : Arrays.asList("guild_ids",
+                    "contexts", "installs")) {
+                if (decl.get(key) != null
+                        || commands.get(0).get(key) == null) {
+                    continue;
+                }
+                boolean same = true;
+                for (Map<String, Object> cmd : commands) {
+                    if (!deepEqual(cmd.get(key),
+                            commands.get(0).get(key))) {
+                        same = false;
+                    }
+                }
+                if (same) {
+                    decl.put(key, commands.get(0).get(key));
+                }
+            }
+            if (decl.get("guild_only") == null) {
+                boolean all = true;
+                for (Map<String, Object> cmd : commands) {
+                    if (!Boolean.TRUE.equals(cmd.get("guild_only"))) {
+                        all = false;
+                    }
+                }
+                if (all) {
+                    decl.put("guild_only", Boolean.TRUE);
+                }
+            }
+            return decl;
+        }
+
+        private void placeRegistration(RegistrationPlan plan,
+                Map<String, Object> entry,
+                Map<String, Object> decl) {
+            List<Object> guildIds = list(decl, "guild_ids");
+            if (guildIds.isEmpty()) {
+                plan.global.add(entry);
+                return;
+            }
+            for (Object value : guildIds) {
+                String guildId = toText(value);
+                List<Object> entries = plan.guilds.get(guildId);
+                if (entries == null) {
+                    entries = new ArrayList<Object>();
+                    plan.guilds.put(guildId, entries);
+                }
+                entries.add(entry);
+            }
+        }
+
+        RegistrationPlan registrationPlan() {
+            RegistrationPlan plan = new RegistrationPlan();
             Map<String, Map<String, Object>> byPath =
                 new LinkedHashMap<String, Map<String, Object>>();
             for (Object cmdValue : list(vm.ir, "commands")) {
@@ -4250,30 +4906,23 @@ public class SabaVm {
                         description.isEmpty() ? str(cmd, "name")
                             : description, 100));
                     item.put("options", options);
-                    applyContexts(item, cmd);
-                    top.add(item);
+                    applyRegistrationRestrictions(item, cmd);
+                    placeRegistration(plan, item, cmd);
                     continue;
                 }
                 Map<String, Object> parent = byPath.get(path.get(0));
                 if (parent == null) {
-                    String groupDescription = path.get(0);
-                    for (Object groupValue
-                            : list(vm.ir, "command_groups")) {
-                        Map<String, Object> group = obj(groupValue);
-                        if (group != null && path.get(0).equals(
-                                str(group, "name"))
-                                && !str(group, "description").isEmpty()) {
-                            groupDescription = str(group, "description");
-                        }
-                    }
+                    Map<String, Object> decl = groupDecl(path.get(0));
+                    String groupDescription = str(decl, "description");
                     parent = new LinkedHashMap<String, Object>();
                     parent.put("name", path.get(0));
-                    parent.put("description",
-                        truncateText(groupDescription, 100));
+                    parent.put("description", truncateText(
+                        groupDescription.isEmpty() ? path.get(0)
+                            : groupDescription, 100));
                     parent.put("options", new ArrayList<Object>());
-                    applyContexts(parent, cmd);
+                    applyRegistrationRestrictions(parent, decl);
                     byPath.put(path.get(0), parent);
-                    top.add(parent);
+                    placeRegistration(plan, parent, decl);
                 }
                 Map<String, Object> leaf =
                     new LinkedHashMap<String, Object>();
@@ -4292,16 +4941,22 @@ public class SabaVm {
                         Map<String, Object> option = obj(optionValue);
                         if (option != null
                                 && asFloat(option.get("type")) == 2
-                                && path.get(1).equals(str(option, "name"))) {
+                                && path.get(1).equals(
+                                    str(option, "name"))) {
                             sub = option;
                         }
                     }
                     if (sub == null) {
+                        Map<String, Object> subGroup = findGroup(
+                            path.subList(0, 2));
+                        String subDescription = subGroup == null
+                            ? "" : str(subGroup, "description");
                         sub = new LinkedHashMap<String, Object>();
                         sub.put("name", path.get(1));
                         sub.put("type", Double.valueOf(2));
-                        sub.put("description",
-                            truncateText(path.get(1), 100));
+                        sub.put("description", truncateText(
+                            subDescription.isEmpty() ? path.get(1)
+                                : subDescription, 100));
                         sub.put("options", new ArrayList<Object>());
                         parentOptions.add(sub);
                     }
@@ -4317,11 +4972,12 @@ public class SabaVm {
                     new LinkedHashMap<String, Object>();
                 item.put("name", str(cmd, "name"));
                 item.put("type", Double.valueOf(
-                    "context_message".equals(str(cmd, "kind")) ? 3 : 2));
-                applyContexts(item, cmd);
-                top.add(item);
+                    "context_message".equals(str(cmd, "kind"))
+                        ? 3 : 2));
+                applyRegistrationRestrictions(item, cmd);
+                placeRegistration(plan, item, cmd);
             }
-            return top;
+            return plan;
         }
 
         // 📌 モーダル表示
@@ -4820,13 +5476,28 @@ public class SabaVm {
                 + (user == null ? "" : ": " + toText(user.get("username")))
                 + "。");
             if (appId != null && !appId.isEmpty()) {
+                RegistrationPlan plan = registrationPlan();
                 try {
                     rest("PUT", "/applications/" + segment(appId)
-                        + "/commands", commandJson());
+                        + "/commands", plan.global);
                     log("スラッシュコマンドを登録しました。");
                 } catch (SabaError e) {
                     logError("コマンド登録に失敗しました: "
                         + e.getMessage());
+                }
+                // 💡 サーバー限定コマンドは指定サーバーへだけ登録する
+                for (Map.Entry<String, List<Object>> entry
+                        : plan.guilds.entrySet()) {
+                    try {
+                        rest("PUT", "/applications/"
+                            + segment(appId) + "/guilds/"
+                            + segment(entry.getKey()) + "/commands",
+                            entry.getValue());
+                    } catch (SabaError e) {
+                        logError("サーバー " + entry.getKey()
+                            + " へのコマンド登録に失敗しました: "
+                            + e.getMessage());
+                    }
                 }
             }
             EventContext holder = baseContext(null, null, user, null);
@@ -4959,6 +5630,13 @@ public class SabaVm {
                                     convertPrefixValue(
                                         str(option, "type"), raw));
                             }
+                        }
+                        String notice = commandNotice(cmd,
+                            actorFromMessage(data));
+                        if (notice != null) {
+                            vm.actions.add(noticeAction(notice
+                                + "\n使い方: " + prefix + parts[0]));
+                            break;
                         }
                         vm.runPrefixCommand(parts[0], options,
                             holder.context);
@@ -5130,7 +5808,7 @@ public class SabaVm {
                     } else if (type == 3) {
                         runComponent(inner, holder);
                     } else if (type == 2) {
-                        runAppCommand(inner, holder);
+                        runAppCommand(inner, holder, data);
                     }
                 } catch (RuntimeException e) {
                     failure = e.getMessage();
@@ -5159,7 +5837,7 @@ public class SabaVm {
         }
 
         private void runAppCommand(Map<String, Object> inner,
-                EventContext holder) {
+                EventContext holder, Map<String, Object> data) {
             int commandType = (int) asFloat(inner.get("type"));
             Map<String, Object> resolved = obj(inner.get("resolved"));
             if (commandType == 2 || commandType == 3) {
@@ -5183,16 +5861,56 @@ public class SabaVm {
                     target.put("kind", "message");
                 }
                 holder.context.put("target", target);
-                vm.runContextMenu(str(inner, "name"),
-                    commandType == 2 ? "context_user" : "context_message",
+                String kind = commandType == 2
+                    ? "context_user" : "context_message";
+                Map<String, Object> menu = null;
+                for (Object value : list(vm.ir, "context_menus")) {
+                    Map<String, Object> candidate = obj(value);
+                    if (candidate != null
+                            && str(inner, "name").equals(
+                                str(candidate, "name"))
+                            && kind.equals(str(candidate, "kind"))) {
+                        menu = candidate;
+                    }
+                }
+                String notice = commandNotice(menu,
+                    actorFromInteraction(data));
+                if (notice != null) {
+                    vm.actions.add(noticeAction(notice));
+                    return;
+                }
+                vm.runContextMenu(str(inner, "name"), kind,
                     holder.context);
                 return;
             }
             Map<String, Object> options =
                 new LinkedHashMap<String, Object>();
             collectOptions(list(inner, "options"), resolved, options);
-            vm.runCommand(String.join(" ", commandPath(inner)), options,
-                holder.context);
+            String qualified = String.join(" ", commandPath(inner));
+            Map<String, Object> slash = null;
+            for (Object value : list(vm.ir, "commands")) {
+                Map<String, Object> candidate = obj(value);
+                if (candidate == null) {
+                    continue;
+                }
+                List<String> path = new ArrayList<String>();
+                for (Object part : list(candidate, "path")) {
+                    path.add(toText(part));
+                }
+                if (path.isEmpty()) {
+                    path.add(str(candidate, "name"));
+                }
+                if (qualified.equals(String.join(" ", path))) {
+                    slash = candidate;
+                }
+            }
+            String notice = commandNotice(slash,
+                actorFromInteraction(data));
+            if (notice != null) {
+                vm.actions.add(noticeAction(notice));
+                return;
+            }
+            vm.runCommand(qualified, options, holder.context);
         }
 
         private void runComponent(Map<String, Object> inner,

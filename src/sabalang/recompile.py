@@ -363,7 +363,7 @@ def _gen_typescript(out: Path, runtimes: Path, source_name: str,
     src = runtimes / "typescript"
     written = []
     for name in ("vm.ts", "discord.ts", "dry-run.ts", "types.ts",
-                 "index.ts", "cli.ts"):
+                 "index.ts", "cli.ts", "restrictions.ts"):
         _copy(src / "src" / name, out / "src" / name)
         written.append(f"src/{name}")
     for name in ("package.json", "package-lock.json", "tsconfig.json"):

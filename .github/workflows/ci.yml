@@ -273,6 +273,9 @@ jobs:
       # 💡 外部依存なし（標準ライブラリのみ）でビルドできること
       - name: Build C# runtime
         run: dotnet build runtimes/csharp -c Release
+      # 🧪 コマンド制限判定の単体テスト
+      - name: Test C# restrictions
+        run: dotnet run --project runtimes/csharp-tests -c Release
       # 💡 dry-run出力がNode.js実行系と一致すること
       - name: Run C# runtime dry-run
         run: |
@@ -318,7 +321,10 @@ jobs:
         run: PYTHONPATH=src python -m sabalang.cli compile examples/ir-bot.saba --out /tmp/ir-bot.ir.json
       # 💡 外部依存なし（JDK標準ライブラリのみ）でコンパイルできること
       - name: Compile Java runtime
-        run: javac -encoding UTF-8 -d /tmp/saba-java runtimes/java/SabaVm.java
+        run: javac -encoding UTF-8 -d /tmp/saba-java runtimes/java/SabaVm.java runtimes/java/SabaVmRestrictionsTest.java
+      # 💡 制限判定と登録計画をDiscord接続なしで確かめる
+      - name: Run Java restriction tests
+        run: java -cp /tmp/saba-java SabaVmRestrictionsTest
       # 💡 dry-run出力がNode.js実行系と一致すること
       - name: Run Java runtime dry-run
         run: |
