@@ -11,6 +11,8 @@
 // 🔐 クールダウン・文脈）は実行前に判定し、案内文で拒否する
 #![allow(dead_code)]
 
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 // 💡 HashMap等はincludeするVM側（../main.rs）のuseを共有する
 
@@ -555,15 +557,31 @@ struct Rest {
 impl Rest {
     // 💡 RESTクライアントを作る
     fn new(token: String) -> Rest {
+        Rest::with_timeout(token, Duration::from_secs(30))
+    }
+
+    // 💡 上限時間を変えてRESTクライアントを作る
+    fn with_timeout(token: String, timeout: Duration) -> Rest {
         let config = ureq::Agent::config_builder()
             .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(30)))
+            .timeout_global(Some(timeout))
             .build();
         Rest {
             token,
             agent: ureq::Agent::new_with_config(config),
             base: API_BASE.to_string(),
         }
+    }
+
+    // 💡 別スレッド用に同じ接続先の複製を作る（自動defer用）
+    // 💡 応答期限が短いため上限も短くする
+    fn clone_client(&self) -> Rest {
+        let mut cloned = Rest::with_timeout(
+            self.token.clone(),
+            Duration::from_secs(5),
+        );
+        cloned.base = self.base.clone();
+        cloned
     }
 
     // 💡 APIを呼ぶ。429はretry_afterだけ待って最大3回まで
@@ -668,10 +686,22 @@ impl Rest {
                     serde_json::from_str::<serde_json::Value>(&raw)
                         .ok()
                         .and_then(|value| {
-                            value
-                                .get("message")
-                                .and_then(|m| m.as_str())
-                                .map(|m| m.to_string())
+                            value.get("message").and_then(|m| {
+                                m.as_str().map(|text| {
+                                    match value.get("errors") {
+                                        Some(errors) => format!(
+                                            "{} {}",
+                                            text,
+                                            errors
+                                                .to_string()
+                                                .chars()
+                                                .take(500)
+                                                .collect::<String>()
+                                        ),
+                                        None => text.to_string(),
+                                    }
+                                })
+                            })
                         })
                         .unwrap_or_else(|| {
                             raw.chars().take(200).collect()
@@ -1681,10 +1711,13 @@ fn commands_json(
         if path.is_empty() {
             path.push(field_text(&command, "name"));
         }
-        let options: Vec<Value> = list_field(&command, "options")
-            .iter()
-            .map(option_json)
-            .collect();
+        // 💡 Discordの制約で必須オプションを先に並べる（安定ソート）
+        let mut raw_options = list_field(&command, "options");
+        raw_options.sort_by_key(|option| {
+            if bool_field(option, "required") { 0 } else { 1 }
+        });
+        let options: Vec<Value> =
+            raw_options.iter().map(option_json).collect();
         let description = field_text(&command, "description");
         if path.len() == 1 {
             let name = field_text(&command, "name");
@@ -1844,11 +1877,79 @@ fn commands_json(
 }
 
 // 📌 実接続の実行主体
+// 💡 自動deferの状態（応答スレッドと分け合う）
+// 💡 0=未応答、1=応答済みか取消、2=自動defer済み、3=自動defer中
+const AUTO_DEFER_PENDING: u8 = 0;
+const AUTO_DEFER_DONE: u8 = 1;
+const AUTO_DEFER_DEFERRED: u8 = 2;
+const AUTO_DEFER_IN_FLIGHT: u8 = 3;
+// 💡 Python版と同じ2秒で自動deferする（応答期限は3秒）
+const AUTO_DEFER_SECONDS: u64 = 2;
+
 struct Interaction {
     id: String,
     token: String,
     responded: bool,
     deferred: bool,
+    // 💡 自動deferで「考え中」を出したか（後片付け用）
+    auto_deferred: bool,
+    // 💡 自動deferスレッドとの共有状態
+    auto_defer_state: Arc<AtomicU8>,
+}
+
+impl Interaction {
+    // 💡 自動deferの結果を手元の表示へ取り込む
+    // 💡 実行中なら短く待ってから判定する
+    fn sync_auto_defer(&mut self) {
+        for _ in 0..50 {
+            match self.auto_defer_state.load(Ordering::SeqCst) {
+                AUTO_DEFER_DEFERRED => {
+                    self.deferred = true;
+                    self.auto_deferred = true;
+                    return;
+                }
+                AUTO_DEFER_IN_FLIGHT => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                _ => return,
+            }
+        }
+        // 💡 待っても終わらなければdefer済みとして扱い、
+        // 💡 二重のcallbackを避ける（followup側へ倒す）
+        // 💡 結果が不明なため「考え中」の後片付けはしない
+        self.deferred = true;
+    }
+
+    // 💡 最初の応答の権利を取る。取れたらtrue
+    // 💡 自動defer済みならdeferredへ取り込んでfalse
+    fn claim_first_response(&mut self) -> bool {
+        self.sync_auto_defer();
+        if self.responded || self.deferred {
+            return false;
+        }
+        match self.auto_defer_state.compare_exchange(
+            AUTO_DEFER_PENDING,
+            AUTO_DEFER_DONE,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => true,
+            Err(_) => {
+                self.sync_auto_defer();
+                false
+            }
+        }
+    }
+
+    // 💡 自動deferを取り消す（応答済みになったとき）
+    fn cancel_auto_defer(&self) {
+        let _ = self.auto_defer_state.compare_exchange(
+            AUTO_DEFER_PENDING,
+            AUTO_DEFER_DONE,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+    }
 }
 
 // 💡 アクションの届け先
@@ -1909,6 +2010,181 @@ struct Bot {
     // 💡 音声イベント取得スレッドからの受け口
     voice_rx: Option<std::sync::mpsc::Receiver<String>>,
     voice_used: Option<bool>,
+    // 💡 コマンド全体登録が済んだか（プロセスに1回だけ）
+    commands_registered: bool,
+    // 💡 定時実行の初期化が済んだか（プロセスに1回だけ）
+    schedules_initialized: bool,
+    // 💡 一時障害で利用できないギルド（guild_leaveは走らせない）
+    unavailable_guilds: std::collections::HashSet<String>,
+    // 💡 メンバーchunkを要求済みのギルド（接続ごとに1回）
+    chunk_requested: std::collections::HashSet<String>,
+    // 💡 Gateway送信口（heartbeatスレッドが実送信する）
+    gateway_tx: Option<std::sync::mpsc::Sender<String>>,
+    // 💡 音声状態の取得中ギルド（取得を重ねない）
+    voice_refreshing: HashMap<String, Arc<AtomicBool>>,
+    // 💡 音声イベントの処理済み連番（再送を捨てる）
+    voice_last_seq: i64,
+    // 💡 音声イベント連番の保存先（再起動時の再送防止）
+    voice_seq_path: Option<PathBuf>,
+    // 💡 受信直後に始めた自動deferの共有状態（次のinteraction用）
+    next_auto_defer: Option<Arc<AtomicU8>>,
+}
+
+// 📌 音声イベント連番の保持
+// 💡 保存した連番を読む（なければNone）
+fn voice_seq_load(path: &Option<PathBuf>) -> Option<i64> {
+    let path = path.as_ref()?;
+    let text = fs::read_to_string(path).ok()?;
+    text.trim().parse::<i64>().ok().filter(|seq| *seq >= 0)
+}
+
+// 💡 連番を保存する（途中で落ちても壊れないよう置き換える）
+fn voice_seq_save(path: &Option<PathBuf>, seq: i64) {
+    let Some(path) = path else {
+        return;
+    };
+    let tmp = path.with_extension("tmp");
+    if fs::write(&tmp, format!("{}\n", seq)).is_ok() {
+        let _ = fs::rename(&tmp, path);
+    }
+}
+
+// 💡 起動時の同期判定（新しいsinceと、届けてよい下限）
+// 💡 保存がなければ過去分は届けず、保存より連番が戻っていたら
+// 💡 サイドカー再起動とみなして過去分を届けない
+fn voice_catchup(
+    persisted: Option<i64>,
+    probe_next_seq: i64,
+) -> (i64, Option<i64>) {
+    match persisted {
+        Some(saved) if probe_next_seq >= saved => {
+            (probe_next_seq, Some(saved))
+        }
+        _ => (probe_next_seq, None),
+    }
+}
+
+// 💡 音声イベント取得の本体（別スレッドで長ポーリングする）
+fn voice_event_polling_loop(
+    sender: std::sync::mpsc::Sender<String>,
+    seq_path: Option<PathBuf>,
+) {
+    let persisted = voice_seq_load(&seq_path);
+    let mut backoff = Duration::from_secs(5);
+    // 💡 初期同期: 過去イベントを再送しないよう現在地を取る
+    let mut since: i64 = loop {
+        match fetch_voice_events(0, 0.0, None) {
+            Ok(data) => {
+                let probe_next = field(&data, "next_seq")
+                    .as_num()
+                    .unwrap_or(0.0) as i64;
+                let (next_since, deliver_after) =
+                    voice_catchup(persisted, probe_next);
+                if let Some(after) = deliver_after {
+                    // 💡 停止中に起きた未配信分だけ届ける
+                    for event in list_field(&data, "events") {
+                        let seq = field(&event, "seq")
+                            .as_num()
+                            .unwrap_or(0.0) as i64;
+                        if seq > after {
+                            if let Ok(text) = to_json(&event) {
+                                if sender.send(text).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+                voice_seq_save(&seq_path, next_since);
+                break next_since;
+            }
+            Err(message) => {
+                eprintln!(
+                    "エラー: 音声イベント取得に失敗しました: {}",
+                    message
+                );
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+            }
+        }
+    };
+    backoff = Duration::from_secs(5);
+    loop {
+        match fetch_voice_events(since, 20.0, None) {
+            Ok(data) => {
+                backoff = Duration::from_secs(5);
+                let events = list_field(&data, "events");
+                if events.is_empty() {
+                    // 💡 サイドカー再起動で連番が戻っていないか確かめる
+                    if let Ok(probe) =
+                        fetch_voice_events(0, 0.0, None)
+                    {
+                        let probe_next =
+                            field(&probe, "next_seq")
+                                .as_num()
+                                .unwrap_or(0.0) as i64;
+                        if probe_next < since {
+                            since = probe_next;
+                            voice_seq_save(&seq_path, since);
+                            // 💡 落ちた分があるので状態を取り直させる
+                            if sender
+                                .send(
+                                    "{\"event\":\"__voice_gap__\"}"
+                                        .to_string(),
+                                )
+                                .is_err()
+                            {
+                                return;
+                            }
+                            continue;
+                        }
+                    }
+                    continue;
+                }
+                if bool_field(&data, "gap") {
+                    // 💡 保持上限で落ちた分があるので状態を取り直させる
+                    if sender
+                        .send(
+                            "{\"event\":\"__voice_gap__\"}"
+                                .to_string(),
+                        )
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                let previous = since;
+                if let Some(next) =
+                    field(&data, "next_seq").as_num()
+                {
+                    since = since.max(next as i64);
+                }
+                for event in events {
+                    let seq = field(&event, "seq")
+                        .as_num()
+                        .unwrap_or(0.0) as i64;
+                    if seq > 0 && seq <= previous {
+                        continue;
+                    }
+                    since = since.max(seq);
+                    if let Ok(text) = to_json(&event) {
+                        if sender.send(text).is_err() {
+                            return;
+                        }
+                    }
+                }
+                voice_seq_save(&seq_path, since);
+            }
+            Err(message) => {
+                eprintln!(
+                    "エラー: 音声イベント取得に失敗しました: {}",
+                    message
+                );
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+            }
+        }
+    }
 }
 
 impl Bot {
@@ -2031,11 +2307,22 @@ impl Bot {
 
     // 💡 イベント開始時に音声状態を取り直す
     // 💡 取得できない場合は写しを保ち、操作時点で明示する
+    // 💡 サイドカーが固まっても全体を止めないよう別スレッドで
+    // 💡 取得し、短い上限で打ち切る（取得自体は裏で終わる）
     fn refresh_voice_status(&mut self, guild_id: &str) {
         if !self.uses_voice()
             || guild_id.is_empty()
             || !guild_id.chars().all(|ch| ch.is_ascii_digit())
         {
+            return;
+        }
+        // 💡 同じギルドの取得を重ねない（固まった取得の積み上げ防止）
+        let inflight = self
+            .voice_refreshing
+            .entry(guild_id.to_string())
+            .or_insert_with(|| Arc::new(AtomicBool::new(false)))
+            .clone();
+        if inflight.swap(true, Ordering::SeqCst) {
             return;
         }
         let record = obj(vec![
@@ -2045,16 +2332,44 @@ impl Bot {
             ("args", Value::list(Vec::new())),
             ("options", Value::empty_object()),
         ]);
-        if let Ok(data) =
-            voice_sidecar_request("POST", "/v1/voice", Some(&record), None)
+        let Ok(payload) = to_json(&record) else {
+            inflight.store(false, Ordering::SeqCst);
+            return;
+        };
+        let (sender, receiver) =
+            std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            let result = JsonParser::parse(&payload)
+                .map_err(|message| message)
+                .and_then(|record| {
+                    voice_sidecar_request(
+                        "POST",
+                        "/v1/voice",
+                        Some(&record),
+                        None,
+                    )
+                });
+            if let Ok(data) = result {
+                if let Some(status) = data.get("status") {
+                    if let Ok(text) = to_json(&status) {
+                        let _ = sender.send(text);
+                    }
+                }
+            }
+            inflight.store(false, Ordering::SeqCst);
+        });
+        // 💡 上限を過ぎたら写しのまま進める（heartbeatは別スレッド）
+        if let Ok(text) =
+            receiver.recv_timeout(Duration::from_millis(1500))
         {
-            if let Some(status) = data.get("status") {
+            if let Ok(status) = JsonParser::parse(&text) {
                 self.vm.update_voice_status(guild_id, &status);
             }
         }
     }
 
     // 💡 音声イベント取得スレッドを始める
+    // 💡 連番を保持し、再起動時に過去イベントを再送しない
     fn start_voice_event_polling(&mut self) {
         if self.voice_rx.is_some()
             || (!self.has_handler("playback_end")
@@ -2065,35 +2380,9 @@ impl Bot {
         }
         let (sender, receiver) = std::sync::mpsc::channel::<String>();
         self.voice_rx = Some(receiver);
+        let seq_path = self.voice_seq_path.clone();
         std::thread::spawn(move || {
-            let mut since: i64 = 0;
-            loop {
-                match fetch_voice_events(since, 20.0, None) {
-                    Ok(data) => {
-                        if let Some(next) =
-                            field(&data, "next_seq").as_num()
-                        {
-                            since = next as i64;
-                        }
-                        for event in list_field(&data, "events") {
-                            if let Ok(text) = to_json(&event) {
-                                if sender.send(text).is_err() {
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                    Err(message) => {
-                        eprintln!(
-                            "エラー: 音声イベント取得に失敗しました: {}",
-                            message
-                        );
-                        std::thread::sleep(
-                            std::time::Duration::from_secs(5),
-                        );
-                    }
-                }
-            }
+            voice_event_polling_loop(sender, seq_path);
         });
     }
 
@@ -2111,6 +2400,30 @@ impl Bot {
                 Err(_) => continue,
             };
             let name = field_text(&event, "event");
+            if name == "__voice_gap__" {
+                // 💡 落ちた分があるので全ギルドの音声状態を取り直す
+                let mut guild_ids: Vec<String> = self
+                    .state
+                    .borrow()
+                    .guild_cache
+                    .keys()
+                    .cloned()
+                    .collect();
+                guild_ids.sort();
+                for guild_id in guild_ids {
+                    self.refresh_voice_status(&guild_id);
+                }
+                continue;
+            }
+            // 💡 処理済みの連番は再送として捨てる
+            let seq =
+                field(&event, "seq").as_num().unwrap_or(0.0) as i64;
+            if seq > 0 {
+                if seq <= self.voice_last_seq {
+                    continue;
+                }
+                self.voice_last_seq = seq;
+            }
             if !self.has_handler(&name) {
                 continue;
             }
@@ -2244,7 +2557,13 @@ impl Bot {
         ephemeral: bool,
         update: bool,
     ) -> Result<(), String> {
-        if update && !interaction.responded {
+        // 💡 自動defer済みならfollowup側へ倒し、二重応答を避ける
+        if !interaction.responded && !interaction.deferred {
+            let _ = interaction.claim_first_response();
+        } else {
+            interaction.sync_auto_defer();
+        }
+        if update && !interaction.responded && !interaction.deferred {
             // 🔕 更新は編集なので通知抑制フラグは付けない
             remove_flags(&body, 4096);
             let callback = obj(vec![
@@ -2294,6 +2613,8 @@ impl Bot {
                 ),
                 Some(&body),
             )?;
+            // 💡 「考え中」は編集されて残らない
+            interaction.auto_deferred = false;
             return Ok(());
         }
         let data = body;
@@ -2309,7 +2630,68 @@ impl Bot {
             ),
             Some(&data),
         )?;
+        if interaction.auto_deferred {
+            // 💡 自動deferの「考え中」を孤児にしない
+            interaction.auto_deferred = false;
+            let _ = self.state.borrow().rest.request(
+                "DELETE",
+                &format!(
+                    "/webhooks/{}/{}/messages/@original",
+                    self.state.borrow().app_id.clone(),
+                    interaction.token
+                ),
+                None,
+            );
+        }
         Ok(())
+    }
+
+    // 💡 2秒たっても未応答なら自動でdeferする（Python版相当）
+    fn start_auto_defer(
+        &self,
+        id: &str,
+        token: &str,
+        state: Arc<AtomicU8>,
+    ) {
+        let rest = self.state.borrow().rest.clone_client();
+        let id = id.to_string();
+        let token = token.to_string();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(
+                AUTO_DEFER_SECONDS,
+            ));
+            // 💡 応答済みなら何もしない
+            if state
+                .compare_exchange(
+                    AUTO_DEFER_PENDING,
+                    AUTO_DEFER_IN_FLIGHT,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_err()
+            {
+                return;
+            }
+            let callback = obj(vec![
+                ("type", Value::Num(5.0)),
+                ("data", Value::empty_object()),
+            ]);
+            let result = rest.request(
+                "POST",
+                &format!("/interactions/{}/{}/callback", id, token),
+                Some(&callback),
+            );
+            // 💡 失敗時は通常の応答経路に任せる
+            // 💡 （既に応答済みの場合もここに来る）
+            state.store(
+                if result.is_ok() {
+                    AUTO_DEFER_DEFERRED
+                } else {
+                    AUTO_DEFER_DONE
+                },
+                Ordering::SeqCst,
+            );
+        });
     }
 
     // 💡 アクション列をDiscordへ届ける
@@ -2330,6 +2712,19 @@ impl Bot {
                         if let Some(interaction) =
                             target.interaction.as_mut()
                         {
+                            // 💡 添付付き応答は別経路のため先に
+                            // 💡 自動deferと競合しないよう権利を取る
+                            if !list_field(
+                                &field(&action, "payload"),
+                                "attachments",
+                            )
+                            .is_empty()
+                                && !interaction.responded
+                                && !interaction.deferred
+                            {
+                                let _ = interaction
+                                    .claim_first_response();
+                            }
                             return self.interaction_reply_files(
                                 interaction,
                                 body,
@@ -2475,6 +2870,13 @@ impl Bot {
                         if let Some(interaction) =
                             target.interaction.as_mut()
                         {
+                            // 💡 自動defer済みなら明示deferは成功扱い
+                            if !interaction.responded
+                                && !interaction.deferred
+                            {
+                                let _ = interaction
+                                    .claim_first_response();
+                            }
                             if !interaction.responded
                                 && !interaction.deferred
                             {
@@ -2508,6 +2910,17 @@ impl Bot {
                         Ok(())
                     }
                     "show_modal" => {
+                        // 💡 自動defer済みならモーダルは開けない
+                        if let Some(interaction) =
+                            target.interaction.as_mut()
+                        {
+                            if !interaction.responded
+                                && !interaction.deferred
+                            {
+                                let _ = interaction
+                                    .claim_first_response();
+                            }
+                        }
                         match target.interaction.as_mut() {
                             Some(interaction)
                                 if !interaction.responded
@@ -2722,30 +3135,48 @@ impl Bot {
             }
         }
         for (name, per_guild) in due {
-            let context = self.base_context(Vec::new());
-            let target = Target::none(context.clone());
-            let guilds: Vec<Value> = if per_guild {
-                self.state
-                    .borrow()
-                    .guild_cache
-                    .values()
-                    .map(|guild| guild_record(guild))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let (actions, mut target) =
-                self.run_with_target(target, |vm| {
-                    if per_guild {
-                        vm.run_schedule_per_guild(
-                            &name, &guilds, &context,
-                        )
-                        .map(|_| ())
-                    } else {
+            if !per_guild {
+                let context = self.base_context(Vec::new());
+                let target = Target::none(context.clone());
+                let (actions, mut target) =
+                    self.run_with_target(target, |vm| {
                         vm.run_schedule(&name, &context)
-                    }
-                });
-            self.execute(actions, &mut target);
+                    });
+                self.execute(actions, &mut target);
+                continue;
+            }
+            // 💡 ギルドごとに分けて実行し、1件のエラーで
+            // 💡 残りのギルドや実行済みアクションを止めない
+            // 💡 （VM側run_schedule_per_guildは最初のエラーで止まる）
+            let mut guilds: Vec<(String, Value)> = self
+                .state
+                .borrow()
+                .guild_cache
+                .iter()
+                .filter(|(id, _)| {
+                    !self.unavailable_guilds.contains(*id)
+                })
+                .map(|(id, guild)| (id.clone(), guild_record(guild)))
+                .collect();
+            guilds.sort_by(|a, b| a.0.cmp(&b.0));
+            if guilds.is_empty() {
+                eprintln!(
+                    "警告: schedule {}: 参加中のサーバーがありません。",
+                    name
+                );
+                continue;
+            }
+            for (guild_id, guild) in guilds {
+                let context =
+                    self.base_context(vec![("guild", guild)]);
+                let mut target = Target::none(context.clone());
+                target.guild_id = Some(guild_id);
+                let (actions, mut target) =
+                    self.run_with_target(target, |vm| {
+                        vm.run_schedule(&name, &context)
+                    });
+                self.execute(actions, &mut target);
+            }
         }
     }
 }
@@ -2767,6 +3198,122 @@ fn next_daily(time: &str, zone: &str, after: f64) -> f64 {
         candidate += 86400;
     }
     candidate as f64
+}
+
+// 📌 ギルドキャッシュの更新
+// 💡 IDで項目を差し替える（なければ末尾へ足す）
+fn upsert_by_id(items: &mut Vec<Value>, item: Value) {
+    let id = field_text(&item, "id");
+    if id.is_empty() {
+        return;
+    }
+    for existing in items.iter_mut() {
+        if field_text(existing, "id") == id {
+            *existing = item;
+            return;
+        }
+    }
+    items.push(item);
+}
+
+// 💡 IDで項目を取り除く。取り除けたらtrue
+fn remove_by_id(items: &mut Vec<Value>, id: &str) -> bool {
+    let before = items.len();
+    items.retain(|item| field_text(item, "id") != id);
+    items.len() != before
+}
+
+// 💡 ギルドのリスト項目（channels/roles/threads等）を更新する
+fn update_guild_list(
+    guild: &Value,
+    key: &str,
+    item: &Value,
+    remove: bool,
+) {
+    let mut items = list_field(guild, key);
+    if remove {
+        remove_by_id(&mut items, &field_text(item, "id"));
+    } else {
+        upsert_by_id(&mut items, item.clone());
+    }
+    guild.set(key, Value::list(items));
+}
+
+// 💡 メンバーのユーザーID
+fn member_user_id(member: &Value) -> String {
+    let id = field_text(&field(member, "user"), "id");
+    if id.is_empty() {
+        field_text(member, "user_id")
+    } else {
+        id
+    }
+}
+
+// 💡 メンバーをギルドキャッシュへ取り込む（部分更新は重ねる）
+// 💡 新しく増えたらtrue
+fn upsert_member(guild: &Value, member: &Value) -> bool {
+    let user_id = member_user_id(member);
+    if user_id.is_empty() || !member.is_object() {
+        return false;
+    }
+    let mut members = list_field(guild, "members");
+    for existing in members.iter() {
+        if member_user_id(existing) == user_id {
+            // 💡 届いた項目だけ重ね、joined_at等は保つ
+            for (key, value) in member.entries() {
+                if key == "guild_id" {
+                    continue;
+                }
+                if key == "user" && value.is_object() {
+                    // 💡 部分的なユーザー情報で名前等を消さない
+                    let current = field(existing, "user");
+                    if current.is_object() {
+                        for (user_key, user_value) in
+                            value.entries()
+                        {
+                            current.set(&user_key, user_value);
+                        }
+                        continue;
+                    }
+                }
+                existing.set(&key, value);
+            }
+            guild.set("members", Value::list(members));
+            return false;
+        }
+    }
+    let copied = member.deep_clone();
+    copied.remove("guild_id");
+    members.push(copied);
+    guild.set("members", Value::list(members));
+    true
+}
+
+// 💡 メンバーをギルドキャッシュから取り除く。取り除けたらtrue
+fn remove_member(guild: &Value, user_id: &str) -> bool {
+    let mut members = list_field(guild, "members");
+    let before = members.len();
+    members.retain(|member| member_user_id(member) != user_id);
+    let removed = members.len() != before;
+    if removed {
+        guild.set("members", Value::list(members));
+    }
+    removed
+}
+
+// 💡 member_countを増減する（分かっている場合だけ）
+fn adjust_member_count(guild: &Value, delta: f64) {
+    if let Some(count) = field(guild, "member_count").as_num() {
+        guild.set(
+            "member_count",
+            Value::Num((count + delta).max(0.0)),
+        );
+    }
+}
+
+// 💡 GUILD_DELETEが一時障害かどうか
+fn guild_delete_unavailable(data: &Value) -> bool {
+    bool_field(data, "unavailable")
 }
 
 // 📌 Gatewayイベントの処理
@@ -2916,7 +3463,11 @@ impl Bot {
             for guild in list_field(data, "guilds") {
                 let id = field_text(&guild, "id");
                 if !id.is_empty() {
-                    state.known_guilds.insert(id);
+                    state.known_guilds.insert(id.clone());
+                    // 💡 一時障害中のギルドは利用不可として覚える
+                    if bool_field(&guild, "unavailable") {
+                        self.unavailable_guilds.insert(id);
+                    }
                 }
             }
         }
@@ -2928,46 +3479,63 @@ impl Bot {
             });
         self.execute(actions, &mut target);
         self.state.borrow_mut().ready_done = true;
-        // 💡 コマンド登録（全体を置き換える）
-        let (commands, guild_commands) =
-            commands_json(&self.vm.ir.clone());
-        match self.state.borrow().rest.request(
-            "PUT",
-            &format!(
-                "/applications/{}/commands",
-                self.state.borrow().app_id.clone()
-            ),
-            Some(&commands),
-        ) {
-            Ok(_) => println!("コマンドを登録しました。"),
-            Err(message) => {
-                eprintln!("エラー: コマンド登録に失敗しました: {}", message)
-            }
-        }
-        // 💡 サーバー限定コマンドは指定サーバーへだけ登録する
-        for (guild_id, commands) in guild_commands {
+        // 💡 コマンド全体登録はプロセスに1回だけ行う
+        // 💡 （再接続のたびに登録し直さない。失敗時は次回に再試行）
+        if !self.commands_registered {
+            let mut all_ok = true;
+            let (commands, guild_commands) =
+                commands_json(&self.vm.ir.clone());
             match self.state.borrow().rest.request(
                 "PUT",
                 &format!(
-                    "/applications/{}/guilds/{}/commands",
-                    self.state.borrow().app_id.clone(),
-                    guild_id
+                    "/applications/{}/commands",
+                    self.state.borrow().app_id.clone()
                 ),
                 Some(&commands),
             ) {
-                Ok(_) => println!(
-                    "サーバー {} へコマンドを登録しました。",
-                    guild_id
-                ),
-                Err(message) => eprintln!(
-                    "エラー: サーバー {} へのコマンド登録に\
-                     失敗しました: {}",
-                    guild_id, message
-                ),
+                Ok(_) => println!("コマンドを登録しました。"),
+                Err(message) => {
+                    all_ok = false;
+                    eprintln!(
+                        "エラー: コマンド登録に失敗しました: {}",
+                        message
+                    )
+                }
             }
+            // 💡 サーバー限定コマンドは指定サーバーへだけ登録する
+            for (guild_id, commands) in guild_commands {
+                match self.state.borrow().rest.request(
+                    "PUT",
+                    &format!(
+                        "/applications/{}/guilds/{}/commands",
+                        self.state.borrow().app_id.clone(),
+                        guild_id
+                    ),
+                    Some(&commands),
+                ) {
+                    Ok(_) => println!(
+                        "サーバー {} へコマンドを登録しました。",
+                        guild_id
+                    ),
+                    Err(message) => {
+                        all_ok = false;
+                        eprintln!(
+                            "エラー: サーバー {} へのコマンド登録に\
+                             失敗しました: {}",
+                            guild_id, message
+                        )
+                    }
+                }
+            }
+            self.commands_registered = all_ok;
         }
         self.start_voice_event_polling();
-        self.init_schedules();
+        // 💡 定時実行の初期化もプロセスに1回だけ行う
+        // 💡 （再接続で次回時刻を戻したり二重化させたりしない）
+        if !self.schedules_initialized {
+            self.schedules_initialized = true;
+            self.init_schedules();
+        }
         // 💡 再起動前に残っていたリマインダーも仕掛け直す
         let context = self.base_context(Vec::new());
         let target = Target::none(context);
@@ -2988,9 +3556,15 @@ impl Bot {
                 }
                 let channel_id = field_text(&channel, "id");
                 if !channel_id.is_empty() {
-                    state
-                        .channel_cache
-                        .insert(channel_id, channel.clone());
+                    // 💡 所属ギルドを付けて覚える（改名・削除の追跡用）
+                    let copied = channel.deep_clone();
+                    if field_text(&copied, "guild_id").is_empty() {
+                        copied.set(
+                            "guild_id",
+                            text_value(&guild_id_early),
+                        );
+                    }
+                    state.channel_cache.insert(channel_id, copied);
                 }
             }
             for thread in list_field(data, "threads") {
@@ -3027,6 +3601,8 @@ impl Bot {
         if guild_id.is_empty() {
             return;
         }
+        // 💡 届いた時点で一時障害は解けている
+        self.unavailable_guilds.remove(&guild_id);
         let mut roles: HashMap<String, u64> = HashMap::new();
         for role in list_field(data, "roles") {
             let id = field_text(&role, "id");
@@ -3054,6 +3630,7 @@ impl Bot {
                 );
             }
         }
+        self.request_member_chunk(data);
         if is_new {
             let context = self.base_context(vec![
                 ("guild", guild_record(data)),
@@ -3070,6 +3647,279 @@ impl Bot {
                 });
             self.execute(actions, &mut target);
         }
+    }
+
+    // 💡 メンバーが足りなければchunk要求（op 8）で補う
+    // 💡 guild_members intentがある場合だけ、接続ごとに1回
+    fn request_member_chunk(&mut self, data: &Value) {
+        let guild_id = field_text(data, "id");
+        if guild_id.is_empty()
+            || self.chunk_requested.contains(&guild_id)
+            || intents_bits(&self.vm.ir) & (1 << 1) == 0
+        {
+            return;
+        }
+        let member_count =
+            field(data, "member_count").as_num().unwrap_or(0.0);
+        let cached = list_field(data, "members").len() as f64;
+        if member_count <= cached {
+            return;
+        }
+        let Some(sender) = self.gateway_tx.clone() else {
+            return;
+        };
+        let payload = obj(vec![
+            ("op", Value::Num(8.0)),
+            (
+                "d",
+                obj(vec![
+                    ("guild_id", text_value(&guild_id)),
+                    ("query", text_value("")),
+                    ("limit", Value::Num(0.0)),
+                    ("presences", Value::Bool(false)),
+                    ("nonce", text_value(&guild_id)),
+                ]),
+            ),
+        ]);
+        if sender
+            .send(to_serde(&payload).to_string())
+            .is_ok()
+        {
+            self.chunk_requested.insert(guild_id);
+        }
+    }
+
+    // 💡 chunkで届いたメンバーをキャッシュへ取り込む
+    fn on_members_chunk(&mut self, data: &Value) {
+        let guild_id = field_text(data, "guild_id");
+        if guild_id.is_empty() {
+            return;
+        }
+        let guild = self
+            .state
+            .borrow()
+            .guild_cache
+            .get(&guild_id)
+            .cloned();
+        if let Some(guild) = guild {
+            for member in list_field(data, "members") {
+                upsert_member(&guild, &member);
+            }
+            if let Some(count) =
+                field(data, "member_count").as_num()
+            {
+                guild.set("member_count", Value::Num(count));
+            }
+        }
+        // 💡 Bot自身のロールも取り込む
+        let user_id = self.state.borrow().user_id.clone();
+        if !user_id.is_empty() {
+            for member in list_field(data, "members") {
+                if member_user_id(&member) == user_id {
+                    self.bot_roles.insert(
+                        guild_id.clone(),
+                        list_field(&member, "roles")
+                            .iter()
+                            .map(|role| to_text(role))
+                            .collect(),
+                    );
+                }
+            }
+        }
+    }
+
+    // 💡 汎用イベントの前にキャッシュへ反映する
+    // 💡 （メンバー増減・ロール変更・チャンネル改名など）
+    fn update_cache_for_event(&mut self, event: &str, data: &Value) {
+        let guild_id = {
+            let id = field_text(data, "guild_id");
+            if id.is_empty() && event == "GUILD_UPDATE" {
+                field_text(data, "id")
+            } else {
+                id
+            }
+        };
+        if guild_id.is_empty() {
+            return;
+        }
+        let guild = self
+            .state
+            .borrow()
+            .guild_cache
+            .get(&guild_id)
+            .cloned();
+        match event {
+            "GUILD_MEMBER_ADD" => {
+                if let Some(guild) = &guild {
+                    if upsert_member(guild, data) {
+                        adjust_member_count(guild, 1.0);
+                    }
+                }
+            }
+            "GUILD_MEMBER_REMOVE" => {
+                if let Some(guild) = &guild {
+                    let user_id =
+                        field_text(&field(data, "user"), "id");
+                    if remove_member(guild, &user_id) {
+                        adjust_member_count(guild, -1.0);
+                    }
+                }
+            }
+            "GUILD_MEMBER_UPDATE" => {
+                if let Some(guild) = &guild {
+                    upsert_member(guild, data);
+                }
+            }
+            "GUILD_ROLE_CREATE" | "GUILD_ROLE_UPDATE" => {
+                if let Some(guild) = &guild {
+                    update_guild_list(
+                        guild,
+                        "roles",
+                        &field(data, "role"),
+                        false,
+                    );
+                }
+            }
+            "GUILD_ROLE_DELETE" => {
+                if let Some(guild) = &guild {
+                    let role_id = field_text(data, "role_id");
+                    update_guild_list(
+                        guild,
+                        "roles",
+                        &obj(vec![("id", text_value(&role_id))]),
+                        true,
+                    );
+                    // 💡 メンバー側のロール参照も外す
+                    for member in list_field(guild, "members") {
+                        let roles: Vec<Value> =
+                            list_field(&member, "roles")
+                                .into_iter()
+                                .filter(|role| {
+                                    to_text(role) != role_id
+                                })
+                                .collect();
+                        member.set("roles", Value::list(roles));
+                    }
+                }
+            }
+            "CHANNEL_CREATE" | "CHANNEL_UPDATE"
+            | "CHANNEL_DELETE" => {
+                let channel_id = field_text(data, "id");
+                // 💡 改名・削除で古い名前の解決先を残さない
+                {
+                    let mut state = self.state.borrow_mut();
+                    state.channels_by_name.retain(|_, id| {
+                        id != &channel_id
+                    });
+                    if event != "CHANNEL_DELETE" {
+                        let name = field_text(data, "name");
+                        if !name.is_empty()
+                            && is_id(&channel_id)
+                        {
+                            state.channels_by_name.insert(
+                                name,
+                                channel_id.clone(),
+                            );
+                        }
+                    }
+                }
+                if let Some(guild) = &guild {
+                    update_guild_list(
+                        guild,
+                        "channels",
+                        data,
+                        event == "CHANNEL_DELETE",
+                    );
+                }
+            }
+            "THREAD_CREATE" | "THREAD_UPDATE"
+            | "THREAD_DELETE" => {
+                if let Some(guild) = &guild {
+                    update_guild_list(
+                        guild,
+                        "threads",
+                        data,
+                        event == "THREAD_DELETE",
+                    );
+                }
+            }
+            "GUILD_UPDATE" => {
+                if let Some(guild) = &guild {
+                    // 💡 channels/members等は届かないので保つ
+                    for (key, value) in data.entries() {
+                        if !matches!(
+                            key.as_str(),
+                            "channels"
+                                | "members"
+                                | "roles"
+                                | "threads"
+                                | "voice_states"
+                                | "presences"
+                        ) {
+                            guild.set(&key, value);
+                        }
+                    }
+                }
+            }
+            "GUILD_EMOJIS_UPDATE" => {
+                if let Some(guild) = &guild {
+                    guild.set(
+                        "emojis",
+                        field(data, "emojis"),
+                    );
+                }
+            }
+            "GUILD_STICKERS_UPDATE" => {
+                if let Some(guild) = &guild {
+                    guild.set(
+                        "stickers",
+                        field(data, "stickers"),
+                    );
+                }
+            }
+            "PRESENCE_UPDATE" => {
+                if let Some(guild) = &guild {
+                    // 💡 ユーザー情報とロールだけ重ねる
+                    let member = obj(vec![
+                        ("user", field(data, "user")),
+                        ("roles", field(data, "roles")),
+                    ]);
+                    if field(&member, "roles").is_list() {
+                        upsert_member(guild, &member);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 💡 本当に退出したギルドのキャッシュを掃除する
+    fn cleanup_guild_cache(&mut self, guild_id: &str) {
+        {
+            let mut state = self.state.borrow_mut();
+            let ids: Vec<String> = state
+                .channel_cache
+                .iter()
+                .filter(|(_, channel)| {
+                    field_text(channel, "guild_id") == guild_id
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in &ids {
+                state.channel_cache.remove(id);
+            }
+            state
+                .channels_by_name
+                .retain(|_, id| !ids.contains(id));
+            let prefix = format!("{}:", guild_id);
+            state
+                .voice_states
+                .retain(|key, _| !key.starts_with(&prefix));
+        }
+        self.guild_roles.remove(guild_id);
+        self.bot_roles.remove(guild_id);
+        self.unavailable_guilds.remove(guild_id);
+        self.chunk_requested.remove(guild_id);
     }
 
     // 💡 汎用Gatewayイベントをハンドラへ流す
@@ -3150,6 +4000,24 @@ impl Bot {
     // 💡 messageCreate: messageハンドラとprefixコマンド
     fn on_message(&mut self, data: &Value) {
         let author = field(data, "author");
+        // 💡 届いたメンバー情報（ロール・ニックネーム）を覚える
+        {
+            let guild_id = field_text(data, "guild_id");
+            let member = field(data, "member");
+            if !guild_id.is_empty() && member.is_object() {
+                let guild = self
+                    .state
+                    .borrow()
+                    .guild_cache
+                    .get(&guild_id)
+                    .cloned();
+                if let Some(guild) = guild {
+                    let merged = member.deep_clone();
+                    merged.set("user", author.clone());
+                    upsert_member(&guild, &merged);
+                }
+            }
+        }
         if bool_field(&author, "bot") {
             return;
         }
@@ -3457,11 +4325,30 @@ impl Bot {
         } else {
             Some(guild_id)
         };
+        // 💡 受信直後に始めた自動deferを引き継ぐ
+        // 💡 （前のイベント処理で待たされても期限に間に合わせる）
+        let auto_defer_state = match self.next_auto_defer.take() {
+            Some(state) => state,
+            None => {
+                let state =
+                    Arc::new(AtomicU8::new(AUTO_DEFER_PENDING));
+                if matches!(interaction_type, 2 | 3 | 5) {
+                    self.start_auto_defer(
+                        &field_text(data, "id"),
+                        &field_text(data, "token"),
+                        state.clone(),
+                    );
+                }
+                state
+            }
+        };
         target.interaction = Some(Interaction {
             id: field_text(data, "id"),
             token: field_text(data, "token"),
             responded: false,
             deferred: false,
+            auto_deferred: false,
+            auto_defer_state,
         });
         let message_id = field_text(&field(data, "message"), "id");
         if !message_id.is_empty() {
@@ -3851,6 +4738,11 @@ impl Bot {
             .take()
             .unwrap_or_else(|| Target::none(context));
         self.execute(actions, &mut target);
+        // 💡 処理が終わったら自動deferは取り消す
+        // 💡 （「考え中」だけが残る形にしない）
+        if let Some(interaction) = &target.interaction {
+            interaction.cancel_auto_defer();
+        }
     }
 }
 
@@ -3924,18 +4816,8 @@ fn collect_options(
                     &to_text(&value),
                 );
                 if channel.is_object() {
-                    obj(vec![
-                        (
-                            "id",
-                            text_value(&field_text(&channel, "id")),
-                        ),
-                        (
-                            "name",
-                            text_value(&field_text(
-                                &channel, "name",
-                            )),
-                        ),
-                    ])
+                    // 💡 type等を含む完全なチャンネルレコードを返す
+                    channel_record(&channel)
                 } else {
                     value.clone()
                 }
@@ -4052,10 +4934,14 @@ fn intents_bits(ir: &Value) -> i64 {
 }
 
 // 📌 Gateway接続（再接続・resume・heartbeat）
+// 💡 送受信とheartbeatは専用スレッドが担い、REST・http・音声
+// 💡 サイドカーの遅延でheartbeatが止まらないようにする
 struct Session {
     id: Option<String>,
     resume_url: Option<String>,
     sequence: Option<i64>,
+    // 💡 この接続でREADY/RESUMEDまで届いたか（backoffのリセット用）
+    established: bool,
 }
 
 // 💡 Gateway URLがDiscordのものか確かめる
@@ -4070,84 +4956,131 @@ fn valid_gateway_url(url: &str) -> bool {
         || host.ends_with(".discord.com")
 }
 
-// 💡 1接続分のGateway処理。戻り値は再接続してよいか
-fn gateway_once(
-    bot: &mut Bot,
-    token: &str,
-    session: &mut Session,
-) -> Result<bool, String> {
-    let gateway = bot.state.borrow().rest.request("GET", "/gateway/bot", None)?;
-    let base_url = match &session.resume_url {
-        Some(url) if session.id.is_some() => url.clone(),
-        _ => field_text(&gateway, "url"),
+// 💡 再接続の待ち時間と次回の待ち時間
+// 💡 接続が成立していたら1秒へ戻し、失敗が続くほど延ばす
+fn reconnect_delay(
+    current: Duration,
+    established: bool,
+) -> (Duration, Duration) {
+    let delay = if established {
+        Duration::from_secs(1)
+    } else {
+        current
     };
-    if !valid_gateway_url(&base_url) {
-        return Err(format!(
-            "Gatewayの接続先が想定と違います: {}",
-            base_url
-        ));
+    let next = (delay * 2).min(Duration::from_secs(30));
+    (delay, next)
+}
+
+// 🔐 認証の不備など、再接続しても直らないRESTエラーか
+fn fatal_rest_error(message: &str) -> bool {
+    message.contains(" 401）") || message.contains(" 403）")
+}
+
+// 💡 Gateway受信スレッドから本体への連絡
+enum GatewayInbound {
+    Text(String),
+    Closed(u16),
+    Failed(String),
+}
+
+// 💡 Gatewayスレッドと本体の共有状態
+struct GatewayShared {
+    // 💡 最後に受けた連番（-1は未受信）
+    sequence: AtomicI64,
+    stop: AtomicBool,
+}
+
+// 💡 heartbeatの本文（連番付き）
+fn heartbeat_payload(shared: &GatewayShared) -> String {
+    let sequence = shared.sequence.load(Ordering::SeqCst);
+    if sequence < 0 {
+        "{\"op\":1,\"d\":null}".to_string()
+    } else {
+        format!("{{\"op\":1,\"d\":{}}}", sequence)
     }
-    let url = format!("{}/?v=10&encoding=json", base_url);
-    let (mut socket, _response) =
-        tungstenite::connect(&url).map_err(|error| {
-            format!("Gatewayへ接続できません: {}", error)
-        })?;
-    // 💡 読み取りは短く区切り、heartbeatと定時実行を回す
-    match socket.get_mut() {
-        tungstenite::stream::MaybeTlsStream::Plain(stream) => {
-            let _ = stream
-                .set_read_timeout(Some(Duration::from_millis(250)));
-        }
-        tungstenite::stream::MaybeTlsStream::Rustls(stream) => {
-            let _ = stream
-                .get_ref()
-                .set_read_timeout(Some(Duration::from_millis(250)));
-        }
-        _ => {}
-    }
-    let (presence_tx, presence_rx) =
-        std::sync::mpsc::channel::<String>();
-    bot.state.borrow_mut().presence_tx = Some(presence_tx);
-    let mut heartbeat_interval = Duration::from_secs(40);
-    let mut next_heartbeat = Instant::now() + heartbeat_interval;
+}
+
+// 💡 resume前提で接続を閉じる（コード4000）
+fn close_for_resume(
+    socket: &mut tungstenite::WebSocket<
+        tungstenite::stream::MaybeTlsStream<std::net::TcpStream>,
+    >,
+) {
+    let _ = socket.close(Some(tungstenite::protocol::CloseFrame {
+        code: tungstenite::protocol::frame::coding::CloseCode::Library(4000),
+        reason: "再接続します".into(),
+    }));
+}
+
+// 💡 Gateway送受信とheartbeatの本体（専用スレッド）
+// 💡 本体がREST等で固まっていてもheartbeatとack処理は進む
+fn gateway_io_loop(
+    mut socket: tungstenite::WebSocket<
+        tungstenite::stream::MaybeTlsStream<std::net::TcpStream>,
+    >,
+    outbound_rx: std::sync::mpsc::Receiver<String>,
+    inbound_tx: std::sync::mpsc::Sender<GatewayInbound>,
+    shared: Arc<GatewayShared>,
+) {
+    let mut heartbeat_interval: Option<Duration> = None;
+    let mut next_heartbeat = Instant::now();
     let mut heartbeat_acked = true;
-    let mut identified = false;
-    loop {
-        // 💡 定時実行とリマインダーは接続中も回す
-        bot.fire_schedules();
-        bot.fire_reminders();
-        // 💡 set_presenceの送信要求をGatewayへ流す
-        while let Ok(payload) = presence_rx.try_recv() {
-            let _ = socket
-                .send(tungstenite::Message::Text(payload.into()));
-        }
-        if identified && Instant::now() >= next_heartbeat {
-            if !heartbeat_acked {
-                // 💡 ackが無い接続は切ってresumeする
-                let _ = socket.close(None);
-                return Ok(true);
+    while !shared.stop.load(Ordering::SeqCst) {
+        // 💡 本体からの送信要求（identify・presence・chunk等）を流す
+        loop {
+            match outbound_rx.try_recv() {
+                Ok(payload) => {
+                    if let Err(error) = socket.send(
+                        tungstenite::Message::Text(payload.into()),
+                    ) {
+                        let _ = inbound_tx.send(
+                            GatewayInbound::Failed(format!(
+                                "Gatewayへ送信できません: {}",
+                                error
+                            )),
+                        );
+                        return;
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    break;
+                }
+                Err(
+                    std::sync::mpsc::TryRecvError::Disconnected,
+                ) => {
+                    close_for_resume(&mut socket);
+                    return;
+                }
             }
-            let payload = obj(vec![
-                ("op", Value::Num(1.0)),
-                (
-                    "d",
-                    session
-                        .sequence
-                        .map(|seq| Value::Num(seq as f64))
-                        .unwrap_or(Value::Null),
-                ),
-            ]);
-            socket
-                .send(tungstenite::Message::Text(
-                    to_serde(&payload).to_string().into(),
-                ))
-                .map_err(|error| {
-                    format!("heartbeatを送れません: {}", error)
-                })?;
-            heartbeat_acked = false;
-            next_heartbeat = Instant::now() + heartbeat_interval;
         }
-        bot.drain_voice_events();
+        if let Some(interval) = heartbeat_interval {
+            if Instant::now() >= next_heartbeat {
+                if !heartbeat_acked {
+                    // 💡 ackが無い接続は切ってresumeする
+                    close_for_resume(&mut socket);
+                    let _ = inbound_tx.send(GatewayInbound::Failed(
+                        "heartbeatのackがありませんでした。"
+                            .to_string(),
+                    ));
+                    return;
+                }
+                if let Err(error) = socket.send(
+                    tungstenite::Message::Text(
+                        heartbeat_payload(&shared).into(),
+                    ),
+                ) {
+                    let _ = inbound_tx.send(
+                        GatewayInbound::Failed(format!(
+                            "heartbeatを送れません: {}",
+                            error
+                        )),
+                    );
+                    return;
+                }
+                heartbeat_acked = false;
+                next_heartbeat = Instant::now() + interval;
+            }
+        }
         let message = match socket.read() {
             Ok(message) => message,
             Err(tungstenite::Error::Io(error))
@@ -4159,13 +5092,18 @@ fn gateway_once(
                 continue;
             }
             Err(tungstenite::Error::ConnectionClosed) => {
-                return Ok(true);
+                let _ =
+                    inbound_tx.send(GatewayInbound::Closed(0));
+                return;
             }
             Err(error) => {
-                return Err(format!(
-                    "Gatewayの読み取りに失敗しました: {}",
-                    error
+                let _ = inbound_tx.send(GatewayInbound::Failed(
+                    format!(
+                        "Gatewayの読み取りに失敗しました: {}",
+                        error
+                    ),
                 ));
+                return;
             }
         };
         match message {
@@ -4177,10 +5115,288 @@ fn gateway_once(
                     .as_ref()
                     .map(|frame| u16::from(frame.code))
                     .unwrap_or(0);
-                // 🔐 認証・intentの不備は再接続しても直らない
-                if matches!(code, 4004 | 4010 | 4011 | 4012 | 4013 | 4014)
+                let _ =
+                    inbound_tx.send(GatewayInbound::Closed(code));
+                return;
+            }
+            tungstenite::Message::Text(text) => {
+                // 💡 連番・ack・間隔はこのスレッドで即座に反映する
+                let mut forward = true;
+                if let Ok(packet) =
+                    serde_json::from_str::<serde_json::Value>(&text)
                 {
-                    return Err(format!(
+                    if let Some(seq) =
+                        packet.get("s").and_then(|s| s.as_i64())
+                    {
+                        shared
+                            .sequence
+                            .store(seq, Ordering::SeqCst);
+                    }
+                    match packet
+                        .get("op")
+                        .and_then(|op| op.as_i64())
+                    {
+                        // 💡 HELLO: heartbeatを開始する
+                        Some(10) => {
+                            let interval_ms = packet
+                                .get("d")
+                                .and_then(|data| {
+                                    data.get("heartbeat_interval")
+                                })
+                                .and_then(|value| value.as_f64())
+                                .unwrap_or(40000.0);
+                            let interval = Duration::from_millis(
+                                (interval_ms as u64).max(1000),
+                            );
+                            heartbeat_interval = Some(interval);
+                            heartbeat_acked = true;
+                            // 💡 初回は間隔内のばらつきを持たせる
+                            let jitter = std::time::SystemTime::now()
+                                .duration_since(
+                                    std::time::UNIX_EPOCH,
+                                )
+                                .map(|elapsed| {
+                                    elapsed.subsec_nanos() % 1000
+                                })
+                                .unwrap_or(0);
+                            next_heartbeat = Instant::now()
+                                + interval * jitter / 1000;
+                        }
+                        // 💡 heartbeat要求にはすぐ応える
+                        Some(1) => {
+                            forward = false;
+                            if socket
+                                .send(tungstenite::Message::Text(
+                                    heartbeat_payload(&shared)
+                                        .into(),
+                                ))
+                                .is_ok()
+                            {
+                                heartbeat_acked = false;
+                                if let Some(interval) =
+                                    heartbeat_interval
+                                {
+                                    next_heartbeat =
+                                        Instant::now() + interval;
+                                }
+                            }
+                        }
+                        // 💡 heartbeatのack
+                        Some(11) => {
+                            forward = false;
+                            heartbeat_acked = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if forward
+                    && inbound_tx
+                        .send(GatewayInbound::Text(text.to_string()))
+                        .is_err()
+                {
+                    close_for_resume(&mut socket);
+                    return;
+                }
+            }
+            _ => {}
+        }
+    }
+    close_for_resume(&mut socket);
+}
+
+// 💡 identify／resumeの本文を作る
+fn identify_payload(
+    bot: &Bot,
+    token: &str,
+    session: &Session,
+) -> Value {
+    if let (Some(id), Some(seq)) = (&session.id, session.sequence)
+    {
+        return obj(vec![
+            ("op", Value::Num(6.0)),
+            (
+                "d",
+                obj(vec![
+                    ("token", text_value(token)),
+                    ("session_id", text_value(id)),
+                    ("seq", Value::Num(seq as f64)),
+                ]),
+            ),
+        ]);
+    }
+    let bot_decl = field(&bot.vm.ir, "bot");
+    let status = field_text(&bot_decl, "presence_status");
+    let activity_text = field_text(&bot_decl, "presence_text");
+    let activity_kind = field_text(&bot_decl, "presence_activity");
+    let activity_type = match activity_kind.as_str() {
+        "streaming" => 1,
+        "listening" => 2,
+        "watching" => 3,
+        "competing" => 5,
+        _ => 0,
+    };
+    let activities = if activity_text.is_empty() {
+        Value::list(Vec::new())
+    } else {
+        Value::list(vec![obj(vec![
+            ("name", text_value(&activity_text)),
+            ("type", Value::Num(activity_type as f64)),
+        ])])
+    };
+    obj(vec![
+        ("op", Value::Num(2.0)),
+        (
+            "d",
+            obj(vec![
+                ("token", text_value(token)),
+                (
+                    "intents",
+                    Value::Num(
+                        intents_bits(&bot.vm.ir) as f64,
+                    ),
+                ),
+                (
+                    "properties",
+                    obj(vec![
+                        (
+                            "os",
+                            text_value(std::env::consts::OS),
+                        ),
+                        ("browser", text_value("sabalang-rust")),
+                        ("device", text_value("sabalang-rust")),
+                    ]),
+                ),
+                (
+                    "presence",
+                    obj(vec![
+                        (
+                            "status",
+                            text_value(if status.is_empty() {
+                                "online"
+                            } else {
+                                &status
+                            }),
+                        ),
+                        ("activities", activities),
+                        ("afk", Value::Bool(false)),
+                    ]),
+                ),
+            ]),
+        ),
+    ])
+}
+
+// 💡 1接続分のGateway処理。戻り値は再接続してよいか
+// 💡 一時的な失敗では終了せず、再接続側へ倒す
+fn gateway_once(
+    bot: &mut Bot,
+    token: &str,
+    session: &mut Session,
+) -> Result<bool, String> {
+    session.established = false;
+    bot.chunk_requested.clear();
+    let base_url = match &session.resume_url {
+        Some(url) if session.id.is_some() => url.clone(),
+        _ => {
+            let gateway = match bot
+                .state
+                .borrow()
+                .rest
+                .request("GET", "/gateway/bot", None)
+            {
+                Ok(gateway) => gateway,
+                Err(message) if fatal_rest_error(&message) => {
+                    return Err(message);
+                }
+                Err(message) => {
+                    eprintln!("エラー: {}", message);
+                    return Ok(true);
+                }
+            };
+            field_text(&gateway, "url")
+        }
+    };
+    if !valid_gateway_url(&base_url) {
+        return Err(format!(
+            "Gatewayの接続先が想定と違います: {}",
+            base_url
+        ));
+    }
+    let url = format!("{}/?v=10&encoding=json", base_url);
+    let (mut socket, _response) = match tungstenite::connect(&url) {
+        Ok(connected) => connected,
+        Err(error) => {
+            eprintln!(
+                "エラー: Gatewayへ接続できません: {}",
+                error
+            );
+            return Ok(true);
+        }
+    };
+    // 💡 読み取りは短く区切り、送信要求とheartbeatを回す
+    match socket.get_mut() {
+        tungstenite::stream::MaybeTlsStream::Plain(stream) => {
+            let _ = stream
+                .set_read_timeout(Some(Duration::from_millis(50)));
+            let _ = stream
+                .set_write_timeout(Some(Duration::from_secs(5)));
+        }
+        tungstenite::stream::MaybeTlsStream::Rustls(stream) => {
+            let _ = stream
+                .get_ref()
+                .set_read_timeout(Some(Duration::from_millis(50)));
+            let _ = stream
+                .get_ref()
+                .set_write_timeout(Some(Duration::from_secs(5)));
+        }
+        _ => {}
+    }
+    let (outbound_tx, outbound_rx) =
+        std::sync::mpsc::channel::<String>();
+    let (inbound_tx, inbound_rx) =
+        std::sync::mpsc::channel::<GatewayInbound>();
+    bot.state.borrow_mut().presence_tx =
+        Some(outbound_tx.clone());
+    bot.gateway_tx = Some(outbound_tx.clone());
+    let shared = Arc::new(GatewayShared {
+        sequence: AtomicI64::new(session.sequence.unwrap_or(-1)),
+        stop: AtomicBool::new(false),
+    });
+    let io_shared = shared.clone();
+    let io_thread = std::thread::spawn(move || {
+        gateway_io_loop(socket, outbound_rx, inbound_tx, io_shared);
+    });
+    let result: Result<bool, String> = 'connection: loop {
+        // 💡 定時実行とリマインダーは接続中も回す
+        bot.fire_schedules();
+        bot.fire_reminders();
+        bot.drain_voice_events();
+        let inbound = match inbound_rx
+            .recv_timeout(Duration::from_millis(200))
+        {
+            Ok(inbound) => inbound,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                continue;
+            }
+            Err(
+                std::sync::mpsc::RecvTimeoutError::Disconnected,
+            ) => {
+                break Ok(true);
+            }
+        };
+        let text = match inbound {
+            GatewayInbound::Text(text) => text,
+            GatewayInbound::Failed(message) => {
+                eprintln!("エラー: {}", message);
+                break Ok(true);
+            }
+            GatewayInbound::Closed(code) => {
+                // 🔐 認証・intentの不備は再接続しても直らない
+                if matches!(
+                    code,
+                    4004 | 4010 | 4011 | 4012 | 4013 | 4014
+                ) {
+                    break Err(format!(
                         "Gatewayが接続を拒否しました（コード {}）。\
                          トークンとintentの設定を確認してください。",
                         code
@@ -4190,285 +5406,167 @@ fn gateway_once(
                     session.id = None;
                     session.sequence = None;
                 }
-                return Ok(true);
+                break Ok(true);
             }
-            tungstenite::Message::Text(text) => {
-                let parsed: serde_json::Value =
-                    match serde_json::from_str(&text) {
-                        Ok(parsed) => parsed,
-                        Err(_) => continue,
-                    };
-                let packet = from_serde(&parsed);
-                let op =
-                    field(&packet, "op").as_num().unwrap_or(-1.0)
-                        as i64;
-                if let Some(seq) = field(&packet, "s").as_num() {
-                    session.sequence = Some(seq as i64);
+        };
+        let parsed: serde_json::Value =
+            match serde_json::from_str(&text) {
+                Ok(parsed) => parsed,
+                Err(_) => continue,
+            };
+        let packet = from_serde(&parsed);
+        let op =
+            field(&packet, "op").as_num().unwrap_or(-1.0) as i64;
+        if let Some(seq) = field(&packet, "s").as_num() {
+            session.sequence = Some(seq as i64);
+        }
+        let data = field(&packet, "d");
+        match op {
+            // 💡 HELLO: identify/resumeを送る
+            // 💡 （heartbeatは受信スレッドが既に回している）
+            10 => {
+                let payload = identify_payload(bot, token, session);
+                if outbound_tx
+                    .send(to_serde(&payload).to_string())
+                    .is_err()
+                {
+                    break Ok(true);
                 }
-                let data = field(&packet, "d");
-                match op {
-                    // 💡 HELLO: heartbeat間隔を受けてidentify/resume
-                    10 => {
-                        let interval_ms =
-                            field(&data, "heartbeat_interval")
-                                .as_num()
-                                .unwrap_or(40000.0);
-                        heartbeat_interval = Duration::from_millis(
-                            interval_ms as u64,
+            }
+            // 💡 再接続要求
+            7 => break Ok(true),
+            // 💡 無効なセッション
+            9 => {
+                if !data.truthy() {
+                    session.id = None;
+                    session.sequence = None;
+                    session.resume_url = None;
+                    shared.sequence.store(-1, Ordering::SeqCst);
+                }
+                break Ok(true);
+            }
+            // 💡 イベント
+            0 => {
+                let event = field_text(&packet, "t");
+                match event.as_str() {
+                    "READY" => {
+                        session.id = Some(field_text(
+                            &data,
+                            "session_id",
+                        ));
+                        let resume_url = field_text(
+                            &data,
+                            "resume_gateway_url",
                         );
-                        next_heartbeat =
-                            Instant::now() + heartbeat_interval;
-                        heartbeat_acked = true;
-                        let payload = if let (Some(id), Some(seq)) =
-                            (&session.id, session.sequence)
-                        {
-                            obj(vec![
-                                ("op", Value::Num(6.0)),
-                                (
-                                    "d",
-                                    obj(vec![
-                                        ("token", text_value(token)),
-                                        (
-                                            "session_id",
-                                            text_value(id),
-                                        ),
-                                        (
-                                            "seq",
-                                            Value::Num(seq as f64),
-                                        ),
-                                    ]),
-                                ),
-                            ])
-                        } else {
-                            let bot_decl = field(&bot.vm.ir, "bot");
-                            let status =
-                                field_text(&bot_decl, "presence_status");
-                            let activity_text =
-                                field_text(&bot_decl, "presence_text");
-                            let activity_kind = field_text(
-                                &bot_decl,
-                                "presence_activity",
+                        if valid_gateway_url(&resume_url) {
+                            session.resume_url = Some(resume_url);
+                        }
+                        session.established = true;
+                        println!("Discordへ接続しました。");
+                        bot.on_ready(&data);
+                    }
+                    "RESUMED" => {
+                        session.established = true;
+                        println!("Discordへ再接続しました。");
+                    }
+                    "GUILD_CREATE" => {
+                        bot.on_guild_create(&data);
+                    }
+                    "GUILD_MEMBERS_CHUNK" => {
+                        bot.on_members_chunk(&data);
+                    }
+                    "GUILD_DELETE" => {
+                        let guild_id = field_text(&data, "id");
+                        if guild_delete_unavailable(&data) {
+                            // 💡 一時障害では退出として扱わない
+                            // 💡 （キャッシュもguild_leaveも保つ）
+                            bot.unavailable_guilds
+                                .insert(guild_id.clone());
+                            eprintln!(
+                                "警告: サーバー {} が一時的に\
+                                 利用できません。",
+                                guild_id
                             );
-                            let activity_type = match activity_kind
-                                .as_str()
-                            {
-                                "streaming" => 1,
-                                "listening" => 2,
-                                "watching" => 3,
-                                "competing" => 5,
-                                _ => 0,
-                            };
-                            let activities =
-                                if activity_text.is_empty() {
-                                    Value::list(Vec::new())
-                                } else {
-                                    Value::list(vec![obj(vec![
-                                        (
-                                            "name",
-                                            text_value(
-                                                &activity_text,
-                                            ),
-                                        ),
-                                        (
-                                            "type",
-                                            Value::Num(
-                                                activity_type as f64,
-                                            ),
-                                        ),
-                                    ])])
-                                };
-                            obj(vec![
-                                ("op", Value::Num(2.0)),
-                                (
-                                    "d",
-                                    obj(vec![
-                                        ("token", text_value(token)),
-                                        (
-                                            "intents",
-                                            Value::Num(
-                                                intents_bits(
-                                                    &bot.vm.ir.clone(),
-                                                )
-                                                    as f64,
-                                            ),
-                                        ),
-                                        (
-                                            "properties",
-                                            obj(vec![
-                                                (
-                                                    "os",
-                                                    text_value(
-                                                        std::env::consts::OS,
-                                                    ),
-                                                ),
-                                                (
-                                                    "browser",
-                                                    text_value(
-                                                        "sabalang-rust",
-                                                    ),
-                                                ),
-                                                (
-                                                    "device",
-                                                    text_value(
-                                                        "sabalang-rust",
-                                                    ),
-                                                ),
-                                            ]),
-                                        ),
-                                        (
-                                            "presence",
-                                            obj(vec![
-                                                (
-                                                    "status",
-                                                    text_value(
-                                                        if status
-                                                            .is_empty()
-                                                        {
-                                                            "online"
-                                                        } else {
-                                                            &status
-                                                        },
-                                                    ),
-                                                ),
-                                                (
-                                                    "activities",
-                                                    activities,
-                                                ),
-                                                (
-                                                    "afk",
-                                                    Value::Bool(false),
-                                                ),
-                                            ]),
-                                        ),
-                                    ]),
-                                ),
-                            ])
-                        };
-                        socket
-                            .send(tungstenite::Message::Text(
-                                to_serde(&payload)
-                                    .to_string()
-                                    .into(),
-                            ))
-                            .map_err(|error| {
-                                format!(
-                                    "identifyを送れません: {}",
-                                    error
-                                )
-                            })?;
-                        identified = true;
-                    }
-                    // 💡 heartbeat要求
-                    1 => {
-                        let payload = obj(vec![
-                            ("op", Value::Num(1.0)),
-                            (
-                                "d",
-                                session
-                                    .sequence
-                                    .map(|seq| {
-                                        Value::Num(seq as f64)
-                                    })
-                                    .unwrap_or(Value::Null),
-                            ),
-                        ]);
-                        let _ = socket.send(
-                            tungstenite::Message::Text(
-                                to_serde(&payload)
-                                    .to_string()
-                                    .into(),
-                            ),
-                        );
-                    }
-                    // 💡 再接続要求
-                    7 => return Ok(true),
-                    // 💡 無効なセッション
-                    9 => {
-                        if !data.truthy() {
-                            session.id = None;
-                            session.sequence = None;
-                            session.resume_url = None;
+                        } else {
+                            bot.cleanup_guild_cache(&guild_id);
+                            bot.on_generic_event(&event, &data);
                         }
-                        return Ok(true);
                     }
-                    // 💡 heartbeatのack
-                    11 => {
-                        heartbeat_acked = true;
+                    "GUILD_ROLE_CREATE" | "GUILD_ROLE_UPDATE"
+                    | "GUILD_ROLE_DELETE" => {
+                        bot.update_cache_for_event(&event, &data);
+                        bot.on_guild_role(&event, &data);
+                        bot.on_generic_event(&event, &data);
                     }
-                    // 💡 イベント
-                    0 => {
-                        let event = field_text(&packet, "t");
-                        match event.as_str() {
-                            "READY" => {
-                                session.id = Some(field_text(
-                                    &data,
-                                    "session_id",
-                                ));
-                                let resume_url = field_text(
-                                    &data,
-                                    "resume_gateway_url",
-                                );
-                                if valid_gateway_url(&resume_url) {
-                                    session.resume_url =
-                                        Some(resume_url);
-                                }
-                                println!(
-                                    "Discordへ接続しました。"
-                                );
-                                bot.on_ready(&data);
-                            }
-                            "RESUMED" => {
-                                println!(
-                                    "Discordへ再接続しました。"
-                                );
-                            }
-                            "GUILD_CREATE" => {
-                                bot.on_guild_create(&data);
-                            }
-                            "GUILD_ROLE_CREATE"
-                            | "GUILD_ROLE_UPDATE"
-                            | "GUILD_ROLE_DELETE" => {
-                                bot.on_guild_role(&event, &data);
-                                bot.on_generic_event(&event, &data);
-                            }
-                            "GUILD_MEMBER_UPDATE" => {
-                                bot.on_guild_member_update(&data);
-                                bot.on_generic_event(&event, &data);
-                            }
-                            "MESSAGE_CREATE" => {
-                                bot.on_message(&data);
-                            }
-                            "INTERACTION_CREATE" => {
-                                bot.on_interaction(&data);
-                            }
-                            "GUILD_DELETE"
-                            | "GUILD_MEMBER_ADD"
-                            | "GUILD_MEMBER_REMOVE"
-                            | "MESSAGE_UPDATE"
-                            | "MESSAGE_DELETE"
-                            | "MESSAGE_DELETE_BULK"
-                            | "VOICE_STATE_UPDATE"
-                            | "THREAD_CREATE"
-                            | "THREAD_UPDATE"
-                            | "THREAD_DELETE"
-                            | "INVITE_CREATE"
-                            | "INVITE_DELETE"
-                            | "CHANNEL_CREATE"
-                            | "CHANNEL_UPDATE"
-                            | "CHANNEL_DELETE"
-                            | "MESSAGE_REACTION_ADD"
-                            | "MESSAGE_REACTION_REMOVE" => {
-                                bot.on_generic_event(&event, &data);
-                            }
-                            _ => {}
+                    "GUILD_MEMBER_UPDATE" => {
+                        bot.update_cache_for_event(&event, &data);
+                        bot.on_guild_member_update(&data);
+                        bot.on_generic_event(&event, &data);
+                    }
+                    "GUILD_MEMBER_ADD" | "GUILD_MEMBER_REMOVE"
+                    | "CHANNEL_CREATE" | "CHANNEL_UPDATE"
+                    | "CHANNEL_DELETE" | "THREAD_CREATE"
+                    | "THREAD_UPDATE" | "THREAD_DELETE" => {
+                        bot.update_cache_for_event(&event, &data);
+                        bot.on_generic_event(&event, &data);
+                    }
+                    "GUILD_UPDATE" | "GUILD_EMOJIS_UPDATE"
+                    | "GUILD_STICKERS_UPDATE"
+                    | "PRESENCE_UPDATE" => {
+                        bot.update_cache_for_event(&event, &data);
+                    }
+                    "MESSAGE_CREATE" => {
+                        bot.on_message(&data);
+                    }
+                    "INTERACTION_CREATE" => {
+                        // 💡 応答期限は受信時点から数えるため、
+                        // 💡 処理開始前に自動deferを仕掛ける
+                        let kind = field(&data, "type")
+                            .as_num()
+                            .unwrap_or(0.0) as i64;
+                        if matches!(kind, 2 | 3 | 5) {
+                            let state = Arc::new(AtomicU8::new(
+                                AUTO_DEFER_PENDING,
+                            ));
+                            bot.start_auto_defer(
+                                &field_text(&data, "id"),
+                                &field_text(&data, "token"),
+                                state.clone(),
+                            );
+                            bot.next_auto_defer = Some(state);
                         }
+                        bot.on_interaction(&data);
+                    }
+                    "MESSAGE_UPDATE" | "MESSAGE_DELETE"
+                    | "MESSAGE_DELETE_BULK"
+                    | "VOICE_STATE_UPDATE" | "INVITE_CREATE"
+                    | "INVITE_DELETE" | "MESSAGE_REACTION_ADD"
+                    | "MESSAGE_REACTION_REMOVE" => {
+                        bot.on_generic_event(&event, &data);
                     }
                     _ => {}
                 }
             }
             _ => {}
         }
+        // 💡 イベント処理中に届いた連番も取り込む
+        let latest = shared.sequence.load(Ordering::SeqCst);
+        if latest >= 0 {
+            session.sequence = Some(latest);
+        }
+        continue 'connection;
+    };
+    // 💡 受信スレッドを止めてから戻る（送信口も外す）
+    shared.stop.store(true, Ordering::SeqCst);
+    bot.state.borrow_mut().presence_tx = None;
+    bot.gateway_tx = None;
+    drop(outbound_tx);
+    let _ = io_thread.join();
+    let latest = shared.sequence.load(Ordering::SeqCst);
+    if latest >= 0 && session.id.is_some() {
+        session.sequence = Some(latest);
     }
+    result
 }
 
 // 📌 入口
@@ -4541,7 +5639,7 @@ fn main() {
         .map(PathBuf::from);
     let mut vm = match Vm::new_with_shared(
         ir,
-        store_path,
+        store_path.clone(),
         shared_store_path,
     ) {
         Ok(vm) => vm,
@@ -4579,6 +5677,21 @@ fn main() {
     vm.host = Some(Rc::new(RefCell::new(LiveHost {
         state: state.clone(),
     })));
+    // 💡 音声イベント連番の保存先（明示指定がなければ
+    // 💡 保存先ファイルの隣に置く。どちらもなければ保持しない）
+    let voice_seq_path = env::var_os("SABA_VOICE_SEQ_PATH")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            store_path.as_ref().map(|path| {
+                let mut name = path
+                    .file_name()
+                    .map(|name| name.to_os_string())
+                    .unwrap_or_default();
+                name.push(".voice-seq");
+                path.with_file_name(name)
+            })
+        });
     let mut bot = Bot {
         vm,
         state,
@@ -4591,22 +5704,48 @@ fn main() {
         owner_ids,
         voice_rx: None,
         voice_used: None,
+        commands_registered: false,
+        schedules_initialized: false,
+        unavailable_guilds: std::collections::HashSet::new(),
+        chunk_requested: std::collections::HashSet::new(),
+        gateway_tx: None,
+        voice_refreshing: HashMap::new(),
+        voice_last_seq: 0,
+        voice_seq_path,
+        next_auto_defer: None,
     };
     let mut session = Session {
         id: None,
         resume_url: None,
         sequence: None,
+        established: false,
     };
     let mut backoff = Duration::from_secs(1);
     loop {
         match gateway_once(&mut bot, &token, &mut session) {
             Ok(true) => {
+                // 💡 成立していた接続は待ち時間を戻す
+                let (delay, next) =
+                    reconnect_delay(backoff, session.established);
                 eprintln!(
                     "Gatewayへ再接続します（{}秒後）。",
-                    backoff.as_secs()
+                    delay.as_secs()
                 );
-                std::thread::sleep(backoff);
-                backoff = (backoff * 2).min(Duration::from_secs(30));
+                // 💡 待ち時間中も定時実行とリマインダーは回す
+                let deadline = Instant::now() + delay;
+                while Instant::now() < deadline {
+                    bot.fire_schedules();
+                    bot.fire_reminders();
+                    bot.drain_voice_events();
+                    let remaining =
+                        deadline.saturating_duration_since(
+                            Instant::now(),
+                        );
+                    std::thread::sleep(
+                        remaining.min(Duration::from_millis(200)),
+                    );
+                }
+                backoff = next;
             }
             Ok(false) => return,
             Err(message) => exit_with_error(&message),
@@ -4642,6 +5781,20 @@ mod tests {
     fn silent_true_sets_suppress_notifications() {
         let body = message_body(&action(Some(true)));
         assert_eq!(field(&body, "flags").as_num(), Some(4096.0));
+    }
+
+    #[test]
+    fn audit_reason_is_percent_encoded() {
+        // 💡 日本語の理由がヘッダ値として通るASCIIだけになること
+        let encoded = encode_audit_reason("一時VCが空になったため");
+        assert!(encoded.is_ascii());
+        assert_eq!(
+            encoded,
+            "%E4%B8%80%E6%99%82VC%E3%81%8C%E7%A9%BA%E3%81%AB\
+             %E3%81%AA%E3%81%A3%E3%81%9F%E3%81%9F%E3%82%81"
+        );
+        assert_eq!(encode_audit_reason("a b/c"), "a%20b%2Fc");
+        assert_eq!(encode_audit_reason("plain-_.~"), "plain-_.~");
     }
 
     #[test]
@@ -5748,4 +6901,194 @@ mod tests {
             );
         }
     }
+    // 🧪 再接続の待ち時間（成立でリセット、失敗で延長）
+    #[test]
+    fn reconnect_delay_resets_after_established() {
+        let (delay, next) =
+            reconnect_delay(Duration::from_secs(16), true);
+        assert_eq!(delay, Duration::from_secs(1));
+        assert_eq!(next, Duration::from_secs(2));
+        let (delay, next) =
+            reconnect_delay(Duration::from_secs(16), false);
+        assert_eq!(delay, Duration::from_secs(16));
+        assert_eq!(next, Duration::from_secs(30));
+        let (delay, _) =
+            reconnect_delay(Duration::from_secs(30), false);
+        assert_eq!(delay, Duration::from_secs(30));
+    }
+
+    // 🧪 認証エラーだけ再接続を止める
+    #[test]
+    fn fatal_rest_error_only_for_auth() {
+        assert!(fatal_rest_error(
+            "Discord APIエラー（GET 401）: Unauthorized"
+        ));
+        assert!(!fatal_rest_error(
+            "Discord APIエラー（GET 503）: unavailable"
+        ));
+        assert!(!fatal_rest_error(
+            "Discord APIへ接続できません: timeout"
+        ));
+    }
+
+    // 🧪 GUILD_DELETEの一時障害判定
+    #[test]
+    fn guild_delete_unavailable_is_detected() {
+        let outage = obj(vec![
+            ("id", text_value("123")),
+            ("unavailable", Value::Bool(true)),
+        ]);
+        assert!(guild_delete_unavailable(&outage));
+        let left = obj(vec![("id", text_value("123"))]);
+        assert!(!guild_delete_unavailable(&left));
+    }
+
+    // 🧪 音声連番の起動時判定（過去分の再送防止）
+    #[test]
+    fn voice_catchup_skips_past_events() {
+        // 💡 保存なし: 過去分は届けない
+        assert_eq!(voice_catchup(None, 42), (42, None));
+        // 💡 保存あり: 未配信分だけ届ける
+        assert_eq!(
+            voice_catchup(Some(40), 42),
+            (42, Some(40))
+        );
+        // 💡 連番が戻った: サイドカー再起動として届けない
+        assert_eq!(voice_catchup(Some(40), 3), (3, None));
+    }
+
+    // 🧪 音声連番の保存と読み戻し
+    #[test]
+    fn voice_seq_round_trip() {
+        let path = std::env::temp_dir().join(format!(
+            "saba-voice-seq-test-{}.txt",
+            std::process::id()
+        ));
+        let saved = Some(path.clone());
+        voice_seq_save(&saved, 123);
+        assert_eq!(voice_seq_load(&saved), Some(123));
+        let _ = fs::remove_file(&path);
+        assert_eq!(voice_seq_load(&None), None);
+    }
+
+    // 🧪 メンバーキャッシュの増減と部分更新
+    #[test]
+    fn member_cache_upsert_and_remove() {
+        let guild = obj(vec![
+            ("id", text_value("999")),
+            ("members", Value::list(Vec::new())),
+            ("member_count", Value::Num(1.0)),
+        ]);
+        let member = obj(vec![
+            (
+                "user",
+                obj(vec![
+                    ("id", text_value("111")),
+                    ("username", text_value("alice")),
+                ]),
+            ),
+            ("roles", Value::list(vec![text_value("222")])),
+            ("joined_at", text_value("2026-01-01T00:00:00Z")),
+        ]);
+        assert!(upsert_member(&guild, &member));
+        // 💡 部分更新（ロール変更）で名前と参加日時を保つ
+        let update = obj(vec![
+            (
+                "user",
+                obj(vec![("id", text_value("111"))]),
+            ),
+            ("roles", Value::list(vec![text_value("333")])),
+            ("guild_id", text_value("999")),
+        ]);
+        assert!(!upsert_member(&guild, &update));
+        let members = list_field(&guild, "members");
+        assert_eq!(members.len(), 1);
+        assert_eq!(
+            field_text(&field(&members[0], "user"), "username"),
+            "alice"
+        );
+        assert_eq!(
+            field_text(&members[0], "joined_at"),
+            "2026-01-01T00:00:00Z"
+        );
+        assert_eq!(
+            to_text(&list_field(&members[0], "roles")[0]),
+            "333"
+        );
+        assert!(remove_member(&guild, "111"));
+        assert!(!remove_member(&guild, "111"));
+        assert!(list_field(&guild, "members").is_empty());
+    }
+
+    // 🧪 チャンネル・ロールのリスト更新（改名と削除）
+    #[test]
+    fn guild_list_update_and_remove() {
+        let guild = obj(vec![
+            ("id", text_value("999")),
+            (
+                "channels",
+                Value::list(vec![obj(vec![
+                    ("id", text_value("555")),
+                    ("name", text_value("old")),
+                ])]),
+            ),
+        ]);
+        update_guild_list(
+            &guild,
+            "channels",
+            &obj(vec![
+                ("id", text_value("555")),
+                ("name", text_value("new")),
+            ]),
+            false,
+        );
+        let channels = list_field(&guild, "channels");
+        assert_eq!(channels.len(), 1);
+        assert_eq!(field_text(&channels[0], "name"), "new");
+        update_guild_list(
+            &guild,
+            "channels",
+            &obj(vec![("id", text_value("555"))]),
+            true,
+        );
+        assert!(list_field(&guild, "channels").is_empty());
+    }
+
+    // 🧪 自動deferの権利取りと取り込み
+    #[test]
+    fn auto_defer_claim_and_sync() {
+        let mut interaction = Interaction {
+            id: "1".to_string(),
+            token: "token".to_string(),
+            responded: false,
+            deferred: false,
+            auto_deferred: false,
+            auto_defer_state: Arc::new(AtomicU8::new(
+                AUTO_DEFER_PENDING,
+            )),
+        };
+        // 💡 先に応答の権利を取れば自動deferは発火しない
+        assert!(interaction.claim_first_response());
+        assert_eq!(
+            interaction
+                .auto_defer_state
+                .load(Ordering::SeqCst),
+            AUTO_DEFER_DONE
+        );
+        // 💡 自動defer済みならdeferredとして取り込む
+        let mut deferred = Interaction {
+            id: "2".to_string(),
+            token: "token".to_string(),
+            responded: false,
+            deferred: false,
+            auto_deferred: false,
+            auto_defer_state: Arc::new(AtomicU8::new(
+                AUTO_DEFER_DEFERRED,
+            )),
+        };
+        assert!(!deferred.claim_first_response());
+        assert!(deferred.deferred);
+        assert!(deferred.auto_deferred);
+    }
+
 }
