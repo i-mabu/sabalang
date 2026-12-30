@@ -313,13 +313,20 @@ func runCompilerCLI(args []string) (int, bool) {
 		return cliFormat(args[1:]), true
 	case "sync":
 		return cliSync(args[1:]), true
+	case "test":
+		return cliTest(args[1:]), true
+	case "doctor":
+		return cliDoctor(args[1:]), true
+	case "lsp":
+		return cliLSP(args[1:]), true
 	}
 	// 💡 パスらしくない裸の単語は、打ち間違いとして案内する
 	// 💡 （IRファイルの従来形式は拡張子やパス区切りを含む）
 	if !strings.ContainsAny(args[0], "/\\.") &&
 		!strings.HasPrefix(args[0], "-") {
 		candidates := &pyTuple{items: []interface{}{
-			"check", "compile", "run", "new", "format", "sync"}}
+			"check", "compile", "run", "new", "format", "sync",
+			"test", "doctor", "lsp"}}
 		suggestion, _ := compilerCall(func() interface{} {
 			return fn_errors_suggestion_suffix(
 				pyPosArgs(args[0], candidates))
@@ -359,11 +366,17 @@ func printCompilerHelp() {
 	fmt.Println("  sync <file.saba> [--dry-run]")
 	fmt.Println("                               " +
 		"コマンド登録だけを同期する")
+	fmt.Println("  test [file.saba|フォルダ]    " +
+		"偽Discordで動作確認する（接続しない）")
+	fmt.Println("  doctor [file.saba]           " +
+		"環境と設定を診断する（接続しない）")
+	fmt.Println("  lsp                          " +
+		"エディタ向け言語サーバーを起動する（stdio）")
 	fmt.Println("  --version                    版番号を表示する")
 	fmt.Println()
 	fmt.Println("実接続では環境変数DISCORD_TOKENにBotトークンを" +
 		"設定してください。")
-	fmt.Println("test・doctor・lsp 等は" +
+	fmt.Println("reference・import-store 等は" +
 		"Python版（pipx install sabalang）が担います。")
 }
 
