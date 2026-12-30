@@ -22,15 +22,6 @@
         "isDefault": true
       },
       "problemMatcher": []
-    },
-    {
-      "label": "SabaLang: VSIX作成",
-      "type": "shell",
-      "command": "python3 scripts/package_vscode.py",
-      "windows": {
-        "command": "py scripts/package_vscode.py"
-      },
-      "problemMatcher": []
     }
   ]
 }

@@ -89,7 +89,7 @@ python3 -m pip --version
 実Discordへ接続できる形で入れるおすすめは `pipx` です。
 
 ```bash
-pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.37.0"
+pipx install "sabalang[discord] @ git+https://github.com/sabalang/sabalang.git@v0.37.0"
 
 > PyPIとVS Codeマーケットプレイスへの公開準備は整えたが、公開そのものはまだ行っていない。手順は [PUBLISHING.md](PUBLISHING.md)。公開後は `pipx install "sabalang[discord]"` と `code --install-extension i-mabu.sabalang` で導入できる。
 saba --version
@@ -98,7 +98,7 @@ saba --version
 `uv` を使っている場合は次でも同じです。
 
 ```bash
-uv tool install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.37.0"
+uv tool install "sabalang[discord] @ git+https://github.com/sabalang/sabalang.git@v0.37.0"
 ```
 
 リポジトリを手元に置いて開発する場合は、仮想環境の中で次を使います。
@@ -3274,19 +3274,20 @@ saba lsp
 
 ## エディタ支援（VS Code）
 
-VS Code拡張を [`editors/vscode/`](editors/vscode/README.md) に
+VS Code拡張を [sabalang/vscode-sabalang](https://github.com/sabalang/vscode-sabalang) に
 用意しています。シンタックスハイライト、スニペット、補完、ホバー、
 診断、フォーマッタ、ドキュメントシンボルが使えます。補完・診断・
 整形は本体の言語サーバー（`saba lsp`）を使い、Discordへは
 接続せず、トークンなどの秘密値は読みも表示もしません。
 
-現時点ではマーケットプレイスへ公開していないため、リポジトリから
+現時点ではマーケットプレイスへ公開していないため、拡張リポジトリから
 VSIXを作って導入します。先にSabaLang本体を導入し、
 `saba --version` が実行できる状態にしてください。
 
 ```bash
-python3 scripts/package_vscode.py
-code --install-extension dist/sabalang-vscode-0.1.0.vsix
+git clone https://github.com/sabalang/vscode-sabalang.git
+cd vscode-sabalang && python3 scripts/package_vscode.py
+code --install-extension dist/sabalang-vscode-0.3.0.vsix
 ```
 
 ## プレイグラウンド（ブラウザ）

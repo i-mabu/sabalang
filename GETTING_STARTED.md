@@ -45,7 +45,7 @@ Windows:
 ```powershell
 py -m pip install --user pipx
 py -m pipx ensurepath
-pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.37.0"
+pipx install "sabalang[discord] @ git+https://github.com/sabalang/sabalang.git@v0.37.0"
 ```
 
 macOS / Linux:
@@ -53,13 +53,13 @@ macOS / Linux:
 ```bash
 python3 -m pip install --user pipx
 python3 -m pipx ensurepath
-pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.37.0"
+pipx install "sabalang[discord] @ git+https://github.com/sabalang/sabalang.git@v0.37.0"
 ```
 
 With `uv`, the equivalent is:
 
 ```bash
-uv tool install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.37.0"
+uv tool install "sabalang[discord] @ git+https://github.com/sabalang/sabalang.git@v0.37.0"
 ```
 
 Without `pipx` or `uv`, use a virtual environment.
@@ -69,7 +69,7 @@ Windows:
 ```powershell
 py -m venv .venv
 .venv\Scripts\Activate.ps1
-python -m pip install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.37.0"
+python -m pip install "sabalang[discord] @ git+https://github.com/sabalang/sabalang.git@v0.37.0"
 ```
 
 macOS / Linux:
@@ -77,7 +77,7 @@ macOS / Linux:
 ```bash
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.37.0"
+python -m pip install "sabalang[discord] @ git+https://github.com/sabalang/sabalang.git@v0.37.0"
 ```
 
 If you downloaded the wheel (`.whl`) from a GitHub Release, you can
@@ -101,7 +101,7 @@ run `saba check bot.saba` and `saba test .` before reconnecting.
 With `pipx`, the equivalent of the install command above is:
 
 ```bash
-pipx install --force "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.37.0"
+pipx install --force "sabalang[discord] @ git+https://github.com/sabalang/sabalang.git@v0.37.0"
 ```
 
 When you download a wheel and `SHA256SUMS` from a GitHub Release,
@@ -162,7 +162,7 @@ saba run --dry-run bot.saba --command ping
 
 If you use VS Code, an extension with highlighting, snippets,
 completion, hover, diagnostics, and formatting is in
-[`editors/vscode/`](editors/vscode/README.md). It is not on the
+[sabalang/vscode-sabalang](https://github.com/sabalang/vscode-sabalang). It is not on the
 Marketplace yet; build a VSIX from the repository and install it
 with `code --install-extension`.
 

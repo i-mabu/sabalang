@@ -24,8 +24,8 @@ python -m venv .venv
 Windowsでは `.venv/bin/` の代わりに `.venv/Scripts/python.exe` と
 `.venv/Scripts/saba.exe` を使ってください。
 
-VS Code拡張は `editors/vscode/` にあり、npm依存はありません。
-そのフォルダで `npm test` を回し、VSIXは
+VS Code拡張は専用リポジトリ `sabalang/vscode-sabalang` にあり、
+npm依存はありません。そのリポジトリで `npm test` を回し、VSIXは
 `python3 scripts/package_vscode.py` で作ります。マーケット
 プレイス公開は別の判断とし、変更のついでに公開しないでください。
 

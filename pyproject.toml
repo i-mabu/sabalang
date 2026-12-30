@@ -30,10 +30,10 @@ classifiers = [
 
 [project.urls]
 Homepage = "https://sabalang.vercel.app"
-Repository = "https://github.com/i-mabu/sabalang"
-Documentation = "https://github.com/i-mabu/sabalang/blob/main/GETTING_STARTED.md"
-Issues = "https://github.com/i-mabu/sabalang/issues"
-Changelog = "https://github.com/i-mabu/sabalang/blob/main/CHANGELOG.md"
+Repository = "https://github.com/sabalang/sabalang"
+Documentation = "https://github.com/sabalang/sabalang/blob/main/GETTING_STARTED.md"
+Issues = "https://github.com/sabalang/sabalang/issues"
+Changelog = "https://github.com/sabalang/sabalang/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 # 💡 discord.py 2.7.1のvoice extraはPyNaCl<1.6とdaveyを要求します。
