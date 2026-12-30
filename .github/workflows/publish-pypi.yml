@@ -5,6 +5,11 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "公開する版タグ（vX.Y.Z）"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -34,16 +39,17 @@ jobs:
             pyproject.toml
             requirements.lock.txt
 
-      # 💡 タグ公開では版の食い違いを止める
+      # 💡 タグ公開・手動公開とも版の食い違いを止める
       - name: Check version matches tag
-        if: github.ref_type == 'tag'
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           python - <<'PY'
           import os, tomllib
           version = tomllib.load(open("pyproject.toml", "rb"))["project"]["version"]
-          assert os.environ["TAG"] == f"v{version}"
+          tag = os.environ["TAG"]
+          assert tag == f"v{version}", f"tag {tag} != pyproject version {version}"
+          print(f"version ok: {tag}")
           PY
 
       - name: Install

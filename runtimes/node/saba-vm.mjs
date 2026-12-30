@@ -1332,7 +1332,7 @@ export async function delegateVoiceAction(action, {
         "Content-Type": "application/json",
         Accept: "application/json",
         Authorization: `Bearer ${config.token}`,
-        "User-Agent": "SabaLang/0.37.0",
+        "User-Agent": "SabaLang/0.37.1",
       },
       body: JSON.stringify(payload),
       redirect: "error",
@@ -1383,7 +1383,7 @@ export async function fetchVoiceEvents(since = 0, {
         headers: {
           Accept: "application/json",
           Authorization: `Bearer ${config.token}`,
-          "User-Agent": "SabaLang/0.37.0",
+          "User-Agent": "SabaLang/0.37.1",
         },
         redirect: "error",
       });
@@ -1436,7 +1436,7 @@ export function syncVoiceSidecarRequest(action, environ, line = 1) {
         "Content-Type": "application/json",
         Accept: "application/json",
         Authorization: `Bearer ${config.token}`,
-        "User-Agent": "SabaLang/0.37.0",
+        "User-Agent": "SabaLang/0.37.1",
       },
       body: JSON.stringify(payload),
       // 💡 文字起こしは最長録音でも終わるまで待つ
@@ -1833,7 +1833,7 @@ function prepareHttpRequest(method, url, options, bot, environ, line) {
   }
   const headers = cleanHttpHeaders(opts.headers, line);
   Object.assign(headers, envHttpHeaders(opts, environ, line));
-  headers["User-Agent"] ??= "SabaLang/0.37.0";
+  headers["User-Agent"] ??= "SabaLang/0.37.1";
   headers.Accept ??= "application/json, text/plain, */*";
   let body = null;
   if ("json" in opts && "body" in opts) {

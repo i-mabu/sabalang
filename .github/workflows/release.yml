@@ -68,14 +68,7 @@ jobs:
           import glob, tarfile, zipfile
           wheels = glob.glob("dist/*.whl")
           sdists = glob.glob("dist/*.tar.gz")
-          vsixes = glob.glob("dist/*.vsix")
           assert len(wheels) == 1 and len(sdists) == 1, (wheels, sdists)
-          assert len(vsixes) == 1, vsixes
-          vsix_names = zipfile.ZipFile(vsixes[0]).namelist()
-          for needed in ("extension.vsixmanifest",
-                         "extension/package.json",
-                         "extension/src/extension.js"):
-              assert needed in vsix_names, needed
           wheel_names = zipfile.ZipFile(wheels[0]).namelist()
           for needed in ("sabalang/__init__.py", "sabalang/cli.py",
                          "sabalang/lsp.py", "sabalang/reference.py",
@@ -87,7 +80,7 @@ jobs:
           for suffix in ("/pyproject.toml", "/README.md", "/LICENSE",
                          "/src/sabalang/cli.py", "/CHANGELOG.md"):
               assert any(n.endswith(suffix) for n in sdist_names), suffix
-          print("artifacts ok:", wheels[0], sdists[0], vsixes[0])
+          print("artifacts ok:", wheels[0], sdists[0])
           PY
 
       # 📝 本文はMisskey形式（Note / General / Verification / Assets）
@@ -101,7 +94,7 @@ jobs:
           version = tag.lstrip("v")
           text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
           match = re.search(
-              rf"^## v?{re.escape(version)}\b.*?(?=^## |\Z)", text, re.M | re.S
+              rf"^## \[?v?{re.escape(version)}\]?\b.*?(?=^## |\Z)", text, re.M | re.S
           )
           section = match.group(0).strip() if match else ""
           assert section, f"CHANGELOG.md に {tag} の節がありません"
@@ -113,18 +106,18 @@ jobs:
               "実サーバーでの目視確認は未実施で、各Botへの反映は"
               "Bot側で別途行います\n"
               "- Enhance: PyPIとVS Codeマーケットプレイスへは"
-              "公開していません。wheelとVSIXをダウンロードして"
-              "導入してください\n\n"
+              "公開していません。wheelをダウンロードして導入し、"
+              "VS Code拡張は sabalang/vscode-sabalang のReleaseから"
+              "VSIXを入手してください\n\n"
               "### General\n\n" + body + "\n\n"
               "### Verification\n\n"
               "- Enhance: リリース作成時に全テストとサンプル検査を"
               "実行しています\n"
-              "- Enhance: wheel・sdist・VSIXの中身とSHA256SUMSを"
+              "- Enhance: wheel・sdistの中身とSHA256SUMSを"
               "検証しています\n\n"
               "### Assets\n\n"
               "- wheel（`sabalang-" + version + "-py3-none-any.whl`）\n"
               "- sdist（`sabalang-" + version + ".tar.gz`）\n"
-              "- VS Code拡張VSIX（`sabalang-vscode-*.vsix`）\n"
               "- `SHA256SUMS`\n"
           )
           pathlib.Path("release-notes.md").write_text(
@@ -140,11 +133,11 @@ jobs:
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/*.whl dist/*.tar.gz \
-              dist/*.vsix dist/SHA256SUMS --clobber
+              dist/SHA256SUMS --clobber
             gh release edit "$TAG" --title "$TAG" \
               --notes-file release-notes.md
           else
             gh release create "$TAG" dist/*.whl dist/*.tar.gz \
-              dist/*.vsix dist/SHA256SUMS --title "$TAG" \
+              dist/SHA256SUMS --title "$TAG" \
               --notes-file release-notes.md
           fi
