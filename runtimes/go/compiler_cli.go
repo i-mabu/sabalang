@@ -325,6 +325,10 @@ func runCompilerCLI(args []string) (int, bool) {
 		return cliVoiceSidecar(args[1:]), true
 	case "migrate-store":
 		return cliMigrateStore(args[1:]), true
+	case "reference":
+		return cliReference(args[1:]), true
+	case "import-store":
+		return cliImportStore(args[1:]), true
 	}
 	// 💡 パスらしくない裸の単語は、打ち間違いとして案内する
 	// 💡 （IRファイルの従来形式は拡張子やパス区切りを含む）
@@ -332,8 +336,9 @@ func runCompilerCLI(args []string) (int, bool) {
 		!strings.HasPrefix(args[0], "-") {
 		candidates := &pyTuple{items: []interface{}{
 			"check", "compile", "recompile", "new", "test",
-			"doctor", "sync", "format", "lsp", "run",
-			"voice-sidecar", "migrate-store"}}
+			"doctor", "sync", "import-store", "reference",
+			"format", "lsp", "run", "voice-sidecar",
+			"migrate-store"}}
 		suggestion, _ := compilerCall(func() interface{} {
 			return fn_errors_suggestion_suffix(
 				pyPosArgs(args[0], candidates))
@@ -341,8 +346,8 @@ func runCompilerCLI(args []string) (int, bool) {
 		fmt.Fprintf(os.Stderr,
 			"知らないコマンド %s です。%s"+
 				"使えるコマンドは check、compile、recompile、new、"+
-				"test、doctor、sync、format、lsp、run、"+
-				"voice-sidecar、migrate-store です。"+
+				"test、doctor、sync、import-store、reference、"+
+				"format、lsp、run、voice-sidecar、migrate-store です。"+
 				"saba --help で使い方を見られます。\n",
 			args[0], pyStr(suggestion))
 		return 2, true
@@ -389,12 +394,20 @@ func printCompilerHelp() {
 	fmt.Println("  voice-sidecar [--host <host>] [--port <port>]")
 	fmt.Println("                               " +
 		"音声サイドカーを起動する（localhost限定）")
+	fmt.Println("  reference [名前] [--kind <分類>]")
+	fmt.Println("                               " +
+		"組み込み・宣言・文の名前を検索する")
+	fmt.Println("  import-store <file.saba> --from <移行元>")
+	fmt.Println("                               " +
+		"既存JSON / CSV / SQLiteからstoreへ取り込む")
+	fmt.Println("  run <file.saba> --watch       " +
+		"実接続中にソースの変更を読み直す")
 	fmt.Println("  --version                    版番号を表示する")
 	fmt.Println()
 	fmt.Println("実接続では環境変数DISCORD_TOKENにBotトークンを" +
 		"設定してください。")
-	fmt.Println("reference・import-store 等は" +
-		"Python版（pipx install sabalang）が担います。")
+	fmt.Println("全サブコマンドを単体バイナリで使えます" +
+		"（Pythonは不要です）。")
 }
 
 // 💡 エラーを表示して終了コードにする
@@ -488,6 +501,11 @@ func cliRun(args []string) int {
 		return 2
 	}
 	if !strings.HasSuffix(opts.file, ".saba") {
+		if opts.watch {
+			return cliError(&pySabaError{message: "--watch は " +
+				".saba ファイルの実接続のときだけ使えます。" +
+				"IRファイルでは使えません。"})
+		}
 		// 💡 IRファイルでは従来どおり --dry-run だけ受け付ける
 		for name := range opts.seen {
 			if name != "--dry-run" {
@@ -554,7 +572,15 @@ func cliRun(args []string) int {
 		if token == "" {
 			return cliError(&pySabaError{message: tokenMissingMessage})
 		}
-		err = runDiscord(ir, vm, token)
+		if opts.watch {
+			err = runDiscordWatch(ir, vm, token, &watchConfig{
+				entry:   opts.file,
+				program: program,
+				defaultStorePath: watchDefaultStorePath(
+					opts.file)})
+		} else {
+			err = runDiscord(ir, vm, token)
+		}
 	}
 	if err != nil {
 		return cliError(err)

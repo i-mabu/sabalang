@@ -57,10 +57,16 @@ type discordClient struct {
 	voiceStates    map[string]map[string]interface{}
 	presenceSender func(map[string]interface{}) error
 
-	readyDone      bool
-	voiceUsed      *bool
-	voicePolling   bool
-	schedulesOn    bool
+	readyDone    bool
+	voiceUsed    *bool
+	voicePolling bool
+	schedulesOn  bool
+	scheduleStop chan struct{}
+	// 💡 登録済みのサーバー限定コマンド先（watchで消えた分を掃除する）
+	registeredGuilds map[string]bool
+	// 💡 ホットリロード（--watch）の設定。nilなら監視しない
+	watch          *watchConfig
+	watchStarted   bool
 	reminderTimers map[string]*time.Timer
 	ownerOnly      map[string]string
 	pageStates     map[string]*pageState
@@ -98,17 +104,18 @@ func newDiscordClient(ir *IR, vm *VM, token string) *discordClient {
 		token: token, base: discordAPIBase,
 		httpClient: &http.Client{Timeout: 30 * time.Second},
 		ir:         ir, vm: vm, started: time.Now(),
-		done:           make(chan struct{}),
-		guildNames:     map[string]string{},
-		knownGuilds:    map[string]bool{},
-		channels:       map[string]map[string]interface{}{},
-		guildRoles:     map[string]map[string]uint64{},
-		botRoles:       map[string][]string{},
-		guildCache:     map[string]map[string]interface{}{},
-		voiceStates:    map[string]map[string]interface{}{},
-		reminderTimers: map[string]*time.Timer{},
-		ownerOnly:      map[string]string{},
-		pageStates:     map[string]*pageState{},
+		done:             make(chan struct{}),
+		guildNames:       map[string]string{},
+		knownGuilds:      map[string]bool{},
+		channels:         map[string]map[string]interface{}{},
+		guildRoles:       map[string]map[string]uint64{},
+		botRoles:         map[string][]string{},
+		guildCache:       map[string]map[string]interface{}{},
+		voiceStates:      map[string]map[string]interface{}{},
+		reminderTimers:   map[string]*time.Timer{},
+		registeredGuilds: map[string]bool{},
+		ownerOnly:        map[string]string{},
+		pageStates:       map[string]*pageState{},
 		logf: func(format string, args ...interface{}) {
 			fmt.Fprintf(os.Stderr, format+"\n", args...)
 		},
@@ -121,6 +128,12 @@ func newDiscordClient(ir *IR, vm *VM, token string) *discordClient {
 
 // 📌 実接続の入口（トークンが無い・不正なら日本語エラーで止まる）
 func runDiscord(ir *IR, vm *VM, token string) error {
+	return runDiscordWatch(ir, vm, token, nil)
+}
+
+// 💡 ホットリロード付きの実接続（watch が nil なら通常接続）
+func runDiscordWatch(ir *IR, vm *VM, token string,
+	watch *watchConfig) error {
 	if strings.TrimSpace(token) == "" {
 		return fmt.Errorf(
 			"DISCORD_TOKENが設定されていません。" +
@@ -132,6 +145,7 @@ func runDiscord(ir *IR, vm *VM, token string) error {
 		return err
 	}
 	client := newDiscordClient(ir, vm, strings.TrimSpace(token))
+	client.watch = watch
 	defer close(client.done)
 	// 💡 まずRESTでトークンを確かめ、不正なら接続前に止める
 	if err := client.verifyToken(); err != nil {
@@ -815,6 +829,7 @@ func (c *discordClient) onReady(data map[string]interface{}) {
 	c.startVoiceEventPolling()
 	c.startSchedules()
 	c.armPersistedReminders()
+	c.startWatch()
 	c.runSimpleHandler("ready", c.baseContext(nil), &execContext{})
 }
 
@@ -1452,12 +1467,32 @@ func (c *discordClient) registrationPlan() registrationPlan {
 
 // 💡 コマンドを一括登録する（失敗してもBot自体は止めない）
 func (c *discordClient) registerCommands() {
+	if c.registeredGuilds == nil {
+		c.registeredGuilds = map[string]bool{}
+	}
 	plan := c.registrationPlan()
 	path := "/applications/" + url.PathEscape(c.appID) + "/commands"
 	if _, _, err := c.rest("PUT", path, plan.global); err != nil {
 		c.logf("コマンド登録に失敗しました: %v", err)
 	} else {
 		c.logf("コマンドを %d 件登録しました。", len(plan.global))
+	}
+	// 💡 前回登録したサーバーのうち今回は対象でない分は消す
+	// 💡 （watchでguild_idsが外れた場合に古いコマンドを残さない）
+	for guildID := range c.registeredGuilds {
+		if _, exists := plan.guilds[guildID]; exists {
+			continue
+		}
+		guildPath := "/applications/" +
+			url.PathEscape(c.appID) + "/guilds/" +
+			url.PathEscape(guildID) + "/commands"
+		if _, _, err := c.rest("PUT", guildPath,
+			[]interface{}{}); err != nil {
+			c.logf("サーバー %s のコマンド削除に"+
+				"失敗しました: %v", guildID, err)
+			continue
+		}
+		delete(c.registeredGuilds, guildID)
 	}
 	// 💡 サーバー限定コマンドは指定サーバーへだけ登録する
 	for guildID, commands := range plan.guilds {
@@ -1472,6 +1507,7 @@ func (c *discordClient) registerCommands() {
 		}
 		c.logf("サーバー %s へコマンドを %d 件"+
 			"登録しました。", guildID, len(commands))
+		c.registeredGuilds[guildID] = true
 	}
 }
 
@@ -3812,15 +3848,28 @@ func (c *discordClient) startSchedules() {
 		return
 	}
 	c.schedulesOn = true
+	c.scheduleStop = make(chan struct{})
 	for _, sc := range c.ir.Schedules {
 		schedule := sc
-		go c.runScheduleLoop(schedule)
+		go c.runScheduleLoop(schedule, c.scheduleStop)
+	}
+}
+
+// 💡 scheduleを止めて張り直す（ホットリロード用）
+func (c *discordClient) restartSchedules() {
+	if c.scheduleStop != nil {
+		close(c.scheduleStop)
+		c.scheduleStop = nil
+	}
+	c.schedulesOn = false
+	if c.readyDone {
+		c.startSchedules()
 	}
 }
 
 // 💡 schedule1件の待ち合わせ（intervalは周期、dailyは毎日その時刻）
 func (c *discordClient) runScheduleLoop(
-	schedule map[string]interface{}) {
+	schedule map[string]interface{}, stop chan struct{}) {
 	kind := str(schedule, "kind")
 	for {
 		var wait time.Duration
@@ -3852,7 +3901,15 @@ func (c *discordClient) runScheduleLoop(
 		select {
 		case <-c.done:
 			return
+		case <-stop:
+			return
 		case <-time.After(wait):
+		}
+		// 💡 張り直しと競合した場合は旧scheduleを実行しない
+		select {
+		case <-stop:
+			return
+		default:
 		}
 		c.fireSchedule(schedule)
 	}
