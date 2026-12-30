@@ -456,35 +456,3 @@ jobs:
           test "$status" -ne 0
           echo "$output" | grep -q "DISCORD_TOKEN"
 
-  # 📌 VS Code拡張とVSIX作成を確認する
-  vscode-extension:
-    name: vscode extension
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: "22"
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-      # 💡 依存パッケージなしで構文と素性を確認する
-      - name: Test VS Code extension
-        working-directory: editors/vscode
-        run: npm test
-      # 💡 VSIXが作れて中身がそろうこと
-      - name: Build VSIX
-        run: |
-          python scripts/package_vscode.py
-          python - <<'PY'
-          import glob, zipfile
-          files = glob.glob("dist/*.vsix")
-          assert len(files) == 1, files
-          names = zipfile.ZipFile(files[0]).namelist()
-          for needed in ("extension.vsixmanifest",
-                         "extension/package.json",
-                         "extension/src/extension.js"):
-              assert needed in names, needed
-          print("vsix ok:", files[0])
-          PY

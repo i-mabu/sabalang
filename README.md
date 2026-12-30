@@ -118,7 +118,7 @@ python3 -m pip --version
 For a real Discord connection, `pipx` is recommended:
 
 ```bash
-pipx install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.37.0"
+pipx install "sabalang[discord] @ git+https://github.com/sabalang/sabalang.git@v0.37.0"
 
 > PyPI and VS Code Marketplace publishing is prepared but not done yet; see [PUBLISHING.md](PUBLISHING.md). After publishing, install becomes `pipx install "sabalang[discord]"` and `code --install-extension i-mabu.sabalang`.
 saba --version
@@ -127,7 +127,7 @@ saba --version
 With `uv`, the equivalent is:
 
 ```bash
-uv tool install "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v0.37.0"
+uv tool install "sabalang[discord] @ git+https://github.com/sabalang/sabalang.git@v0.37.0"
 ```
 
 When developing from a local checkout, install inside a virtual
@@ -1044,21 +1044,22 @@ saba recompile bot.saba --to go --out mybot-go
 
 ## Editor support
 
-A VS Code extension lives in
-[`editors/vscode/`](editors/vscode/README.md): syntax highlighting,
+A VS Code extension lives in the separate repository
+[sabalang/vscode-sabalang](https://github.com/sabalang/vscode-sabalang): syntax highlighting,
 snippets, completion, hover, diagnostics, formatting, and document
 symbols, plus commands to check the current file (`saba check`) and
 restart the language server. Completion, hover, diagnostics, and
 formatting use the language server built into SabaLang (`saba lsp`,
 stdio, standard library only); it never connects to Discord and
 never reads or shows secrets such as the token. The extension is
-not on the VS Code Marketplace yet, so build a VSIX from this
-repository, after installing SabaLang itself so that
+not on the VS Code Marketplace yet, so build a VSIX in the
+extension repository, after installing SabaLang itself so that
 `saba --version` works:
 
 ```bash
-python3 scripts/package_vscode.py
-code --install-extension dist/sabalang-vscode-0.1.0.vsix
+git clone https://github.com/sabalang/vscode-sabalang.git
+cd vscode-sabalang && python3 scripts/package_vscode.py
+code --install-extension dist/sabalang-vscode-0.3.0.vsix
 ```
 
 Extension settings: `sabalang.enableLanguageServer` (default
@@ -1211,7 +1212,7 @@ Windows, use `py scripts/dev.py check` instead of `python3`.
 - [Changelog](CHANGELOG.md)
 - [Contributing](CONTRIBUTING.md) /
   [コントリビューション](CONTRIBUTING.ja.md)
-- [VS Code extension](editors/vscode/README.md)
+- [VS Code extension](https://github.com/sabalang/vscode-sabalang)
 - [Support](SUPPORT.md) / [Security policy](SECURITY.md)
 
 ## License

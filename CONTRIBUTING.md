@@ -24,10 +24,11 @@ python -m venv .venv
 On Windows, use `.venv/Scripts/python.exe` and
 `.venv/Scripts/saba.exe` in place of the `.venv/bin/` paths.
 
-The VS Code extension lives in `editors/vscode/` with no npm
-dependencies. Run `npm test` there, and build a VSIX with
-`python3 scripts/package_vscode.py`. Marketplace publication is a
-separate decision; do not publish from a change.
+The VS Code extension lives in the separate repository
+sabalang/vscode-sabalang with no npm dependencies. Run `npm test`
+there, and build a VSIX with `python3 scripts/package_vscode.py`.
+Marketplace publication is a separate decision; do not publish
+from a change.
 
 - Install and check inside a virtualenv. In a bare environment the
   dependency check would also see tools bundled with the OS or CI

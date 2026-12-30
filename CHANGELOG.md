@@ -13,6 +13,8 @@
   ならない。READY処理前に切断した場合はidentifyからやり直し、
   新セッションの連番を前セッションと混ぜない。
 
+- 🌐 公式サイトとVS Code拡張を専用リポジトリ（`sabalang/sabalang-site`、`sabalang/vscode-sabalang`）へ分離し、本体は `sabalang` 組織へ移管した
+
 - Rust実行系で、Gatewayのresume用連番が受信しただけで進み、
   切断時にキューへ残った未処理イベントが再送されず失われる
   問題を直した。heartbeat用の受信済み連番とresume用の処理済み

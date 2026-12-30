@@ -51,25 +51,28 @@ code --install-extension i-mabu.sabalang
 
 1. [Visual Studio Marketplace](https://marketplace.visualstudio.com/manage)
    で publisher `i-mabu` を作る
-   （`editors/vscode/package.json` の `publisher` と同じ名前）
+   （拡張リポジトリ `sabalang/vscode-sabalang` の `package.json` の
+   `publisher` と同じ名前）
 2. Azure DevOpsで Marketplace への公開権限を持つ
    Personal Access Token（PAT）を発行する
-3. GitHubリポジトリの Settings → Secrets and variables →
-   Actions に `VSCE_PAT` として登録する（値はここだけ）
+3. 拡張リポジトリ `sabalang/vscode-sabalang` の Settings →
+   Secrets and variables → Actions に `VSCE_PAT` として
+   登録する（値はここだけ）
 
 ### 公開のしかた
 
-- Actions →「Publish VS Code extension」→ Run workflow で
-  実行します。拡張テスト→VSIX作成→`vsce publish` の順です
-- 手元から公開する場合は次でも同じです
+- 拡張リポジトリの Actions →「Publish VS Code extension」→
+  Run workflow で実行します。拡張テスト→VSIX作成→
+  `vsce publish` の順です
+- 手元から公開する場合は、拡張リポジトリで次でも同じです
 
 ```bash
 python3 scripts/package_vscode.py
-npx --yes @vscode/vsce publish --packagePath dist/sabalang-vscode-0.1.0.vsix
+npx --yes @vscode/vsce publish --packagePath dist/sabalang-vscode-0.3.0.vsix
 ```
 
-- 拡張の版を上げる場合は `editors/vscode/package.json` の
-  `version` と `editors/vscode/CHANGELOG.md` を更新します
+- 拡張の版を上げる場合は拡張リポジトリの `package.json` の
+  `version` と `CHANGELOG.md` を更新します
 
 ## 公開後の確認
 

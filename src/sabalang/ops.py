@@ -218,7 +218,7 @@ docker compose up -d --build
         "Dockerfile": f"""FROM python:3.12-slim
 WORKDIR /app
 RUN pip install --no-cache-dir \\
-    "sabalang[discord] @ git+https://github.com/i-mabu/sabalang.git@v{saba_version}"
+    "sabalang[discord] @ git+https://github.com/sabalang/sabalang.git@v{saba_version}"
 COPY bot.saba ./bot.saba
 RUN mkdir -p /app/data
 VOLUME ["/app/data"]

@@ -240,7 +240,7 @@ func (c *discordClient) rest(method, path string,
 		}
 		req.Header.Set("Authorization", "Bot "+c.token)
 		req.Header.Set("User-Agent", "DiscordBot "+
-			"(https://github.com/i-mabu/sabalang, go-runtime)")
+			"(https://github.com/sabalang/sabalang, go-runtime)")
 		if payload != nil {
 			req.Header.Set("Content-Type", "application/json")
 		}
@@ -328,7 +328,7 @@ func (c *discordClient) restWithHeaders(method, path string,
 		}
 		req.Header.Set("Authorization", "Bot "+c.token)
 		req.Header.Set("User-Agent", "DiscordBot "+
-			"(https://github.com/i-mabu/sabalang, go-runtime)")
+			"(https://github.com/sabalang/sabalang, go-runtime)")
 		if payload != nil {
 			req.Header.Set("Content-Type", "application/json")
 		}
@@ -403,7 +403,7 @@ func (c *discordClient) restMultipart(method, path string,
 		}
 		req.Header.Set("Authorization", "Bot "+c.token)
 		req.Header.Set("User-Agent", "DiscordBot "+
-			"(https://github.com/i-mabu/sabalang, go-runtime)")
+			"(https://github.com/sabalang/sabalang, go-runtime)")
 		req.Header.Set("Content-Type", writer.FormDataContentType())
 		resp, err := c.httpClient.Do(req)
 		if err != nil {

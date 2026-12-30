@@ -1,4 +1,4 @@
-# 📌 タグpushでテスト→wheel/sdist/VSIX→SHA256SUMS→GitHub Releaseを作成する
+# 📌 タグpushでテスト→wheel/sdist→SHA256SUMS→GitHub Releaseを作成する
 name: Release
 
 on:
@@ -54,13 +54,12 @@ jobs:
           python -m unittest discover -s tests
           saba test examples
 
-      # 📦 wheelとsdistとVSIXを作り、チェックサムを添える
+      # 📦 wheelとsdistを作り、チェックサムを添える
       # 💡 編集可能インストールが作るbuild/がモジュールを隠すため-Iで実行する
-      - name: Build wheel, sdist, and VSIX
+      - name: Build wheel and sdist
         run: |
           python -I -m build --wheel --sdist --outdir dist .
-          python scripts/package_vscode.py
-          cd dist && sha256sum *.whl *.tar.gz *.vsix > SHA256SUMS && cat SHA256SUMS
+          cd dist && sha256sum *.whl *.tar.gz > SHA256SUMS && cat SHA256SUMS
 
       # 💡 成果物の中身が欠けていたら公開前に止める
       - name: Verify artifacts

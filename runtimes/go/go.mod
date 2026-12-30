@@ -1,3 +1,3 @@
-module github.com/i-mabu/sabalang/runtimes/go
+module github.com/sabalang/sabalang/runtimes/go
 
 go 1.22

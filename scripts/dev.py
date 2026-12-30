@@ -6,7 +6,6 @@
     python scripts/dev.py test      全テストを回す
     python scripts/dev.py examples  サンプルを検査する
     python scripts/dev.py check     依存・テスト・サンプル・拡張を確認する
-    python scripts/dev.py vscode    VS Code拡張のテストとVSIX作成
 """
 
 import argparse
@@ -73,19 +72,6 @@ def examples() -> int:
         cwd=ROOT, env=env)
 
 
-# 📌 VS Code拡張
-def vscode() -> int:
-    code = run(["node", "--check", "src/extension.js"],
-               cwd=ROOT / "editors" / "vscode")
-    if code:
-        return code
-    code = run(["node", "test/extension.test.js"],
-               cwd=ROOT / "editors" / "vscode")
-    if code:
-        return code
-    return run([sys.executable, "scripts/package_vscode.py"])
-
-
 # 📌 全部確認する
 def check() -> int:
     python = venv_python()
@@ -94,7 +80,6 @@ def check() -> int:
         lambda: run([executable, "scripts/check_dependencies.py"]),
         test,
         examples,
-        vscode,
     ):
         code = step()
         if code:
@@ -109,13 +94,12 @@ def main() -> int:
         description="SabaLangの開発用コマンド")
     parser.add_argument(
         "command",
-        choices=("setup", "test", "examples", "vscode", "check"))
+        choices=("setup", "test", "examples", "check"))
     args = parser.parse_args()
     return {
         "setup": setup,
         "test": test,
         "examples": examples,
-        "vscode": vscode,
         "check": check,
     }[args.command]()
 

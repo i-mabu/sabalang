@@ -129,47 +129,5 @@ class LanguageServerTest(unittest.TestCase):
         self.assertIn("bot", output)
 
 
-class VsCodeExtensionTest(unittest.TestCase):
-    # 💡 拡張の素性と参照先がそろっていること
-    def test_extension_manifest(self) -> None:
-        extension = ROOT / "editors" / "vscode"
-        package = json.loads(
-            (extension / "package.json").read_text(encoding="utf-8"))
-        self.assertEqual(package["name"], "sabalang")
-        self.assertIn(
-            ".saba",
-            package["contributes"]["languages"][0]["extensions"])
-        for relative in (
-            package["main"],
-            package["icon"],
-            "language-configuration.json",
-            "syntaxes/sabalang.tmLanguage.json",
-            "snippets/sabalang.json",
-            "README.md",
-            "CHANGELOG.md",
-            "LICENSE",
-        ):
-            self.assertTrue((extension / relative).is_file(), relative)
-
-    # 💡 VSIXが作れて中身がそろっていること
-    def test_build_vsix(self) -> None:
-        sys.path.insert(0, str(ROOT / "scripts"))
-        import package_vscode
-        import tempfile
-        with tempfile.TemporaryDirectory() as tmp:
-            target = package_vscode.build_vsix(Path(tmp))
-            names = zipfile.ZipFile(target).namelist()
-        for needed in (
-            "[Content_Types].xml",
-            "extension.vsixmanifest",
-            "extension/package.json",
-            "extension/src/extension.js",
-            "extension/syntaxes/sabalang.tmLanguage.json",
-            "extension/snippets/sabalang.json",
-            "extension/images/icon.png",
-        ):
-            self.assertIn(needed, names)
-
-
 if __name__ == "__main__":
     unittest.main()

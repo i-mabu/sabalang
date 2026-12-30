@@ -91,7 +91,7 @@ func (ws *wsConn) handshake(u *url.URL) error {
 	fmt.Fprintf(&b, "Sec-WebSocket-Key: %s\r\n", key)
 	b.WriteString("Sec-WebSocket-Version: 13\r\n")
 	b.WriteString("User-Agent: DiscordBot " +
-		"(https://github.com/i-mabu/sabalang, go-runtime)\r\n")
+		"(https://github.com/sabalang/sabalang, go-runtime)\r\n")
 	b.WriteString("\r\n")
 	_ = ws.conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
 	if _, err := io.WriteString(ws.conn, b.String()); err != nil {
