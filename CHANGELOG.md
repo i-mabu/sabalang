@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- 📦 PUBLISHING.mdのVS Codeマーケットプレイス節を、PAT前提から
+  Trusted Publishing（OIDC）方式へ整合させた
+
 - 📦 PyPI公開（0.37.1）に伴い、README・GETTING_STARTED（英日）の
   導入案内を `pipx install "sabalang[discord]"` 形式へ切り替えた
   （git URL形式は開発版向けの注記として残した）
