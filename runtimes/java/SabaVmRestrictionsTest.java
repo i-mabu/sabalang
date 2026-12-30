@@ -445,6 +445,55 @@ public class SabaVmRestrictionsTest {
             "https://example.com");
         check(voiceError(live, liveBody).contains("localhost"),
             "localhost以外でエラーにならない");
+        // 🧪 Gateway連番: resume用は処理済み分だけで進む
+        // 💡 処理を終えた分だけ進む
+        Long processed = SabaVm.DiscordRuntime
+            .advanceProcessedSequence(null, Long.valueOf(10L));
+        check(Long.valueOf(10L).equals(processed),
+            "処理済み連番が進まない");
+        // 💡 受信してキューへ積んだだけの11〜13では進まない
+        // 💡 （切断時はresumeが10からで、11〜13が再送される。
+        // 💡 heartbeat用の受信済み連番とは別に持つ）
+        check(Long.valueOf(10L).equals(processed),
+            "未処理分でresume用連番が進んだ");
+        // 💡 再送分を処理し終えるたびに進む
+        for (long seq : new long[] {11L, 12L, 13L}) {
+            processed = SabaVm.DiscordRuntime
+                .advanceProcessedSequence(processed,
+                    Long.valueOf(seq));
+        }
+        check(Long.valueOf(13L).equals(processed),
+            "再送分の処理で連番が進まない");
+        // 💡 連番なしパケット（HELLO等）では進まない
+        check(Long.valueOf(13L).equals(SabaVm.DiscordRuntime
+                .advanceProcessedSequence(processed, null)),
+            "連番なしで処理済み連番が変わった");
+        // 💡 後退はしない（再送の重なりで戻さない）
+        check(Long.valueOf(13L).equals(SabaVm.DiscordRuntime
+                .advanceProcessedSequence(processed,
+                    Long.valueOf(12L))),
+            "処理済み連番が後退した");
+        // 🧪 resumeできる状態か（READY処理前はidentifyし直す）
+        check(SabaVm.DiscordRuntime.canResume("session",
+                Long.valueOf(13L)),
+            "resumeできる状態を判定できない");
+        check(!SabaVm.DiscordRuntime.canResume(null,
+                Long.valueOf(13L)),
+            "セッションなしでresumeできることになった");
+        check(!SabaVm.DiscordRuntime.canResume("session", null),
+            "処理済み連番なしでresumeできることになった");
+        check(!SabaVm.DiscordRuntime.canResume(null, null),
+            "初期状態でresumeできることになった");
+        // 🧪 resumeできない切断コード（4007: 連番不正、4009: 失効）
+        check(SabaVm.DiscordRuntime.sessionInvalidatedByClose(4007),
+            "4007でセッションを捨てない");
+        check(SabaVm.DiscordRuntime.sessionInvalidatedByClose(4009),
+            "4009でセッションを捨てない");
+        for (int code : new int[] {0, 1000, 1006, 4000, 4001, 4014}) {
+            check(!SabaVm.DiscordRuntime
+                    .sessionInvalidatedByClose(code),
+                code + "でセッションを捨ててしまう");
+        }
         System.out.println("Java restrictions: " + checks + " checks");
     }
 }
