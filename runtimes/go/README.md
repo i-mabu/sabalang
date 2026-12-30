@@ -21,7 +21,14 @@ SQLite storeだけは、Linux・cgo有効時にシステムの
 libsqlite3.so.0をcgoで使います（新規モジュール依存なし）。
 単体バイナリ（cgo無効）・非Linux・libsqlite3不在では
 SQLite指定時に明示エラーとなり、JSONへ黙って切り替えません
-（JSON storeを使ってください）。
+（JSON storeを使ってください）。標準ライブラリだけの純Go
+実装は入れていません。既存DBはWAL（-wal / -shm）・
+B-treeとoverflowページ・主キーと履歴／reminder用索引の
+維持、共有storeを複数Botで同時に書く場合のlibsqlite3互換
+ロックと取引まで再現しないと、同じファイルにある履歴・
+reminder・共有スキーマを壊す恐れがあるためです。部分実装で
+互換を壊すより、JSON storeか、Linuxでcgo有効・libsqlite3
+ありのビルド、またはPython版を使ってください。
 
 ## 💡 使い方
 
@@ -43,8 +50,30 @@ cd runtimes/go
 CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o saba .
 ```
 
-`new`・`test`・`doctor`・`sync`・`format`・`lsp`・
-`recompile`・音声サイドカーはPython版が担います。
+`new`・`test`・`doctor`・`sync`・`format`・`lsp` は
+Python版が担います。
+
+再コンパイル（`saba recompile <file.saba> --to <言語>
+--out <フォルダ> [--force]`）は単体バイナリでも使えます。
+対象は python / node / typescript / go / csharp / java /
+rust（別名可）で、生成物はPython版と一致します。
+他言語実行系のテンプレートはバイナリへ埋め込み済み
+（`gen/recompile_templates.py` で再生成）で、Go対象は
+バイナリ自身のソースを写します。環境変数
+`SABA_RUNTIMES_DIR` が有効な場合は、そのフォルダの
+テンプレートを優先します。
+
+音声サイドカー（`saba voice-sidecar [--host <host>]
+[--port <port>]`）も単体バイナリで起動できます。
+localhost限定・bearerトークン必須のHTTP JSONで、
+仕様は `VOICE_SIDECAR.md` と同じです。話者一覧
+（VOICEVOX互換 `SABA_TTS_URL`）・文字起こし（whisper互換
+`SABA_STT_URL` / `SABA_STT_COMMAND`）・録音削除・状態取得は
+使えますが、Discordの音声接続そのもの（VC参加・再生・
+録音）はDAVE（Discordの音声暗号化）対応が要るため
+未対応で、`join_voice` の時点で明示エラーになります。
+音声を使う場合はPython版の `saba voice-sidecar` を
+起動してください。
 
 dry-runはPython版run_dry_runと同じ順序（ready、message、
 イベント系、commands、context、prefix、button/select、
@@ -212,7 +241,11 @@ Go実行系でもこの前提は変わりません。
   サイドカーが無い環境では音声操作はエラーになります
   （黙って成功にはなりません）。文脈のvoice.connected等の
   状態反映は未対応です。
-- SQLiteはLinux・cgo・システムlibsqlite3.so.0が必要です。
+- SQLiteはLinux・cgo・システムlibsqlite3.so.0が必要です
+  （純Go実装を入れない理由は冒頭の説明を見てください）。
+- 音声サイドカーのVC参加・再生・録音は未対応です
+  （DAVE対応が要るため）。話者一覧・文字起こし・録音削除・
+  状態取得は使えます。
 - prefixコマンドで実行者権限の判定材料が取れない場合は
   安全側に倒して拒否します。Bot側権限の判定材料が不明な
   場合はPython版と同じく通します。

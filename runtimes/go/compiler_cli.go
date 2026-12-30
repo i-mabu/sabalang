@@ -319,22 +319,28 @@ func runCompilerCLI(args []string) (int, bool) {
 		return cliDoctor(args[1:]), true
 	case "lsp":
 		return cliLSP(args[1:]), true
+	case "recompile":
+		return cliRecompile(args[1:]), true
+	case "voice-sidecar":
+		return cliVoiceSidecar(args[1:]), true
 	}
 	// 💡 パスらしくない裸の単語は、打ち間違いとして案内する
 	// 💡 （IRファイルの従来形式は拡張子やパス区切りを含む）
 	if !strings.ContainsAny(args[0], "/\\.") &&
 		!strings.HasPrefix(args[0], "-") {
 		candidates := &pyTuple{items: []interface{}{
-			"check", "compile", "run", "new", "format", "sync",
-			"test", "doctor", "lsp"}}
+			"check", "compile", "recompile", "new", "test",
+			"doctor", "sync", "format", "lsp", "run",
+			"voice-sidecar"}}
 		suggestion, _ := compilerCall(func() interface{} {
 			return fn_errors_suggestion_suffix(
 				pyPosArgs(args[0], candidates))
 		})
 		fmt.Fprintf(os.Stderr,
 			"知らないコマンド %s です。%s"+
-				"使えるコマンドは check、compile、run、new、"+
-				"format、sync です。"+
+				"使えるコマンドは check、compile、recompile、new、"+
+				"test、doctor、sync、format、lsp、run、"+
+				"voice-sidecar です。"+
 				"saba --help で使い方を見られます。\n",
 			args[0], pyStr(suggestion))
 		return 2, true
@@ -372,6 +378,12 @@ func printCompilerHelp() {
 		"環境と設定を診断する（接続しない）")
 	fmt.Println("  lsp                          " +
 		"エディタ向け言語サーバーを起動する（stdio）")
+	fmt.Println("  recompile <file.saba> --to <言語> --out <フォルダ>")
+	fmt.Println("                               " +
+		"主要言語のプロジェクトへ再コンパイルする")
+	fmt.Println("  voice-sidecar [--host <host>] [--port <port>]")
+	fmt.Println("                               " +
+		"音声サイドカーを起動する（localhost限定）")
 	fmt.Println("  --version                    版番号を表示する")
 	fmt.Println()
 	fmt.Println("実接続では環境変数DISCORD_TOKENにBotトークンを" +
