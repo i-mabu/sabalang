@@ -159,12 +159,32 @@ rust（別名可）で、生成物はPython版と一致します。
 localhost限定・bearerトークン必須のHTTP JSONで、
 仕様は `VOICE_SIDECAR.md` と同じです。話者一覧
 （VOICEVOX互換 `SABA_TTS_URL`）・文字起こし（whisper互換
-`SABA_STT_URL` / `SABA_STT_COMMAND`）・録音削除・状態取得は
-使えますが、Discordの音声接続そのもの（VC参加・再生・
-録音）はDAVE（Discordの音声暗号化）対応が要るため
-未対応で、`join_voice` の時点で明示エラーになります。
-音声を使う場合はPython版の `saba voice-sidecar` を
-起動してください。
+`SABA_STT_URL` / `SABA_STT_COMMAND`）・録音削除・状態取得に
+加え、Discordの音声接続そのもの（VC参加・再生・録音）も
+Go標準ライブラリだけで実装しています。本体Gatewayの
+Voice State Update、音声Gateway v8（Identify / Ready /
+Select Protocol / Session Description / Heartbeat /
+Speaking）、UDP IP discovery、RTP＋転送暗号化
+（`aead_aes256_gcm_rtpsize` 優先、
+`aead_xchacha20_poly1305_rtpsize` 必須対応。XChaCha20-
+Poly1305は標準ライブラリに無いためRFC 8439とXChaCha
+ドラフトの仕様どおりに自前実装し、公式テストベクタで
+検証しています）、ffmpegによるOpus変換再生
+（20msフレーム送信・キュー・一時停止・ループ）と
+受信OpusのWAV録音までが到達範囲です。
+
+ただしDAVE（MLSによる音声E2EE）は未実装です。Discordは
+2026-03-01以降E2EE必須で、DAVE未対応の接続は音声
+Gatewayに拒否されます。その場合は `join_voice` の時点で、
+Python版サイドカー（discord.py＋davey）への案内付き
+明示エラー（503）になります。話者一覧・文字起こし・
+録音削除・状態取得はその場合も使えます。E2EE必須の
+通話で音声を使う場合はPython版の `saba voice-sidecar` を
+起動してください。DAVEを単体バイナリへ入れるには、
+MLS（RFC 9420）グループ鍵合意・TreeKEM・HPKE・
+外部送信者提案・epoch遷移と送信者ラチェットまでを
+自前実装するか、libdave（C++）へのcgo依存を入れる
+必要があり、どちらも現時点では入れていません。
 
 dry-runはPython版run_dry_runと同じ順序（ready、message、
 イベント系、commands、context、prefix、button/select、
@@ -338,9 +358,15 @@ Go実行系でもこの前提は変わりません。
   必要です。読み取りとJSON storeへの移行は純Goで担います
   （書き込み互換を入れない理由は冒頭の説明を見てください）。
   履歴・reminder・共有スキーマの移行は未対応です。
-- 音声サイドカーのVC参加・再生・録音は未対応です
-  （DAVE対応が要るため）。話者一覧・文字起こし・録音削除・
-  状態取得は使えます。
+- 音声サイドカーのDAVE（MLSによるE2EE）は未実装です。
+  E2EE必須の通話では `join_voice` が明示エラー（503）に
+  なり、Python版サイドカー（discord.py＋davey）が必要です。
+  VC参加・再生・録音の転送層（音声Gateway v8・UDP・RTP・
+  転送暗号化）と話者一覧・文字起こし・録音削除・状態取得は
+  実装済みで、モックGateway/UDPの単体テストで確認して
+  います。実Discordでの目視確認は未実施です。
+  音声Gatewayの再接続（Resume）・ステージVCの
+  スピーカー申請・映像は未対応です。
 - prefixコマンドで実行者権限の判定材料が取れない場合は
   安全側に倒して拒否します。Bot側権限の判定材料が不明な
   場合はPython版と同じく通します。
