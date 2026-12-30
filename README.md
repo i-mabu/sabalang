@@ -99,7 +99,35 @@ New users should read in this order:
 
 ## Usage
 
-SabaLang requires Python 3.11 or later. Check it first:
+### Standalone binary (recommended)
+
+Download the single binary for your platform
+(`saba-linux-amd64`, `saba-linux-arm64`, `saba-windows-amd64.exe`,
+or `saba-darwin-arm64`) from the
+[GitHub Releases](https://github.com/sabalang/sabalang/releases)
+and rename it to `saba` (`saba.exe` on Windows). No Python or other
+runtime is needed: the same binary checks, compiles, and runs
+`.saba` files.
+
+```bash
+saba --version
+saba check bot.saba
+saba compile bot.saba --out bot.ir.json
+saba run bot.saba --dry-run
+DISCORD_TOKEN=... saba run bot.saba
+```
+
+The standalone binary covers `check` / `compile` / `run`
+(dry-run and real Discord connection). Project scaffolding
+(`new`), fake-Discord tests (`test`), `doctor`, `sync`, `format`,
+`lsp`, `recompile`, and the voice sidecar are provided by the
+Python package below. Note that the SQLite store is unavailable in
+the standalone binary (it reports an explicit error); use the JSON
+store there.
+
+### Python package
+
+The full CLI requires Python 3.11 or later. Check it first:
 
 Windows (PowerShell or Command Prompt):
 

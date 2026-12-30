@@ -2,10 +2,18 @@
 
 ## [Unreleased]
 
-- 📦 リリース時にGo実行系の単体バイナリ
-  （`saba-vm-go-<os>-<arch>`、静的リンク・Python不要のIR実行系、
-  4プラットフォーム）をGitHub Releaseへ添付し、SHA256SUMSへ含める
-  ようにした。`.saba` からIRへのコンパイルは引き続きPython版が担う
+- 📦 単体バイナリへ完全移行した。`.saba` → IRのコンパイラ
+  （lexer・parser・checker・IR生成）をGoへ移植し、既存Go実行系と
+  同一バイナリに統合したため、Pythonなしで
+  `saba check` / `saba compile` / `saba run`
+  （dry-run＋Discord実接続）ができる。リリース時は単体バイナリ
+  （`saba-<os>-<arch>`、静的リンク、4プラットフォーム）を
+  GitHub Releaseへ添付し、SHA256SUMSへ含める。examples全件で
+  Python版とIRがバイト一致し、エラー文面も一致することをCIで
+  確認する。`new`・`test`・`doctor`・`sync`・`format`・`lsp`・
+  `recompile`・音声サイドカーは引き続きPython版が担う。
+  SQLite storeは単体バイナリ（cgo無効）では明示エラーとなり、
+  JSON storeを使う
 
 - 📦 PUBLISHING.mdのVS Codeマーケットプレイス節を、PAT前提から
   Trusted Publishing（OIDC）方式へ整合させた

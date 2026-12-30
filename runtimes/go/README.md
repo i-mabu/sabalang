@@ -1,35 +1,50 @@
-# 📌 SabaLang Go実行系
+# 📌 SabaLang単体バイナリ（Go）
 
-`.saba` をコンパイルした中間表現（IR、形式 `sabalang-ir`、対応版
-1・2・3・4・5）を読み、dry-run実行とDiscordへの実接続を行う
-Go実行系です。未知の版・形式は日本語エラーで拒否します。
+`.saba` の検査（check）・IRへのコンパイル（compile）・
+実行（run: dry-runとDiscord実接続）を1つのバイナリで担う
+Go実装です。Pythonなどの実行環境は要りません。リリースでは
+`saba-<os>-<arch>`（linux/amd64・linux/arm64・windows/amd64・
+darwin/arm64、静的リンク）として配布します。
+
+コンパイラ部品（lexer・parser・checker・IR生成）はPython版
+（`src/sabalang/`）から移植したもので、生成コード
+（`compiler_gen_*.go`）は `gen/compiler_gen.py` で再生成します。
+examples全件でPython版とIRがバイト一致すること、エラー文面が
+一致することをCIで確認しています。実行系は中間表現（IR、形式
+`sabalang-ir`、対応版1・2・3・4・5）を読み、未知の版・形式は
+日本語エラーで拒否します。
 
 Goモジュール依存は追加しません（`go.mod` に依存なし）。
 Discord Gateway（WebSocket over TLS、RFC6455クライアントを
 自前実装）とREST APIは標準ライブラリで完結します。
 SQLite storeだけは、Linux・cgo有効時にシステムの
 libsqlite3.so.0をcgoで使います（新規モジュール依存なし）。
-cgo無効・非Linux・libsqlite3不在ではSQLite指定時に明示
-エラーとなり、JSONへ黙って切り替えません。
+単体バイナリ（cgo無効）・非Linux・libsqlite3不在では
+SQLite指定時に明示エラーとなり、JSONへ黙って切り替えません
+（JSON storeを使ってください）。
 
 ## 💡 使い方
 
 ```bash
-# IRへコンパイルする
-PYTHONPATH=src python3 -m sabalang.cli compile examples/ir-bot.saba \
-  --out /tmp/ir-bot.ir.json
-
-# dry-run実行（標準出力はUTF-8のJSON1行、Python版と一致）
-cd runtimes/go
-go run . /tmp/ir-bot.ir.json --dry-run
+# 検査・コンパイル・dry-run（Python不要）
+saba check examples/ping.saba
+saba compile examples/ping.saba --out /tmp/ping.ir.json
+saba run examples/ping.saba --dry-run
 
 # 実接続（トークンは環境変数で渡す。終了はCtrl+C）
-DISCORD_TOKEN=... go run . /tmp/ir-bot.ir.json
+DISCORD_TOKEN=... saba run examples/ping.saba
 
-# 単体バイナリにする場合
-go build -o saba-vm-go .
-DISCORD_TOKEN=... ./saba-vm-go /tmp/ir-bot.ir.json
+# IRファイルの実行（従来形式も使える）
+saba run /tmp/ping.ir.json --dry-run
+saba /tmp/ping.ir.json --dry-run
+
+# 手元で単体バイナリにする場合
+cd runtimes/go
+CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o saba .
 ```
+
+`new`・`test`・`doctor`・`sync`・`format`・`lsp`・
+`recompile`・音声サイドカーはPython版が担います。
 
 dry-runはPython版run_dry_runと同じ順序（ready、message、
 イベント系、commands、context、prefix、button/select、

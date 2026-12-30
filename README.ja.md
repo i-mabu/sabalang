@@ -70,7 +70,35 @@ intent・権限・オプション型・イベント名・宣言名などの
 
 ## インストール
 
-Python 3.11以上が必要です。まず版を確認します。
+### 単体バイナリ（おすすめ）
+
+[GitHub Releases](https://github.com/sabalang/sabalang/releases)
+から使っている環境向けの単体バイナリ
+（`saba-linux-amd64`、`saba-linux-arm64`、
+`saba-windows-amd64.exe`、`saba-darwin-arm64`）をダウンロードし、
+`saba`（Windowsでは `saba.exe`）へ名前を変えてください。
+Pythonなどの実行環境は要りません。同じバイナリ1つで
+`.saba` の検査・コンパイル・実行ができます。
+
+```bash
+saba --version
+saba check bot.saba
+saba compile bot.saba --out bot.ir.json
+saba run bot.saba --dry-run
+DISCORD_TOKEN=... saba run bot.saba
+```
+
+単体バイナリが担うのは `check` / `compile` / `run`
+（dry-runとDiscord実接続）です。プロジェクト作成（`new`）、
+偽Discordでのテスト（`test`）、`doctor`、`sync`、`format`、
+`lsp`、`recompile`、音声サイドカーは下のPython版が担います。
+なお単体バイナリではSQLite storeは使えず、指定すると明示エラー
+になります（JSON storeを使ってください）。
+
+### Python版
+
+全コマンドを使う場合はPython 3.11以上が必要です。
+まず版を確認します。
 
 Windows（PowerShell／コマンドプロンプト）:
 
