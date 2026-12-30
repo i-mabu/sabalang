@@ -9,8 +9,8 @@ the `.saba` extension and the command is `saba`.
 
 | Item | Detail |
 |---|---|
-| Version | v0.37.0 |
-| Status | Phase 21 (real-connection hardening) |
+| Version | v0.37.1 |
+| Status | Beta |
 | Implementation | Python 3.11+ |
 | License | MIT |
 
@@ -118,7 +118,7 @@ python3 -m pip --version
 For a real Discord connection, `pipx` is recommended:
 
 ```bash
-pipx install "sabalang[discord] @ git+https://github.com/sabalang/sabalang.git@v0.37.0"
+pipx install "sabalang[discord] @ git+https://github.com/sabalang/sabalang.git@v0.37.1"
 
 > PyPI and VS Code Marketplace publishing is prepared but not done yet; see [PUBLISHING.md](PUBLISHING.md). After publishing, install becomes `pipx install "sabalang[discord]"` and `code --install-extension i-mabu.sabalang`.
 saba --version
@@ -127,7 +127,7 @@ saba --version
 With `uv`, the equivalent is:
 
 ```bash
-uv tool install "sabalang[discord] @ git+https://github.com/sabalang/sabalang.git@v0.37.0"
+uv tool install "sabalang[discord] @ git+https://github.com/sabalang/sabalang.git@v0.37.1"
 ```
 
 When developing from a local checkout, install inside a virtual

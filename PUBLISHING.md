@@ -21,7 +21,7 @@ saba --version
    有効にする
 2. PyPIの「Publishing」から Trusted Publisher を登録する
    - PyPI Project Name: `sabalang`
-   - Owner: `i-mabu`
+   - Owner: `sabalang`
    - Repository name: `sabalang`
    - Workflow name: `publish-pypi.yml`
    - Environment name: `pypi`
@@ -35,7 +35,11 @@ saba --version
   作成→OIDC（Trusted Publishing）で公開まで行います。
   APIトークンは不要です
 - 手動でも Actions →「Publish to PyPI」→ Run workflow で
-  実行できます
+  実行できます。その場合は公開する版タグ（`vX.Y.Z`）の入力が
+  必須で、タグと `pyproject.toml` の版が一致しないと止まります
+- 順序に注意: Trusted Publisher登録と `pypi` Environment作成が
+  済む前に版タグをpushすると、このワークフローは公開段階で
+  失敗します。初回は手作業を済ませてからタグを打ってください
 - 公開済みの版は上書きできません。直す場合は版を上げます
 
 ## VS Codeマーケットプレイス（拡張）

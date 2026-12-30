@@ -1008,7 +1008,7 @@ func delegateVoiceAction(action *ordered,
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept", "application/json")
 	request.Header.Set("Authorization", "Bearer "+token)
-	request.Header.Set("User-Agent", "SabaLang/0.37.0")
+	request.Header.Set("User-Agent", "SabaLang/0.37.1")
 	// 💡 文字起こしは最長録音でも終わるまで待つ
 	timeout := 120 * time.Second
 	if name := toText(action.get("name")); name ==
@@ -1040,7 +1040,7 @@ func fetchVoiceEvents(since int, waitSeconds float64,
 	}
 	request.Header.Set("Accept", "application/json")
 	request.Header.Set("Authorization", "Bearer "+token)
-	request.Header.Set("User-Agent", "SabaLang/0.37.0")
+	request.Header.Set("User-Agent", "SabaLang/0.37.1")
 	response, err := voiceHTTPClient(client,
 		time.Duration(waitSeconds+30)*time.Second).Do(request)
 	if err != nil {

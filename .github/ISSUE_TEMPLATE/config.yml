@@ -1,1 +1,11 @@
 blank_issues_enabled: false
+contact_links:
+  - name: サポート案内（Support）
+    url: https://github.com/sabalang/sabalang/blob/main/SUPPORT.md
+    about: 質問の前に、はじめに・つまずき対処・サンプル索引を確認してください
+  - name: 脆弱性の報告（Security）
+    url: https://github.com/sabalang/sabalang/blob/main/SECURITY.md
+    about: 脆弱性は公開イシューではなく、こちら手順で報告してください
+  - name: 公式サイト
+    url: https://sabalang.vercel.app
+    about: 概要とプレイグラウンドはこちらです

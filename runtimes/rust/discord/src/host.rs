@@ -6482,7 +6482,7 @@ fn live_http(
         );
     }
     let mut headers: Vec<(String, String)> = vec![
-        ("User-Agent".to_string(), "SabaLang/0.37.0".to_string()),
+        ("User-Agent".to_string(), "SabaLang/0.37.1".to_string()),
         (
             "Accept".to_string(),
             "application/json, text/plain, */*".to_string(),
