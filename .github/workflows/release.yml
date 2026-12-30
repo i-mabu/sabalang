@@ -54,12 +54,29 @@ jobs:
           python -m unittest discover -s tests
           saba test examples
 
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.24"
+
+      # 📦 Python不要の単体バイナリ（IR実行系、静的リンク・標準ライブラリのみ）
+      # 💡 SQLite storeはcgo無効ビルドでは明示エラー（JSON storeは利用可）
+      - name: Build standalone Go runtime
+        run: |
+          mkdir -p dist
+          cd runtimes/go && go test ./...
+          for target in linux/amd64 linux/arm64 windows/amd64 darwin/arm64; do
+            os=${target%/*}; arch=${target#*/}
+            ext=""; [ "$os" = windows ] && ext=".exe"
+            GOOS=$os GOARCH=$arch CGO_ENABLED=0 go build -trimpath \
+              -ldflags='-s -w' -o "../../dist/saba-vm-go-$os-$arch$ext" .
+          done
+
       # 📦 wheelとsdistを作り、チェックサムを添える
       # 💡 編集可能インストールが作るbuild/がモジュールを隠すため-Iで実行する
       - name: Build wheel and sdist
         run: |
           python -I -m build --wheel --sdist --outdir dist .
-          cd dist && sha256sum *.whl *.tar.gz > SHA256SUMS && cat SHA256SUMS
+          cd dist && sha256sum *.whl *.tar.gz saba-vm-go-* > SHA256SUMS && cat SHA256SUMS
 
       # 💡 成果物の中身が欠けていたら公開前に止める
       - name: Verify artifacts
@@ -118,6 +135,7 @@ jobs:
               "### Assets\n\n"
               "- wheel（`sabalang-" + version + "-py3-none-any.whl`）\n"
               "- sdist（`sabalang-" + version + ".tar.gz`）\n"
+              "- 単体バイナリ（`saba-vm-go-<os>-<arch>`、Python不要のIR実行系）\n"
               "- `SHA256SUMS`\n"
           )
           pathlib.Path("release-notes.md").write_text(
@@ -133,11 +151,11 @@ jobs:
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/*.whl dist/*.tar.gz \
-              dist/SHA256SUMS --clobber
+              dist/saba-vm-go-* dist/SHA256SUMS --clobber
             gh release edit "$TAG" --title "$TAG" \
               --notes-file release-notes.md
           else
             gh release create "$TAG" dist/*.whl dist/*.tar.gz \
-              dist/SHA256SUMS --title "$TAG" \
+              dist/saba-vm-go-* dist/SHA256SUMS --title "$TAG" \
               --notes-file release-notes.md
           fi

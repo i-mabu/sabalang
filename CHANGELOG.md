@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+- 📦 リリース時にGo実行系の単体バイナリ
+  （`saba-vm-go-<os>-<arch>`、静的リンク・Python不要のIR実行系、
+  4プラットフォーム）をGitHub Releaseへ添付し、SHA256SUMSへ含める
+  ようにした。`.saba` からIRへのコンパイルは引き続きPython版が担う
+
 - 📦 PUBLISHING.mdのVS Codeマーケットプレイス節を、PAT前提から
   Trusted Publishing（OIDC）方式へ整合させた
 
