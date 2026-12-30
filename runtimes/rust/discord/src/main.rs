@@ -4972,7 +4972,10 @@ fn intents_bits(ir: &Value) -> i64 {
 struct Session {
     id: Option<String>,
     resume_url: Option<String>,
-    sequence: Option<i64>,
+    // 💡 resume用連番。本体が処理を終えたイベントだけで進める
+    // 💡 （受信しただけの分まで進めると、切断時にキューへ残った
+    // 💡 未処理イベントが再送されず、キャッシュがずれたままになる）
+    processed_sequence: Option<i64>,
     // 💡 この接続でREADY/RESUMEDまで届いたか（backoffのリセット用）
     established: bool,
 }
@@ -5018,11 +5021,31 @@ enum GatewayInbound {
 
 // 💡 Gatewayスレッドと本体の共有状態
 struct GatewayShared {
-    // 💡 最後に受けた連番（-1は未受信）
-    sequence: AtomicI64,
+    // 💡 最後に受けた連番（-1は未受信）。heartbeat専用で、
+    // 💡 resume用連番（Session::processed_sequence）とは分ける
+    received_sequence: AtomicI64,
     stop: AtomicBool,
     // 💡 heartbeat送信からACKまでの実測ミリ秒（-1は未計測）
     latency_ms: AtomicI64,
+}
+
+// 💡 処理済み連番を進める（処理を終えたパケットの連番だけ渡す）
+// 💡 後退はさせない（再送の重なりでresume地点を戻さないため）
+fn advance_processed_sequence(
+    processed: Option<i64>,
+    packet_sequence: Option<i64>,
+) -> Option<i64> {
+    match (processed, packet_sequence) {
+        (Some(current), Some(next)) => Some(current.max(next)),
+        (None, Some(next)) => Some(next),
+        (current, None) => current,
+    }
+}
+
+// 🔐 resumeできない切断コードか（4007: 連番不正、4009: 失効）
+// 💡 この場合はセッションを捨ててidentifyからやり直す
+fn session_invalidated_by_close(code: u16) -> bool {
+    matches!(code, 4007 | 4009)
 }
 
 // 💡 heartbeat ACKでレイテンシを記録する（送信時刻が無ければ何もしない）
@@ -5036,9 +5059,10 @@ fn record_gateway_latency(
     Some(millis)
 }
 
-// 💡 heartbeatの本文（連番付き）
+// 💡 heartbeatの本文（受信済み連番付き。resume用とは別物）
 fn heartbeat_payload(shared: &GatewayShared) -> String {
-    let sequence = shared.sequence.load(Ordering::SeqCst);
+    let sequence =
+        shared.received_sequence.load(Ordering::SeqCst);
     if sequence < 0 {
         "{\"op\":1,\"d\":null}".to_string()
     } else {
@@ -5171,7 +5195,9 @@ fn gateway_io_loop(
                 return;
             }
             tungstenite::Message::Text(text) => {
-                // 💡 連番・ack・間隔はこのスレッドで即座に反映する
+                // 💡 受信済み連番・ack・間隔はこのスレッドで即座に
+                // 💡 反映する（heartbeat用。resume用連番は本体が
+                // 💡 処理を終えた時点でだけ進める）
                 let mut forward = true;
                 if let Ok(packet) =
                     serde_json::from_str::<serde_json::Value>(&text)
@@ -5180,7 +5206,7 @@ fn gateway_io_loop(
                         packet.get("s").and_then(|s| s.as_i64())
                     {
                         shared
-                            .sequence
+                            .received_sequence
                             .store(seq, Ordering::SeqCst);
                     }
                     match packet
@@ -5284,7 +5310,9 @@ fn identify_payload(
     token: &str,
     session: &Session,
 ) -> Value {
-    if let (Some(id), Some(seq)) = (&session.id, session.sequence)
+    // 💡 resumeは処理済み連番から（未処理分は再送してもらう）
+    if let (Some(id), Some(seq)) =
+        (&session.id, session.processed_sequence)
     {
         return obj(vec![
             ("op", Value::Num(6.0)),
@@ -5433,7 +5461,10 @@ fn gateway_once(
         Some(outbound_tx.clone());
     bot.gateway_tx = Some(outbound_tx.clone());
     let shared = Arc::new(GatewayShared {
-        sequence: AtomicI64::new(session.sequence.unwrap_or(-1)),
+        // 💡 heartbeat用の受信済み連番は処理済み地点から始める
+        received_sequence: AtomicI64::new(
+            session.processed_sequence.unwrap_or(-1),
+        ),
         stop: AtomicBool::new(false),
         latency_ms: AtomicI64::new(-1),
     });
@@ -5478,9 +5509,10 @@ fn gateway_once(
                         code
                     ));
                 }
-                if code == 4009 {
+                if session_invalidated_by_close(code) {
                     session.id = None;
-                    session.sequence = None;
+                    session.processed_sequence = None;
+                    session.resume_url = None;
                 }
                 break Ok(true);
             }
@@ -5493,9 +5525,9 @@ fn gateway_once(
         let packet = from_serde(&parsed);
         let op =
             field(&packet, "op").as_num().unwrap_or(-1.0) as i64;
-        if let Some(seq) = field(&packet, "s").as_num() {
-            session.sequence = Some(seq as i64);
-        }
+        // 💡 連番はまだ進めない（処理を終えてから進める）
+        let packet_sequence =
+            field(&packet, "s").as_num().map(|seq| seq as i64);
         let data = field(&packet, "d");
         match op {
             // 💡 HELLO: identify/resumeを送る
@@ -5509,15 +5541,35 @@ fn gateway_once(
                     break Ok(true);
                 }
             }
-            // 💡 再接続要求
-            7 => break Ok(true),
+            // 💡 再接続要求（このパケット自体は処理済みにする。
+            // 💡 後ろにキュー済みの未処理分は破棄され、resumeで
+            // 💡 再送されるので二重処理にはならない）
+            7 => {
+                session.processed_sequence =
+                    advance_processed_sequence(
+                        session.processed_sequence,
+                        packet_sequence,
+                    );
+                break Ok(true);
+            }
             // 💡 無効なセッション
             9 => {
                 if !data.truthy() {
+                    // 💡 resume不可。捨ててidentifyからやり直す
+                    // 💡 （READY後のGUILD_CREATEでキャッシュ再構築）
                     session.id = None;
-                    session.sequence = None;
+                    session.processed_sequence = None;
                     session.resume_url = None;
-                    shared.sequence.store(-1, Ordering::SeqCst);
+                    shared
+                        .received_sequence
+                        .store(-1, Ordering::SeqCst);
+                } else {
+                    // 💡 resume可。未処理分は再送してもらう
+                    session.processed_sequence =
+                        advance_processed_sequence(
+                            session.processed_sequence,
+                            packet_sequence,
+                        );
                 }
                 break Ok(true);
             }
@@ -5530,6 +5582,9 @@ fn gateway_once(
                             &data,
                             "session_id",
                         ));
+                        // 💡 新セッションの連番は前セッションと
+                        // 💡 混ぜない（処理後にこのパケット分へ進む）
+                        session.processed_sequence = None;
                         let resume_url = field_text(
                             &data,
                             "resume_gateway_url",
@@ -5627,11 +5682,13 @@ fn gateway_once(
             }
             _ => {}
         }
-        // 💡 イベント処理中に届いた連番も取り込む
-        let latest = shared.sequence.load(Ordering::SeqCst);
-        if latest >= 0 {
-            session.sequence = Some(latest);
-        }
+        // 💡 処理を終えたこのパケットの分だけresume用連番を進める
+        // 💡 （処理中に受信スレッドが受けた分はまだ未処理なので
+        // 💡 含めない。切断すればresumeで再送される）
+        session.processed_sequence = advance_processed_sequence(
+            session.processed_sequence,
+            packet_sequence,
+        );
         continue 'connection;
     };
     // 💡 受信スレッドを止めてから戻る（送信口も外す）
@@ -5640,10 +5697,12 @@ fn gateway_once(
     bot.gateway_tx = None;
     drop(outbound_tx);
     let _ = io_thread.join();
-    let latest = shared.sequence.load(Ordering::SeqCst);
-    if latest >= 0 && session.id.is_some() {
-        session.sequence = Some(latest);
-    }
+    // 💡 キューへ残った未処理イベントはここで破棄する。処理済み
+    // 💡 連番を進めていないので、resume時に再送されて処理される
+    // 💡 （破棄した分を処理していないため二重処理にもならない。
+    // 💡 resume不可の場合はidentify後のGUILD_CREATEで音声状態を
+    // 💡 入れ替えて再構築する）
+    drop(inbound_rx);
     result
 }
 
@@ -5796,7 +5855,7 @@ fn main() {
     let mut session = Session {
         id: None,
         resume_url: None,
-        sequence: None,
+        processed_sequence: None,
         established: false,
     };
     let mut backoff = Duration::from_secs(1);
@@ -7251,7 +7310,7 @@ mod tests {
     #[test]
     fn gateway_latency_recorded_on_ack() {
         let shared = GatewayShared {
-            sequence: AtomicI64::new(-1),
+            received_sequence: AtomicI64::new(-1),
             stop: AtomicBool::new(false),
             latency_ms: AtomicI64::new(-1),
         };
@@ -7270,6 +7329,68 @@ mod tests {
             shared.latency_ms.load(Ordering::SeqCst),
             millis
         );
+    }
+
+    // 🧪 resume用連番は処理済み分だけで進む
+    #[test]
+    fn processed_sequence_advances_only_when_processed() {
+        // 💡 処理を終えた分だけ進む
+        let mut processed = None;
+        processed =
+            advance_processed_sequence(processed, Some(10));
+        assert_eq!(processed, Some(10));
+        // 💡 受信スレッドが11〜13を受けてキューへ積んだまま
+        // 💡 切断しても、処理していない分では進まない
+        // 💡 （resumeは10からで、11〜13が再送される）
+        let shared = GatewayShared {
+            received_sequence: AtomicI64::new(13),
+            stop: AtomicBool::new(false),
+            latency_ms: AtomicI64::new(-1),
+        };
+        assert_eq!(processed, Some(10));
+        // 💡 heartbeatは受信済み連番（13）を使う
+        assert_eq!(
+            heartbeat_payload(&shared),
+            "{\"op\":1,\"d\":13}"
+        );
+        // 💡 再送分を処理し終えるたびに進む
+        for seq in [11, 12, 13] {
+            processed =
+                advance_processed_sequence(processed, Some(seq));
+        }
+        assert_eq!(processed, Some(13));
+        // 💡 連番なしパケット（HELLO等）では進まない
+        assert_eq!(
+            advance_processed_sequence(processed, None),
+            Some(13)
+        );
+        // 💡 後退はしない（再送の重なりで戻さない）
+        assert_eq!(
+            advance_processed_sequence(processed, Some(12)),
+            Some(13)
+        );
+        // 💡 未受信ならheartbeatの連番はnull
+        let fresh = GatewayShared {
+            received_sequence: AtomicI64::new(-1),
+            stop: AtomicBool::new(false),
+            latency_ms: AtomicI64::new(-1),
+        };
+        assert_eq!(
+            heartbeat_payload(&fresh),
+            "{\"op\":1,\"d\":null}"
+        );
+    }
+
+    // 🧪 resumeできない切断コード
+    #[test]
+    fn close_codes_that_invalidate_session() {
+        // 💡 4007（連番不正）と4009（失効）は捨ててidentifyし直す
+        assert!(session_invalidated_by_close(4007));
+        assert!(session_invalidated_by_close(4009));
+        // 💡 それ以外はresumeを試みる
+        for code in [0, 1000, 1006, 4000, 4001, 4014] {
+            assert!(!session_invalidated_by_close(code));
+        }
     }
 
     // 🧪 自動deferの権利取りと取り込み
