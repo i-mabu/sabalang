@@ -6,10 +6,10 @@
 // 💡 ログ・応答・エラーへ出さない
 // 💡 読み上げは VOICEVOX互換エンジン、文字起こしは whisper
 // 💡 互換エンジンへ接続する（cli_sidecar_engines.go）
-// 💡 Discordの音声接続そのもの（VC参加・再生・録音）は
-// 💡 DAVE（Discordの音声暗号化）対応が要るため単体バイナリ
-// 💡 版では未対応で、join_voice の時点で明示エラーにする。
-// 💡 話者一覧・文字起こし・録音削除・状態取得は使える
+// 💡 Discordの音声接続（VC参加・再生・録音）は
+// 💡 cli_sidecar_voice*.go が担う。ただしDAVE（MLSによる
+// 💡 E2EE）は未実装で、E2EE必須の通話ではjoin_voiceの
+// 💡 時点でPython版サイドカーへの案内付き明示エラーになる
 package main
 
 import (
@@ -765,18 +765,23 @@ func (handler sidecarHTTPHandler) servePost(
 
 // 📌 実接続バックエンド
 // 💡 Discord RESTでトークンとサーバー・チャンネルを確かめ、
-// 💡 話者一覧・文字起こし・録音削除・状態取得を担う。
-// 💡 VC参加そのものはDAVE対応が要るため未対応で、
-// 💡 join_voice で明示エラーにする（黙って成功にしない）
+// 💡 本体Gateway＋音声GatewayでVC参加・再生・録音を担う。
+// 💡 DAVE（E2EE）必須の通話では明示エラーにする
+// 💡 （黙って成功にしない）
 type discordSidecarBackend struct {
 	environ   map[string]string
 	audioBase string
 	client    *discordClient
+	token     string
+	gateway   *sidecarGateway
 	readyFlag atomic.Bool
+	// 🔐 テスト専用: 音声endpointのループバック許可。
+	// 🔐 本番では常にfalseで、Discordのホストだけへ繋ぐ
+	voiceEndpointAllowLoopback bool
 
-	mu       sync.Mutex
-	statuses map[string]*ordered
-	sink     func(event *ordered)
+	mu          sync.Mutex
+	voiceStates map[string]*guildVoiceState
+	sink        func(event *ordered)
 }
 
 // 💡 バックエンドを作る。Botトークンなしでは起動しない
@@ -793,12 +798,15 @@ func newDiscordSidecarBackend(token string,
 		base = "."
 	}
 	audioBase := resolveSidecarPath(expandHome(base))
-	return &discordSidecarBackend{
-		environ:   environ,
-		audioBase: audioBase,
-		client:    newDiscordClient(nil, nil, token),
-		statuses:  map[string]*ordered{},
-	}, nil
+	backend := &discordSidecarBackend{
+		environ:     environ,
+		audioBase:   audioBase,
+		client:      newDiscordClient(nil, nil, token),
+		token:       token,
+		voiceStates: map[string]*guildVoiceState{},
+	}
+	backend.gateway = newSidecarGateway(backend, token)
+	return backend, nil
 }
 
 // 💡 パスを絶対化し、実在する部分のシンボリックリンクを解く
@@ -825,7 +833,8 @@ func (backend *discordSidecarBackend) setEventSink(
 	backend.sink = sink
 }
 
-// 💡 Discord接続（トークン確認）を別ゴルーチンで始める
+// 💡 Discord接続（トークン確認＋Gateway）を別ゴルーチンで始める
+// 💡 readyはGatewayのREADY受信で立つ（Python版と同じ）
 func (backend *discordSidecarBackend) start() {
 	go func() {
 		if err := backend.client.verifyToken(); err != nil {
@@ -835,12 +844,24 @@ func (backend *discordSidecarBackend) start() {
 			backend.readyFlag.Store(false)
 			return
 		}
-		backend.readyFlag.Store(true)
+		backend.gateway.run()
 	}()
 }
 
 func (backend *discordSidecarBackend) stop() {
 	backend.readyFlag.Store(false)
+	backend.mu.Lock()
+	guildIDs := make([]string, 0, len(backend.voiceStates))
+	for guildID := range backend.voiceStates {
+		guildIDs = append(guildIDs, guildID)
+	}
+	backend.mu.Unlock()
+	for _, guildID := range guildIDs {
+		backend.leaveVoice(guildID)
+	}
+	if backend.gateway != nil {
+		backend.gateway.close()
+	}
 }
 
 // 💡 サーバーの解決と参加確認
@@ -904,21 +925,10 @@ func sidecarInitialStatus() *ordered {
 		"transcribing", false, "listening", false)
 }
 
-// 💡 サーバーごとの音声状態（写しを返す）
+// 💡 サーバーごとの音声状態
 func (backend *discordSidecarBackend) status(
 	guildID string) *ordered {
-	backend.mu.Lock()
-	defer backend.mu.Unlock()
-	current, ok := backend.statuses[guildID]
-	if !ok {
-		current = sidecarInitialStatus()
-		backend.statuses[guildID] = current
-	}
-	copied := newOrdered()
-	for _, key := range current.keys {
-		copied.set(key, current.vals[key])
-	}
-	return copied
+	return backend.voiceStatus(guildID)
 }
 
 // 💡 チャンネル要約（member_count 付きの正規形）
@@ -1073,11 +1083,92 @@ func (backend *discordSidecarBackend) execute(
 			"deleted", existed), nil
 	case "join_voice":
 		channelID := toText(request.channelID)
-		if _, err := backend.channel(
-			request.guildID, channelID, true); err != nil {
+		channel, err := backend.channel(
+			request.guildID, channelID, true)
+		if err != nil {
 			return nil, err
 		}
-		return nil, sidecarVoiceUnsupportedError()
+		if err := backend.joinVoice(request, channel); err != nil {
+			return nil, err
+		}
+		return backend.voiceResult(request), nil
+	case "leave_voice":
+		backend.leaveVoice(request.guildID)
+		return backend.voiceResult(request), nil
+	case "play":
+		// 💡 Python版と同じ順序（ffmpeg→ファイル→参加確認）
+		if err := requireFFmpeg(); err != nil {
+			return nil, err
+		}
+		source := toText(request.args[0])
+		path, err := backend.resolveAudio(source)
+		if err != nil {
+			return nil, err
+		}
+		options := obj(request.options)
+		volume, _ := voiceNumber(options["volume"])
+		if err := backend.enqueueTrack(request.guildID,
+			&voiceTrack{
+				kind: "play", title: source, path: path,
+				volume: volume, loop: options["loop"] == true,
+			}); err != nil {
+			return nil, err
+		}
+		return backend.voiceResult(request), nil
+	case "speak":
+		if err := requireFFmpeg(); err != nil {
+			return nil, err
+		}
+		text := toText(request.args[0])
+		options := obj(request.options)
+		// 💡 未接続・キュー満杯では合成を走らせない
+		state := backend.voiceState(request.guildID)
+		state.mu.Lock()
+		connected := state.conn != nil &&
+			state.conn.isConnected()
+		queueFull := len(state.queue) >= voiceQueueLimit
+		state.mu.Unlock()
+		if !connected {
+			return nil, sidecarNotJoinedError()
+		}
+		if queueFull {
+			return nil, fmt.Errorf(
+				"再生キューがいっぱいです（%d件まで）。",
+				voiceQueueLimit)
+		}
+		var speaker *int
+		if value, ok := voiceNumber(options["speaker"]); ok {
+			chosen := int(value)
+			speaker = &chosen
+		}
+		rate, _ := voiceNumber(options["rate"])
+		if rate == 0 {
+			rate = 1
+		}
+		volume, _ := voiceNumber(options["volume"])
+		path, err := textToSpeechFromEnv(
+			backend.environ).synthesize(text, speaker, rate)
+		if err != nil {
+			return nil, err
+		}
+		if err := backend.enqueueTrack(request.guildID,
+			&voiceTrack{
+				kind: "speak", title: text, path: path,
+				volume: volume, cleanup: true,
+			}); err != nil {
+			os.Remove(path)
+			return nil, err
+		}
+		return backend.voiceResult(request), nil
+	case "pause_playback":
+		backend.pausePlayback(request.guildID)
+		return backend.voiceResult(request), nil
+	case "resume_playback":
+		backend.resumePlayback(request.guildID)
+		return backend.voiceResult(request), nil
+	case "stop_playback":
+		backend.stopPlayback(request.guildID)
+		return backend.voiceResult(request), nil
 	case "start_recording":
 		noticeID := toText(
 			obj(request.options)["notice_channel_id"])
@@ -1085,33 +1176,23 @@ func (backend *discordSidecarBackend) execute(
 			request.guildID, noticeID, false); err != nil {
 			return nil, err
 		}
-		return nil, fmt.Errorf(
-			"まだVCに参加していません。先に join_voice " +
-				"listen で参加してください。")
-	case "play":
-		// 💡 Python版と同じ順序（ffmpeg→ファイル→参加確認）
-		if err := requireFFmpeg(); err != nil {
+		if err := backend.startRecording(
+			request, guildName); err != nil {
 			return nil, err
 		}
-		if err := backend.resolveAudio(
-			toText(request.args[0])); err != nil {
-			return nil, err
-		}
-		return nil, sidecarNotJoinedError()
-	case "speak":
-		if err := requireFFmpeg(); err != nil {
-			return nil, err
-		}
-		return nil, sidecarNotJoinedError()
+		return backend.voiceResult(request), nil
 	case "stop_recording":
-		return nil, fmt.Errorf("録音中ではありません。")
-	case "leave_voice", "pause_playback", "resume_playback",
-		"stop_playback":
-		// 💡 未参加でも成功する操作（Python版と同じ）
-		return newOrdered(
-			"name", name, "guild_id", request.guildID,
-			"channel_id", request.channelID,
-			"status", backend.status(request.guildID)), nil
+		record, err := backend.stopRecording(
+			request.guildID, guildName, obj(request.options))
+		if record == nil {
+			return nil, err
+		}
+		result := backend.voiceResult(request)
+		result.set("recording", record)
+		if err != nil {
+			return nil, err
+		}
+		return result, nil
 	}
 	return nil, fmt.Errorf(
 		"音声サイドカーで使えない操作です: %s。", name)
@@ -1122,16 +1203,6 @@ func sidecarNotJoinedError() error {
 	return fmt.Errorf(
 		"まだVCに参加していません。" +
 			"先に join_voice で参加してください。")
-}
-
-// 💡 単体バイナリ版で音声接続が未対応な場合の案内
-func sidecarVoiceUnsupportedError() error {
-	return fmt.Errorf(
-		"単体バイナリ版の音声サイドカーはDiscordの音声接続" +
-			"（VC参加・再生・録音、DAVE暗号化）に対応して" +
-			"いません。音声を使う場合はPython版の " +
-			"saba voice-sidecar を起動してください。" +
-			"話者一覧・文字起こし・録音削除はこのまま使えます。")
 }
 
 // 💡 ffmpeg の有無（再生に必要）
@@ -1147,25 +1218,25 @@ func requireFFmpeg() error {
 
 // 💡 再生ファイルの解決（基準フォルダ配下・実在確認）
 func (backend *discordSidecarBackend) resolveAudio(
-	source string) error {
+	source string) (string, error) {
 	joined := filepath.Join(backend.audioBase,
 		filepath.FromSlash(source))
 	resolved := resolveSidecarPath(joined)
 	rel, err := filepath.Rel(backend.audioBase, resolved)
 	if err != nil || rel == ".." ||
 		strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return fmt.Errorf(
+		return "", fmt.Errorf(
 			"play のパスはBotフォルダ内の相対パスに" +
 				"してください。")
 	}
 	if info, err := os.Stat(resolved); err != nil ||
 		info.IsDir() {
-		return fmt.Errorf(
+		return "", fmt.Errorf(
 			"音声ファイル %s が見つかりません。"+
 				"Botフォルダからの相対パスを確認してください。",
 			source)
 	}
-	return nil
+	return resolved, nil
 }
 
 // 📌 環境変数からサイドカーを起動する

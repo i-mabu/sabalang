@@ -12,12 +12,27 @@
   Python版とIRがバイト一致し、エラー文面も一致することをCIで
   確認する。`new`・`test`・`doctor`・`sync`・`format`・`lsp`・
   `recompile`・音声サイドカー（localhost限定・bearer必須。
-  Discord音声接続そのものはPython版サイドカーが必要）も
+  DAVE必須の通話ではPython版サイドカーが必要）も
   単体バイナリへ移植し、`run --dry-run` の表示もPython版へ
   寄せた。`reference`・`import-store` は引き続きPython版が
   担う。SQLite storeは単体バイナリ（cgo無効）では明示エラーと
   なり、JSON storeを使う（純Go実装はWAL・索引・共有ロックまで
   再現しないと既存DBを壊す恐れがあるため入れていない）
+
+- 📦 単体バイナリ版音声サイドカーへDiscord音声接続を実装した。
+  本体GatewayのVoice State Update、音声Gateway v8
+  （Identify / Ready / Select Protocol / Session
+  Description / Heartbeat / Speaking）、UDP IP discovery、
+  RTP＋転送暗号化（`aead_aes256_gcm_rtpsize` 優先、
+  `aead_xchacha20_poly1305_rtpsize` 必須対応。XChaCha20-
+  Poly1305は標準ライブラリに無いため自前実装し公式
+  テストベクタで検証）、ffmpeg経由のOpus再生
+  （キュー・一時停止・ループ）と受信OpusのWAV録音までを
+  Go標準ライブラリだけで担う。ただしDAVE（MLSによる
+  E2EE）は未実装で、E2EE必須の通話では `join_voice` が
+  Python版サイドカー（discord.py＋davey）への案内付き
+  明示エラー（503）になる。検証はモックGateway/UDPの
+  単体テストで行い、実Discord確認は未実施
 
 - 📦 PUBLISHING.mdのVS Codeマーケットプレイス節を、PAT前提から
   Trusted Publishing（OIDC）方式へ整合させた
