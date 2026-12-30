@@ -14,6 +14,14 @@ typedef struct sqlite3_stmt sqlite3_stmt;
 // 💡 -l:libsqlite3.so.0形式は新しいGoのcgoフラグ許可リストで弾かれるため使わない
 static void *saba_sqlite_handle;
 static int (*p_sqlite3_open)(const char *, sqlite3 **);
+static int (*p_sqlite3_open_v2)(const char *, sqlite3 **, int,
+	const char *);
+static int (*p_sqlite3_column_count)(sqlite3_stmt *);
+static int (*p_sqlite3_column_type)(sqlite3_stmt *, int);
+static long long (*p_sqlite3_column_int64)(sqlite3_stmt *, int);
+static double (*p_sqlite3_column_double)(sqlite3_stmt *, int);
+static const void *(*p_sqlite3_column_blob)(sqlite3_stmt *, int);
+static int (*p_sqlite3_column_bytes)(sqlite3_stmt *, int);
 static int (*p_sqlite3_close)(sqlite3 *);
 static int (*p_sqlite3_exec)(sqlite3 *, const char *,
 	int (*)(void*,int,char**,char**), void *, char **);
@@ -35,6 +43,13 @@ static int saba_sqlite_load(void) {
 	void *handle = dlopen("libsqlite3.so.0", RTLD_NOW);
 	if (!handle) return 0;
 	p_sqlite3_open = dlsym(handle, "sqlite3_open");
+	p_sqlite3_open_v2 = dlsym(handle, "sqlite3_open_v2");
+	p_sqlite3_column_count = dlsym(handle, "sqlite3_column_count");
+	p_sqlite3_column_type = dlsym(handle, "sqlite3_column_type");
+	p_sqlite3_column_int64 = dlsym(handle, "sqlite3_column_int64");
+	p_sqlite3_column_double = dlsym(handle, "sqlite3_column_double");
+	p_sqlite3_column_blob = dlsym(handle, "sqlite3_column_blob");
+	p_sqlite3_column_bytes = dlsym(handle, "sqlite3_column_bytes");
 	p_sqlite3_close = dlsym(handle, "sqlite3_close");
 	p_sqlite3_exec = dlsym(handle, "sqlite3_exec");
 	p_sqlite3_free = dlsym(handle, "sqlite3_free");
@@ -47,7 +62,11 @@ static int saba_sqlite_load(void) {
 	p_sqlite3_reset = dlsym(handle, "sqlite3_reset");
 	p_sqlite3_clear_bindings =
 		dlsym(handle, "sqlite3_clear_bindings");
-	if (!p_sqlite3_open || !p_sqlite3_close || !p_sqlite3_exec ||
+	if (!p_sqlite3_open || !p_sqlite3_open_v2 ||
+		!p_sqlite3_column_count || !p_sqlite3_column_type ||
+		!p_sqlite3_column_int64 || !p_sqlite3_column_double ||
+		!p_sqlite3_column_blob || !p_sqlite3_column_bytes ||
+		!p_sqlite3_close || !p_sqlite3_exec ||
 		!p_sqlite3_free || !p_sqlite3_prepare_v2 ||
 		!p_sqlite3_step || !p_sqlite3_finalize ||
 		!p_sqlite3_bind_text || !p_sqlite3_column_text ||
@@ -62,6 +81,29 @@ static int saba_sqlite_load(void) {
 static int sqlite3_open(const char *filename, sqlite3 **db) {
 	if (!saba_sqlite_load()) return 1;
 	return p_sqlite3_open(filename, db);
+}
+static int sqlite3_open_v2(const char *filename, sqlite3 **db,
+	int flags, const char *vfs) {
+	if (!saba_sqlite_load()) return 1;
+	return p_sqlite3_open_v2(filename, db, flags, vfs);
+}
+static int sqlite3_column_count(sqlite3_stmt *stmt) {
+	return p_sqlite3_column_count(stmt);
+}
+static int sqlite3_column_type(sqlite3_stmt *stmt, int col) {
+	return p_sqlite3_column_type(stmt, col);
+}
+static long long sqlite3_column_int64(sqlite3_stmt *stmt, int col) {
+	return p_sqlite3_column_int64(stmt, col);
+}
+static double sqlite3_column_double(sqlite3_stmt *stmt, int col) {
+	return p_sqlite3_column_double(stmt, col);
+}
+static const void *sqlite3_column_blob(sqlite3_stmt *stmt, int col) {
+	return p_sqlite3_column_blob(stmt, col);
+}
+static int sqlite3_column_bytes(sqlite3_stmt *stmt, int col) {
+	return p_sqlite3_column_bytes(stmt, col);
 }
 static int sqlite3_close(sqlite3 *db) {
 	return p_sqlite3_close(db);
@@ -279,4 +321,75 @@ func sqliteSaveRows(path string, rows []sqliteRow) error {
 		_ = os.Chmod(path+suffix, 0o600)
 	}
 	return nil
+}
+
+// 💡 移行元SQLiteを読み取り専用で開いて1文だけ実行する
+// 🔐 実DBを壊さないよう、表の作成もWAL化もしない
+func sqliteQueryReadOnly(path, query string) ([][]sqliteCell, error) {
+	cpath := C.CString(path)
+	defer C.free(unsafe.Pointer(cpath))
+	var db *C.sqlite3
+	// 💡 SQLITE_OPEN_READONLY は 0x00000001
+	if rc := C.sqlite3_open_v2(cpath, &db, 1, nil); rc != 0 {
+		message := "libsqlite3がありません"
+		if db != nil {
+			message = C.GoString(C.sqlite3_errmsg(db))
+			C.sqlite3_close(db)
+		}
+		return nil, &sqliteQueryError{open: true,
+			message: "SQLiteを開けません: " + message}
+	}
+	defer C.sqlite3_close(db)
+	cquery := C.CString(query)
+	defer C.free(unsafe.Pointer(cquery))
+	var stmt *C.sqlite3_stmt
+	if rc := C.sqlite3_prepare_v2(db, cquery, -1, &stmt, nil); rc != 0 {
+		return nil, &sqliteQueryError{message: "SQLiteを読めません: " +
+			C.GoString(C.sqlite3_errmsg(db))}
+	}
+	defer C.sqlite3_finalize(stmt)
+	var rows [][]sqliteCell
+	for {
+		rc := C.sqlite3_step(stmt)
+		if rc == 101 {
+			break
+		}
+		if rc != 100 {
+			return nil, &sqliteQueryError{
+				message: "SQLiteを読めません: " +
+					C.GoString(C.sqlite3_errmsg(db))}
+		}
+		count := int(C.sqlite3_column_count(stmt))
+		row := make([]sqliteCell, count)
+		for i := 0; i < count; i++ {
+			index := C.int(i)
+			cell := sqliteCell{
+				kind: int(C.sqlite3_column_type(stmt, index))}
+			switch cell.kind {
+			case 1:
+				cell.integer = int64(
+					C.sqlite3_column_int64(stmt, index))
+			case 2:
+				cell.real = float64(
+					C.sqlite3_column_double(stmt, index))
+			case 3:
+				text := C.sqlite3_column_text(stmt, index)
+				if text != nil {
+					cell.text = C.GoString(
+						(*C.char)(unsafe.Pointer(text)))
+				}
+			case 4:
+				size := int(C.sqlite3_column_bytes(stmt, index))
+				blob := C.sqlite3_column_blob(stmt, index)
+				if blob != nil && size > 0 {
+					cell.blob = C.GoBytes(blob, C.int(size))
+				} else {
+					cell.blob = []byte{}
+				}
+			}
+			row[i] = cell
+		}
+		rows = append(rows, row)
+	}
+	return rows, nil
 }

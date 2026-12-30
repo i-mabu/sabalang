@@ -50,11 +50,34 @@ cd runtimes/go
 CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o saba .
 ```
 
-`new`・`test`・`doctor`・`sync`・`format`・`lsp` も
-単体バイナリで使えます（表示・終了コードはPython版に
-そろえています。`doctor` のPython/discord.py項目は単体
-バイナリ向けに読み替えています）。`reference` と
-`import-store` はPython版が担います。
+`new`・`test`・`doctor`・`sync`・`format`・`lsp`・
+`reference`・`import-store` も単体バイナリで使えます
+（表示・終了コードはPython版にそろえています。
+`doctor` のPython/discord.py項目は単体バイナリ向けに
+読み替えています）。全サブコマンドが単体バイナリで
+完結します。
+
+`reference [名前] [--kind <分類>]` は組み込み・宣言・
+文・イベント・権限などの目録を検索します（引数なしでは
+分類の一覧）。`import-store <file.saba> --from <移行元>`
+は既存JSON / CSV / SQLiteからstoreへ取り込みます
+（`--store` / `--shared-store` / `--table` / `--scope` /
+`--field` / `--id-column` / `--value-column` /
+`--overwrite` / `--dry-run` 対応、移行元SQLiteは
+読み取り専用で開きます）。保存先はSQLiteのため、
+書き込みにはLinux・cgo有効・libsqlite3ありのビルドが
+必要です（`--dry-run` の検査と件数表示はJSON / CSV
+移行元ならどのビルドでも使えます）。
+
+実接続時の `saba run <file.saba> --watch` は
+ホットリロードです。入口とimport先の `.saba` を
+1秒ごとに確かめ、検査を通った版だけを採用して
+コマンド登録・schedule・reminderを張り直します
+（storeの状態は引き継ぎます）。壊れた版は採用せず
+前の版で動き続けます。intents・sharding・
+voice_recording・guild_leave の変更は採用せず、
+再起動を案内します。dry-runとIRファイルでは
+使えません。
 
 再コンパイル（`saba recompile <file.saba> --to <言語>
 --out <フォルダ> [--force]`）は単体バイナリでも使えます。
