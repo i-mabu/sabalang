@@ -57,24 +57,19 @@ code --install-extension i-mabu.sabalang
    で publisher `i-mabu` を作る
    （拡張リポジトリ `sabalang/vscode-sabalang` の `package.json` の
    `publisher` と同じ名前）
-2. Azure DevOpsで Marketplace への公開権限を持つ
-   Personal Access Token（PAT）を発行する
-3. 拡張リポジトリ `sabalang/vscode-sabalang` の Settings →
-   Secrets and variables → Actions に `VSCE_PAT` として
-   登録する（値はここだけ）
+2. Marketplaceのpublisher管理画面で Trusted Publishing
+   ポリシーを登録する
+   - Owner: `sabalang`
+   - Repository name: `vscode-sabalang`
+   - Workflow name: `publish-vscode.yml`
+   - PAT・Azure DevOps組織・`VSCE_PAT` Secretは不要
 
 ### 公開のしかた
 
 - 拡張リポジトリの Actions →「Publish VS Code extension」→
   Run workflow で実行します。拡張テスト→VSIX作成→
-  `vsce publish` の順です
-- 手元から公開する場合は、拡張リポジトリで次でも同じです
-
-```bash
-python3 scripts/package_vscode.py
-npx --yes @vscode/vsce publish --packagePath dist/sabalang-vscode-0.3.0.vsix
-```
-
+  `npx @vscode/vsce publish --oidc`（OIDC、Trusted
+  Publishing）の順です
 - 拡張の版を上げる場合は拡張リポジトリの `package.json` の
   `version` と `CHANGELOG.md` を更新します
 
