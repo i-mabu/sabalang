@@ -323,6 +323,8 @@ func runCompilerCLI(args []string) (int, bool) {
 		return cliRecompile(args[1:]), true
 	case "voice-sidecar":
 		return cliVoiceSidecar(args[1:]), true
+	case "migrate-store":
+		return cliMigrateStore(args[1:]), true
 	}
 	// 💡 パスらしくない裸の単語は、打ち間違いとして案内する
 	// 💡 （IRファイルの従来形式は拡張子やパス区切りを含む）
@@ -331,7 +333,7 @@ func runCompilerCLI(args []string) (int, bool) {
 		candidates := &pyTuple{items: []interface{}{
 			"check", "compile", "recompile", "new", "test",
 			"doctor", "sync", "format", "lsp", "run",
-			"voice-sidecar"}}
+			"voice-sidecar", "migrate-store"}}
 		suggestion, _ := compilerCall(func() interface{} {
 			return fn_errors_suggestion_suffix(
 				pyPosArgs(args[0], candidates))
@@ -340,7 +342,7 @@ func runCompilerCLI(args []string) (int, bool) {
 			"知らないコマンド %s です。%s"+
 				"使えるコマンドは check、compile、recompile、new、"+
 				"test、doctor、sync、format、lsp、run、"+
-				"voice-sidecar です。"+
+				"voice-sidecar、migrate-store です。"+
 				"saba --help で使い方を見られます。\n",
 			args[0], pyStr(suggestion))
 		return 2, true
@@ -381,6 +383,9 @@ func printCompilerHelp() {
 	fmt.Println("  recompile <file.saba> --to <言語> --out <フォルダ>")
 	fmt.Println("                               " +
 		"主要言語のプロジェクトへ再コンパイルする")
+	fmt.Println("  migrate-store <store.db> --out <store.json> [--force]")
+	fmt.Println("                               " +
+		"SQLite storeをJSON storeへ移行する（元DBは変更しない）")
 	fmt.Println("  voice-sidecar [--host <host>] [--port <port>]")
 	fmt.Println("                               " +
 		"音声サイドカーを起動する（localhost限定）")

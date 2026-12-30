@@ -17,18 +17,21 @@ examples全件でPython版とIRがバイト一致すること、エラー文面�
 Goモジュール依存は追加しません（`go.mod` に依存なし）。
 Discord Gateway（WebSocket over TLS、RFC6455クライアントを
 自前実装）とREST APIは標準ライブラリで完結します。
-SQLite storeだけは、Linux・cgo有効時にシステムの
-libsqlite3.so.0をcgoで使います（新規モジュール依存なし）。
-単体バイナリ（cgo無効）・非Linux・libsqlite3不在では
-SQLite指定時に明示エラーとなり、JSONへ黙って切り替えません
-（JSON storeを使ってください）。標準ライブラリだけの純Go
-実装は入れていません。既存DBはWAL（-wal / -shm）・
-B-treeとoverflowページ・主キーと履歴／reminder用索引の
-維持、共有storeを複数Botで同時に書く場合のlibsqlite3互換
-ロックと取引まで再現しないと、同じファイルにある履歴・
-reminder・共有スキーマを壊す恐れがあるためです。部分実装で
-互換を壊すより、JSON storeか、Linuxでcgo有効・libsqlite3
-ありのビルド、またはPython版を使ってください。
+SQLite storeへの書き込みだけは、Linux・cgo有効時に
+システムのlibsqlite3.so.0をcgoで使います（新規モジュール
+依存なし）。単体バイナリ（cgo無効）・非Linuxでは、既存の
+SQLite storeは純Goの読み取り専用パーサ（ヘッダ・表B-tree・
+overflowページ・レコード解析）で読めますが、書き込みは
+明示エラーとなり、JSONへ黙って切り替えません。既存DBを
+単体バイナリで使い続ける場合は、下記の `migrate-store` で
+JSON storeへ移行してください。純Goの書き込み互換は実装して
+いません。WAL（-wal / -shm）・B-tree再配置・overflow・
+主キーと履歴／reminder用索引の維持、共有storeを複数Botで
+同時に書く場合のlibsqlite3互換ロックと取引まで再現しない
+と、同じファイルにある履歴・reminder・共有スキーマを壊す
+恐れがあるためです。SQLiteへ書き込み続けたい場合は、
+Linuxでcgo有効・libsqlite3ありのビルド（下記）かPython版を
+使ってください。
 
 ## 💡 使い方
 
@@ -55,6 +58,68 @@ CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o saba .
 そろえています。`doctor` のPython/discord.py項目は単体
 バイナリ向けに読み替えています）。`reference` と
 `import-store` はPython版が担います。
+
+## 💡 SQLite storeの移行とcgoビルド
+
+既存のSQLite store（`.db` / `.sqlite` / `.sqlite3`）は、
+元DBを変更せずにJSON storeへ移行できます。
+
+```bash
+# Botを停止してから移行する（元DBは読み取り専用で開く）
+saba migrate-store store.db --out store.json
+# 共有storeも使っている場合は同じように移行する
+saba migrate-store shared.db --out shared.json
+# 保存先をJSONへ切り替えて起動する
+SABA_IR_STORE_PATH=store.json SABA_SHARED_STORE_PATH=shared.json \
+  saba run bot.saba
+```
+
+- 移行対象は `sabalang_store` 表の全行です。global /
+  guild / member / env_override をJSON storeの区分へ
+  変換し、値はJSONとして精度を落とさずに移します。
+  未知のscopeやJSONでない値は、黙って落とさず明示
+  エラーになります。
+- 同じファイルにある履歴（`sabalang_history`）・
+  reminder（`sabalang_reminders`）・共有スキーマ
+  （`sabalang_shared_schema`）は移行されません。件数が
+  ある場合は警告を出すので、必要な場合は元DBを残して
+  ください。
+- `-wal` / `-journal` に未反映分がある間は、古い内容で
+  移行・読み取りしないよう明示エラーになります。Botを
+  停止してcheckpoint（WALを本体へ反映）してから再実行
+  してください。
+- 移行先が既にある場合は `--force` なしでは上書き
+  しません。移行先は権限0600で原子的に書きます。
+- 読み取り専用パーサはUTF-8・rowid表だけに対応します。
+  UTF-16やWITHOUT ROWIDのDB、壊れたDBは明示エラーに
+  なります。
+
+SQLiteへ書き込み続ける場合は、Linuxでcgo有効のビルドを
+使います。libsqlite3はdlopenで読むため、開発パッケージ
+（libsqlite3-dev等）は不要で、実行環境にlibsqlite3.so.0が
+あれば動きます。ビルドにはgccが必要です。
+
+```bash
+cd runtimes/go
+make build          # cgo無効の単体バイナリ（saba）
+make build-sqlite   # cgo有効・SQLite書き込み可（saba-sqlite）
+make test           # cgo無効でvet相当＋テスト
+make test-sqlite    # cgo有効でテスト（SQLite往復含む）
+```
+
+CIへ足す場合は、既存のgo-runtimeジョブへ次のような
+ステップを追加してください（cgo有効テストとSQLite
+ビルドの確認。libsqlite3.so.0はubuntuランナーに標準で
+入っています）。
+
+```yaml
+      - name: go test with cgo (SQLite store)
+        working-directory: runtimes/go
+        run: |
+          CGO_ENABLED=1 go vet ./...
+          CGO_ENABLED=1 go test ./...
+          CGO_ENABLED=1 go build -trimpath -o /tmp/saba-sqlite .
+```
 
 再コンパイル（`saba recompile <file.saba> --to <言語>
 --out <フォルダ> [--force]`）は単体バイナリでも使えます。
@@ -244,8 +309,10 @@ Go実行系でもこの前提は変わりません。
   サイドカーが無い環境では音声操作はエラーになります
   （黙って成功にはなりません）。文脈のvoice.connected等の
   状態反映は未対応です。
-- SQLiteはLinux・cgo・システムlibsqlite3.so.0が必要です
-  （純Go実装を入れない理由は冒頭の説明を見てください）。
+- SQLiteへの書き込みはLinux・cgo・システムlibsqlite3.so.0が
+  必要です。読み取りとJSON storeへの移行は純Goで担います
+  （書き込み互換を入れない理由は冒頭の説明を見てください）。
+  履歴・reminder・共有スキーマの移行は未対応です。
 - 音声サイドカーのVC参加・再生・録音は未対応です
   （DAVE対応が要るため）。話者一覧・文字起こし・録音削除・
   状態取得は使えます。

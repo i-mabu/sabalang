@@ -111,6 +111,9 @@ import (
 	"unsafe"
 )
 
+// 💡 このビルドはSQLite storeへ書き込める
+const sqliteWritable = true
+
 // 💡 SQLite接続を開き、Python版と同じ表を用意する
 func sqliteOpen(path string) (*C.sqlite3, error) {
 	dir := filepath.Dir(path)

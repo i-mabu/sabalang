@@ -15,9 +15,12 @@
   Discord音声接続そのものはPython版サイドカーが必要）も
   単体バイナリへ移植し、`run --dry-run` の表示もPython版へ
   寄せた。`reference`・`import-store` は引き続きPython版が
-  担う。SQLite storeは単体バイナリ（cgo無効）では明示エラーと
-  なり、JSON storeを使う（純Go実装はWAL・索引・共有ロックまで
-  再現しないと既存DBを壊す恐れがあるため入れていない）
+  担う。SQLite storeは単体バイナリ（cgo無効）でも純Goの
+  読み取り専用パーサで読め、`saba migrate-store` で元DBを
+  変更せずJSON storeへ移行できる。書き込みはLinux・cgo・
+  libsqlite3ありのビルドだけ（純Go書き込みはWAL・索引・
+  共有ロックまで再現しないと既存DBを壊す恐れがあるため
+  入れていない）
 
 - 📦 PUBLISHING.mdのVS Codeマーケットプレイス節を、PAT前提から
   Trusted Publishing（OIDC）方式へ整合させた
