@@ -45,7 +45,7 @@ Windows:
 ```powershell
 py -m pip install --user pipx
 py -m pipx ensurepath
-pipx install "sabalang[discord] @ git+https://github.com/sabalang/sabalang.git@v0.37.1"
+pipx install "sabalang[discord]"
 ```
 
 macOS / Linux:
@@ -53,13 +53,13 @@ macOS / Linux:
 ```bash
 python3 -m pip install --user pipx
 python3 -m pipx ensurepath
-pipx install "sabalang[discord] @ git+https://github.com/sabalang/sabalang.git@v0.37.1"
+pipx install "sabalang[discord]"
 ```
 
 With `uv`, the equivalent is:
 
 ```bash
-uv tool install "sabalang[discord] @ git+https://github.com/sabalang/sabalang.git@v0.37.1"
+uv tool install "sabalang[discord]"
 ```
 
 Without `pipx` or `uv`, use a virtual environment.
@@ -69,7 +69,7 @@ Windows:
 ```powershell
 py -m venv .venv
 .venv\Scripts\Activate.ps1
-python -m pip install "sabalang[discord] @ git+https://github.com/sabalang/sabalang.git@v0.37.1"
+python -m pip install "sabalang[discord]"
 ```
 
 macOS / Linux:
@@ -77,7 +77,7 @@ macOS / Linux:
 ```bash
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install "sabalang[discord] @ git+https://github.com/sabalang/sabalang.git@v0.37.1"
+python -m pip install "sabalang[discord]"
 ```
 
 If you downloaded the wheel (`.whl`) from a GitHub Release, you can
@@ -95,13 +95,13 @@ saba --version
 
 ### Updating, verifying, and uninstalling
 
-To update, install the newer tagged version the same way you
-installed the current one, then check `saba --version` again and
+To update, upgrade the installed package the same way you
+installed it, then check `saba --version` again and
 run `saba check bot.saba` and `saba test .` before reconnecting.
-With `pipx`, the equivalent of the install command above is:
+With `pipx`, that is:
 
 ```bash
-pipx install --force "sabalang[discord] @ git+https://github.com/sabalang/sabalang.git@v0.37.1"
+pipx upgrade sabalang
 ```
 
 When you download a wheel and `SHA256SUMS` from a GitHub Release,

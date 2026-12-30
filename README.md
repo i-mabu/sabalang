@@ -118,17 +118,25 @@ python3 -m pip --version
 For a real Discord connection, `pipx` is recommended:
 
 ```bash
-pipx install "sabalang[discord] @ git+https://github.com/sabalang/sabalang.git@v0.37.1"
-
-> PyPI and VS Code Marketplace publishing is prepared but not done yet; see [PUBLISHING.md](PUBLISHING.md). After publishing, install becomes `pipx install "sabalang[discord]"` and `code --install-extension i-mabu.sabalang`.
+pipx install "sabalang[discord]"
 saba --version
 ```
 
 With `uv`, the equivalent is:
 
 ```bash
-uv tool install "sabalang[discord] @ git+https://github.com/sabalang/sabalang.git@v0.37.1"
+uv tool install "sabalang[discord]"
 ```
+
+With `pip` instead:
+
+```bash
+python -m pip install "sabalang[discord]"
+```
+
+> To install a development build from git instead of PyPI, use
+> `pipx install "sabalang[discord] @ git+https://github.com/sabalang/sabalang.git@main"`
+> (replace `main` with a tag such as `v0.37.1` to pin a version).
 
 When developing from a local checkout, install inside a virtual
 environment:

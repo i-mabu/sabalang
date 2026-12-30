@@ -45,7 +45,7 @@ Windows:
 ```powershell
 py -m pip install --user pipx
 py -m pipx ensurepath
-pipx install "sabalang[discord] @ git+https://github.com/sabalang/sabalang.git@v0.37.1"
+pipx install "sabalang[discord]"
 ```
 
 macOS／Linux:
@@ -53,13 +53,13 @@ macOS／Linux:
 ```bash
 python3 -m pip install --user pipx
 python3 -m pipx ensurepath
-pipx install "sabalang[discord] @ git+https://github.com/sabalang/sabalang.git@v0.37.1"
+pipx install "sabalang[discord]"
 ```
 
 `uv` を使っている場合は次でも同じです。
 
 ```bash
-uv tool install "sabalang[discord] @ git+https://github.com/sabalang/sabalang.git@v0.37.1"
+uv tool install "sabalang[discord]"
 ```
 
 `pipx` や `uv` を使わない場合は、仮想環境へ入れる形が安全です。
@@ -69,7 +69,7 @@ Windows:
 ```powershell
 py -m venv .venv
 .venv\Scripts\Activate.ps1
-python -m pip install "sabalang[discord] @ git+https://github.com/sabalang/sabalang.git@v0.37.1"
+python -m pip install "sabalang[discord]"
 ```
 
 macOS／Linux:
@@ -77,7 +77,7 @@ macOS／Linux:
 ```bash
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install "sabalang[discord] @ git+https://github.com/sabalang/sabalang.git@v0.37.1"
+python -m pip install "sabalang[discord]"
 ```
 
 GitHub Releaseからwheel（`.whl`）をダウンロードした場合は、
@@ -95,13 +95,13 @@ saba --version
 
 ### 更新・確認・削除
 
-更新は、導入したときと同じ方法で新しいタグの版を入れ直します。
+更新は、導入したときと同じ方法で新しい版へ更新します。
 そのあと `saba --version` を確認し、再接続の前に
 `saba check bot.saba` と `saba test .` を通してください。
 `pipx` の場合は次の形です。
 
 ```bash
-pipx install --force "sabalang[discord] @ git+https://github.com/sabalang/sabalang.git@v0.37.1"
+pipx upgrade sabalang
 ```
 
 GitHub Releaseからwheelと `SHA256SUMS` をダウンロードした場合は、
