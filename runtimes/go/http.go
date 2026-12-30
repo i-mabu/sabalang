@@ -212,6 +212,15 @@ func (vm *VM) httpBuiltin(name string,
 	if _, _, err := cfg.validateURL(rawURL); err != nil {
 		return nil, err
 	}
+	if vm.testFake {
+		// 💡 偽Discordのスタブ未登録応答（fake.py http_request）。
+		// 💡 dry-runの決定的200とは分ける
+		return newOrdered(
+			"status", float64(404), "ok", false,
+			"headers", newOrdered(), "text", "",
+			"json", nil, "url", rawURL,
+			"bytes", float64(0)), nil
+	}
 	if vm.host == nil {
 		vm.actions = append(vm.actions, newOrdered(
 			"kind", "host_call", "name", name,

@@ -68,6 +68,8 @@ var hostBuiltinNames = []string{
 	"invite_stats", "invite_stats_for", "store_entries",
 	"store_sum", "store_count", "top_members",
 	"tts_speakers", "transcribe_file", "delete_recording",
+	"make_image", "process_image", "overlay_image", "frame_image",
+	"image_info", "run_external",
 }
 
 // 💡 ホスト組み込みかどうかを判定する
@@ -210,6 +212,49 @@ func (vm *VM) emitMessage(action *ordered) error {
 		"content", action.get("text"),
 		"channel_id", channelID,
 		"embeds", embeds, "attachments", attachments)
+	if vm.testFake {
+		// 💡 偽Discordの履歴へ載せる形にそろえる（fake.py
+		// 💡 _sent_message。ephemeralは履歴へ入れない）
+		if channelID == nil {
+			channelID = vm.fakeChannelID
+			record.set("channel_id", channelID)
+		}
+		record.set("author", vm.fakeBot)
+		record.set("deleted", false)
+		record.set("reactions", []interface{}{})
+		record.set("reaction_count", float64(0))
+		record.set("layout", action.get("layout"))
+		var poll interface{}
+		if rawPoll := obj(action.get("poll")); rawPoll != nil {
+			answers := []interface{}{}
+			for i, av := range listOf(rawPoll["answers"]) {
+				answer := obj(av)
+				answers = append(answers, newOrdered(
+					"text", answer["text"],
+					"emoji", answer["emoji"],
+					"votes", float64(0),
+					"id", float64(i+1)))
+			}
+			duration := asFloat(rawPoll["duration_hours"])
+			if duration == 0 {
+				duration = 24
+			}
+			poll = newOrdered(
+				"question", rawPoll["question"],
+				"answers", answers,
+				"multiple", rawPoll["multiple"] == true,
+				"duration_hours", duration,
+				"expires_at", "", "finalized", false,
+				"total_votes", float64(0),
+				"answer_count", float64(len(answers)),
+				"victor", "")
+		}
+		record.set("poll", poll)
+		if toText(action.get("kind")) != "update" &&
+			action.get("ephemeral") != true {
+			vm.fakeHistory = append(vm.fakeHistory, record)
+		}
+	}
 	if vm.host != nil {
 		sent, err := vm.host.executeMessage(action)
 		if err != nil {
@@ -281,11 +326,247 @@ func (vm *VM) runActionStatement(stmt map[string]interface{},
 		return vm.host.actionCall(name, args,
 			options.vals, payload, context)
 	}
+	if vm.testFake {
+		vm.applyFakeAction(name, args, options.vals)
+	}
 	vm.actions = append(vm.actions, newOrdered(
 		"kind", "action", "name", name,
 		"args", hostSummary(args),
 		"options", hostSummary(options)))
 	return nil
+}
+
+// 💡 絵文字引数を偽Discordのキー文字列にする
+func fakeEmojiKey(value interface{}) string {
+	if record := obj(value); record != nil {
+		if mention := toText(record["mention"]); mention != "" {
+			return mention
+		}
+		return toText(record["name"])
+	}
+	return toText(value)
+}
+
+// 💡 saba test の偽状態へ操作文を反映する（fake.py と同じ範囲）
+func (vm *VM) applyFakeAction(name string, args []interface{},
+	options map[string]interface{}) {
+	target := func(index int) *ordered {
+		if index < len(args) {
+			if record, ok := args[index].(*ordered); ok {
+				return record
+			}
+		}
+		return nil
+	}
+	switch name {
+	case "add_reaction", "remove_reaction", "clear_reaction":
+		message := target(0)
+		if message == nil || len(args) < 2 {
+			return
+		}
+		emoji := fakeEmojiKey(args[1])
+		users, _ := message.get("reaction_users").(map[string][]interface{})
+		if users == nil {
+			users = map[string][]interface{}{}
+			message.set("reaction_users", users)
+		}
+		reactions := listOf(message.get("reactions"))
+		if name == "add_reaction" {
+			found := false
+			for _, item := range reactions {
+				if toText(item) == emoji {
+					found = true
+				}
+			}
+			if !found {
+				reactions = append(reactions, emoji)
+			}
+			botID := ""
+			if bot := obj(vm.fakeBot); bot != nil {
+				botID = toText(bot["id"])
+			}
+			present := false
+			for _, user := range users[emoji] {
+				if record := obj(user); record != nil &&
+					toText(record["id"]) == botID {
+					present = true
+				}
+			}
+			if !present {
+				users[emoji] = append(users[emoji], vm.fakeBot)
+			}
+		} else {
+			// 💡 remove / clear はBot分を取り除く
+			var kept []interface{}
+			botID := ""
+			if bot := obj(vm.fakeBot); bot != nil {
+				botID = toText(bot["id"])
+			}
+			for _, user := range users[emoji] {
+				if record := obj(user); record == nil ||
+					toText(record["id"]) != botID {
+					kept = append(kept, user)
+				}
+			}
+			users[emoji] = kept
+			if len(kept) == 0 {
+				var rest []interface{}
+				for _, item := range reactions {
+					if toText(item) != emoji {
+						rest = append(rest, item)
+					}
+				}
+				reactions = rest
+			}
+		}
+		if reactions == nil {
+			reactions = []interface{}{}
+		}
+		message.set("reactions", reactions)
+		total := 0
+		for _, list := range users {
+			total += len(list)
+		}
+		message.set("reaction_count", float64(total))
+	case "clear_reactions":
+		if message := target(0); message != nil {
+			message.set("reactions", []interface{}{})
+			message.set("reaction_users",
+				map[string][]interface{}{})
+			message.set("reaction_count", float64(0))
+		}
+	case "end_poll":
+		if message := target(0); message != nil {
+			if poll, ok := message.get("poll").(*ordered); ok {
+				poll.set("finalized", true)
+			}
+		}
+	case "edit_channel_overwrite":
+		channel := target(0)
+		if channel == nil || len(args) < 2 {
+			return
+		}
+		subject := obj(args[1])
+		targetID, targetName := "", ""
+		if subject != nil {
+			targetID = toText(subject["id"])
+			targetName = toText(subject["name"])
+		}
+		overwrites := listOf(channel.get("overwrites"))
+		var entry *ordered
+		for _, item := range overwrites {
+			if record, ok := item.(*ordered); ok &&
+				toText(record.get("target_id")) == targetID {
+				entry = record
+			}
+		}
+		if entry == nil {
+			entry = newOrdered(
+				"id", targetID, "target_id", targetID,
+				"target_name", targetName,
+				"allow", []interface{}{},
+				"deny", []interface{}{})
+			overwrites = append(overwrites, entry)
+		}
+		allow := map[string]bool{}
+		deny := map[string]bool{}
+		for _, item := range listOf(entry.get("allow")) {
+			allow[toText(item)] = true
+		}
+		for _, item := range listOf(entry.get("deny")) {
+			deny[toText(item)] = true
+		}
+		for _, item := range listOf(options["allow"]) {
+			allow[toText(item)] = true
+			delete(deny, toText(item))
+		}
+		for _, item := range listOf(options["deny"]) {
+			deny[toText(item)] = true
+			delete(allow, toText(item))
+		}
+		for _, item := range listOf(options["neutral"]) {
+			delete(allow, toText(item))
+			delete(deny, toText(item))
+		}
+		sorted := func(set map[string]bool) []interface{} {
+			var names []string
+			for item := range set {
+				names = append(names, item)
+			}
+			sort.Strings(names)
+			out := []interface{}{}
+			for _, item := range names {
+				out = append(out, item)
+			}
+			return out
+		}
+		entry.set("allow", sorted(allow))
+		entry.set("deny", sorted(deny))
+		channel.set("overwrites", overwrites)
+	case "sync_channel_permissions":
+		channel := target(0)
+		if channel == nil {
+			return
+		}
+		category, _ := channel.get("category").(*ordered)
+		if category == nil {
+			category, _ = channel.get("parent").(*ordered)
+		}
+		if category != nil {
+			channel.set("overwrites",
+				cloneValue(category.get("overwrites")))
+		}
+	case "edit_forum_tag", "edit_channel", "edit_role":
+		record := target(0)
+		if record == nil {
+			return
+		}
+		for key, value := range options {
+			if key != "reason" {
+				record.set(key, value)
+			}
+		}
+	case "set_thread_tags", "add_thread_tags",
+		"remove_thread_tags":
+		thread := target(0)
+		if thread == nil || len(args) < 2 {
+			return
+		}
+		var names []interface{}
+		if name != "set_thread_tags" {
+			names = listOf(thread.get("tag_names"))
+		}
+		for _, item := range listOf(args[1]) {
+			tagName := toText(item)
+			if record := obj(item); record != nil {
+				tagName = toText(record["name"])
+			}
+			if name == "remove_thread_tags" {
+				var kept []interface{}
+				for _, existing := range names {
+					if toText(existing) != tagName {
+						kept = append(kept, existing)
+					}
+				}
+				names = kept
+				continue
+			}
+			found := false
+			for _, existing := range names {
+				if toText(existing) == tagName {
+					found = true
+				}
+			}
+			if !found {
+				names = append(names, tagName)
+			}
+		}
+		if names == nil {
+			names = []interface{}{}
+		}
+		thread.set("tag_names", names)
+		thread.set("applied_tags", names)
+	}
 }
 
 // 💡 音声操作文。正規形へそろえ、実接続はサイドカーへ委譲し、
@@ -1020,6 +1301,45 @@ func (vm *VM) hostBuiltin(name string, args []interface{},
 				context["channel"], guildID, guildName), nil
 		}
 	}
+	// 💡 メディア生成・加工は実接続ではファイルへ書き、
+	// 💡 dry-run / テストでは決定的な記述子を返す
+	if isMediaBuiltin(name) {
+		if vm.host != nil {
+			if err := vm.host.flushActions(); err != nil {
+				return nil, err
+			}
+			value, handled, err := vm.host.hostCall(
+				name, args, context)
+			if err != nil || handled {
+				return value, err
+			}
+			return nil, fmt.Errorf(
+				"%s はこの実行系の実接続では未対応です。"+
+					"Python版ではそのまま実行できます。", name)
+		}
+		return mediaDescriptor(name, args)
+	}
+	if name == "run_external" {
+		return vm.runExternal(args)
+	}
+	if name == "emoji_mention" {
+		if len(args) == 0 {
+			return "", nil
+		}
+		if record := obj(args[0]); record != nil {
+			if mention := toText(record["mention"]); mention != "" {
+				return mention, nil
+			}
+			animated := ""
+			if record["animated"] == true {
+				animated = "a"
+			}
+			return fmt.Sprintf("<%s:%s:%s>", animated,
+				toText(record["name"]),
+				toText(record["id"])), nil
+		}
+		return toText(args[0]), nil
+	}
 	// 💡 env系は宣言判定を先に行う
 	if strings.HasPrefix(name, "env") {
 		return vm.envBuiltin(name, args)
@@ -1170,6 +1490,17 @@ func (vm *VM) hostBuiltin(name string, args []interface{},
 		if len(args) > 0 {
 			arg = args[0]
 		}
+		if vm.testFake && name == "download_attachment" &&
+			len(args) > 1 {
+			// 💡 偽Discordでは保存先の名前で返る（fake.py
+			// 💡 download_attachment の LocalFile）
+			record := dryAttachment(name, args[1])
+			record.set("path", toText(args[1]))
+			if source := obj(args[0]); source != nil {
+				record.set("size", source["size"])
+			}
+			return record, nil
+		}
 		return dryAttachment(name, arg), nil
 	case "first_attachment":
 		message := obj(context["message"])
@@ -1212,6 +1543,35 @@ func (vm *VM) hostBuiltin(name string, args []interface{},
 		}
 		return nil, nil
 	}
+	if vm.testFake && name == "list_forum_tags" {
+		if len(args) > 0 && obj(args[0]) != nil {
+			return &listValue{items: listOf(
+				obj(args[0])["available_tags"])}, nil
+		}
+		return &listValue{items: []interface{}{}}, nil
+	}
+	if vm.testFake &&
+		(name == "reaction_users" ||
+			name == "list_reaction_users") {
+		if len(args) >= 2 {
+			if message, ok := args[0].(*ordered); ok {
+				users, _ := message.get(
+					"reaction_users").(map[string][]interface{})
+				rows := users[fakeEmojiKey(args[1])]
+				if len(args) > 2 {
+					limit := int(toNumber(args[2]))
+					if limit >= 0 && limit < len(rows) {
+						rows = rows[:limit]
+					}
+				}
+				if rows == nil {
+					rows = []interface{}{}
+				}
+				return &listValue{items: rows}, nil
+			}
+		}
+		return &listValue{items: []interface{}{}}, nil
+	}
 	// 💡 list/search系は実接続を優先し、dry-runでは文脈から返す
 	if strings.HasPrefix(name, "list_") ||
 		strings.HasPrefix(name, "search_") ||
@@ -1240,7 +1600,84 @@ func (vm *VM) hostBuiltin(name string, args []interface{},
 		}
 		return context["message"], nil
 	}
+	if vm.testFake && name == "purge_messages" {
+		// 💡 偽Discordの履歴から条件に合う分を消して件数を返す
+		channelID := vm.fakeChannelID
+		limit := 100
+		var contains string
+		if len(args) > 0 {
+			if channel := obj(args[0]); channel != nil {
+				channelID = toText(channel["id"])
+			}
+		}
+		if len(args) > 1 {
+			if options := obj(args[1]); options != nil &&
+				options["limit"] != nil {
+				limit = int(toNumber(options["limit"]))
+			} else if _, isRecord := args[1].(*ordered); !isRecord {
+				limit = int(toNumber(args[1]))
+			}
+		}
+		if len(args) > 2 {
+			if options := obj(args[2]); options != nil {
+				contains = toText(options["contains"])
+				if options["limit"] != nil {
+					limit = int(toNumber(options["limit"]))
+				}
+			}
+		}
+		deleted := 0
+		scanned := 0
+		for i := len(vm.fakeHistory) - 1; i >= 0 &&
+			scanned < limit; i-- {
+			message := vm.fakeHistory[i]
+			if toText(message.get("channel_id")) != channelID ||
+				message.get("deleted") == true {
+				continue
+			}
+			scanned++
+			if contains != "" && !strings.Contains(
+				toText(message.get("content")), contains) {
+				continue
+			}
+			message.set("deleted", true)
+			deleted++
+		}
+		return float64(deleted), nil
+	}
 	if name == "fetch_messages" || name == "search_messages" {
+		if vm.testFake {
+			// 💡 偽Discordの履歴を新しい順に返す（fake.py
+			// 💡 fetch_messages）。履歴が無ければ文脈の
+			// 💡 メッセージ1件（従来のdry-run形）
+			channelID := vm.fakeChannelID
+			limit := 100
+			if len(args) > 0 {
+				if channel := obj(args[0]); channel != nil {
+					channelID = toText(channel["id"])
+				}
+			}
+			if len(args) > 1 {
+				limit = int(toNumber(args[1]))
+			}
+			var rows []interface{}
+			for i := len(vm.fakeHistory) - 1; i >= 0; i-- {
+				message := vm.fakeHistory[i]
+				if toText(message.get("channel_id")) !=
+					channelID ||
+					message.get("deleted") == true {
+					continue
+				}
+				rows = append(rows, message)
+				if limit > 0 && len(rows) >= limit {
+					break
+				}
+			}
+			if len(rows) == 0 {
+				rows = []interface{}{context["message"]}
+			}
+			return &listValue{items: rows}, nil
+		}
 		if vm.host != nil {
 			if err := vm.host.flushActions(); err != nil {
 				return nil, err
@@ -1270,6 +1707,14 @@ func (vm *VM) hostBuiltin(name string, args []interface{},
 				"Python版ではそのまま実行できます。", name)
 	}
 	vm.hostCounter++
+	if vm.testFake {
+		if record := vm.fakeHostRecord(name, args); record != nil {
+			vm.actions = append(vm.actions, newOrdered(
+				"kind", "host_call", "name", name,
+				"args", hostSummary(args)))
+			return record, nil
+		}
+	}
 	label := name
 	if len(args) > 0 {
 		label = toText(args[len(args)-1])
@@ -1282,6 +1727,159 @@ func (vm *VM) hostBuiltin(name string, args []interface{},
 		"name", label,
 		"code", fmt.Sprintf("dry-run-%d", vm.hostCounter),
 		"url", "https://discord.com/dry-run/"+name), nil
+}
+
+// 💡 saba test の偽レコード（fake.py の create系戻り値にそろえる）
+// 💡 対応しない名前はnilで、汎用の決定的レコードへ落とす
+func (vm *VM) fakeHostRecord(name string,
+	args []interface{}) *ordered {
+	id := fmt.Sprintf("dry-run-%s-%d", name, vm.hostCounter)
+	text := func(index int) string {
+		if index < len(args) {
+			if value, ok := args[index].(string); ok {
+				return value
+			}
+		}
+		return ""
+	}
+	options := func() map[string]interface{} {
+		for i := len(args) - 1; i >= 0; i-- {
+			if record := obj(args[i]); record != nil {
+				return record
+			}
+		}
+		return nil
+	}
+	switch name {
+	case "create_channel":
+		record := newOrdered(
+			"id", id, "name", text(0), "type", text(1),
+			"topic", "", "mention", "<#"+id+">",
+			"overwrites", []interface{}{},
+			"available_tags", []interface{}{},
+			"applied_tags", []interface{}{},
+			"threads", []interface{}{},
+			"messages", []interface{}{},
+			"category", nil, "parent", nil,
+			"category_id", "", "guild", nil)
+		if opts := options(); opts != nil {
+			for key, value := range opts {
+				if key == "category" {
+					record.set("category", value)
+					record.set("parent", value)
+					if category := obj(value); category != nil {
+						record.set("category_id",
+							toText(category["id"]))
+					}
+					continue
+				}
+				record.set(key, value)
+			}
+		}
+		return record
+	case "create_forum_tag":
+		opts := options()
+		tag := newOrdered(
+			"id", id, "name", text(1),
+			"emoji", "", "moderated", false, "deleted", false)
+		if opts != nil {
+			if opts["emoji"] != nil {
+				tag.set("emoji", toText(opts["emoji"]))
+			}
+			tag.set("moderated", opts["moderated"] == true)
+		}
+		if len(args) > 0 {
+			if forum, ok := args[0].(*ordered); ok {
+				tags := append(
+					listOf(forum.get("available_tags")), tag)
+				forum.set("available_tags", tags)
+			}
+		}
+		return tag
+	case "create_forum_post":
+		var tagNames []interface{}
+		if opts := options(); opts != nil {
+			for _, item := range listOf(opts["tags"]) {
+				if record := obj(item); record != nil {
+					tagNames = append(tagNames,
+						toText(record["name"]))
+				} else {
+					tagNames = append(tagNames, toText(item))
+				}
+			}
+		}
+		if tagNames == nil {
+			tagNames = []interface{}{}
+		}
+		parentID := ""
+		if len(args) > 0 {
+			if forum := obj(args[0]); forum != nil {
+				parentID = toText(forum["id"])
+			}
+		}
+		return newOrdered(
+			"id", id, "name", text(1), "type", "public_thread",
+			"mention", "<#"+id+">", "parent_id", parentID,
+			"tag_names", tagNames, "applied_tags", tagNames,
+			"message_count", float64(1),
+			"content", text(2))
+	case "create_thread":
+		threadName := text(1)
+		if threadName == "" {
+			threadName = text(0)
+		}
+		return newOrdered(
+			"id", id, "name", threadName,
+			"type", "public_thread", "mention", "<#"+id+">",
+			"tag_names", []interface{}{},
+			"applied_tags", []interface{}{})
+	case "create_emoji":
+		return newOrdered(
+			"id", id, "name", text(0),
+			"mention", "<:"+text(0)+":"+id+">",
+			"animated", false,
+			"url", "https://cdn.discordapp.com/emojis/"+
+				id+".png")
+	case "create_sticker":
+		record := newOrdered(
+			"id", id, "name", text(0), "description", "",
+			"emoji", "",
+			"url", "https://cdn.discordapp.com/stickers/"+
+				id+".png")
+		if opts := options(); opts != nil {
+			if opts["description"] != nil {
+				record.set("description",
+					toText(opts["description"]))
+			}
+			if opts["emoji"] != nil {
+				record.set("emoji", toText(opts["emoji"]))
+			}
+		}
+		return record
+	case "create_role":
+		return newOrdered(
+			"id", id, "name", text(0),
+			"mention", "<@&"+id+">",
+			"color", "#99AAB5", "position", float64(1),
+			"permissions", []interface{}{},
+			"members", []interface{}{})
+	case "create_invite":
+		code := fmt.Sprintf("dry-run-%d", vm.hostCounter)
+		return newOrdered(
+			"id", id, "code", code,
+			"url", "https://discord.gg/"+code)
+	case "start_stage":
+		channelID := ""
+		if len(args) > 0 {
+			if channel := obj(args[0]); channel != nil {
+				channelID = toText(channel["id"])
+			}
+		}
+		return newOrdered(
+			"id", id, "topic", text(1),
+			"channel_id", channelID)
+	}
+	return nil
 }
 
 // 💡 find系を文脈のギルド情報から探す

@@ -64,6 +64,26 @@ func (o *ordered) set(key string, value interface{}) {
 	o.vals[key] = value
 }
 
+// 💡 指定キーの直後へ挿入する（既存なら位置を保って差し替え）
+func (o *ordered) setAfter(after, key string,
+	value interface{}) {
+	if _, exists := o.vals[key]; exists {
+		o.vals[key] = value
+		return
+	}
+	index := len(o.keys)
+	for i, existing := range o.keys {
+		if existing == after {
+			index = i + 1
+			break
+		}
+	}
+	o.keys = append(o.keys, "")
+	copy(o.keys[index+1:], o.keys[index:])
+	o.keys[index] = key
+	o.vals[key] = value
+}
+
 // 💡 無いキーはnilを返す
 func (o *ordered) get(key string) interface{} {
 	if o == nil {
@@ -183,6 +203,11 @@ type VM struct {
 	messageCounter int
 	lastMessage    interface{}
 	rngState       uint32
+	// 💡 saba test の偽Discord状態（fake.py 相当。dry-runとは分ける）
+	testFake      bool
+	fakeHistory   []*ordered
+	fakeChannelID string
+	fakeBot       interface{}
 }
 
 // 💡 値の文字列化（Node.js実行系のString()へそろえる）
@@ -731,6 +756,14 @@ func (vm *VM) scope(
 		scope[k] = v
 	}
 	scope["__context__"] = context
+	if vm.testFake {
+		if channel := obj(context["channel"]); channel != nil {
+			vm.fakeChannelID = toText(channel["id"])
+		}
+		if context["bot"] != nil {
+			vm.fakeBot = context["bot"]
+		}
+	}
 	guildID := ""
 	if guild := obj(context["guild"]); guild != nil {
 		guildID = toText(guild["id"])
@@ -759,6 +792,48 @@ func (vm *VM) saveStore() error {
 		}
 	}
 	return nil
+}
+
+// 💡 ブロックスコープ（runtime._exec_block と同じ）。
+// 💡 ブロック内でletし直した既存の名前は外側の値へ戻し、
+// 💡 初めてletした名前は外でも使える。代入はそのまま残る
+func (vm *VM) execBlock(body []interface{},
+	scope map[string]interface{}) error {
+	names := map[string]bool{}
+	stack := append([]interface{}{}, body...)
+	for len(stack) > 0 {
+		item := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		stmt := obj(item)
+		if stmt == nil {
+			continue
+		}
+		if str(stmt, "op") == "let" {
+			names[str(stmt, "name")] = true
+		}
+		for _, attr := range []string{
+			"then", "else", "body", "catch_body",
+			"finally_body"} {
+			stack = append(stack, list(stmt, attr)...)
+		}
+	}
+	shadowed := map[string]interface{}{}
+	for name := range names {
+		if value, exists := scope[name]; exists {
+			shadowed[name] = value
+		}
+	}
+	var result error
+	for _, sv := range body {
+		if err := vm.stmt(obj(sv), scope); err != nil {
+			result = err
+			break
+		}
+	}
+	for name, value := range shadowed {
+		scope[name] = value
+	}
+	return result
 }
 
 func (vm *VM) runBody(body []interface{},
@@ -1061,6 +1136,10 @@ func (vm *VM) payload(raw interface{},
 			"content", pageContent,
 			"embeds", inner.get("embeds")))
 	}
+	layout, err := vm.layoutEval(payload["layout"], scope, allow)
+	if err != nil {
+		return nil, err
+	}
 	attachments := []interface{}{}
 	for _, av := range list(payload, "attachments") {
 		v, err := vm.expr(obj(av), scope)
@@ -1072,7 +1151,7 @@ func (vm *VM) payload(raw interface{},
 	if allow == nil {
 		allow = []interface{}{}
 	}
-	return newOrdered(
+	result := newOrdered(
 		"content", content, "embeds", embeds,
 		"buttons", buttons, "selects", selects, "poll", poll,
 		"reference", reference, "stickers", stickers,
@@ -1082,7 +1161,13 @@ func (vm *VM) payload(raw interface{},
 		"silent", payload["silent"] == true,
 		"allow_mentions", allow, "allow_targets", targets,
 		"attachments", attachments,
-		"clear_attachments", payload["clear_attachments"] == true), nil
+		"clear_attachments", payload["clear_attachments"] == true)
+	// 💡 layoutが無いときはキー自体を出さない
+	// 💡 （他実行系のdry-run出力とそろえる）
+	if layout != nil {
+		result.setAfter("pages", "layout", layout)
+	}
+	return result, nil
 }
 
 // 💡 メッセージ系アクションを組み立てる（selects・pollも直下へ載せる）
@@ -1115,6 +1200,9 @@ func (vm *VM) messageAction(kind string,
 		action.set("selects", payload.get("selects"))
 		action.set("poll", payload.get("poll"))
 		action.set("pages", payload.get("pages"))
+		if payload.get("layout") != nil {
+			action.set("layout", payload.get("layout"))
+		}
 	}
 	return action, nil
 }
@@ -1297,10 +1385,8 @@ func (vm *VM) stmt(stmt map[string]interface{},
 		if truthy(cond) {
 			branch = list(stmt, "then")
 		}
-		for _, sv := range branch {
-			if err := vm.stmt(obj(sv), scope); err != nil {
-				return err
-			}
+		if err := vm.execBlock(branch, scope); err != nil {
+			return err
 		}
 	case "let", "assign":
 		v, err := vm.expr(obj(stmt["value"]), scope)
@@ -1379,34 +1465,27 @@ func (vm *VM) stmt(stmt map[string]interface{},
 		return &flow{kind: "throw", value: v,
 			line: int(asFloat(stmt["line"]))}
 	case "try":
-		err := func() error {
-			for _, sv := range list(stmt, "body") {
-				if e := vm.stmt(obj(sv), scope); e != nil {
-					return e
-				}
-			}
-			return nil
-		}()
+		err := vm.execBlock(list(stmt, "body"), scope)
 		if err != nil {
 			if f, ok := err.(*flow); ok && f.kind != "throw" {
-				return err
-			}
-			if stmt["has_catch"] != true {
-				return err
-			}
-			if name := str(stmt, "catch_name"); name != "" {
-				scope[name] = catchRecord(err, exprLine(stmt))
-			}
-			for _, sv := range list(stmt, "catch_body") {
-				if e := vm.stmt(obj(sv), scope); e != nil {
-					return e
+				// 💡 stop / return / break でもfinallyは実行する
+			} else if stmt["has_catch"] != true {
+				// 💡 catchが無ければfinallyの後でそのまま返す
+			} else {
+				if name := str(stmt, "catch_name"); name != "" {
+					scope[name] = catchRecord(
+						err, exprLine(stmt))
 				}
+				err = vm.execBlock(
+					list(stmt, "catch_body"), scope)
 			}
 		}
-		for _, sv := range list(stmt, "finally_body") {
-			if e := vm.stmt(obj(sv), scope); e != nil {
-				return e
-			}
+		if finallyErr := vm.execBlock(
+			list(stmt, "finally_body"), scope); finallyErr != nil {
+			return finallyErr
+		}
+		if err != nil {
+			return err
 		}
 	case "for":
 		iterable, err := vm.expr(obj(stmt["iterable"]), scope)
@@ -1432,27 +1511,44 @@ func (vm *VM) stmt(stmt map[string]interface{},
 				entries = append(entries, entry{k, value})
 			}
 		}
+		previous, hadPrevious := scope[str(stmt, "name")]
+		var previousValue interface{}
+		hadPreviousValue := false
+		if vn := str(stmt, "value_name"); vn != "" {
+			previousValue, hadPreviousValue = scope[vn]
+		}
+		var loopErr error
 		for _, e := range entries {
 			scope[str(stmt, "name")] = e.key
 			if vn := str(stmt, "value_name"); vn != "" {
 				scope[vn] = e.value
 			}
-			stop := false
-			for _, sv := range list(stmt, "body") {
-				if err := vm.stmt(obj(sv), scope); err != nil {
-					if f, ok := err.(*flow); ok &&
-						f.kind == "break" {
-						stop = true
-						break
-					} else if ok && f.kind == "continue" {
-						break
-					}
-					return err
+			if err := vm.execBlock(
+				list(stmt, "body"), scope); err != nil {
+				if f, ok := err.(*flow); ok &&
+					f.kind == "break" {
+					break
+				} else if ok && f.kind == "continue" {
+					continue
 				}
-			}
-			if stop {
+				loopErr = err
 				break
 			}
+		}
+		if hadPrevious {
+			scope[str(stmt, "name")] = previous
+		} else {
+			delete(scope, str(stmt, "name"))
+		}
+		if vn := str(stmt, "value_name"); vn != "" {
+			if hadPreviousValue {
+				scope[vn] = previousValue
+			} else {
+				delete(scope, vn)
+			}
+		}
+		if loopErr != nil {
+			return loopErr
 		}
 	case "while":
 		for {
@@ -1463,21 +1559,15 @@ func (vm *VM) stmt(stmt map[string]interface{},
 			if !truthy(cond) {
 				break
 			}
-			stop := false
-			for _, sv := range list(stmt, "body") {
-				if err := vm.stmt(obj(sv), scope); err != nil {
-					if f, ok := err.(*flow); ok &&
-						f.kind == "break" {
-						stop = true
-						break
-					} else if ok && f.kind == "continue" {
-						break
-					}
-					return err
+			if err := vm.execBlock(
+				list(stmt, "body"), scope); err != nil {
+				if f, ok := err.(*flow); ok &&
+					f.kind == "break" {
+					break
+				} else if ok && f.kind == "continue" {
+					continue
 				}
-			}
-			if stop {
-				break
+				return err
 			}
 		}
 	case "assign_index":

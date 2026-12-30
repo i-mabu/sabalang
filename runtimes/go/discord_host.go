@@ -739,6 +739,10 @@ func (c *discordClient) hostCall(name string, args []interface{},
 	case "download_attachment":
 		value, err := downloadAttachmentRecord(args)
 		return value, true, err
+	case "make_image", "process_image", "overlay_image",
+		"frame_image", "image_info":
+		value, err := mediaLive(name, args)
+		return value, true, err
 	case "find_channel", "list_channels", "search_channels",
 		"list_categories":
 		rows, err := c.restList("GET", guildPath+"/channels", nil)

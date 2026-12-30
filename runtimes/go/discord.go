@@ -1737,6 +1737,169 @@ func addMessageFlag(data map[string]interface{}, flag int) {
 	data["flags"] = current | flag
 }
 
+// 💡 Components V2レイアウトをDiscordのcomponents JSONにする
+// 💡 種別番号: section 9 / text 10 / thumbnail 11 / gallery 12 /
+// 💡 separator 14 / container 17（discord.py LayoutView と同じ）
+func layoutComponents(layout map[string]interface{}) (
+	[]interface{}, error) {
+	buttonComponent := func(button interface{}) (
+		interface{}, error) {
+		rows, err := discordComponents(newOrdered(
+			"buttons", []interface{}{button},
+			"selects", []interface{}{}))
+		if err != nil || len(rows) == 0 {
+			return nil, err
+		}
+		row := obj(rows[0])
+		components := listOf(row["components"])
+		if len(components) == 0 {
+			return nil, fmt.Errorf("ボタンが作れませんでした。")
+		}
+		return components[0], nil
+	}
+	selectComponent := func(sel map[string]interface{}) (
+		interface{}, error) {
+		adapted := newOrdered(
+			"id", sel["id"], "kind", sel["select_kind"],
+			"placeholder", sel["placeholder"],
+			"options", sel["options"],
+			"min_values", sel["min_values"],
+			"max_values", sel["max_values"],
+			"disabled", sel["disabled"],
+			"channel_types", sel["channel_types"],
+			"default", sel["default_values"])
+		rows, err := discordComponents(newOrdered(
+			"buttons", []interface{}{},
+			"selects", []interface{}{adapted}))
+		if err != nil || len(rows) == 0 {
+			return nil, err
+		}
+		row := obj(rows[0])
+		components := listOf(row["components"])
+		if len(components) == 0 {
+			return nil, fmt.Errorf(
+				"選択メニューが作れませんでした。")
+		}
+		return components[0], nil
+	}
+	var walk func(item map[string]interface{}) (
+		interface{}, error)
+	walk = func(item map[string]interface{}) (
+		interface{}, error) {
+		switch str(item, "kind") {
+		case "container":
+			children := []interface{}{}
+			for _, child := range listOf(item["children"]) {
+				converted, err := walk(obj(child))
+				if err != nil {
+					return nil, err
+				}
+				children = append(children, converted)
+			}
+			out := map[string]interface{}{
+				"type": 17, "components": children,
+				"spoiler": item["spoiler"] == true}
+			if item["color"] != nil {
+				out["accent_color"] = int(asFloat(item["color"]))
+			}
+			return out, nil
+		case "text":
+			return map[string]interface{}{
+				"type":    10,
+				"content": toText(item["content"])}, nil
+		case "separator":
+			spacing := 1
+			if toText(item["spacing"]) == "large" {
+				spacing = 2
+			}
+			return map[string]interface{}{
+				"type":    14,
+				"divider": item["visible"] != false,
+				"spacing": spacing}, nil
+		case "section":
+			children := []interface{}{}
+			for _, child := range listOf(item["children"]) {
+				converted, err := walk(obj(child))
+				if err != nil {
+					return nil, err
+				}
+				children = append(children, converted)
+			}
+			accessory := obj(item["accessory"])
+			var accessoryData interface{}
+			var err error
+			if accessory != nil &&
+				str(accessory, "kind") == "button" {
+				accessoryData, err = buttonComponent(
+					item["accessory"])
+			} else {
+				accessoryData, err = walk(accessory)
+			}
+			if err != nil {
+				return nil, err
+			}
+			return map[string]interface{}{
+				"type": 9, "components": children,
+				"accessory": accessoryData}, nil
+		case "thumbnail":
+			media := map[string]interface{}{
+				"url": toText(item["url"])}
+			out := map[string]interface{}{
+				"type": 11, "media": media,
+				"spoiler": item["spoiler"] == true}
+			if item["description"] != nil {
+				out["description"] = toText(item["description"])
+			}
+			return out, nil
+		case "gallery":
+			items := []interface{}{}
+			for _, child := range listOf(item["children"]) {
+				image := obj(child)
+				entry := map[string]interface{}{
+					"media": map[string]interface{}{
+						"url": toText(image["url"])},
+					"spoiler": image["spoiler"] == true}
+				if image["description"] != nil {
+					entry["description"] = toText(
+						image["description"])
+				}
+				items = append(items, entry)
+			}
+			return map[string]interface{}{
+				"type": 12, "items": items}, nil
+		case "action_row":
+			children := []interface{}{}
+			for _, button := range listOf(item["buttons"]) {
+				converted, err := buttonComponent(button)
+				if err != nil {
+					return nil, err
+				}
+				children = append(children, converted)
+			}
+			for _, sel := range listOf(item["selects"]) {
+				converted, err := selectComponent(obj(sel))
+				if err != nil {
+					return nil, err
+				}
+				children = append(children, converted)
+			}
+			return map[string]interface{}{
+				"type": 1, "components": children}, nil
+		}
+		return nil, fmt.Errorf(
+			"知らない layout 部品 %s です。", str(item, "kind"))
+	}
+	components := []interface{}{}
+	for _, item := range listOf(layout["items"]) {
+		converted, err := walk(obj(item))
+		if err != nil {
+			return nil, err
+		}
+		components = append(components, converted)
+	}
+	return components, nil
+}
+
 // 📌 評価済みpayloadをDiscordのメッセージJSONにする
 // 🔐 メンションは許可宣言が無い限りallowed_mentionsで無効化する
 func discordMessagePayload(action *ordered,
@@ -1763,24 +1926,42 @@ func discordMessagePayload(action *ordered,
 		}
 	}
 	out := map[string]interface{}{}
-	if content != "" || forEdit {
+	// 💡 Components V2 は content / embeds と併用できない
+	var layout map[string]interface{}
+	if payload != nil {
+		layout = obj(payload["layout"])
+	}
+	if layout == nil && (content != "" || forEdit) {
 		out["content"] = content
 	}
+	if layout != nil && forEdit {
+		out["content"] = nil
+	}
 	embeds := []interface{}{}
-	if len(pages) > 0 {
-		for _, ev := range pageEmbeds {
-			embeds = append(embeds, discordEmbed(obj(ev)))
-		}
-	} else {
-		for _, ev := range listOf(action.get("embeds")) {
-			embeds = append(embeds, discordEmbed(obj(ev)))
+	if layout == nil {
+		if len(pages) > 0 {
+			for _, ev := range pageEmbeds {
+				embeds = append(embeds, discordEmbed(obj(ev)))
+			}
+		} else {
+			for _, ev := range listOf(action.get("embeds")) {
+				embeds = append(embeds, discordEmbed(obj(ev)))
+			}
 		}
 	}
 	if len(embeds) > 0 || forEdit {
 		out["embeds"] = embeds
 	}
 	var components []interface{}
-	if len(pages) > 0 {
+	if layout != nil {
+		var err error
+		components, err = layoutComponents(layout)
+		if err != nil {
+			return nil, err
+		}
+		// 💡 IS_COMPONENTS_V2
+		addMessageFlag(out, 32768)
+	} else if len(pages) > 0 {
 		// 💡 ページ付きではページ送りボタンだけを表示する
 		components = []interface{}{pageButtons(0, len(pages))}
 	} else {

@@ -172,6 +172,38 @@ def _select(select: Any) -> dict[str, Any]:
     }
 
 
+# 💡 Components V2レイアウト部品1件をIRへ
+def _layout_item(item: Any) -> dict[str, Any]:
+    accessory = item.accessory
+    if accessory is None:
+        accessory_ir = None
+    elif isinstance(accessory, ast.ButtonDecl):
+        accessory_ir = {"button": _button(accessory)}
+    else:
+        accessory_ir = {"item": _layout_item(accessory)}
+    return {
+        "kind": item.kind, "line": item.line,
+        "value": _expr(item.value)
+        if item.value is not None else None,
+        "children": [_layout_item(child)
+                     for child in item.children],
+        "buttons": [_button(b) for b in item.buttons],
+        "selects": [_select(sel) for sel in item.selects],
+        "accessory": accessory_ir,
+        "options": _options(item.options),
+    }
+
+
+# 💡 Components V2レイアウトをIRへ
+def _layout(layout: Any) -> dict[str, Any] | None:
+    if layout is None:
+        return None
+    return {
+        "line": layout.line,
+        "items": [_layout_item(item) for item in layout.items],
+    }
+
+
 # 💡 投票をIRへ
 def _poll(poll: Any) -> dict[str, Any] | None:
     if poll is None:
@@ -212,7 +244,7 @@ def _payload(stmt: Any) -> dict[str, Any] | None:
                          options.get("stickers", [])],
             "media_urls": [[kind, _expr(url)] for kind, url in
                            options.get("media_urls", [])],
-            "pages": [],
+            "pages": [], "layout": None,
             # 💡 silent は通知なし送信の明示だけを保持する
             "silent": bool(options.get("silent", False)),
             "attachments": [_expr(a) for a in
@@ -220,9 +252,6 @@ def _payload(stmt: Any) -> dict[str, Any] | None:
             "clear_attachments": bool(
                 options.get("clear_attachments", False)),
         }
-    # 💡 添付ファイルはファイルアクセスになるためIRへ入れない
-    if payload.layout is not None:
-        raise _unsupported(stmt)
     return {
         "line": payload.line,
         "content": _expr(payload.content)
@@ -246,6 +275,7 @@ def _payload(stmt: Any) -> dict[str, Any] | None:
             "embeds": [_embed(e) for e in page.embeds],
             "line": page.line,
         } for page in payload.pages],
+        "layout": _layout(payload.layout),
         # 💡 silent は通知なし送信の明示だけを保持する
         "silent": bool(payload.silent),
         "attachments": [_expr(a) for a in payload.attachments],
@@ -472,9 +502,6 @@ def compile_program(program: ast.Program) -> dict[str, Any]:
     """検査済みプログラムを中間表現（dict）へ変換する。"""
     if program.bot is None:
         raise SabaError("bot宣言がありません。", 1)
-    if program.bot.external_commands:
-        # 💡 外部プロセス実行はIRへ入れず、黙って落とさない
-        raise _unsupported(program.bot.external_commands[0])
     commands = []
     for cmd in program.slash_commands():
         if cmd.kind != "slash":
@@ -518,7 +545,17 @@ def compile_program(program: ast.Program) -> dict[str, Any]:
                 "guild_leave": program.bot.guild_leave,
                 "speech_max_chars": program.bot.speech_max_chars,
                 "speech_on_exceed": program.bot.speech_on_exceed,
-                "execution_log": program.bot.execution_log},
+                "execution_log": program.bot.execution_log,
+                # 💡 外部コマンドの許可リストも黙って落とさない。
+                # 💡 実行は各実行系がシェルなし・上限付きで行い、
+                # 💡 dry-run / テストでは実行しない
+                "external_commands": [{
+                    "name": decl.name, "command": decl.command,
+                    "timeout_seconds": decl.timeout_seconds,
+                    "max_output_bytes": decl.max_output_bytes,
+                    "max_input_bytes": decl.max_input_bytes,
+                    "line": decl.line,
+                } for decl in program.bot.external_commands]},
         "handlers": [{
             "event": h.event, "target_id": h.target_id,
             "line": h.line,

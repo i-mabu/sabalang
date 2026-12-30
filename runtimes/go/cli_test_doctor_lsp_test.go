@@ -79,18 +79,16 @@ func TestRunTestsExpectations(t *testing.T) {
 	}
 }
 
-// 💡 IR未対応プログラムは check 成功・実行ケース失敗になる
-// 💡 （Python版との既知差異）
-func TestRunTestsIRUnsupported(t *testing.T) {
+// 💡 layoutを含むプログラムも偽Discordで全ケース流れる
+func TestRunTestsLayout(t *testing.T) {
 	results := runTestsForFile("../../examples/messages.saba")
 	if len(results) == 0 || !results[0].ok ||
 		!strings.HasSuffix(results[0].name, ":check") {
 		t.Fatalf("check は成功のはずです: %v", results)
 	}
-	for _, result := range results[1:] {
-		if result.ok ||
-			!strings.Contains(result.detail, "中間表現") {
-			t.Errorf("IR未対応として失敗するはずです: %v", result)
+	for _, result := range results {
+		if !result.ok {
+			t.Errorf("成功するはずです: %v", result)
 		}
 	}
 }
