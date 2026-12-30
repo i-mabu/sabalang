@@ -851,11 +851,6 @@ func nodeText(node *pyNode, field string) string {
 	return pyStr(value)
 }
 
-// 💡 ノード項目の真偽
-func nodeBool(node *pyNode, field string) bool {
-	return node != nil && pyTruthy(node.fields[field])
-}
-
 // 💡 コマンドの修飾名（pathがあれば空白区切り）
 func qualifiedName(node *pyNode) string {
 	path := pyStringList(node.fields["path"])
@@ -883,28 +878,6 @@ func hasSharedStore(program *pyNode) bool {
 	}
 	bot := program.fields["bot"].(*pyNode)
 	return len(pyIter(bot.fields["env_override"])) > 0
-}
-
-// 💡 Bot専用の保存先が要るか（store.needs_private_store の近似）
-func needsPrivateStore(program *pyNode) bool {
-	if len(pyIter(program.fields["reminders"])) > 0 {
-		return true
-	}
-	for _, entry := range pyIter(program.fields["histories"]) {
-		if !nodeBool(entry.(*pyNode), "shared") {
-			return true
-		}
-	}
-	for _, entry := range pyIter(program.fields["stores"]) {
-		decl := entry.(*pyNode)
-		for _, fieldEntry := range pyIter(decl.fields["fields"]) {
-			field := fieldEntry.(*pyNode)
-			if !nodeBool(decl, "shared") && !nodeBool(field, "shared") {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // 📌 dry-runヘッダ（Python版 _cmd_run の表示そのまま）
@@ -1527,43 +1500,6 @@ func convertOptionValue(typeName string, value interface{}) interface{} {
 		return fakeAttachment(text)
 	}
 	return value
-}
-
-// 💡 プレフィックスコマンドの引数を分ける（引用符を尊重する）
-func splitPrefixArgs(text string) ([]string, bool) {
-	var tokens []string
-	var current strings.Builder
-	inQuote := false
-	escaped := false
-	hasToken := false
-	for _, char := range text {
-		switch {
-		case escaped:
-			current.WriteRune(char)
-			escaped = false
-		case char == '\\' && inQuote:
-			escaped = true
-		case char == '"':
-			inQuote = !inQuote
-			hasToken = true
-		case !inQuote && (char == ' ' || char == '\t'):
-			if hasToken || current.Len() > 0 {
-				tokens = append(tokens, current.String())
-				current.Reset()
-				hasToken = false
-			}
-		default:
-			current.WriteRune(char)
-			hasToken = true
-		}
-	}
-	if inQuote {
-		return nil, false
-	}
-	if hasToken || current.Len() > 0 {
-		tokens = append(tokens, current.String())
-	}
-	return tokens, true
 }
 
 // 💡 プレフィックスコマンドの使い方の行

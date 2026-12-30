@@ -118,12 +118,14 @@ DISCORD_TOKEN=... saba run bot.saba
 ```
 
 The standalone binary covers `check` / `compile` / `run`
-(dry-run and real Discord connection). Project scaffolding
-(`new`), fake-Discord tests (`test`), `doctor`, `sync`, `format`,
-`lsp`, `recompile`, and the voice sidecar are provided by the
-Python package below. Note that the SQLite store is unavailable in
-the standalone binary (it reports an explicit error); use the JSON
-store there.
+(dry-run and real Discord connection), project scaffolding (`new`),
+fake-Discord tests (`test`), `doctor`, `sync`, `format`, `lsp`,
+`recompile`, and the voice sidecar (`voice-sidecar`, localhost-only
+with bearer authentication; the Discord voice connection itself
+still needs the Python sidecar). `reference` and `import-store`
+remain in the Python package below. Note that the SQLite store is
+unavailable in the standalone binary (it reports an explicit
+error); use the JSON store there.
 
 ### Python package
 

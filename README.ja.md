@@ -88,10 +88,13 @@ saba run bot.saba --dry-run
 DISCORD_TOKEN=... saba run bot.saba
 ```
 
-単体バイナリが担うのは `check` / `compile` / `run`
-（dry-runとDiscord実接続）です。プロジェクト作成（`new`）、
+単体バイナリは `check` / `compile` / `run`
+（dry-runとDiscord実接続）、プロジェクト作成（`new`）、
 偽Discordでのテスト（`test`）、`doctor`、`sync`、`format`、
-`lsp`、`recompile`、音声サイドカーは下のPython版が担います。
+`lsp`、`recompile`、音声サイドカー（`voice-sidecar`、
+localhost限定・bearer必須。Discord音声接続そのものは
+Python版サイドカーが必要です）を担います。
+`reference` と `import-store` は下のPython版が担います。
 なお単体バイナリではSQLite storeは使えず、指定すると明示エラー
 になります（JSON storeを使ってください）。
 

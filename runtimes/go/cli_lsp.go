@@ -307,36 +307,6 @@ func formatReferenceEntry(entry referenceEntry) string {
 
 // 📌 フォーマッタ（formatter.py の移植）
 
-// 💡 文字列とコメントの外にある括弧だけを数える
-func braceDelta(line, opening, closing string) int {
-	delta := 0
-	inString := false
-	escaped := false
-	for _, char := range line {
-		if inString {
-			if escaped {
-				escaped = false
-			} else if char == '\\' {
-				escaped = true
-			} else if char == '"' {
-				inString = false
-			}
-			continue
-		}
-		switch {
-		case char == '"':
-			inString = true
-		case char == '#':
-			return delta
-		case string(char) == opening:
-			delta++
-		case string(char) == closing:
-			delta--
-		}
-	}
-	return delta
-}
-
 // 💡 インデント・行末空白・空行・末尾改行を整える
 func formatSabaSource(source string, indentSize int) string {
 	if indentSize < 1 {

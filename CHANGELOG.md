@@ -11,9 +11,13 @@
   GitHub Releaseへ添付し、SHA256SUMSへ含める。examples全件で
   Python版とIRがバイト一致し、エラー文面も一致することをCIで
   確認する。`new`・`test`・`doctor`・`sync`・`format`・`lsp`・
-  `recompile`・音声サイドカーは引き続きPython版が担う。
-  SQLite storeは単体バイナリ（cgo無効）では明示エラーとなり、
-  JSON storeを使う
+  `recompile`・音声サイドカー（localhost限定・bearer必須。
+  Discord音声接続そのものはPython版サイドカーが必要）も
+  単体バイナリへ移植し、`run --dry-run` の表示もPython版へ
+  寄せた。`reference`・`import-store` は引き続きPython版が
+  担う。SQLite storeは単体バイナリ（cgo無効）では明示エラーと
+  なり、JSON storeを使う（純Go実装はWAL・索引・共有ロックまで
+  再現しないと既存DBを壊す恐れがあるため入れていない）
 
 - 📦 PUBLISHING.mdのVS Codeマーケットプレイス節を、PAT前提から
   Trusted Publishing（OIDC）方式へ整合させた

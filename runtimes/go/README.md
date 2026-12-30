@@ -50,8 +50,11 @@ cd runtimes/go
 CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o saba .
 ```
 
-`new`・`test`・`doctor`・`sync`・`format`・`lsp` は
-Python版が担います。
+`new`・`test`・`doctor`・`sync`・`format`・`lsp` も
+単体バイナリで使えます（表示・終了コードはPython版に
+そろえています。`doctor` のPython/discord.py項目は単体
+バイナリ向けに読み替えています）。`reference` と
+`import-store` はPython版が担います。
 
 再コンパイル（`saba recompile <file.saba> --to <言語>
 --out <フォルダ> [--force]`）は単体バイナリでも使えます。
