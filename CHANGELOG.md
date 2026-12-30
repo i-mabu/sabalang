@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+- 📦 PyPI公開（0.37.1）に伴い、README・GETTING_STARTED（英日）の
+  導入案内を `pipx install "sabalang[discord]"` 形式へ切り替えた
+  （git URL形式は開発版向けの注記として残した）
+
 ## [0.37.1] - 2026-12-30
 
 - Java実行系でも、Gatewayのresume用連番が受信しただけで進み、

@@ -89,17 +89,25 @@ python3 -m pip --version
 実Discordへ接続できる形で入れるおすすめは `pipx` です。
 
 ```bash
-pipx install "sabalang[discord] @ git+https://github.com/sabalang/sabalang.git@v0.37.1"
-
-> PyPIとVS Codeマーケットプレイスへの公開準備は整えたが、公開そのものはまだ行っていない。手順は [PUBLISHING.md](PUBLISHING.md)。公開後は `pipx install "sabalang[discord]"` と `code --install-extension i-mabu.sabalang` で導入できる。
+pipx install "sabalang[discord]"
 saba --version
 ```
 
 `uv` を使っている場合は次でも同じです。
 
 ```bash
-uv tool install "sabalang[discord] @ git+https://github.com/sabalang/sabalang.git@v0.37.1"
+uv tool install "sabalang[discord]"
 ```
+
+`pip` で入れる場合はこちらです。
+
+```bash
+python -m pip install "sabalang[discord]"
+```
+
+> PyPIではなく開発版をgitから入れたい場合は
+> `pipx install "sabalang[discord] @ git+https://github.com/sabalang/sabalang.git@main"`
+> を使ってください（`main` を `v0.37.1` のようなタグに変えると版を固定できます）。
 
 リポジトリを手元に置いて開発する場合は、仮想環境の中で次を使います。
 
