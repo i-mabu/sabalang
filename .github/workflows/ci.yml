@@ -199,6 +199,32 @@ jobs:
       - name: Vet Go runtime
         working-directory: runtimes/go
         run: go vet ./...
+      # 💡 実行系とコンパイラ移植の単体テスト
+      - name: Test Go runtime and compiler
+        working-directory: runtimes/go
+        run: go test ./...
+      # 💡 単体バイナリのcheck/compileがPython版と一致すること
+      # 💡 （examples全件のIRバイト一致、IR未対応2件はエラー一致）
+      - name: Check standalone compiler parity
+        run: |
+          (cd runtimes/go && CGO_ENABLED=0 go build -trimpath -o /tmp/saba .)
+          for f in examples/*.saba; do
+            n=$(basename "$f" .saba)
+            /tmp/saba check "$f" > /tmp/go-check.txt 2>&1
+            PYTHONPATH=src python -m sabalang.cli check "$f" > /tmp/py-check.txt 2>&1
+            diff /tmp/py-check.txt /tmp/go-check.txt
+            if PYTHONPATH=src python -m sabalang.cli compile "$f" --out /tmp/py.ir.json 2>/tmp/py.err; then
+              /tmp/saba compile "$f" --out /tmp/go.ir.json
+              diff /tmp/py.ir.json /tmp/go.ir.json
+            else
+              if /tmp/saba compile "$f" --out /tmp/go.ir.json 2>/tmp/go.err; then
+                echo "$n: Python版は失敗するのにGo版が成功しました"
+                exit 1
+              fi
+              diff /tmp/py.err /tmp/go.err
+            fi
+            echo "parity ok: $n"
+          done
       # 💡 dry-run出力がNode.js実行系と一致すること
       - name: Run Go runtime dry-run
         run: |
