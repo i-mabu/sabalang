@@ -7516,7 +7516,27 @@ public class SabaVm {
         private volatile WebSocket socket;
         private volatile String sessionId;
         private volatile String resumeUrl;
-        private volatile Long sequence;
+        // 💡 heartbeat用連番。受信した時点で進める
+        private volatile Long receivedSequence;
+        // 💡 resume用連番。イベント処理を終えた時点でだけ進める
+        // 💡 （受信しただけの分まで進めると、切断時にキューへ
+        // 💡 残った未処理イベントが再送されず失われる）
+        private volatile Long processedSequence;
+        // 💡 Gatewayの世代とセッション状態の直列化用
+        private final Object gatewayLock = new Object();
+        // 💡 接続の世代。切断のたびに進め、旧接続のキュー残りを
+        // 💡 破棄してresumeの再送に任せる（二重処理を避けるため）
+        private long gatewayGeneration;
+        // 💡 セッションの世代。無効化のたびに進め、処理中の旧
+        // 💡 セッション分で連番やセッションを復活させない
+        private long sessionEpoch;
+        // 💡 この接続でイベントを受け付けているか（再接続指示や
+        // 💡 無効セッションの後は受け付けず、再送に任せる）
+        private boolean gatewayAccepting;
+        // 💡 処理中のGatewayイベントの完了待ち（再接続はこれを
+        // 💡 待ってからresume地点を決め、二重処理を避ける）
+        private volatile java.util.concurrent.CountDownLatch
+            gatewayInFlightDone;
         private volatile String appId;
         private volatile String botUserId;
         private volatile boolean readyOnce;
@@ -8212,7 +8232,8 @@ public class SabaVm {
                 return;
             }
             String url = null;
-            if (resume && resumeUrl != null && isDiscordHost(resumeUrl)) {
+            if (resume && canResume(sessionId, processedSequence)
+                    && resumeUrl != null && isDiscordHost(resumeUrl)) {
                 url = resumeUrl;
             } else {
                 try {
@@ -8246,7 +8267,8 @@ public class SabaVm {
                 .exceptionally(e -> {
                     logError("Discord Gatewayへ接続できませんでした。"
                         + "再接続します。");
-                    scheduleReconnect(sessionId != null);
+                    scheduleReconnect(canResume(sessionId,
+                        processedSequence));
                     return null;
                 });
         }
@@ -8265,8 +8287,23 @@ public class SabaVm {
             reconnectAttempts += 1;
             long delay = Math.min(60L,
                 1L << Math.min(reconnectAttempts, 6));
-            scheduler.schedule(() -> connect(resume && sessionId != null),
-                delay, TimeUnit.SECONDS);
+            // 💡 処理中のイベントが終わるまで再接続を待つ。終わる前に
+            // 💡 resumeすると、その分が再送されて二重処理になるため
+            java.util.concurrent.CountDownLatch inFlight =
+                gatewayInFlightDone;
+            scheduler.schedule(() -> {
+                if (inFlight != null) {
+                    try {
+                        inFlight.await(60, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                // 💡 待ちの間にREADY処理が終わって新しいセッションが
+                // 💡 確定している場合もresumeできるよう、ここで決める
+                connect(resume || canResume(sessionId,
+                    processedSequence));
+            }, delay, TimeUnit.SECONDS);
         }
 
         private void sendGateway(Map<String, Object> payload) {
@@ -8349,20 +8386,68 @@ public class SabaVm {
             sendGateway(gatewayPayload(2, data));
         }
 
-        private void resumeSession() {
+        // 💡 resumeは処理済み連番から（未処理分は再送してもらう）
+        private void resumeSession(String resumeSessionId,
+                Long resumeSequence) {
             Map<String, Object> data = new LinkedHashMap<String, Object>();
             data.put("token", token);
-            data.put("session_id", sessionId);
-            data.put("seq", sequence == null
-                ? null : Double.valueOf(sequence.longValue()));
+            data.put("session_id", resumeSessionId);
+            data.put("seq", resumeSequence == null
+                ? null : Double.valueOf(resumeSequence.longValue()));
             sendGateway(gatewayPayload(6, data));
         }
 
+        // 💡 heartbeatは受信済み連番を使う（resume用とは別物）
         private void sendHeartbeat() {
             heartbeatSentAt = System.currentTimeMillis();
             heartbeatAcked = false;
-            sendGateway(gatewayPayload(1, sequence == null
-                ? null : Double.valueOf(sequence.longValue())));
+            Long current = receivedSequence;
+            sendGateway(gatewayPayload(1, current == null
+                ? null : Double.valueOf(current.longValue())));
+        }
+
+        // 💡 処理済み連番を進める（処理を終えた分だけ渡す。後退は
+        // 💡 させない。再送の重なりでresume地点を戻さないため）
+        static Long advanceProcessedSequence(Long processed,
+                Long packetSequence) {
+            if (packetSequence == null) {
+                return processed;
+            }
+            if (processed == null
+                    || packetSequence.longValue()
+                        > processed.longValue()) {
+                return packetSequence;
+            }
+            return processed;
+        }
+
+        // 🔐 resumeできない切断コードか（4007: 連番不正、4009: 失効）
+        // 💡 この場合はセッションを捨ててidentifyからやり直す
+        static boolean sessionInvalidatedByClose(int statusCode) {
+            return statusCode == 4007 || statusCode == 4009;
+        }
+
+        // 💡 resumeできる状態か（READY処理前はセッションも処理済み
+        // 💡 連番も無いので、identifyからやり直す）
+        static boolean canResume(String resumeSessionId,
+                Long resumeSequence) {
+            return resumeSessionId != null && resumeSequence != null;
+        }
+
+        // 💡 接続を終わらせる（旧接続のキュー残りは世代で破棄し、
+        // 💡 resumeの再送かidentify後の再構築に任せる）
+        private void endGatewayConnection(boolean invalidateSession) {
+            synchronized (gatewayLock) {
+                gatewayAccepting = false;
+                gatewayGeneration += 1;
+                if (invalidateSession) {
+                    sessionEpoch += 1;
+                    sessionId = null;
+                    resumeUrl = null;
+                    receivedSequence = null;
+                    processedSequence = null;
+                }
+            }
         }
 
         private void startHeartbeat(long intervalMs) {
@@ -8372,6 +8457,7 @@ public class SabaVm {
                 if (!heartbeatAcked) {
                     logError("Discord Gatewayの応答が途切れたため"
                         + "再接続します。");
+                    endGatewayConnection(false);
                     WebSocket ws = socket;
                     if (ws != null) {
                         ws.abort();
@@ -8392,12 +8478,20 @@ public class SabaVm {
         @Override
         public void onOpen(WebSocket webSocket) {
             socket = webSocket;
+            partialText.setLength(0);
+            synchronized (gatewayLock) {
+                gatewayGeneration += 1;
+                gatewayAccepting = true;
+            }
             webSocket.request(1);
         }
 
         @Override
         public CompletionStage<?> onText(WebSocket webSocket,
                 CharSequence data, boolean last) {
+            if (socket != null && webSocket != socket) {
+                return CompletableFuture.completedFuture(null);
+            }
             partialText.append(data);
             webSocket.request(1);
             if (!last) {
@@ -8425,6 +8519,8 @@ public class SabaVm {
             }
             stopHeartbeat();
             socket = null;
+            endGatewayConnection(
+                sessionInvalidatedByClose(statusCode));
             if (shuttingDown) {
                 return CompletableFuture.completedFuture(null);
             }
@@ -8442,13 +8538,10 @@ public class SabaVm {
                 fatal("Discord Gatewayの設定に対応していません"
                     + "（コード " + statusCode + "）。");
             } else {
-                if (statusCode == 4007 || statusCode == 4009) {
-                    sessionId = null;
-                    sequence = null;
-                }
                 logError("Discord Gatewayが切断されました（コード "
                     + statusCode + "）。再接続します。");
-                scheduleReconnect(sessionId != null);
+                scheduleReconnect(canResume(sessionId,
+                    processedSequence));
             }
             return CompletableFuture.completedFuture(null);
         }
@@ -8460,27 +8553,54 @@ public class SabaVm {
             }
             socket = null;
             stopHeartbeat();
+            endGatewayConnection(false);
             if (!shuttingDown) {
                 logError("Discord Gatewayでエラーが起きました。"
                     + "再接続します。");
-                scheduleReconnect(sessionId != null);
+                scheduleReconnect(canResume(sessionId,
+                    processedSequence));
             }
         }
 
         private void handleGateway(Map<String, Object> message) {
             int op = (int) asFloat(message.get("op"));
-            if (message.get("s") instanceof Number) {
-                sequence = Long.valueOf(
-                    ((Number) message.get("s")).longValue());
-            }
+            Long packetSequence = message.get("s") instanceof Number
+                ? Long.valueOf(
+                    ((Number) message.get("s")).longValue()) : null;
             Object data = message.get("d");
+            if (packetSequence != null) {
+                synchronized (gatewayLock) {
+                    if (gatewayAccepting) {
+                        receivedSequence = packetSequence;
+                    }
+                }
+            }
             if (op == 10) {
                 Map<String, Object> hello = obj(data);
                 long interval = hello == null ? 41250
                     : (long) asFloat(hello.get("heartbeat_interval"));
                 startHeartbeat(Math.max(interval, 1000));
-                if (sessionId != null) {
-                    resumeSession();
+                // 💡 resumeできる時だけ処理済み地点から再開する。
+                // 💡 できない時は中途半端なセッションを捨てて
+                // 💡 identifyし直し、連番も前セッションと混ぜない
+                String resumeId;
+                Long resumeSequence;
+                synchronized (gatewayLock) {
+                    if (canResume(sessionId, processedSequence)) {
+                        resumeId = sessionId;
+                        resumeSequence = processedSequence;
+                        receivedSequence = processedSequence;
+                    } else {
+                        resumeId = null;
+                        resumeSequence = null;
+                        sessionId = null;
+                        resumeUrl = null;
+                        receivedSequence = null;
+                        processedSequence = null;
+                    }
+                }
+                if (resumeId != null) {
+                    resumeSession(resumeId, resumeSequence);
                 } else {
                     identify();
                 }
@@ -8490,16 +8610,19 @@ public class SabaVm {
             } else if (op == 1) {
                 sendHeartbeat();
             } else if (op == 7) {
+                // 💡 再接続指示。キュー残りは破棄してresumeの再送に
+                // 💡 任せ、この接続ではもうイベントを受け付けない
+                endGatewayConnection(false);
                 WebSocket ws = socket;
                 if (ws != null) {
                     ws.sendClose(1000, "reconnect")
                         .exceptionally(e -> null);
                 }
             } else if (op == 9) {
-                if (!Boolean.TRUE.equals(data)) {
-                    sessionId = null;
-                    sequence = null;
-                }
+                // 💡 resume不可ならセッションを捨ててidentifyし直す。
+                // 💡 旧セッションのキュー残りは世代で破棄され、
+                // 💡 新セッション確立後に処理されることはない
+                endGatewayConnection(!Boolean.TRUE.equals(data));
                 WebSocket ws = socket;
                 if (ws != null) {
                     ws.sendClose(1000, "invalid session")
@@ -8511,8 +8634,70 @@ public class SabaVm {
                 if (payload == null) {
                     return;
                 }
+                enqueueGateway(event, payload, packetSequence);
+            }
+            // 💡 resume用連番はここでは進めない。処理完了時
+            // 💡 （runGatewayEvent）にだけ進める
+        }
+
+        // 💡 イベントを単一スレッドのキューへ積む。切断・再接続指示・
+        // 💡 無効セッションの後は積まず、resumeの再送に任せる
+        private void enqueueGateway(String event,
+                Map<String, Object> payload, Long packetSequence) {
+            long generation;
+            synchronized (gatewayLock) {
+                if (!gatewayAccepting) {
+                    return;
+                }
+                generation = gatewayGeneration;
+            }
+            events.execute(() -> runGatewayEvent(generation, event,
+                payload, packetSequence));
+        }
+
+        // 💡 キューから取り出したイベントを処理する。旧接続の残りは
+        // 💡 処理せず破棄する（resumeで再送されるため二重処理に
+        // 💡 ならない。無効セッション時はidentify後のGUILD_CREATEで
+        // 💡 キャッシュを作り直す）
+        private void runGatewayEvent(long generation, String event,
+                Map<String, Object> payload, Long packetSequence) {
+            long epoch;
+            java.util.concurrent.CountDownLatch done =
+                new java.util.concurrent.CountDownLatch(1);
+            synchronized (gatewayLock) {
+                if (generation != gatewayGeneration) {
+                    return;
+                }
+                epoch = sessionEpoch;
+                gatewayInFlightDone = done;
+            }
+            try {
+                dispatchGateway(event, payload, epoch);
                 reconnectAttempts = 0;
-                events.execute(() -> dispatchGateway(event, payload));
+                // 💡 処理を終えたこのパケットの分だけresume用連番を
+                // 💡 進める。処理中にセッションが無効化されていたら
+                // 💡 進めない（旧セッションの連番を復活させない）
+                synchronized (gatewayLock) {
+                    if (epoch == sessionEpoch) {
+                        if ("READY".equals(event)) {
+                            // 💡 新セッションの連番は前セッションと
+                            // 💡 混ぜず、このパケット分へ置き換える
+                            String readySessionId =
+                                toText(payload.get("session_id"));
+                            if (readySessionId != null
+                                    && readySessionId.equals(
+                                        sessionId)) {
+                                processedSequence = packetSequence;
+                            }
+                        } else {
+                            processedSequence =
+                                advanceProcessedSequence(
+                                    processedSequence, packetSequence);
+                        }
+                    }
+                }
+            } finally {
+                done.countDown();
             }
         }
 
@@ -13576,11 +13761,11 @@ public class SabaVm {
         }
 
         private void dispatchGateway(String event,
-                Map<String, Object> payload) {
+                Map<String, Object> payload, long epoch) {
             try {
                 switch (event) {
                     case "READY":
-                        onReady(payload);
+                        onReady(payload, epoch);
                         return;
                     case "RESUMED": {
                         log("Discordへ再接続しました。");
@@ -14232,9 +14417,15 @@ public class SabaVm {
         }
 
         // 📌 ready・message・interactionの受け付け
-        private void onReady(Map<String, Object> data) {
-            sessionId = toText(data.get("session_id"));
-            resumeUrl = toText(data.get("resume_gateway_url"));
+        private void onReady(Map<String, Object> data, long epoch) {
+            // 💡 処理中にセッションが無効化されていたら、このREADYの
+            // 💡 セッションを復活させない（identifyし直しに任せる）
+            synchronized (gatewayLock) {
+                if (epoch == sessionEpoch) {
+                    sessionId = toText(data.get("session_id"));
+                    resumeUrl = toText(data.get("resume_gateway_url"));
+                }
+            }
             Map<String, Object> user = obj(data.get("user"));
             if (user != null) {
                 botUserId = toText(user.get("id"));
