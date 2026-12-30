@@ -120,12 +120,12 @@ DISCORD_TOKEN=... saba run bot.saba
 The standalone binary covers `check` / `compile` / `run`
 (dry-run and real Discord connection), project scaffolding (`new`),
 fake-Discord tests (`test`), `doctor`, `sync`, `format`, `lsp`,
-`recompile`, and the voice sidecar (`voice-sidecar`, localhost-only
-with bearer authentication; the Discord voice connection itself
-still needs the Python sidecar). `reference` and `import-store`
-remain in the Python package below. Note that the SQLite store is
-unavailable in the standalone binary (it reports an explicit
-error); use the JSON store there.
+`recompile`, `reference`, `import-store`, `--watch` hot reload,
+and the voice sidecar (`voice-sidecar`, localhost-only with bearer
+authentication required; DAVE-encrypted calls still need the
+Python sidecar). The SQLite store can be read and migrated to the
+JSON store with `saba migrate-store` in the standalone binary;
+writing to SQLite needs a Linux cgo build with libsqlite3.
 
 ### Python package
 

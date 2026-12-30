@@ -91,12 +91,13 @@ DISCORD_TOKEN=... saba run bot.saba
 単体バイナリは `check` / `compile` / `run`
 （dry-runとDiscord実接続）、プロジェクト作成（`new`）、
 偽Discordでのテスト（`test`）、`doctor`、`sync`、`format`、
-`lsp`、`recompile`、音声サイドカー（`voice-sidecar`、
-localhost限定・bearer必須。Discord音声接続そのものは
-Python版サイドカーが必要です）を担います。
-`reference` と `import-store` は下のPython版が担います。
-なお単体バイナリではSQLite storeは使えず、指定すると明示エラー
-になります（JSON storeを使ってください）。
+`lsp`、`recompile`、`reference`、`import-store`、
+`--watch` ホットリロード、音声サイドカー（`voice-sidecar`、
+localhost限定・bearer必須。DAVE必須の通話ではPython版
+サイドカーが必要です）を担います。
+SQLite storeは単体バイナリでも読み取りと
+`saba migrate-store` でのJSON store移行ができます。
+書き込みはLinux・cgo・libsqlite3ありのビルドだけです。
 
 ### Python版
 

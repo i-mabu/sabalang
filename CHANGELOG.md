@@ -14,8 +14,8 @@
   `recompile`・音声サイドカー（localhost限定・bearer必須。
   DAVE必須の通話ではPython版サイドカーが必要）も
   単体バイナリへ移植し、`run --dry-run` の表示もPython版へ
-  寄せた。`reference`・`import-store` は引き続きPython版が
-  担う。SQLite storeは単体バイナリ（cgo無効）でも純Goの
+  寄せた。`reference`・`import-store`・`--watch`
+  ホットリロードも単体バイナリへ移植した。SQLite storeは単体バイナリ（cgo無効）でも純Goの
   読み取り専用パーサで読め、`saba migrate-store` で元DBを
   変更せずJSON storeへ移行できる。書き込みはLinux・cgo・
   libsqlite3ありのビルドだけ（純Go書き込みはWAL・索引・
