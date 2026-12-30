@@ -307,20 +307,27 @@ func runCompilerCLI(args []string) (int, bool) {
 		return cliCompile(args[1:]), true
 	case "run":
 		return cliRun(args[1:]), true
+	case "new":
+		return cliNew(args[1:]), true
+	case "format":
+		return cliFormat(args[1:]), true
+	case "sync":
+		return cliSync(args[1:]), true
 	}
 	// 💡 パスらしくない裸の単語は、打ち間違いとして案内する
 	// 💡 （IRファイルの従来形式は拡張子やパス区切りを含む）
 	if !strings.ContainsAny(args[0], "/\\.") &&
 		!strings.HasPrefix(args[0], "-") {
 		candidates := &pyTuple{items: []interface{}{
-			"check", "compile", "run"}}
+			"check", "compile", "run", "new", "format", "sync"}}
 		suggestion, _ := compilerCall(func() interface{} {
 			return fn_errors_suggestion_suffix(
 				pyPosArgs(args[0], candidates))
 		})
 		fmt.Fprintf(os.Stderr,
 			"知らないコマンド %s です。%s"+
-				"使えるコマンドは check、compile、run です。"+
+				"使えるコマンドは check、compile、run、new、"+
+				"format、sync です。"+
 				"saba --help で使い方を見られます。\n",
 			args[0], pyStr(suggestion))
 		return 2, true
@@ -343,11 +350,20 @@ func printCompilerHelp() {
 	fmt.Println("  run <file.saba> [--dry-run]  Botを実行する")
 	fmt.Println("  run <file.ir.json> [--dry-run]")
 	fmt.Println("                               IRを実行する")
+	fmt.Println("  new <name> [--template minimal|greeting|points]")
+	fmt.Println("                               " +
+		"新しいBotプロジェクトを作る")
+	fmt.Println("  format <file.saba> [--check] [--write] [--indent N]")
+	fmt.Println("                               " +
+		".saba ファイルを整形する")
+	fmt.Println("  sync <file.saba> [--dry-run]")
+	fmt.Println("                               " +
+		"コマンド登録だけを同期する")
 	fmt.Println("  --version                    版番号を表示する")
 	fmt.Println()
 	fmt.Println("実接続では環境変数DISCORD_TOKENにBotトークンを" +
 		"設定してください。")
-	fmt.Println("new・test・doctor・sync・format・lsp 等は" +
+	fmt.Println("test・doctor・lsp 等は" +
 		"Python版（pipx install sabalang）が担います。")
 }
 
@@ -425,53 +441,90 @@ func cliCompile(args []string) int {
 }
 
 // 📌 run サブコマンド（.saba はその場でコンパイルして実行）
+// 💡 .saba の dry-run はPython版の表示（ヘッダ＋アクション）へ寄せ、
+// 💡 IRファイルの dry-run は従来のJSON出力のままにする
 func cliRun(args []string) int {
-	var file string
-	dryRun := false
-	for _, arg := range args {
-		switch {
-		case arg == "--dry-run":
-			dryRun = true
-		case !strings.HasPrefix(arg, "-") && file == "":
-			file = arg
-		default:
-			fmt.Fprintln(os.Stderr, "エラー: 知らない引数です:", arg,
-				"（使えるのは --dry-run だけです）")
-			return 2
-		}
+	opts, code := parseRunArgs(args)
+	if opts == nil {
+		return code
 	}
-	if file == "" {
+	if opts.watch && opts.dryRun {
+		return cliError(&pySabaError{message: "--watch は" +
+			"実接続のときだけ使えます。dry-run では使えません。"})
+	}
+	if opts.file == "" {
 		fmt.Fprintln(os.Stderr,
 			"使い方: saba run <file.saba> [--dry-run]")
 		return 2
 	}
-	var ir *IR
-	var err error
-	if strings.HasSuffix(file, ".saba") {
-		program, loadErr := loadAndCheck(file)
-		if loadErr != nil {
-			return cliError(loadErr)
+	if !strings.HasSuffix(opts.file, ".saba") {
+		// 💡 IRファイルでは従来どおり --dry-run だけ受け付ける
+		for name := range opts.seen {
+			if name != "--dry-run" {
+				fmt.Fprintln(os.Stderr,
+					"エラー: IRファイルでは使えない引数です:", name,
+					"（使えるのは --dry-run だけです）")
+				return 2
+			}
 		}
-		text, compileErr := compileToIR(program)
-		if compileErr != nil {
-			return cliError(compileErr)
+		ir, err := loadIR(opts.file)
+		if err != nil {
+			return cliError(err)
 		}
-		ir, err = parseIR([]byte(text))
-	} else {
-		ir, err = loadIR(file)
+		vm, err := newVM(ir)
+		if err != nil {
+			return cliError(err)
+		}
+		if opts.dryRun {
+			err = runDryRun(vm)
+		} else {
+			// 🔐 トークンはランタイムだけが環境変数から読む
+			err = runDiscord(ir, vm, os.Getenv("DISCORD_TOKEN"))
+		}
+		if err != nil {
+			return cliError(err)
+		}
+		return 0
 	}
+	program, err := loadAndCheck(opts.file)
 	if err != nil {
 		return cliError(err)
+	}
+	text, err := compileToIR(program)
+	if err != nil {
+		return cliError(err)
+	}
+	ir, err := parseIR([]byte(text))
+	if err != nil {
+		return cliError(err)
+	}
+	// 💡 storeの保存先は指定時だけ永続化する（dry-runは既定メモリ内）
+	if opts.store != nil {
+		_ = os.Setenv("SABA_IR_STORE_PATH", *opts.store)
+	} else if opts.dryRun {
+		_ = os.Setenv("SABA_IR_STORE_PATH", "")
+	} else if needsPrivateStore(program) {
+		_ = os.Setenv("SABA_IR_STORE_PATH",
+			strings.TrimSuffix(opts.file, ".saba")+".store.db")
+	}
+	if opts.sharedStore != nil {
+		_ = os.Setenv("SABA_SHARED_STORE_PATH", *opts.sharedStore)
+	} else if opts.dryRun {
+		_ = os.Setenv("SABA_SHARED_STORE_PATH", "")
 	}
 	vm, err := newVM(ir)
 	if err != nil {
 		return cliError(err)
 	}
-	if dryRun {
-		err = runDryRun(vm)
+	if opts.dryRun {
+		err = runSabaDryRun(program, vm, opts)
 	} else {
-		// 🔐 トークンはランタイムだけが環境変数から読む
-		err = runDiscord(ir, vm, os.Getenv("DISCORD_TOKEN"))
+		// 🔐 トークンは環境変数からだけ読む
+		token := os.Getenv("DISCORD_TOKEN")
+		if token == "" {
+			return cliError(&pySabaError{message: tokenMissingMessage})
+		}
+		err = runDiscord(ir, vm, token)
 	}
 	if err != nil {
 		return cliError(err)
