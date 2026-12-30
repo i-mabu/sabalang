@@ -21,13 +21,9 @@ func loadTestSource(t *testing.T, source string) (*pyNode, error) {
 	return loadAndCheck(path)
 }
 
-// 💡 examples全件が検査を通り、IR化できるものは実行系が読める
+// 💡 examples全件が検査を通り、IR化できて実行系が読める
+// 💡 （layout・外部コマンド・メディアもIR対応済み）
 func TestCompileExamples(t *testing.T) {
-	// 💡 IR未対応の2件はPython版と同じエラーで止まる
-	irUnsupported := map[string]bool{
-		"messages.saba": true,
-		"phase20.saba":  true,
-	}
 	paths, err := filepath.Glob("../../examples/*.saba")
 	if err != nil || len(paths) == 0 {
 		t.Fatalf("examplesが見つかりません: %v", err)
@@ -40,12 +36,6 @@ func TestCompileExamples(t *testing.T) {
 			continue
 		}
 		text, err := compileToIR(program)
-		if irUnsupported[name] {
-			if err == nil {
-				t.Errorf("%s: IR未対応エラーになるはずです", name)
-			}
-			continue
-		}
 		if err != nil {
 			t.Errorf("%s: コンパイルエラー: %v", name, err)
 			continue

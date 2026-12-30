@@ -1822,7 +1822,7 @@ func testResultText(actions []*ordered,
 					toText(obj(answer)["text"]))
 			}
 		}
-		// 💡 layout はIR未対応のため通常は現れないが、あれば拾う
+		// 💡 Components V2 layout のテキストも拾う
 		collectLayoutText(action.get("layout"), &parts)
 		if payload := obj(action.get("payload")); payload != nil {
 			collectLayoutText(payload["layout"], &parts)
@@ -2007,7 +2007,6 @@ func runTestsForFile(label string) []testCaseResult {
 		testCaseResult{label + ":check", true, ""})
 	cases := enumerateTestCases(program)
 	// 💡 IRへ変換できないプログラムは全ケース失敗として知らせる
-	// 💡 （Python版は偽Discordで流せるため、ここが既知差異）
 	text, compileErr := compileToIR(program)
 	var env *testFakeEnv
 	if compileErr == nil {
@@ -2031,6 +2030,7 @@ func runTestsForFile(label string) []testCaseResult {
 			}
 			if compileErr == nil {
 				vm.dryRun = true
+				vm.testFake = true
 				vm.rngState = 42
 				vm.hostCounter = 0
 				vm.messageCounter = 0

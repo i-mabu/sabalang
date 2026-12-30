@@ -291,6 +291,76 @@ func fn_ir__select(args *pyArgs) interface{} {
 	}(), "line", pyGetAttr(v_select, "line"))
 }
 
+func fn_ir__layout_item(args *pyArgs) interface{} {
+	v_item := pyPos(args, 0, "item", pyMissing)
+	_ = v_item
+	var v_accessory interface{}
+	_ = v_accessory
+	var v_accessory_ir interface{}
+	_ = v_accessory_ir
+	v_accessory = pyGetAttr(v_item, "accessory")
+	if pyTruthy((pyIs(v_accessory, nil))) {
+		v_accessory_ir = nil
+	} else {
+		if pyTruthy(pyCall(pyBuiltinValue("isinstance"), pyMakeArgs([]interface{}{v_accessory, pyGetAttr(&pyModule{name: "ast_nodes"}, "ButtonDecl")}, pyKwDict()))) {
+			v_accessory_ir = pyDictOf("button", fn_ir__button(pyMakeArgs([]interface{}{v_accessory}, pyKwDict())))
+		} else {
+			v_accessory_ir = pyDictOf("item", fn_ir__layout_item(pyMakeArgs([]interface{}{v_accessory}, pyKwDict())))
+		}
+	}
+	return pyDictOf("kind", pyGetAttr(v_item, "kind"), "line", pyGetAttr(v_item, "line"), "value", func() interface{} {
+		if pyTruthy((!pyIs(pyGetAttr(v_item, "value"), nil))) {
+			return fn_ir__expr(pyMakeArgs([]interface{}{pyGetAttr(v_item, "value")}, pyKwDict()))
+		}
+		return nil
+	}(), "children", func() interface{} {
+		out := &pyList{}
+		var v_child interface{}
+		_ = v_child
+		for _, tmp1 := range pyIter(pyGetAttr(v_item, "children")) {
+			v_child = tmp1
+			out.items = append(out.items, fn_ir__layout_item(pyMakeArgs([]interface{}{v_child}, pyKwDict())))
+		}
+		return out
+	}(), "buttons", func() interface{} {
+		out := &pyList{}
+		var v_b interface{}
+		_ = v_b
+		for _, tmp1 := range pyIter(pyGetAttr(v_item, "buttons")) {
+			v_b = tmp1
+			out.items = append(out.items, fn_ir__button(pyMakeArgs([]interface{}{v_b}, pyKwDict())))
+		}
+		return out
+	}(), "selects", func() interface{} {
+		out := &pyList{}
+		var v_sel interface{}
+		_ = v_sel
+		for _, tmp1 := range pyIter(pyGetAttr(v_item, "selects")) {
+			v_sel = tmp1
+			out.items = append(out.items, fn_ir__select(pyMakeArgs([]interface{}{v_sel}, pyKwDict())))
+		}
+		return out
+	}(), "accessory", v_accessory_ir, "options", fn_ir__options(pyMakeArgs([]interface{}{pyGetAttr(v_item, "options")}, pyKwDict())))
+}
+
+func fn_ir__layout(args *pyArgs) interface{} {
+	v_layout := pyPos(args, 0, "layout", pyMissing)
+	_ = v_layout
+	if pyTruthy((pyIs(v_layout, nil))) {
+		return nil
+	}
+	return pyDictOf("line", pyGetAttr(v_layout, "line"), "items", func() interface{} {
+		out := &pyList{}
+		var v_item interface{}
+		_ = v_item
+		for _, tmp1 := range pyIter(pyGetAttr(v_layout, "items")) {
+			v_item = tmp1
+			out.items = append(out.items, fn_ir__layout_item(pyMakeArgs([]interface{}{v_item}, pyKwDict())))
+		}
+		return out
+	}())
+}
+
 func fn_ir__poll(args *pyArgs) interface{} {
 	v_poll := pyPos(args, 0, "poll", pyMissing)
 	_ = v_poll
@@ -394,7 +464,7 @@ func fn_ir__payload(args *pyArgs) interface{} {
 				out.items = append(out.items, pyListOf(v_kind, fn_ir__expr(pyMakeArgs([]interface{}{v_url}, pyKwDict()))))
 			}
 			return out
-		}(), "pages", pyListOf(), "silent", pyCall(&pyType{name: "bool"}, pyMakeArgs([]interface{}{pyCall(pyGetAttr(v_options, "get"), pyMakeArgs([]interface{}{"silent", false}, pyKwDict()))}, pyKwDict())), "attachments", func() interface{} {
+		}(), "pages", pyListOf(), "layout", nil, "silent", pyCall(&pyType{name: "bool"}, pyMakeArgs([]interface{}{pyCall(pyGetAttr(v_options, "get"), pyMakeArgs([]interface{}{"silent", false}, pyKwDict()))}, pyKwDict())), "attachments", func() interface{} {
 			out := &pyList{}
 			var v_a interface{}
 			_ = v_a
@@ -404,9 +474,6 @@ func fn_ir__payload(args *pyArgs) interface{} {
 			}
 			return out
 		}(), "clear_attachments", pyCall(&pyType{name: "bool"}, pyMakeArgs([]interface{}{pyCall(pyGetAttr(v_options, "get"), pyMakeArgs([]interface{}{"clear_attachments", false}, pyKwDict()))}, pyKwDict())))
-	}
-	if pyTruthy((!pyIs(pyGetAttr(v_payload, "layout"), nil))) {
-		return pyRaiseValue(fn_ir__unsupported(pyMakeArgs([]interface{}{v_stmt}, pyKwDict())))
 	}
 	return pyDictOf("line", pyGetAttr(v_payload, "line"), "content", func() interface{} {
 		if pyTruthy((!pyIs(pyGetAttr(v_payload, "content"), nil))) {
@@ -499,7 +566,7 @@ func fn_ir__payload(args *pyArgs) interface{} {
 			}(), "line", pyGetAttr(v_page, "line")))
 		}
 		return out
-	}(), "silent", pyCall(&pyType{name: "bool"}, pyMakeArgs([]interface{}{pyGetAttr(v_payload, "silent")}, pyKwDict())), "attachments", func() interface{} {
+	}(), "layout", fn_ir__layout(pyMakeArgs([]interface{}{pyGetAttr(v_payload, "layout")}, pyKwDict())), "silent", pyCall(&pyType{name: "bool"}, pyMakeArgs([]interface{}{pyGetAttr(v_payload, "silent")}, pyKwDict())), "attachments", func() interface{} {
 		out := &pyList{}
 		var v_a interface{}
 		_ = v_a
@@ -866,9 +933,6 @@ func fn_ir_compile_program(args *pyArgs) interface{} {
 	if pyTruthy((pyIs(pyGetAttr(v_program, "bot"), nil))) {
 		return pyRaiseValue(pyCall(pyClasses["SabaError"], pyMakeArgs([]interface{}{"bot宣言がありません。", int64(1)}, pyKwDict())))
 	}
-	if pyTruthy(pyGetAttr(pyGetAttr(v_program, "bot"), "external_commands")) {
-		return pyRaiseValue(fn_ir__unsupported(pyMakeArgs([]interface{}{pyIndex(pyGetAttr(pyGetAttr(v_program, "bot"), "external_commands"), int64(0))}, pyKwDict())))
-	}
 	v_commands = pyListOf()
 	for _, tmp1 := range pyIter(pyCall(pyGetAttr(v_program, "slash_commands"), pyMakeArgs([]interface{}{}, pyKwDict()))) {
 		v_cmd = tmp1
@@ -877,7 +941,16 @@ func fn_ir_compile_program(args *pyArgs) interface{} {
 		}
 		_ = pyCall(pyGetAttr(v_commands, "append"), pyMakeArgs([]interface{}{fn_ir__command(pyMakeArgs([]interface{}{v_cmd}, pyKwDict()))}, pyKwDict()))
 	}
-	return pyDictOf("format", g_ir_IR_FORMAT, "version", g_ir_IR_VERSION, "bot", pyDictOf("name", pyGetAttr(pyGetAttr(v_program, "bot"), "name"), "intents", pyCall(&pyType{name: "list"}, pyMakeArgs([]interface{}{pyGetAttr(pyGetAttr(v_program, "bot"), "intents")}, pyKwDict())), "presence_status", pyGetAttr(pyGetAttr(v_program, "bot"), "presence_status"), "presence_activity", pyGetAttr(pyGetAttr(v_program, "bot"), "presence_activity"), "presence_text", pyGetAttr(pyGetAttr(v_program, "bot"), "presence_text"), "prefix", pyGetAttr(pyGetAttr(v_program, "bot"), "prefix"), "timezone", pyGetAttr(pyGetAttr(v_program, "bot"), "timezone_name"), "reminder_restart", pyGetAttr(pyGetAttr(v_program, "bot"), "reminder_restart"), "owner_ids", pyCall(&pyType{name: "list"}, pyMakeArgs([]interface{}{pyGetAttr(pyGetAttr(v_program, "bot"), "owner_ids")}, pyKwDict())), "owner_env", pyGetAttr(pyGetAttr(v_program, "bot"), "owner_env"), "sync_mode", pyGetAttr(pyGetAttr(v_program, "bot"), "sync_mode"), "sync_guild_ids", pyCall(&pyType{name: "list"}, pyMakeArgs([]interface{}{pyGetAttr(pyGetAttr(v_program, "bot"), "sync_guild_ids")}, pyKwDict())), "presence_url", pyGetAttr(pyGetAttr(v_program, "bot"), "presence_url"), "voice_recording", pyGetAttr(pyGetAttr(v_program, "bot"), "voice_recording"), "shard_mode", pyGetAttr(pyGetAttr(v_program, "bot"), "shard_mode"), "shard_count", pyGetAttr(pyGetAttr(v_program, "bot"), "shard_count"), "shard_ids", pyCall(&pyType{name: "list"}, pyMakeArgs([]interface{}{pyGetAttr(pyGetAttr(v_program, "bot"), "shard_ids")}, pyKwDict())), "log_level", pyGetAttr(pyGetAttr(v_program, "bot"), "log_level"), "log_format", pyGetAttr(pyGetAttr(v_program, "bot"), "log_format"), "http_allow_hosts", pyCall(&pyType{name: "list"}, pyMakeArgs([]interface{}{pyGetAttr(pyGetAttr(v_program, "bot"), "http_allow_hosts")}, pyKwDict())), "http_allow_local", pyCall(&pyType{name: "list"}, pyMakeArgs([]interface{}{pyGetAttr(pyGetAttr(v_program, "bot"), "http_allow_local")}, pyKwDict())), "http_allow_http", pyGetAttr(pyGetAttr(v_program, "bot"), "http_allow_http"), "http_timeout", pyGetAttr(pyGetAttr(v_program, "bot"), "http_timeout"), "http_max_bytes", pyGetAttr(pyGetAttr(v_program, "bot"), "http_max_bytes"), "env_allow", pyCall(&pyType{name: "list"}, pyMakeArgs([]interface{}{pyGetAttr(pyGetAttr(v_program, "bot"), "env_allow")}, pyKwDict())), "env_override", pyCall(&pyType{name: "list"}, pyMakeArgs([]interface{}{pyGetAttr(pyGetAttr(v_program, "bot"), "env_override")}, pyKwDict())), "guild_leave", pyGetAttr(pyGetAttr(v_program, "bot"), "guild_leave"), "speech_max_chars", pyGetAttr(pyGetAttr(v_program, "bot"), "speech_max_chars"), "speech_on_exceed", pyGetAttr(pyGetAttr(v_program, "bot"), "speech_on_exceed"), "execution_log", pyGetAttr(pyGetAttr(v_program, "bot"), "execution_log")), "handlers", func() interface{} {
+	return pyDictOf("format", g_ir_IR_FORMAT, "version", g_ir_IR_VERSION, "bot", pyDictOf("name", pyGetAttr(pyGetAttr(v_program, "bot"), "name"), "intents", pyCall(&pyType{name: "list"}, pyMakeArgs([]interface{}{pyGetAttr(pyGetAttr(v_program, "bot"), "intents")}, pyKwDict())), "presence_status", pyGetAttr(pyGetAttr(v_program, "bot"), "presence_status"), "presence_activity", pyGetAttr(pyGetAttr(v_program, "bot"), "presence_activity"), "presence_text", pyGetAttr(pyGetAttr(v_program, "bot"), "presence_text"), "prefix", pyGetAttr(pyGetAttr(v_program, "bot"), "prefix"), "timezone", pyGetAttr(pyGetAttr(v_program, "bot"), "timezone_name"), "reminder_restart", pyGetAttr(pyGetAttr(v_program, "bot"), "reminder_restart"), "owner_ids", pyCall(&pyType{name: "list"}, pyMakeArgs([]interface{}{pyGetAttr(pyGetAttr(v_program, "bot"), "owner_ids")}, pyKwDict())), "owner_env", pyGetAttr(pyGetAttr(v_program, "bot"), "owner_env"), "sync_mode", pyGetAttr(pyGetAttr(v_program, "bot"), "sync_mode"), "sync_guild_ids", pyCall(&pyType{name: "list"}, pyMakeArgs([]interface{}{pyGetAttr(pyGetAttr(v_program, "bot"), "sync_guild_ids")}, pyKwDict())), "presence_url", pyGetAttr(pyGetAttr(v_program, "bot"), "presence_url"), "voice_recording", pyGetAttr(pyGetAttr(v_program, "bot"), "voice_recording"), "shard_mode", pyGetAttr(pyGetAttr(v_program, "bot"), "shard_mode"), "shard_count", pyGetAttr(pyGetAttr(v_program, "bot"), "shard_count"), "shard_ids", pyCall(&pyType{name: "list"}, pyMakeArgs([]interface{}{pyGetAttr(pyGetAttr(v_program, "bot"), "shard_ids")}, pyKwDict())), "log_level", pyGetAttr(pyGetAttr(v_program, "bot"), "log_level"), "log_format", pyGetAttr(pyGetAttr(v_program, "bot"), "log_format"), "http_allow_hosts", pyCall(&pyType{name: "list"}, pyMakeArgs([]interface{}{pyGetAttr(pyGetAttr(v_program, "bot"), "http_allow_hosts")}, pyKwDict())), "http_allow_local", pyCall(&pyType{name: "list"}, pyMakeArgs([]interface{}{pyGetAttr(pyGetAttr(v_program, "bot"), "http_allow_local")}, pyKwDict())), "http_allow_http", pyGetAttr(pyGetAttr(v_program, "bot"), "http_allow_http"), "http_timeout", pyGetAttr(pyGetAttr(v_program, "bot"), "http_timeout"), "http_max_bytes", pyGetAttr(pyGetAttr(v_program, "bot"), "http_max_bytes"), "env_allow", pyCall(&pyType{name: "list"}, pyMakeArgs([]interface{}{pyGetAttr(pyGetAttr(v_program, "bot"), "env_allow")}, pyKwDict())), "env_override", pyCall(&pyType{name: "list"}, pyMakeArgs([]interface{}{pyGetAttr(pyGetAttr(v_program, "bot"), "env_override")}, pyKwDict())), "guild_leave", pyGetAttr(pyGetAttr(v_program, "bot"), "guild_leave"), "speech_max_chars", pyGetAttr(pyGetAttr(v_program, "bot"), "speech_max_chars"), "speech_on_exceed", pyGetAttr(pyGetAttr(v_program, "bot"), "speech_on_exceed"), "execution_log", pyGetAttr(pyGetAttr(v_program, "bot"), "execution_log"), "external_commands", func() interface{} {
+		out := &pyList{}
+		var v_decl interface{}
+		_ = v_decl
+		for _, tmp1 := range pyIter(pyGetAttr(pyGetAttr(v_program, "bot"), "external_commands")) {
+			v_decl = tmp1
+			out.items = append(out.items, pyDictOf("name", pyGetAttr(v_decl, "name"), "command", pyGetAttr(v_decl, "command"), "timeout_seconds", pyGetAttr(v_decl, "timeout_seconds"), "max_output_bytes", pyGetAttr(v_decl, "max_output_bytes"), "max_input_bytes", pyGetAttr(v_decl, "max_input_bytes"), "line", pyGetAttr(v_decl, "line")))
+		}
+		return out
+	}()), "handlers", func() interface{} {
 		out := &pyList{}
 		var v_h interface{}
 		_ = v_h

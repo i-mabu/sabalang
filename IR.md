@@ -108,8 +108,13 @@ READMEとリリース文に明記します。
   委譲する。音声系組み込み tts_speakers・transcribe_file・
   delete_recording もホスト境界で扱う。正規形・エラー文・
   委譲手順の正本は VOICE_SIDECAR.md
-- Components V2レイアウト、外部コマンド実行はIR未対応で、
-  変換時に原因と次の一手を含む日本語エラーになる
+- Components V2レイアウトは payload の `layout` としてIRへ
+  保持し、外部コマンド宣言は `bot.external_commands`
+  （許可リストと上限のみ）へ保持する。メディア組み込み
+  （make_image・process_image・overlay_image・frame_image・
+  image_info）と run_external はホスト境界で扱う。
+  Python版IR VMとGo単体バイナリは対応済みで、他言語実行系
+  （Node/TypeScript/C#/Java/Rust）は未対応（残件）
 
 ## IR仕様
 

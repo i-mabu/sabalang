@@ -19,6 +19,15 @@
   なり、JSON storeを使う（純Go実装はWAL・索引・共有ロックまで
   再現しないと既存DBを壊す恐れがあるため入れていない）
 
+- 📦 IR対応範囲を拡大し、Components V2レイアウト・外部
+  コマンド宣言と実行・メディア組み込みをPython版IR VMと
+  Go単体バイナリで扱えるようにした。あわせてGo版
+  `saba test` の偽Discord状態（履歴・リアクション・権限
+  上書き・作成系レコード等）とHTTPスタブ応答をPython版へ
+  寄せ、examples全208ケースが両版で成功するようにした。
+  他言語実行系（Node/TypeScript/C#/Java/Rust）の新IR対応は
+  残件
+
 - 📦 PUBLISHING.mdのVS Codeマーケットプレイス節を、PAT前提から
   Trusted Publishing（OIDC）方式へ整合させた
 
