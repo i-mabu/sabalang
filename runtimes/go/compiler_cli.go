@@ -1,0 +1,480 @@
+// 📌 単体バイナリのCLI（check / compile / run）
+// 💡 .saba の読み込み（import解決）はPython版 loader.py と同じ
+// 💡 安全側の既定値で、検査とIR生成は移植したコンパイラが担う
+// 💡 実行は既存のGo実行系（dry-run＋Discord実接続）へ渡す
+package main
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"unicode/utf8"
+)
+
+// 💡 版番号。リリース時はタグから -ldflags で上書きする
+var sabaVersion = "0.37.1"
+
+// 📌 import の上限（loader.py と同じ）
+const (
+	maxImportFiles = 50
+	maxSourceBytes = 2_000_000
+)
+
+// 💡 コンパイラのエラーを error へ変換して返す
+func compilerCall(fn func() interface{}) (result interface{},
+	err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			switch e := recovered.(type) {
+			case *pySabaError:
+				err = e
+			case *pyExc:
+				err = e
+			default:
+				panic(recovered)
+			}
+		}
+	}()
+	return fn(), nil
+}
+
+// 📌 ファイル読み込みと import 解決（loader.py の移植）
+func loadProgram(pathText string) (*pyNode, error) {
+	entry := expandHome(pathText)
+	info, statErr := os.Stat(entry)
+	if statErr != nil || info.IsDir() {
+		return nil, &pySabaError{message: "ファイル " + pathText +
+			" が見つかりません。"}
+	}
+	resolved, err := filepath.EvalSymlinks(entry)
+	if err != nil {
+		resolved, _ = filepath.Abs(entry)
+	}
+	root := filepath.Dir(resolved)
+	loaded := map[string]*pyNode{}
+	order := []string{}
+	totalBytes := 0
+
+	var loadOne func(path string, stack []string, importer string,
+		line interface{}) (*pyNode, error)
+	loadOne = func(path string, stack []string, importer string,
+		line interface{}) (*pyNode, error) {
+		for _, inStack := range stack {
+			if inStack == path {
+				names := []string{}
+				for _, item := range append(
+					append([]string{}, stack...), path) {
+					names = append(names, filepath.Base(item))
+				}
+				return nil, &pySabaError{
+					message: "import が循環しています（" +
+						strings.Join(names, " → ") + "）。",
+					line: line, filename: importerOr(importer, path)}
+			}
+		}
+		if program, ok := loaded[path]; ok {
+			return program, nil
+		}
+		if len(loaded) >= maxImportFiles {
+			return nil, &pySabaError{
+				message: fmt.Sprintf("import できるファイルは%d件までです。",
+					maxImportFiles),
+				line: line, filename: importerOr(importer, path)}
+		}
+		raw, readErr := os.ReadFile(path)
+		if readErr != nil {
+			return nil, &pySabaError{
+				message: "ファイル " + path + " を読めませんでした。",
+				line:    line, filename: importerOr(importer, path)}
+		}
+		totalBytes += len(raw)
+		if totalBytes > maxSourceBytes {
+			return nil, &pySabaError{
+				message: fmt.Sprintf(
+					"ソースの合計が大きすぎます（%dバイトまで）。",
+					maxSourceBytes),
+				line: line, filename: importerOr(importer, path)}
+		}
+		source := strings.TrimPrefix(string(raw), "\ufeff")
+		if !utf8.ValidString(source) {
+			return nil, &pySabaError{
+				message: "ファイル " + filepath.Base(path) +
+					" はUTF-8で書いてください。",
+				line: line, filename: importerOr(importer, path)}
+		}
+		parsed, callErr := compilerCall(func() interface{} {
+			return fn_parser_parse_source(pyPosArgs(source, path))
+		})
+		if callErr != nil {
+			return nil, callErr
+		}
+		program := parsed.(*pyNode)
+		loaded[path] = program
+		order = append(order, path)
+		merged := newProgramNode(program.fields["bot"], path)
+		mergeProgram(merged, program)
+		merged.fields["extensions"] = &pyList{items: append(
+			[]interface{}{}, pyIter(program.fields["extensions"])...)}
+		for _, entry := range pyIter(program.fields["imports"]) {
+			pair := pyIter(entry)
+			relative := pyStr(pair[0])
+			importLine := pair[1]
+			child, resolveErr := resolveImport(relative, path, root,
+				importLine)
+			if resolveErr != nil {
+				return nil, resolveErr
+			}
+			childProgram, childErr := loadOne(child,
+				append(append([]string{}, stack...), path), path,
+				importLine)
+			if childErr != nil {
+				return nil, childErr
+			}
+			if childProgram.fields["bot"] != nil {
+				return nil, &pySabaError{
+					message: "import 先に bot 宣言は書けません。" +
+						"bot 宣言は入口ファイルに1つだけ書いてください。",
+					line: importLine, filename: path}
+			}
+			mergeProgram(merged, childProgram)
+		}
+		loaded[path] = merged
+		return merged, nil
+	}
+
+	program, err := loadOne(resolved, nil, "", nil)
+	if err != nil {
+		return nil, err
+	}
+	program.filename = resolved
+	program.fields["filename"] = resolved
+	program.fields["entry_file"] = resolved
+	sourceFiles := &pyList{}
+	for _, path := range order {
+		sourceFiles.items = append(sourceFiles.items, path)
+	}
+	program.fields["source_files"] = sourceFiles
+	return program, nil
+}
+
+// 💡 エラー表示用のファイル名
+func importerOr(importer, path string) string {
+	if importer != "" {
+		return importer
+	}
+	return path
+}
+
+// 💡 ~ をホームへ開く
+func expandHome(path string) string {
+	if path == "~" || strings.HasPrefix(path, "~/") {
+		if home, err := os.UserHomeDir(); err == nil {
+			return filepath.Join(home, strings.TrimPrefix(path, "~"))
+		}
+	}
+	return path
+}
+
+// 💡 空のProgramノードを作る
+func newProgramNode(bot interface{}, filename string) *pyNode {
+	node := &pyNode{kind: "Program", fields: map[string]interface{}{},
+		filename: filename}
+	for _, field := range astNodeFields["Program"] {
+		if def, ok := astNodeDefaults["Program"][field]; ok {
+			switch def.(type) {
+			case *pyList:
+				node.fields[field] = &pyList{}
+			default:
+				node.fields[field] = def
+			}
+		}
+	}
+	node.fields["bot"] = bot
+	node.fields["filename"] = filename
+	return node
+}
+
+// 💡 import先の宣言を入口へまとめる
+func mergeProgram(target, source *pyNode) {
+	for _, field := range []string{
+		"handlers", "commands", "command_groups", "context_menus",
+		"prefix_commands", "modals", "stores", "schedules",
+		"functions", "histories", "reminders",
+	} {
+		list := target.fields[field].(*pyList)
+		list.items = append(list.items,
+			pyIter(source.fields[field])...)
+	}
+	extensions := target.fields["extensions"].(*pyList)
+	for _, name := range pyIter(source.fields["extensions"]) {
+		found := false
+		for _, existing := range extensions.items {
+			if pyEq(existing, name) {
+				found = true
+			}
+		}
+		if !found {
+			extensions.items = append(extensions.items, name)
+		}
+	}
+}
+
+// 💡 import の相対パスを検査して解決する
+func resolveImport(relative, importer, root string,
+	line interface{}) (string, error) {
+	fail := func(message string) (string, error) {
+		return "", &pySabaError{message: message, line: line,
+			filename: importer}
+	}
+	text := strings.TrimSpace(relative)
+	if text == "" || strings.Contains(text, "://") ||
+		strings.HasPrefix(text, "/") || strings.HasPrefix(text, "\\") ||
+		strings.HasPrefix(text, "~") {
+		return fail("import には入口ファイルのあるフォルダ配下の" +
+			"相対パスを書いてください" +
+			"（例: import \"parts/commands.saba\"）。")
+	}
+	if !strings.HasSuffix(text, ".saba") {
+		return fail("import できるのは .saba ファイルだけです。")
+	}
+	candidate := filepath.Join(filepath.Dir(importer),
+		filepath.FromSlash(text))
+	if resolved, err := filepath.EvalSymlinks(candidate); err == nil {
+		candidate = resolved
+	} else {
+		candidate, _ = filepath.Abs(candidate)
+	}
+	rel, err := filepath.Rel(root, candidate)
+	if err != nil || rel == ".." ||
+		strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fail("import は入口ファイルのあるフォルダ配下だけに" +
+			"してください。フォルダ外のファイルは読めません。")
+	}
+	if info, statErr := os.Stat(candidate); statErr != nil ||
+		info.IsDir() {
+		return fail("import 先 " + text + " が見つかりません。")
+	}
+	return candidate, nil
+}
+
+// 📌 読み込み＋検査（警告は標準エラーへ）
+func loadAndCheck(path string) (*pyNode, error) {
+	program, err := loadProgram(path)
+	if err != nil {
+		return nil, err
+	}
+	result, callErr := compilerCall(func() interface{} {
+		return fn_checker_check_program(pyPosArgs(program))
+	})
+	if callErr != nil {
+		return nil, callErr
+	}
+	if node, ok := result.(*pyNode); ok {
+		for _, warning := range pyIter(node.fields["warnings"]) {
+			fmt.Fprintln(os.Stderr, "警告:", pyStr(warning))
+		}
+	}
+	return program, nil
+}
+
+// 💡 プログラムをIR（JSON文字列）へコンパイルする
+func compileToIR(program *pyNode) (string, error) {
+	result, err := compilerCall(func() interface{} {
+		return fn_ir_compile_program(pyPosArgs(program))
+	})
+	if err != nil {
+		return "", err
+	}
+	return pyJSONIndent(result), nil
+}
+
+// 📌 サブコマンドの振り分け。扱ったら終了コードを返す
+func runCompilerCLI(args []string) (int, bool) {
+	if len(args) == 0 {
+		return 0, false
+	}
+	switch args[0] {
+	case "--version", "-V", "version":
+		fmt.Println("saba", sabaVersion)
+		return 0, true
+	case "--help", "-h", "help":
+		printCompilerHelp()
+		return 0, true
+	case "check":
+		return cliCheck(args[1:]), true
+	case "compile":
+		return cliCompile(args[1:]), true
+	case "run":
+		return cliRun(args[1:]), true
+	}
+	// 💡 パスらしくない裸の単語は、打ち間違いとして案内する
+	// 💡 （IRファイルの従来形式は拡張子やパス区切りを含む）
+	if !strings.ContainsAny(args[0], "/\\.") &&
+		!strings.HasPrefix(args[0], "-") {
+		candidates := &pyTuple{items: []interface{}{
+			"check", "compile", "run"}}
+		suggestion, _ := compilerCall(func() interface{} {
+			return fn_errors_suggestion_suffix(
+				pyPosArgs(args[0], candidates))
+		})
+		fmt.Fprintf(os.Stderr,
+			"知らないコマンド %s です。%s"+
+				"使えるコマンドは check、compile、run です。"+
+				"saba --help で使い方を見られます。\n",
+			args[0], pyStr(suggestion))
+		return 2, true
+	}
+	return 0, false
+}
+
+// 💡 使い方の表示
+func printCompilerHelp() {
+	fmt.Println("使い方: saba <コマンド> [引数]")
+	fmt.Println()
+	fmt.Println("SabaLang: Discordbot専用言語（単体バイナリ版）")
+	fmt.Println()
+	fmt.Println("コマンド:")
+	fmt.Println("  check <file.saba>            " +
+		"接続せずに構文と定義を検査する")
+	fmt.Println("  compile <file.saba> [--out <file.json>]")
+	fmt.Println("                               " +
+		"中間表現（IR）へコンパイルする")
+	fmt.Println("  run <file.saba> [--dry-run]  Botを実行する")
+	fmt.Println("  run <file.ir.json> [--dry-run]")
+	fmt.Println("                               IRを実行する")
+	fmt.Println("  --version                    版番号を表示する")
+	fmt.Println()
+	fmt.Println("実接続では環境変数DISCORD_TOKENにBotトークンを" +
+		"設定してください。")
+	fmt.Println("new・test・doctor・sync・format・lsp 等は" +
+		"Python版（pipx install sabalang）が担います。")
+}
+
+// 💡 エラーを表示して終了コードにする
+func cliError(err error) int {
+	fmt.Fprintln(os.Stderr, "エラー:", err)
+	return 1
+}
+
+// 📌 check サブコマンド（Python版と同じ表示）
+func cliCheck(args []string) int {
+	if len(args) != 1 {
+		fmt.Fprintln(os.Stderr, "使い方: saba check <file.saba>")
+		return 2
+	}
+	program, err := loadAndCheck(args[0])
+	if err != nil {
+		return cliError(err)
+	}
+	bot := program.fields["bot"].(*pyNode)
+	count := func(field string) int {
+		return len(pyIter(program.fields[field]))
+	}
+	commands := pyProgramCommands(program, true).(*pyList)
+	fmt.Printf("OK: %s（コマンド %d 件、ハンドラ %d 件、"+
+		"モーダル %d 件、store %d 件、schedule %d 件、"+
+		"reminder %d 件、extension %d 件、ファイル %d 件）\n",
+		pyStr(bot.fields["name"]), len(commands.items),
+		count("handlers"), count("modals"), count("stores"),
+		count("schedules"), count("reminders"), count("extensions"),
+		count("source_files"))
+	return 0
+}
+
+// 📌 compile サブコマンド（Python版と同じ出力）
+func cliCompile(args []string) int {
+	var file, out string
+	for i := 0; i < len(args); i++ {
+		switch {
+		case args[i] == "--out" && i+1 < len(args):
+			out = args[i+1]
+			i++
+		case strings.HasPrefix(args[i], "--out="):
+			out = strings.TrimPrefix(args[i], "--out=")
+		case !strings.HasPrefix(args[i], "-") && file == "":
+			file = args[i]
+		default:
+			fmt.Fprintln(os.Stderr, "エラー: 知らない引数です:", args[i])
+			return 2
+		}
+	}
+	if file == "" {
+		fmt.Fprintln(os.Stderr,
+			"使い方: saba compile <file.saba> [--out <file.json>]")
+		return 2
+	}
+	program, err := loadAndCheck(file)
+	if err != nil {
+		return cliError(err)
+	}
+	text, err := compileToIR(program)
+	if err != nil {
+		return cliError(err)
+	}
+	if out != "" {
+		if writeErr := os.WriteFile(out, []byte(text+"\n"),
+			0o644); writeErr != nil {
+			return cliError(writeErr)
+		}
+		fmt.Println("中間表現を書き出しました:", out)
+	} else {
+		fmt.Println(text)
+	}
+	return 0
+}
+
+// 📌 run サブコマンド（.saba はその場でコンパイルして実行）
+func cliRun(args []string) int {
+	var file string
+	dryRun := false
+	for _, arg := range args {
+		switch {
+		case arg == "--dry-run":
+			dryRun = true
+		case !strings.HasPrefix(arg, "-") && file == "":
+			file = arg
+		default:
+			fmt.Fprintln(os.Stderr, "エラー: 知らない引数です:", arg,
+				"（使えるのは --dry-run だけです）")
+			return 2
+		}
+	}
+	if file == "" {
+		fmt.Fprintln(os.Stderr,
+			"使い方: saba run <file.saba> [--dry-run]")
+		return 2
+	}
+	var ir *IR
+	var err error
+	if strings.HasSuffix(file, ".saba") {
+		program, loadErr := loadAndCheck(file)
+		if loadErr != nil {
+			return cliError(loadErr)
+		}
+		text, compileErr := compileToIR(program)
+		if compileErr != nil {
+			return cliError(compileErr)
+		}
+		ir, err = parseIR([]byte(text))
+	} else {
+		ir, err = loadIR(file)
+	}
+	if err != nil {
+		return cliError(err)
+	}
+	vm, err := newVM(ir)
+	if err != nil {
+		return cliError(err)
+	}
+	if dryRun {
+		err = runDryRun(vm)
+	} else {
+		// 🔐 トークンはランタイムだけが環境変数から読む
+		err = runDiscord(ir, vm, os.Getenv("DISCORD_TOKEN"))
+	}
+	if err != nil {
+		return cliError(err)
+	}
+	return 0
+}

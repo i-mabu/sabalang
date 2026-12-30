@@ -2618,9 +2618,13 @@ func runDryRun(vm *VM) error {
 	return nil
 }
 
-// 📌 入口（--dry-runが無ければDiscordへ実接続する）
+// 📌 入口（check/compile/run はコンパイラ統合CLI、それ以外は
+// 💡 従来どおりIRファイル実行。--dry-runが無ければDiscordへ実接続）
 func main() {
 	args := os.Args[1:]
+	if code, handled := runCompilerCLI(args); handled {
+		os.Exit(code)
+	}
 	var ir *IR
 	var err error
 	if embeddedIR != "" && (len(args) == 0 || args[0] == "--dry-run") {
