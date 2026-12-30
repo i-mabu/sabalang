@@ -101,7 +101,7 @@ func decodeImportJSONValue(decoder *json.Decoder) (interface{}, error) {
 	case json.Delim:
 		switch typed {
 		case '{':
-			dict := &pyDict{vals: map[interface{}]interface{}{}}
+			dict := newPyDict()
 			for decoder.More() {
 				keyToken, err := decoder.Token()
 				if err != nil {

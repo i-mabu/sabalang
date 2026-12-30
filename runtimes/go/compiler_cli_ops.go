@@ -30,7 +30,7 @@ func suggestionSuffix(word string, candidates []string) string {
 	}
 	result, err := compilerCall(func() interface{} {
 		return fn_errors_suggestion_suffix(
-			pyPosArgs(word, &pyTuple{items: items}))
+			nil, []interface{}{word, &pyTuple{items: items}}, nil)
 	})
 	if err != nil {
 		return ""
@@ -310,7 +310,7 @@ func cliFormat(args []string) int {
 // 📌 同期計画の表示（commands.sync_plan。run dry-runと共用）
 func printSyncPlan(program *pyNode) error {
 	result, err := compilerCall(func() interface{} {
-		return fn_commands_sync_plan(pyPosArgs(program))
+		return fn_commands_sync_plan(nil, []interface{}{program}, nil)
 	})
 	if err != nil {
 		return err

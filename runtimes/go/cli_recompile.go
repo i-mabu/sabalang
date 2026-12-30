@@ -93,7 +93,7 @@ func normalizeRecompileTarget(text string) (string, error) {
 	}
 	suggestion, _ := compilerCall(func() interface{} {
 		return fn_errors_suggestion_suffix(
-			pyPosArgs(lowered, candidates))
+			nil, []interface{}{lowered, candidates}, nil)
 	})
 	return "", &pySabaError{message: fmt.Sprintf(
 		"再コンパイル先 %s は対応していません。%s"+
@@ -389,7 +389,7 @@ func recompileQuotedChunks(text string) []string {
 // 📌 Python生成（sabalangパッケージ依存・元ソース埋め込み）
 func recompileGenPython(out, sourceName string, ir interface{},
 	irJSON string, program *pyNode) ([]string, error) {
-	sources := &pyDict{vals: map[interface{}]interface{}{}}
+	sources := newPyDict()
 	for _, pathValue := range pyIter(
 		program.fields["source_files"]) {
 		path := pyStr(pathValue)
@@ -792,7 +792,7 @@ func recompileProgram(program *pyNode, sourceName, targetText,
 	}
 	// 💡 変換できない構文はここで日本語エラーになる
 	result, err := compilerCall(func() interface{} {
-		return fn_ir_compile_program(pyPosArgs(program))
+		return fn_ir_compile_program(nil, []interface{}{program}, nil)
 	})
 	if err != nil {
 		return nil, err

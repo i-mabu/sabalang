@@ -254,7 +254,7 @@ func sidecarJSONText(value interface{}) string {
 func sidecarPyValue(value interface{}) interface{} {
 	switch v := value.(type) {
 	case *ordered:
-		dict := &pyDict{vals: map[interface{}]interface{}{}}
+		dict := newPyDict()
 		for _, key := range v.keys {
 			dict.set(key, sidecarPyValue(v.vals[key]))
 		}

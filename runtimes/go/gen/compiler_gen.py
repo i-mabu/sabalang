@@ -42,14 +42,49 @@ BUILTINS = {
 TYPE_NAMES = {"str", "int", "float", "bool", "list", "tuple", "set",
               "frozenset", "dict"}
 
+# 💡 メソッド呼び出しの直接実行（compiler_fastcall.go）。
+# 💡 属性名 -> (最小引数, 最大引数, Go関数, 不足分を埋める式)。
+# 💡 受け手の型が想定と違う場合はヘルパー側が通常経路へ戻す
+METHOD_HELPERS = {
+    "append": (1, 1, "pyAppend", []),
+    "extend": (1, 1, "pyExtend", []),
+    "insert": (2, 2, "pyInsert", []),
+    "remove": (1, 1, "pyRemove", []),
+    "add": (1, 1, "pyAdd", []),
+    "discard": (1, 1, "pyDiscard", []),
+    "update": (1, 1, "pyUpdate", []),
+    "clear": (0, 0, "pyClear", []),
+    "copy": (0, 0, "pyCopy", []),
+    "sort": (0, 0, "pySort", []),
+    "reverse": (0, 0, "pyReverse", []),
+    "get": (1, 2, "pyDictGet", ["nil"]),
+    "keys": (0, 0, "pyKeys", []),
+    "values": (0, 0, "pyValues", []),
+    "items": (0, 0, "pyItems", []),
+    "setdefault": (1, 2, "pySetDefault", ["nil"]),
+    "join": (1, 1, "pyJoin", []),
+    "lower": (0, 0, "pyLower", []),
+    "upper": (0, 0, "pyUpper", []),
+    "startswith": (1, 1, "pyStartsWith", []),
+    "endswith": (1, 1, "pyEndsWith", []),
+    "replace": (2, 3, "pyReplace", ["nil"]),
+    "count": (1, 1, "pyCount", []),
+    "index": (1, 1, "pyIndexOf", []),
+    "is_integer": (0, 0, "pyIsInteger", []),
+}
+STRIP_MODES = {"strip": 0, "lstrip": 1, "rstrip": 2}
+STR_PRED_KINDS = {"isdigit": 0, "isalpha": 1, "isalnum": 2,
+                  "isspace": 3, "isupper": 4, "islower": 5}
+FIND_METHODS = {"find", "rfind"}
+
 # 💡 手書き実装へつなぐ import（モジュール名, 名前）→ Go式
 STUB_IMPORTS = {
     ("http_client", "parse_allow_local"):
-        '&pyFunc{name: "parse_allow_local", fn: func(args *pyArgs) '
-        'interface{} { return pyParseAllowLocal(pyStr(args.pos[0])) }}',
+        '&pyFunc{name: "parse_allow_local", fn: func(self interface{}, pos []interface{}, kw *pyDict) '
+        'interface{} { return pyParseAllowLocal(pyStr(pos[0])) }}',
     ("http_client", "valid_allow_host"):
-        '&pyFunc{name: "valid_allow_host", fn: func(args *pyArgs) '
-        'interface{} { return pyValidAllowHost(pyStr(args.pos[0])) }}',
+        '&pyFunc{name: "valid_allow_host", fn: func(self interface{}, pos []interface{}, kw *pyDict) '
+        'interface{} { return pyValidAllowHost(pyStr(pos[0])) }}',
     ("http_client", "validate_url"):
         '&pyFunc{name: "validate_url", fn: pyValidateURL}',
     ("media", "SEND_EXTENSIONS"): "pySendExtensions",
@@ -58,17 +93,17 @@ STUB_IMPORTS = {
         'fn: pyValidateRelativePath}',
     ("logbook", "LOG_FORMATS"): "pyLogFormats",
     ("logbook", "normalize_level"):
-        '&pyFunc{name: "normalize_level", fn: func(args *pyArgs) '
-        'interface{} { return pyNormalizeLevel(pyStr(args.pos[0])) }}',
+        '&pyFunc{name: "normalize_level", fn: func(self interface{}, pos []interface{}, kw *pyDict) '
+        'interface{} { return pyNormalizeLevel(pyStr(pos[0])) }}',
     ("scheduling", "load_timezone"):
-        '&pyFunc{name: "load_timezone", fn: func(args *pyArgs) '
-        'interface{} { return pyLoadTimezone(pyStr(args.pos[0])) }}',
+        '&pyFunc{name: "load_timezone", fn: func(self interface{}, pos []interface{}, kw *pyDict) '
+        'interface{} { return pyLoadTimezone(pyStr(pos[0])) }}',
     ("store", "validate_store_value"):
         '&pyFunc{name: "validate_store_value", '
         'fn: pyValidateStoreValue}',
     ("scheduling", "parse_daily_time"):
-        '&pyFunc{name: "parse_daily_time", fn: func(args *pyArgs) '
-        'interface{} { return pyParseDailyTime(pyStr(args.pos[0])) }}',
+        '&pyFunc{name: "parse_daily_time", fn: func(self interface{}, pos []interface{}, kw *pyDict) '
+        'interface{} { return pyParseDailyTime(pyStr(pos[0])) }}',
 }
 
 # 💡 標準ライブラリのモジュール import
@@ -264,7 +299,26 @@ class Generator:
     def expr_Name(self, scope, node):
         return self.resolve_value(scope, node.id, node)
 
+    def module_name_of(self, scope, node):
+        """モジュール import を指す名前ならモジュール名を返す。"""
+        if not isinstance(node, ast.Name):
+            return None
+        if scope is not None and scope.is_local(node.id):
+            return None
+        module = scope.module if scope else None
+        if module is None:
+            return None
+        entry = module.imports.get(node.id)
+        if isinstance(entry, str) and entry.startswith(
+                '&pyModule{name: "'):
+            return entry.split('"')[1]
+        return None
+
     def expr_Attribute(self, scope, node):
+        module_name = self.module_name_of(scope, node.value)
+        if module_name is not None:
+            return (f'pyModuleAttr("{module_name}", '
+                    f'"{node.attr}")')
         return (f'pyGetAttr({self.expr(scope, node.value)}, '
                 f'"{node.attr}")')
 
@@ -287,14 +341,92 @@ class Generator:
         kw = f"pyKwDict({', '.join(kw_pairs)})"
         for extra in kw_extra:
             kw = f"pyMergeKw({kw}, {extra})"
-        return (f"pyMakeArgs([]interface{{}}{{{', '.join(pos)}}}, {kw})")
+        return f"[]interface{{}}{{{', '.join(pos)}}}, {kw}"
 
     def expr_Call(self, scope, node):
+        fast = self.fast_call(scope, node)
+        if fast is not None:
+            return fast
         args = self.call_args(scope, node)
         direct = self.direct_call_target(scope, node.func)
         if direct is not None:
-            return f"{direct}({args})"
+            return f"{direct}(nil, {args})"
         return f"pyCall({self.expr(scope, node.func)}, {args})"
+
+    def fast_call(self, scope, node):
+        """メソッド・組み込み呼び出しの直接実行形（無ければ None）。"""
+        if node.keywords or any(isinstance(arg, ast.Starred)
+                                for arg in node.args):
+            return None
+        arg_code = [self.expr(scope, arg) for arg in node.args]
+        if isinstance(node.func, ast.Attribute):
+            attr = node.func.attr
+            recv = self.expr(scope, node.func.value)
+            if attr in STRIP_MODES and len(arg_code) <= 1:
+                chars = arg_code[0] if arg_code else "nil"
+                return (f"pyStrip({recv}, {chars}, "
+                        f"{STRIP_MODES[attr]})")
+            if attr in STR_PRED_KINDS and not arg_code:
+                return (f"pyStrPred({recv}, "
+                        f"{STR_PRED_KINDS[attr]})")
+            if attr in FIND_METHODS and len(arg_code) == 1:
+                return f'pyFind({recv}, {arg_code[0]}, "{attr}")'
+            if attr in ("split", "rsplit") and len(arg_code) <= 2:
+                filled = arg_code + ["nil"] * (2 - len(arg_code))
+                return (f'pySplit({recv}, {filled[0]}, {filled[1]}, '
+                        f'"{attr}")')
+            if attr == "pop" and len(arg_code) <= 2:
+                filled = arg_code + ["nil"] * (2 - len(arg_code))
+                return (f"pyPop({recv}, {len(arg_code)}, "
+                        f"{filled[0]}, {filled[1]})")
+            helper = METHOD_HELPERS.get(attr)
+            if helper is not None:
+                low, high, go_name, fill = helper
+                if low <= len(arg_code) <= high:
+                    filled = arg_code + fill[:high - len(arg_code)]
+                    return f"{go_name}({', '.join([recv] + filled)})"
+            return None
+        if not isinstance(node.func, ast.Name):
+            return None
+        name = node.func.id
+        if scope is not None and scope.is_local(name):
+            return None
+        module = scope.module if scope else None
+        if module is not None and (name in module.functions or
+                                   name in module.classes or
+                                   name in module.globals or
+                                   name in module.imports):
+            return None
+        if name == "len" and len(arg_code) == 1:
+            return f"pyLen({arg_code[0]})"
+        if name == "str" and len(arg_code) <= 1:
+            return f"pyStr({arg_code[0]})" if arg_code else '""'
+        if name == "repr" and len(arg_code) == 1:
+            return f"pyRepr({arg_code[0]})"
+        if name == "bool" and len(arg_code) <= 1:
+            return (f"pyTruthy({arg_code[0]})" if arg_code
+                    else "false")
+        if name == "isinstance" and len(arg_code) == 2:
+            return f"pyIsInstance({arg_code[0]}, {arg_code[1]})"
+        if name == "hasattr" and len(arg_code) == 2:
+            return f"pyHasAttrCall({arg_code[0]}, {arg_code[1]})"
+        if name == "getattr" and 2 <= len(arg_code) <= 3:
+            if len(arg_code) == 3:
+                return (f"pyGetAttrCall({arg_code[0]}, "
+                        f"{arg_code[1]}, {arg_code[2]}, true)")
+            return (f"pyGetAttrCall({arg_code[0]}, {arg_code[1]}, "
+                    f"nil, false)")
+        if name == "setattr" and len(arg_code) == 3:
+            return (f"pySetAttrCall({arg_code[0]}, {arg_code[1]}, "
+                    f"{arg_code[2]})")
+        if name == "type" and len(arg_code) == 1:
+            return f"pyTypeCall({arg_code[0]})"
+        if name == "id" and len(arg_code) == 1:
+            return f"pyID({arg_code[0]})"
+        if name in BUILTINS or name in TYPE_NAMES:
+            args = self.call_args(scope, node)
+            return f'pyBuiltin("{name}", {args})'
+        return None
 
     def expr_BinOp(self, scope, node):
         op = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*",
@@ -495,7 +627,7 @@ class Generator:
         binding = self.bind_params(inner, node.args)
         body = self.expr(inner, node.body)
         lines = ["&pyFunc{name: \"<lambda>\", "
-                 "fn: func(args *pyArgs) interface{} {"]
+                 "fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {"]
         lines.extend("\t" + line for line in binding)
         lines.append(f"\treturn {body}")
         lines.append("}}")
@@ -788,7 +920,8 @@ class Generator:
         inner = Scope(scope.module, outer=scope)
         self.collect_locals(inner, node)
         lines = [f"{indent}v_{node.name} = &pyFunc{{name: "
-                 f'"{node.name}", fn: func(args *pyArgs) interface{{}} {{']
+                 f'"{node.name}", fn: func(self interface{{}}, '
+                 f'pos []interface{{}}, kw *pyDict) interface{{}} {{']
         lines.extend(indent + "\t" + line
                      for line in self.function_body(inner, node))
         lines.append(f"{indent}}}}}")
@@ -936,41 +1069,47 @@ class Generator:
             visit(stmt_node)
         scope.locals -= scope.globals_declared
 
-    def bind_params(self, scope, args):
+    def bind_params(self, scope, args, is_method=False):
         lines = []
         positional = args.posonlyargs + args.args
         defaults = [None] * (len(positional) - len(args.defaults)) + \
             list(args.defaults)
         for index, (arg, default) in enumerate(
                 zip(positional, defaults)):
+            if is_method and index == 0:
+                # 💡 メソッドのselfは呼び出し規約で別に渡る
+                lines.append(f"v_{arg.arg} := self")
+                lines.append(f"_ = v_{arg.arg}")
+                continue
             default_code = self.expr(scope, default) if default \
                 else "pyMissing"
+            at = index - 1 if is_method else index
             lines.append(
-                f'v_{arg.arg} := pyPos(args, {index}, "{arg.arg}", '
+                f'v_{arg.arg} := pyPos(pos, kw, {at}, "{arg.arg}", '
                 f'{default_code})')
             lines.append(f"_ = v_{arg.arg}")
         if args.vararg:
             lines.append(
-                f"v_{args.vararg.arg} := pyVarargs(args, "
-                f"{len(positional)})")
+                f"v_{args.vararg.arg} := pyVarargs(pos, "
+                f"{len(positional) - (1 if is_method else 0)})")
             lines.append(f"_ = v_{args.vararg.arg}")
         for arg, default in zip(args.kwonlyargs, args.kw_defaults):
             default_code = self.expr(scope, default) if default \
                 else "pyMissing"
             lines.append(
-                f'v_{arg.arg} := pyKw(args, "{arg.arg}", '
+                f'v_{arg.arg} := pyKw(kw, "{arg.arg}", '
                 f'{default_code})')
             lines.append(f"_ = v_{arg.arg}")
         if args.kwarg:
             known = [arg.arg for arg in positional + args.kwonlyargs]
             known_code = ", ".join(go_string(name) for name in known)
             lines.append(
-                f"v_{args.kwarg.arg} := pyKwargs(args, {known_code})")
+                f"v_{args.kwarg.arg} := pyKwargs(kw, {known_code})")
             lines.append(f"_ = v_{args.kwarg.arg}")
         return lines
 
-    def function_body(self, scope, node):
-        lines = self.bind_params(scope, node.args)
+    def function_body(self, scope, node, is_method=False):
+        lines = self.bind_params(scope, node.args, is_method)
         params = {arg.arg for arg in
                   node.args.posonlyargs + node.args.args +
                   node.args.kwonlyargs}
@@ -990,12 +1129,14 @@ class Generator:
             lines.append("return nil")
         return lines
 
-    def function_def(self, module, node, go_name):
+    def function_def(self, module, node, go_name, is_method=False):
         scope = Scope(module)
         self.collect_locals(scope, node)
-        lines = [f"func {go_name}(args *pyArgs) interface{{}} {{"]
+        lines = [f"func {go_name}(self interface{{}}, "
+                 f"pos []interface{{}}, kw *pyDict) interface{{}} {{"]
         lines.extend("\t" + line
-                     for line in self.function_body(scope, node))
+                     for line in self.function_body(
+                         scope, node, is_method))
         lines.append("}")
         return lines
 
@@ -1023,7 +1164,8 @@ class Generator:
                     if isinstance(item, ast.FunctionDef):
                         lines.extend(self.function_def(
                             module, item,
-                            f"fn_{module.name}_{node.name}_{item.name}"))
+                            f"fn_{module.name}_{node.name}_{item.name}",
+                            is_method=True))
                         lines.append("")
         # 💡 初期化: クラス登録とトップレベル文を順に実行する
         lines.append("func init() {")

@@ -6,10 +6,10 @@ package main
 var g_lexer__ONE_CHAR interface{}
 var g_lexer__TWO_CHAR interface{}
 
-func fn_lexer_tokenize(args *pyArgs) interface{} {
-	v_source := pyPos(args, 0, "source", pyMissing)
+func fn_lexer_tokenize(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+	v_source := pyPos(pos, kw, 0, "source", pyMissing)
 	_ = v_source
-	v_filename := pyPos(args, 1, "filename", nil)
+	v_filename := pyPos(pos, kw, 1, "filename", nil)
 	_ = v_filename
 	var v_buf interface{}
 	_ = v_buf
@@ -48,23 +48,23 @@ func fn_lexer_tokenize(args *pyArgs) interface{} {
 	v_tokens = pyListOf()
 	v_i = int64(0)
 	v_line = int64(1)
-	v_n = pyCall(pyBuiltinValue("len"), pyMakeArgs([]interface{}{v_source}, pyKwDict()))
-	v_error = &pyFunc{name: "error", fn: func(args *pyArgs) interface{} {
-		v_message := pyPos(args, 0, "message", pyMissing)
+	v_n = pyLen(v_source)
+	v_error = &pyFunc{name: "error", fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+		v_message := pyPos(pos, kw, 0, "message", pyMissing)
 		_ = v_message
-		v_at_line := pyPos(args, 1, "at_line", nil)
+		v_at_line := pyPos(pos, kw, 1, "at_line", nil)
 		_ = v_at_line
-		return pyCall(pyClasses["SabaError"], pyMakeArgs([]interface{}{v_message, func() interface{} {
+		return pyCall(pyClasses["SabaError"], []interface{}{v_message, func() interface{} {
 			if pyTruthy((pyIs(v_at_line, nil))) {
 				return v_line
 			}
 			return v_at_line
-		}(), v_filename}, pyKwDict()))
+		}(), v_filename}, pyKwDict())
 	}}
 	for pyTruthy((pyCompare(v_i, v_n) < 0)) {
 		v_ch = pyIndex(v_source, v_i)
 		if pyTruthy((pyEq(v_ch, "\n"))) {
-			_ = pyCall(pyGetAttr(v_tokens, "append"), pyMakeArgs([]interface{}{pyCall(pyClasses["Token"], pyMakeArgs([]interface{}{"NEWLINE", "\n", v_line}, pyKwDict()))}, pyKwDict()))
+			_ = pyAppend(v_tokens, pyCall(pyClasses["Token"], []interface{}{"NEWLINE", "\n", v_line}, pyKwDict()))
 			v_line = pyAugOp("+=", v_line, int64(1))
 			v_i = pyAugOp("+=", v_i, int64(1))
 			continue
@@ -94,7 +94,7 @@ func fn_lexer_tokenize(args *pyArgs) interface{} {
 			for pyTruthy((pyCompare(v_i, v_n) < 0)) {
 				v_c = pyIndex(v_source, v_i)
 				if pyTruthy((pyEq(v_c, "\n"))) {
-					return pyRaiseValue(pyCall(v_error, pyMakeArgs([]interface{}{"文字列が閉じていません。", v_start_line}, pyKwDict())))
+					return pyRaiseValue(pyCall(v_error, []interface{}{"文字列が閉じていません。", v_start_line}, pyKwDict()))
 				}
 				if pyTruthy((pyEq(v_c, "\""))) {
 					v_closed = true
@@ -112,22 +112,22 @@ func fn_lexer_tokenize(args *pyArgs) interface{} {
 					v_nxt = pyIndex(v_source, pyBinOp("+", v_i, int64(1)))
 					v_escapes = pyDictOf("n", "\n", "t", "\t", "\"", "\"", "\\", "\\", "{", "\u0000{", "}", "\u0000}")
 					if pyTruthy((!pyIn(v_nxt, v_escapes))) {
-						return pyRaiseValue(pyCall(v_error, pyMakeArgs([]interface{}{("使えないエスケープ \\" + pyStr(v_nxt) + " です。"), v_start_line}, pyKwDict())))
+						return pyRaiseValue(pyCall(v_error, []interface{}{("使えないエスケープ \\" + pyStr(v_nxt) + " です。"), v_start_line}, pyKwDict()))
 					}
-					_ = pyCall(pyGetAttr(v_buf, "append"), pyMakeArgs([]interface{}{pyIndex(v_escapes, v_nxt)}, pyKwDict()))
+					_ = pyAppend(v_buf, pyIndex(v_escapes, v_nxt))
 					v_i = pyAugOp("+=", v_i, int64(2))
 					continue
 				}
-				_ = pyCall(pyGetAttr(v_buf, "append"), pyMakeArgs([]interface{}{v_c}, pyKwDict()))
+				_ = pyAppend(v_buf, v_c)
 				v_i = pyAugOp("+=", v_i, int64(1))
 			}
 			if pyTruthy(pyUnaryOp("not", v_closed)) {
-				return pyRaiseValue(pyCall(v_error, pyMakeArgs([]interface{}{"文字列が閉じていません。", v_start_line}, pyKwDict())))
+				return pyRaiseValue(pyCall(v_error, []interface{}{"文字列が閉じていません。", v_start_line}, pyKwDict()))
 			}
-			_ = pyCall(pyGetAttr(v_tokens, "append"), pyMakeArgs([]interface{}{pyCall(pyClasses["Token"], pyMakeArgs([]interface{}{"STRING", pyCall(pyGetAttr("", "join"), pyMakeArgs([]interface{}{v_buf}, pyKwDict())), v_start_line}, pyKwDict()))}, pyKwDict()))
+			_ = pyAppend(v_tokens, pyCall(pyClasses["Token"], []interface{}{"STRING", pyJoin("", v_buf), v_start_line}, pyKwDict()))
 			continue
 		}
-		if pyTruthy(pyCall(pyGetAttr(v_ch, "isdigit"), pyMakeArgs([]interface{}{}, pyKwDict()))) {
+		if pyTruthy(pyStrPred(v_ch, 0)) {
 			v_start = v_i
 			v_seen_dot = false
 			for pyTruthy(func() interface{} {
@@ -136,7 +136,7 @@ func fn_lexer_tokenize(args *pyArgs) interface{} {
 					return tmp5
 				}
 				tmp6 := func() interface{} {
-					tmp7 := pyCall(pyGetAttr(pyIndex(v_source, v_i), "isdigit"), pyMakeArgs([]interface{}{}, pyKwDict()))
+					tmp7 := pyStrPred(pyIndex(v_source, v_i), 0)
 					if pyTruthy(tmp7) {
 						return tmp7
 					}
@@ -154,7 +154,7 @@ func fn_lexer_tokenize(args *pyArgs) interface{} {
 						if pyTruthy(tmp9) {
 							return tmp9
 						}
-						tmp10 := pyUnaryOp("not", pyCall(pyGetAttr(pyIndex(v_source, pyBinOp("+", v_i, int64(1))), "isdigit"), pyMakeArgs([]interface{}{}, pyKwDict())))
+						tmp10 := pyUnaryOp("not", pyStrPred(pyIndex(v_source, pyBinOp("+", v_i, int64(1))), 0))
 						return tmp10
 					}()) {
 						break
@@ -166,15 +166,15 @@ func fn_lexer_tokenize(args *pyArgs) interface{} {
 			v_text = pySlice(v_source, v_start, v_i, nil)
 			v_value = func() interface{} {
 				if pyTruthy(v_seen_dot) {
-					return pyCall(&pyType{name: "float"}, pyMakeArgs([]interface{}{v_text}, pyKwDict()))
+					return pyBuiltin("float", []interface{}{v_text}, pyKwDict())
 				}
-				return pyCall(&pyType{name: "int"}, pyMakeArgs([]interface{}{v_text}, pyKwDict()))
+				return pyBuiltin("int", []interface{}{v_text}, pyKwDict())
 			}()
-			_ = pyCall(pyGetAttr(v_tokens, "append"), pyMakeArgs([]interface{}{pyCall(pyClasses["Token"], pyMakeArgs([]interface{}{"NUMBER", v_value, v_line}, pyKwDict()))}, pyKwDict()))
+			_ = pyAppend(v_tokens, pyCall(pyClasses["Token"], []interface{}{"NUMBER", v_value, v_line}, pyKwDict()))
 			continue
 		}
 		if pyTruthy(func() interface{} {
-			tmp11 := pyCall(pyGetAttr(v_ch, "isalpha"), pyMakeArgs([]interface{}{}, pyKwDict()))
+			tmp11 := pyStrPred(v_ch, 1)
 			if pyTruthy(tmp11) {
 				return tmp11
 			}
@@ -188,7 +188,7 @@ func fn_lexer_tokenize(args *pyArgs) interface{} {
 					return tmp13
 				}
 				tmp14 := func() interface{} {
-					tmp15 := pyCall(pyGetAttr(pyIndex(v_source, v_i), "isalnum"), pyMakeArgs([]interface{}{}, pyKwDict()))
+					tmp15 := pyStrPred(pyIndex(v_source, v_i), 2)
 					if pyTruthy(tmp15) {
 						return tmp15
 					}
@@ -199,28 +199,28 @@ func fn_lexer_tokenize(args *pyArgs) interface{} {
 			}()) {
 				v_i = pyAugOp("+=", v_i, int64(1))
 			}
-			_ = pyCall(pyGetAttr(v_tokens, "append"), pyMakeArgs([]interface{}{pyCall(pyClasses["Token"], pyMakeArgs([]interface{}{"IDENT", pySlice(v_source, v_start, v_i, nil), v_line}, pyKwDict()))}, pyKwDict()))
+			_ = pyAppend(v_tokens, pyCall(pyClasses["Token"], []interface{}{"IDENT", pySlice(v_source, v_start, v_i, nil), v_line}, pyKwDict()))
 			continue
 		}
 		v_two = pySlice(v_source, v_i, pyBinOp("+", v_i, int64(2)), nil)
 		if pyTruthy((pyIn(v_two, g_lexer__TWO_CHAR))) {
-			_ = pyCall(pyGetAttr(v_tokens, "append"), pyMakeArgs([]interface{}{pyCall(pyClasses["Token"], pyMakeArgs([]interface{}{"SYMBOL", v_two, v_line}, pyKwDict()))}, pyKwDict()))
+			_ = pyAppend(v_tokens, pyCall(pyClasses["Token"], []interface{}{"SYMBOL", v_two, v_line}, pyKwDict()))
 			v_i = pyAugOp("+=", v_i, int64(2))
 			continue
 		}
 		if pyTruthy((pyIn(v_ch, g_lexer__ONE_CHAR))) {
-			_ = pyCall(pyGetAttr(v_tokens, "append"), pyMakeArgs([]interface{}{pyCall(pyClasses["Token"], pyMakeArgs([]interface{}{"SYMBOL", v_ch, v_line}, pyKwDict()))}, pyKwDict()))
+			_ = pyAppend(v_tokens, pyCall(pyClasses["Token"], []interface{}{"SYMBOL", v_ch, v_line}, pyKwDict()))
 			v_i = pyAugOp("+=", v_i, int64(1))
 			continue
 		}
-		return pyRaiseValue(pyCall(v_error, pyMakeArgs([]interface{}{("使えない文字 " + pyRepr(v_ch) + " です。")}, pyKwDict())))
+		return pyRaiseValue(pyCall(v_error, []interface{}{("使えない文字 " + pyRepr(v_ch) + " です。")}, pyKwDict()))
 	}
-	_ = pyCall(pyGetAttr(v_tokens, "append"), pyMakeArgs([]interface{}{pyCall(pyClasses["Token"], pyMakeArgs([]interface{}{"EOF", nil, v_line}, pyKwDict()))}, pyKwDict()))
+	_ = pyAppend(v_tokens, pyCall(pyClasses["Token"], []interface{}{"EOF", nil, v_line}, pyKwDict()))
 	return v_tokens
 }
 
 func init() {
 	pyClasses["Token"] = &pyClass{name: "Token", methods: map[string]*pyFunc{}}
 	g_lexer__TWO_CHAR = pySetOf("==", "!=", "<=", ">=", "+=", "-=")
-	g_lexer__ONE_CHAR = pyCall(&pyType{name: "set"}, pyMakeArgs([]interface{}{pyCall(pyGetAttr("{}()[]:, .=<>+-*/%;", "replace"), pyMakeArgs([]interface{}{" ", ""}, pyKwDict()))}, pyKwDict()))
+	g_lexer__ONE_CHAR = pyBuiltin("set", []interface{}{pyReplace("{}()[]:, .=<>+-*/%;", " ", "", nil)}, pyKwDict())
 }

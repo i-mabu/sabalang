@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
+	"sync/atomic"
 	"unicode/utf8"
 )
 
@@ -21,9 +23,37 @@ const (
 	maxSourceBytes = 2_000_000
 )
 
+// 📌 コンパイル中のGC間隔
+// 💡 コンパイラは短命な値を大量に作るため、既定のGC間隔では
+// 💡 回収自体が支配的になる。コンパイルの間だけ間隔を広げ、
+// 💡 終わったら戻す（常駐するBot実行には影響しない）。
+// 💡 GOGCを明示した環境ではそちらを優先する
+var compilerGCDepth atomic.Int32
+var compilerGCPrev atomic.Int32
+
+func compilerGCEnter() {
+	if os.Getenv("GOGC") != "" {
+		return
+	}
+	if compilerGCDepth.Add(1) == 1 {
+		compilerGCPrev.Store(int32(debug.SetGCPercent(400)))
+	}
+}
+
+func compilerGCLeave() {
+	if os.Getenv("GOGC") != "" {
+		return
+	}
+	if compilerGCDepth.Add(-1) == 0 {
+		debug.SetGCPercent(int(compilerGCPrev.Load()))
+	}
+}
+
 // 💡 コンパイラのエラーを error へ変換して返す
 func compilerCall(fn func() interface{}) (result interface{},
 	err error) {
+	compilerGCEnter()
+	defer compilerGCLeave()
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			switch e := recovered.(type) {
@@ -104,7 +134,7 @@ func loadProgram(pathText string) (*pyNode, error) {
 				line: line, filename: importerOr(importer, path)}
 		}
 		parsed, callErr := compilerCall(func() interface{} {
-			return fn_parser_parse_source(pyPosArgs(source, path))
+			return fn_parser_parse_source(nil, []interface{}{source, path}, nil)
 		})
 		if callErr != nil {
 			return nil, callErr
@@ -265,7 +295,7 @@ func loadAndCheck(path string) (*pyNode, error) {
 		return nil, err
 	}
 	result, callErr := compilerCall(func() interface{} {
-		return fn_checker_check_program(pyPosArgs(program))
+		return fn_checker_check_program(nil, []interface{}{program}, nil)
 	})
 	if callErr != nil {
 		return nil, callErr
@@ -281,7 +311,7 @@ func loadAndCheck(path string) (*pyNode, error) {
 // 💡 プログラムをIR（JSON文字列）へコンパイルする
 func compileToIR(program *pyNode) (string, error) {
 	result, err := compilerCall(func() interface{} {
-		return fn_ir_compile_program(pyPosArgs(program))
+		return fn_ir_compile_program(nil, []interface{}{program}, nil)
 	})
 	if err != nil {
 		return "", err
@@ -341,7 +371,7 @@ func runCompilerCLI(args []string) (int, bool) {
 			"migrate-store"}}
 		suggestion, _ := compilerCall(func() interface{} {
 			return fn_errors_suggestion_suffix(
-				pyPosArgs(args[0], candidates))
+				nil, []interface{}{args[0], candidates}, nil)
 		})
 		fmt.Fprintf(os.Stderr,
 			"知らないコマンド %s です。%s"+

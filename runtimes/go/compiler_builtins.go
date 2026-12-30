@@ -19,40 +19,50 @@ import (
 )
 
 // 📌 呼び出しの振り分け
-func pyCall(fn interface{}, args *pyArgs) interface{} {
+func pyCall(fn interface{}, pos []interface{},
+	kw *pyDict) interface{} {
+	pos = pyExpandArgs(pos)
 	switch f := fn.(type) {
 	case *pyFunc:
-		return f.fn(args)
+		return f.fn(f.self, pos, kw)
 	case *pyClass:
-		return pyConstruct(f, args)
+		return pyConstruct(f, pos, kw)
 	case *pyType:
-		return pyBuiltinTypeCall(f.name, args)
+		return pyBuiltinTypeCall(f.name, pos, kw)
 	case string:
 		// 💡 組み込み関数は名前の文字列で運ぶ
 		if strings.HasPrefix(f, "\x00builtin\x00") {
 			return pyBuiltin(strings.TrimPrefix(f, "\x00builtin\x00"),
-				args)
+				pos, kw)
 		}
 	}
 	panic(&pyExc{typeName: "TypeError",
 		args: []interface{}{"呼べない値です: " + pyTypeName(fn)}})
 }
 
-// 💡 組み込み関数の値
+// 💡 組み込み関数の値（呼び出しのたびに文字列を作らない）
+var pyBuiltinValues = map[string]interface{}{}
+
 func pyBuiltinValue(name string) interface{} {
-	return "\x00builtin\x00" + name
+	if value, ok := pyBuiltinValues[name]; ok {
+		return value
+	}
+	value := "\x00builtin\x00" + name
+	pyBuiltinValues[name] = value
+	return value
 }
 
 // 📌 クラスの生成（構文木ノード・dataclass・__init__持ち）
-func pyConstruct(class *pyClass, args *pyArgs) interface{} {
+func pyConstruct(class *pyClass, pos []interface{}, kw *pyDict) interface{} {
 	if class.name == "SabaError" {
-		message := pyPos(args, 0, "message", pyMissing)
-		line := pyPos(args, 1, "line", nil)
-		filename := pyPos(args, 2, "filename", nil)
+		message := pyPos(pos, kw, 0, "message", pyMissing)
+		line := pyPos(pos, kw, 1, "line", nil)
+		filename := pyPos(pos, kw, 2, "filename", nil)
 		return &pySabaError{message: pyStr(message), line: line,
 			filename: filename}
 	}
-	node := &pyNode{kind: class.name, fields: map[string]interface{}{}}
+	node := &pyNode{kind: class.name,
+		fields: make(map[string]interface{}, 8)}
 	if fields, ok := astNodeFields[class.name]; ok {
 		defaults := astNodeDefaults[class.name]
 		for i, name := range fields {
@@ -60,7 +70,7 @@ func pyConstruct(class *pyClass, args *pyArgs) interface{} {
 			if !hasDef {
 				def = pyMissing
 			}
-			value := pyPos(args, i, name, def)
+			value := pyPos(pos, kw, i, name, def)
 			if value == def {
 				// 💡 list/dict の既定値は生成のたびに新しくする
 				switch def.(type) {
@@ -74,8 +84,8 @@ func pyConstruct(class *pyClass, args *pyArgs) interface{} {
 			}
 			node.fields[name] = value
 		}
-		if args.kw != nil {
-			if filename, ok := args.kw.get("filename"); ok {
+		if kw != nil {
+			if filename, ok := kw.get("filename"); ok {
 				node.filename = filename
 				if _, hasField := node.fields["filename"]; hasField {
 					node.fields["filename"] = filename
@@ -94,7 +104,7 @@ func pyConstruct(class *pyClass, args *pyArgs) interface{} {
 			if !hasDef {
 				def = pyMissing
 			}
-			value := pyPos(args, i, name, def)
+			value := pyPos(pos, kw, i, name, def)
 			if _, isList := value.(*pyList); isList && value == def {
 				value = &pyList{}
 			}
@@ -103,9 +113,7 @@ func pyConstruct(class *pyClass, args *pyArgs) interface{} {
 		return node
 	}
 	if init, ok := class.methods["__init__"]; ok {
-		callArgs := &pyArgs{pos: append([]interface{}{node}, args.pos...),
-			kw: args.kw}
-		init.fn(callArgs)
+		init.fn(node, pos, kw)
 	}
 	return node
 }
@@ -155,7 +163,7 @@ func pyGetAttr(obj interface{}, name string) interface{} {
 			return o.filename
 		case "format":
 			return &pyFunc{name: "format",
-				fn: func(args *pyArgs) interface{} { return o.format() }}
+				fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} { return o.format() }}
 		}
 	case *pyExc:
 		if name == "args" {
@@ -166,17 +174,13 @@ func pyGetAttr(obj interface{}, name string) interface{} {
 		case "__name__":
 			return o.name
 		case "_fields":
-			out := &pyTuple{}
-			for _, field := range astNodeFields[o.name] {
-				out.items = append(out.items, field)
-			}
-			return out
+			return pyFieldsTuple(o.name)
 		case "fromkeys":
 			return &pyFunc{name: "fromkeys",
-				fn: func(args *pyArgs) interface{} {
+				fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
 					dict := newPyDict()
-					value := pyPos(args, 1, "value", nil)
-					for _, key := range pyIter(pyPos(args, 0, "keys",
+					value := pyPos(pos, kw, 1, "value", nil)
+					for _, key := range pyIter(pyPos(pos, kw, 0, "keys",
 						pyMissing)) {
 						dict.set(key, value)
 					}
@@ -184,8 +188,8 @@ func pyGetAttr(obj interface{}, name string) interface{} {
 				}}
 		case "fromisoformat":
 			return &pyFunc{name: "fromisoformat",
-				fn: func(args *pyArgs) interface{} {
-					return pyFromISOFormat(pyStr(pyPos(args, 0,
+				fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+					return pyFromISOFormat(pyStr(pyPos(pos, kw, 0,
 						"text", pyMissing)))
 				}}
 		}
@@ -218,13 +222,13 @@ func pyGetAttr(obj interface{}, name string) interface{} {
 		return pySetMethod(o, name)
 	case float64:
 		if name == "is_integer" {
-			return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
+			return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
 				return o == math.Trunc(o)
 			}}
 		}
 	case int64:
 		if name == "is_integer" {
-			return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
+			return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
 				return true
 			}}
 		}
@@ -235,6 +239,32 @@ func pyGetAttr(obj interface{}, name string) interface{} {
 
 // 💡 属性があるか（例外を出さない）
 func pyHasAttr(obj interface{}, name string) (result bool) {
+	if node, ok := obj.(*pyNode); ok {
+		if name == "filename" || name == "extension_name" ||
+			name == "__dict__" {
+			return true
+		}
+		if _, exists := node.fields[name]; exists {
+			return true
+		}
+		if name == "qualified_name" &&
+			(node.kind == "Command" || node.kind == "CommandGroup") {
+			return true
+		}
+		if name == "guild_guaranteed" && node.kind == "Command" {
+			return true
+		}
+		switch node.kind + "." + name {
+		case "Program.slash_commands", "Program.all_commands",
+			"StoreDecl.is_shared":
+			return true
+		}
+		if class, exists := pyClasses[node.kind]; exists {
+			_, hasMethod := class.methods[name]
+			return hasMethod
+		}
+		return false
+	}
 	defer func() {
 		if recover() != nil {
 			result = false
@@ -279,25 +309,25 @@ func pySetAttr(obj interface{}, name string, value interface{}) {
 // 💡 ノードのメソッドとプロパティ（ast_nodes.py の定義どおり）
 func pyNodeMethod(node *pyNode, name string) interface{} {
 	if node.kind == "<SequenceMatcher>" && name == "ratio" {
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
 			return pySequenceRatio(pyStr(node.fields["left"]),
 				pyStr(node.fields["right"]))
 		}}
 	}
 	if node.kind == "<super>" {
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
 			return nil
 		}}
 	}
 	// 💡 Program の集計メソッド
 	switch node.kind + "." + name {
 	case "Program.slash_commands", "Program.all_commands":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
 			return pyProgramCommands(node, name == "all_commands")
 		}}
 	case "StoreDecl.is_shared":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
-			field := pyPos(args, 0, "field_decl", pyMissing)
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+			field := pyPos(pos, kw, 0, "field_decl", pyMissing)
 			if pyTruthy(node.fields["shared"]) {
 				return true
 			}
@@ -330,12 +360,16 @@ func pyNodeMethod(node *pyNode, name string) interface{} {
 	}
 	if class, ok := pyClasses[node.kind]; ok {
 		if method, exists := class.methods[name]; exists {
-			return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
-				callArgs := &pyArgs{
-					pos: append([]interface{}{node}, args.pos...),
-					kw:  args.kw}
-				return method.fn(callArgs)
-			}}
+			// 💡 Parser・Checker等のselfメソッドは同じ束縛を使い回す
+			if node.bound == nil {
+				node.bound = map[string]interface{}{}
+			}
+			if bound, cached := node.bound[name]; cached {
+				return bound
+			}
+			bound := &pyFunc{name: name, self: node, fn: method.fn}
+			node.bound[name] = bound
+			return bound
 		}
 	}
 	return nil
@@ -368,20 +402,15 @@ var pyClasses = map[string]*pyClass{}
 
 // 📌 isinstance の判定
 func pyIsInstance(value interface{}, types interface{}) bool {
-	for _, entry := range pyTypeList(types) {
-		if pyIsInstanceOne(value, entry) {
-			return true
-		}
-	}
-	return false
-}
-
-// 💡 型指定を並びへ開く
-func pyTypeList(types interface{}) []interface{} {
 	if tuple, ok := types.(*pyTuple); ok {
-		return tuple.items
+		for _, entry := range tuple.items {
+			if pyIsInstanceOne(value, entry) {
+				return true
+			}
+		}
+		return false
 	}
-	return []interface{}{types}
+	return pyIsInstanceOne(value, types)
 }
 
 // 💡 1つの型に対する判定
@@ -448,40 +477,40 @@ func pyIsInstanceOne(value interface{}, typ interface{}) bool {
 }
 
 // 📌 組み込み関数
-func pyBuiltin(name string, args *pyArgs) interface{} {
-	arg0 := func() interface{} { return pyPos(args, 0, "value", pyMissing) }
+func pyBuiltin(name string, pos []interface{}, kw *pyDict) interface{} {
+	arg0 := func() interface{} { return pyPos(pos, kw, 0, "value", pyMissing) }
 	switch name {
 	case "len":
 		return pyLen(arg0())
 	case "str":
-		if len(args.pos) == 0 {
+		if len(pos) == 0 {
 			return ""
 		}
 		return pyStr(arg0())
 	case "repr":
 		return pyRepr(arg0())
 	case "bool":
-		if len(args.pos) == 0 {
+		if len(pos) == 0 {
 			return false
 		}
 		return pyTruthy(arg0())
 	case "int":
-		return pyToInt(args)
+		return pyToInt(pos, kw)
 	case "float":
 		return pyToFloat(arg0())
 	case "list":
-		if len(args.pos) == 0 {
+		if len(pos) == 0 {
 			return &pyList{}
 		}
 		return &pyList{items: pyIter(arg0())}
 	case "tuple":
-		if len(args.pos) == 0 {
+		if len(pos) == 0 {
 			return &pyTuple{}
 		}
 		return &pyTuple{items: pyIter(arg0())}
 	case "set", "frozenset":
 		out := &pySet{}
-		if len(args.pos) > 0 {
+		if len(pos) > 0 {
 			for _, item := range pyIter(arg0()) {
 				out.add(item)
 			}
@@ -489,7 +518,7 @@ func pyBuiltin(name string, args *pyArgs) interface{} {
 		return out
 	case "dict":
 		out := newPyDict()
-		if len(args.pos) > 0 {
+		if len(pos) > 0 {
 			switch source := arg0().(type) {
 			case *pyDict:
 				for _, key := range source.keys {
@@ -503,9 +532,9 @@ func pyBuiltin(name string, args *pyArgs) interface{} {
 				}
 			}
 		}
-		if args.kw != nil {
-			for _, key := range args.kw.keys {
-				value, _ := args.kw.get(key)
+		if kw != nil {
+			for _, key := range kw.keys {
+				value, _ := kw.get(key)
 				out.set(key, value)
 			}
 		}
@@ -513,9 +542,9 @@ func pyBuiltin(name string, args *pyArgs) interface{} {
 	case "sorted":
 		var keyFn interface{}
 		reverse := false
-		if args.kw != nil {
-			keyFn, _ = args.kw.get("key")
-			if value, ok := args.kw.get("reverse"); ok {
+		if kw != nil {
+			keyFn, _ = kw.get("key")
+			if value, ok := kw.get("reverse"); ok {
 				reverse = pyTruthy(value)
 			}
 		}
@@ -542,13 +571,13 @@ func pyBuiltin(name string, args *pyArgs) interface{} {
 		}
 		return true
 	case "sum":
-		total := pyPos(args, 1, "start", int64(0))
+		total := pyPos(pos, kw, 1, "start", int64(0))
 		for _, item := range pyIter(arg0()) {
 			total = pyBinOp("+", total, item)
 		}
 		return total
 	case "min", "max":
-		return pyMinMax(name == "max", args)
+		return pyMinMax(name == "max", pos, kw)
 	case "abs":
 		if n, ok := pyIntValue(arg0()); ok {
 			if n < 0 {
@@ -560,18 +589,18 @@ func pyBuiltin(name string, args *pyArgs) interface{} {
 		return math.Abs(f)
 	case "round":
 		f, _ := pyNumber(arg0())
-		if len(args.pos) < 2 {
+		if len(pos) < 2 {
 			return int64(math.RoundToEven(f))
 		}
-		digits, _ := pyIntValue(args.pos[1])
+		digits, _ := pyIntValue(pos[1])
 		scale := math.Pow(10, float64(digits))
 		return math.RoundToEven(f*scale) / scale
 	case "range":
-		return pyRange(args)
+		return pyRange(pos, kw)
 	case "enumerate":
 		start := int64(0)
-		if len(args.pos) > 1 {
-			start, _ = pyIntValue(args.pos[1])
+		if len(pos) > 1 {
+			start, _ = pyIntValue(pos[1])
 		}
 		out := &pyList{}
 		for i, item := range pyIter(arg0()) {
@@ -580,9 +609,9 @@ func pyBuiltin(name string, args *pyArgs) interface{} {
 		}
 		return out
 	case "zip":
-		lists := make([][]interface{}, len(args.pos))
+		lists := make([][]interface{}, len(pos))
 		size := -1
-		for i, arg := range args.pos {
+		for i, arg := range pos {
 			lists[i] = pyIter(arg)
 			if size < 0 || len(lists[i]) < size {
 				size = len(lists[i])
@@ -602,30 +631,30 @@ func pyBuiltin(name string, args *pyArgs) interface{} {
 		if len(items) > 0 {
 			return items[0]
 		}
-		if len(args.pos) > 1 {
-			return args.pos[1]
+		if len(pos) > 1 {
+			return pos[1]
 		}
 		panic(&pyExc{typeName: "StopIteration"})
 	case "isinstance":
-		return pyIsInstance(arg0(), pyPos(args, 1, "types", pyMissing))
+		return pyIsInstance(arg0(), pyPos(pos, kw, 1, "types", pyMissing))
 	case "getattr":
 		obj := arg0()
-		attr := pyStr(pyPos(args, 1, "name", pyMissing))
-		if len(args.pos) > 2 {
+		attr := pyStr(pyPos(pos, kw, 1, "name", pyMissing))
+		if len(pos) > 2 {
 			if pyHasAttr(obj, attr) {
 				return pyGetAttr(obj, attr)
 			}
-			return args.pos[2]
+			return pos[2]
 		}
 		return pyGetAttr(obj, attr)
 	case "hasattr":
-		return pyHasAttr(arg0(), pyStr(pyPos(args, 1, "name", pyMissing)))
+		return pyHasAttr(arg0(), pyStr(pyPos(pos, kw, 1, "name", pyMissing)))
 	case "setattr":
-		pySetAttr(arg0(), pyStr(pyPos(args, 1, "name", pyMissing)),
-			pyPos(args, 2, "value", pyMissing))
+		pySetAttr(arg0(), pyStr(pyPos(pos, kw, 1, "name", pyMissing)),
+			pyPos(pos, kw, 2, "value", pyMissing))
 		return nil
 	case "type":
-		if len(args.pos) == 1 {
+		if len(pos) == 1 {
 			return &pyType{name: pyTypeName(arg0())}
 		}
 		panic(&pyExc{typeName: "TypeError",
@@ -635,8 +664,8 @@ func pyBuiltin(name string, args *pyArgs) interface{} {
 	case "super":
 		return &pyNode{kind: "<super>", fields: map[string]interface{}{}}
 	case "print":
-		parts := make([]string, len(args.pos))
-		for i, arg := range args.pos {
+		parts := make([]string, len(pos))
+		for i, arg := range pos {
 			parts[i] = pyStr(arg)
 		}
 		println(strings.Join(parts, " "))
@@ -647,13 +676,13 @@ func pyBuiltin(name string, args *pyArgs) interface{} {
 }
 
 // 💡 int() 変換
-func pyToInt(args *pyArgs) interface{} {
-	if len(args.pos) == 0 {
+func pyToInt(pos []interface{}, kw *pyDict) interface{} {
+	if len(pos) == 0 {
 		return int64(0)
 	}
-	value := args.pos[0]
-	if len(args.pos) > 1 {
-		base, _ := pyIntValue(args.pos[1])
+	value := pos[0]
+	if len(pos) > 1 {
+		base, _ := pyIntValue(pos[1])
 		text := strings.TrimSpace(pyStr(value))
 		parsed, err := strconv.ParseInt(text, int(base), 64)
 		if err != nil {
@@ -722,20 +751,20 @@ func pyToFloat(value interface{}) interface{} {
 }
 
 // 💡 min / max
-func pyMinMax(isMax bool, args *pyArgs) interface{} {
+func pyMinMax(isMax bool, pos []interface{}, kw *pyDict) interface{} {
 	var items []interface{}
-	if len(args.pos) == 1 {
-		items = pyIter(args.pos[0])
+	if len(pos) == 1 {
+		items = pyIter(pos[0])
 	} else {
-		items = args.pos
+		items = pos
 	}
 	var keyFn interface{}
-	if args.kw != nil {
-		keyFn, _ = args.kw.get("key")
+	if kw != nil {
+		keyFn, _ = kw.get("key")
 	}
 	if len(items) == 0 {
-		if args.kw != nil {
-			if def, ok := args.kw.get("default"); ok {
+		if kw != nil {
+			if def, ok := kw.get("default"); ok {
 				return def
 			}
 		}
@@ -745,12 +774,12 @@ func pyMinMax(isMax bool, args *pyArgs) interface{} {
 	best := items[0]
 	bestKey := best
 	if keyFn != nil {
-		bestKey = pyCall(keyFn, pyPosArgs(best))
+		bestKey = pyCall(keyFn, []interface{}{best}, nil)
 	}
 	for _, item := range items[1:] {
 		key := item
 		if keyFn != nil {
-			key = pyCall(keyFn, pyPosArgs(item))
+			key = pyCall(keyFn, []interface{}{item}, nil)
 		}
 		cmp := pyCompare(key, bestKey)
 		if (isMax && cmp > 0) || (!isMax && cmp < 0) {
@@ -761,18 +790,18 @@ func pyMinMax(isMax bool, args *pyArgs) interface{} {
 }
 
 // 💡 range() をリストで返す
-func pyRange(args *pyArgs) interface{} {
+func pyRange(pos []interface{}, kw *pyDict) interface{} {
 	var start, stop, step int64 = 0, 0, 1
-	switch len(args.pos) {
+	switch len(pos) {
 	case 1:
-		stop, _ = pyIntValue(args.pos[0])
+		stop, _ = pyIntValue(pos[0])
 	case 2:
-		start, _ = pyIntValue(args.pos[0])
-		stop, _ = pyIntValue(args.pos[1])
+		start, _ = pyIntValue(pos[0])
+		stop, _ = pyIntValue(pos[1])
 	case 3:
-		start, _ = pyIntValue(args.pos[0])
-		stop, _ = pyIntValue(args.pos[1])
-		step, _ = pyIntValue(args.pos[2])
+		start, _ = pyIntValue(pos[0])
+		stop, _ = pyIntValue(pos[1])
+		step, _ = pyIntValue(pos[2])
 	default:
 		panic(&pyExc{typeName: "TypeError",
 			args: []interface{}{"range() の引数が正しくありません"}})
@@ -791,27 +820,42 @@ func pyRange(args *pyArgs) interface{} {
 }
 
 // 💡 型名での生成（str() 等を型として呼ぶ形）
-func pyBuiltinTypeCall(name string, args *pyArgs) interface{} {
+func pyBuiltinTypeCall(name string, pos []interface{}, kw *pyDict) interface{} {
 	switch name {
 	case "str", "int", "float", "bool", "list", "tuple", "set",
 		"frozenset", "dict":
-		return pyBuiltin(name, args)
+		return pyBuiltin(name, pos, kw)
 	case "NoneType":
 		return nil
 	default:
 		if class, ok := pyClasses[name]; ok {
-			return pyConstruct(class, args)
+			return pyConstruct(class, pos, kw)
 		}
 		if _, ok := astNodeFields[name]; ok {
-			return pyConstruct(&pyClass{name: name}, args)
+			return pyConstruct(&pyClass{name: name}, pos, kw)
 		}
 		// 💡 例外型の生成（ValueError("...") 等）
-		return &pyExc{typeName: name, args: args.pos}
+		return &pyExc{typeName: name, args: pos}
 	}
 }
 
 // 📌 モジュール属性（re・math・difflib・ast_nodes 等）
+// 💡 モジュール属性は同じ値を使い回す（クラス生成のたびに作らない）
+type pyModuleAttrKey struct{ module, name string }
+
+var pyModuleAttrCache = map[pyModuleAttrKey]interface{}{}
+
 func pyModuleAttr(module, name string) interface{} {
+	key := pyModuleAttrKey{module, name}
+	if value, ok := pyModuleAttrCache[key]; ok {
+		return value
+	}
+	value := pyModuleAttrFresh(module, name)
+	pyModuleAttrCache[key] = value
+	return value
+}
+
+func pyModuleAttrFresh(module, name string) interface{} {
 	switch module {
 	case "ast_nodes":
 		if name == "Node" {
@@ -823,57 +867,57 @@ func pyModuleAttr(module, name string) interface{} {
 	case "re":
 		switch name {
 		case "compile":
-			return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
-				return pyCompileRegex(pyStr(pyPos(args, 0, "pattern",
+			return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+				return pyCompileRegex(pyStr(pyPos(pos, kw, 0, "pattern",
 					pyMissing)))
 			}}
 		case "fullmatch", "match", "search":
-			return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
-				regex := pyCompileRegex(pyStr(pyPos(args, 0, "pattern",
+			return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+				regex := pyCompileRegex(pyStr(pyPos(pos, kw, 0, "pattern",
 					pyMissing)))
 				return pyRegexRun(regex, name,
-					pyStr(pyPos(args, 1, "text", pyMissing)))
+					pyStr(pyPos(pos, kw, 1, "text", pyMissing)))
 			}}
 		case "split":
-			return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
-				regex := pyCompileRegex(pyStr(pyPos(args, 0, "pattern",
+			return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+				regex := pyCompileRegex(pyStr(pyPos(pos, kw, 0, "pattern",
 					pyMissing)))
 				return pyRegexSplit(regex,
-					pyStr(pyPos(args, 1, "text", pyMissing)))
+					pyStr(pyPos(pos, kw, 1, "text", pyMissing)))
 			}}
 		case "sub":
-			return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
-				regex := pyCompileRegex(pyStr(pyPos(args, 0, "pattern",
+			return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+				regex := pyCompileRegex(pyStr(pyPos(pos, kw, 0, "pattern",
 					pyMissing)))
 				return pyRegexSub(regex,
-					pyStr(pyPos(args, 1, "repl", pyMissing)),
-					pyStr(pyPos(args, 2, "text", pyMissing)))
+					pyStr(pyPos(pos, kw, 1, "repl", pyMissing)),
+					pyStr(pyPos(pos, kw, 2, "text", pyMissing)))
 			}}
 		}
 	case "math":
 		switch name {
 		case "ceil":
-			return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
-				f, _ := pyNumber(pyPos(args, 0, "value", pyMissing))
+			return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+				f, _ := pyNumber(pyPos(pos, kw, 0, "value", pyMissing))
 				return int64(math.Ceil(f))
 			}}
 		case "floor":
-			return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
-				f, _ := pyNumber(pyPos(args, 0, "value", pyMissing))
+			return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+				f, _ := pyNumber(pyPos(pos, kw, 0, "value", pyMissing))
 				return int64(math.Floor(f))
 			}}
 		case "isfinite":
-			return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
-				f, _ := pyNumber(pyPos(args, 0, "value", pyMissing))
+			return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+				f, _ := pyNumber(pyPos(pos, kw, 0, "value", pyMissing))
 				return !math.IsInf(f, 0) && !math.IsNaN(f)
 			}}
 		}
 	case "difflib":
 		if name == "SequenceMatcher" {
-			return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
+			return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
 				// 💡 SequenceMatcher(None, a, b).ratio() だけ使う
-				left := pyStr(pyPos(args, 1, "a", pyMissing))
-				right := pyStr(pyPos(args, 2, "b", pyMissing))
+				left := pyStr(pyPos(pos, kw, 1, "a", pyMissing))
+				right := pyStr(pyPos(pos, kw, 2, "b", pyMissing))
 				node := &pyNode{kind: "<SequenceMatcher>",
 					fields: map[string]interface{}{
 						"left": left, "right": right}}
@@ -882,8 +926,8 @@ func pyModuleAttr(module, name string) interface{} {
 		}
 	case "shlex":
 		if name == "split" {
-			return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
-				return pyShlexSplit(pyStr(pyPos(args, 0, "text",
+			return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+				return pyShlexSplit(pyStr(pyPos(pos, kw, 0, "text",
 					pyMissing)))
 			}}
 		}
@@ -893,7 +937,7 @@ func pyModuleAttr(module, name string) interface{} {
 		}
 	case "zoneinfo":
 		if name == "available_timezones" {
-			return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
+			return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
 				return pyAvailableTimezones()
 			}}
 		}
@@ -966,24 +1010,24 @@ func pyRegexSub(regex *pyRegex, repl, text string) interface{} {
 func pyRegexMethod(regex *pyRegex, name string) interface{} {
 	switch name {
 	case "match", "fullmatch", "search":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
 			return pyRegexRun(regex, name,
-				pyStr(pyPos(args, 0, "text", pyMissing)))
+				pyStr(pyPos(pos, kw, 0, "text", pyMissing)))
 		}}
 	case "split":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
 			return pyRegexSplit(regex,
-				pyStr(pyPos(args, 0, "text", pyMissing)))
+				pyStr(pyPos(pos, kw, 0, "text", pyMissing)))
 		}}
 	case "sub":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
 			return pyRegexSub(regex,
-				pyStr(pyPos(args, 0, "repl", pyMissing)),
-				pyStr(pyPos(args, 1, "text", pyMissing)))
+				pyStr(pyPos(pos, kw, 0, "repl", pyMissing)),
+				pyStr(pyPos(pos, kw, 1, "text", pyMissing)))
 		}}
 	case "findall":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
-			text := pyStr(pyPos(args, 0, "text", pyMissing))
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+			text := pyStr(pyPos(pos, kw, 0, "text", pyMissing))
 			out := &pyList{}
 			for _, match := range regex.re.FindAllStringSubmatch(
 				text, -1) {
@@ -1010,10 +1054,10 @@ func pyRegexMethod(regex *pyRegex, name string) interface{} {
 func pyMatchMethod(match *pyMatch, name string) interface{} {
 	switch name {
 	case "group":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
 			index := int64(0)
-			if len(args.pos) > 0 {
-				index, _ = pyIntValue(args.pos[0])
+			if len(pos) > 0 {
+				index, _ = pyIntValue(pos[0])
 			}
 			if index < 0 || int(index) >= len(match.groups) {
 				panic(&pyExc{typeName: "IndexError",
@@ -1022,7 +1066,7 @@ func pyMatchMethod(match *pyMatch, name string) interface{} {
 			return match.groups[index]
 		}}
 	case "groups":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
 			out := &pyTuple{}
 			for _, group := range match.groups[1:] {
 				out.items = append(out.items, group)
@@ -1036,15 +1080,15 @@ func pyMatchMethod(match *pyMatch, name string) interface{} {
 
 // 📌 文字列メソッド
 func pyStringMethod(text, name string) interface{} {
-	strArg := func(args *pyArgs, index int) string {
-		return pyStr(pyPos(args, index, "value", pyMissing))
+	strArg := func(pos []interface{}, kw *pyDict, index int) string {
+		return pyStr(pyPos(pos, kw, index, "value", pyMissing))
 	}
 	switch name {
 	case "strip", "lstrip", "rstrip":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
 			chars := ""
-			if len(args.pos) > 0 && args.pos[0] != nil {
-				chars = pyStr(args.pos[0])
+			if len(pos) > 0 && pos[0] != nil {
+				chars = pyStr(pos[0])
 			}
 			trim := func(r rune) bool {
 				if chars == "" {
@@ -1062,19 +1106,19 @@ func pyStringMethod(text, name string) interface{} {
 			}
 		}}
 	case "lower":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
 			return strings.ToLower(text)
 		}}
 	case "upper":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
 			return strings.ToUpper(text)
 		}}
 	case "title":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
 			return strings.Title(strings.ToLower(text)) //nolint:staticcheck
 		}}
 	case "capitalize":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
 			runes := []rune(strings.ToLower(text))
 			if len(runes) > 0 {
 				runes[0] = unicode.ToUpper(runes[0])
@@ -1082,8 +1126,8 @@ func pyStringMethod(text, name string) interface{} {
 			return string(runes)
 		}}
 	case "startswith", "endswith":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
-			for _, prefix := range pyIterOrSingle(args.pos[0]) {
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+			for _, prefix := range pyIterOrSingle(pos[0]) {
 				candidate := pyStr(prefix)
 				if name == "startswith" &&
 					strings.HasPrefix(text, candidate) {
@@ -1097,30 +1141,30 @@ func pyStringMethod(text, name string) interface{} {
 			return false
 		}}
 	case "replace":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
 			count := -1
-			if len(args.pos) > 2 {
-				n, _ := pyIntValue(args.pos[2])
+			if len(pos) > 2 {
+				n, _ := pyIntValue(pos[2])
 				count = int(n)
 			}
-			return strings.Replace(text, strArg(args, 0),
-				strArg(args, 1), count)
+			return strings.Replace(text, strArg(pos, kw, 0),
+				strArg(pos, kw, 1), count)
 		}}
 	case "split", "rsplit":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
-			return pyStringSplit(text, name, args)
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+			return pyStringSplit(text, name, pos, kw)
 		}}
 	case "join":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
 			parts := []string{}
-			for _, item := range pyIter(args.pos[0]) {
+			for _, item := range pyIter(pos[0]) {
 				parts = append(parts, pyStr(item))
 			}
 			return strings.Join(parts, text)
 		}}
 	case "isdigit", "isalpha", "isalnum", "isspace", "isupper",
 		"islower":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
 			if text == "" {
 				return false
 			}
@@ -1147,20 +1191,20 @@ func pyStringMethod(text, name string) interface{} {
 			return true
 		}}
 	case "removeprefix":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
-			return strings.TrimPrefix(text, strArg(args, 0))
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+			return strings.TrimPrefix(text, strArg(pos, kw, 0))
 		}}
 	case "removesuffix":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
-			return strings.TrimSuffix(text, strArg(args, 0))
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+			return strings.TrimSuffix(text, strArg(pos, kw, 0))
 		}}
 	case "count":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
-			return int64(strings.Count(text, strArg(args, 0)))
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+			return int64(strings.Count(text, strArg(pos, kw, 0)))
 		}}
 	case "find", "index":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
-			at := strings.Index(text, strArg(args, 0))
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+			at := strings.Index(text, strArg(pos, kw, 0))
 			if at < 0 {
 				if name == "index" {
 					panic(&pyExc{typeName: "ValueError",
@@ -1171,8 +1215,8 @@ func pyStringMethod(text, name string) interface{} {
 			return int64(utf8.RuneCountInString(text[:at]))
 		}}
 	case "rfind", "rindex":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
-			at := strings.LastIndex(text, strArg(args, 0))
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+			at := strings.LastIndex(text, strArg(pos, kw, 0))
 			if at < 0 {
 				if name == "rindex" {
 					panic(&pyExc{typeName: "ValueError",
@@ -1183,8 +1227,8 @@ func pyStringMethod(text, name string) interface{} {
 			return int64(utf8.RuneCountInString(text[:at]))
 		}}
 	case "partition", "rpartition":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
-			sep := strArg(args, 0)
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+			sep := strArg(pos, kw, 0)
 			at := strings.Index(text, sep)
 			if name == "rpartition" {
 				at = strings.LastIndex(text, sep)
@@ -1199,16 +1243,16 @@ func pyStringMethod(text, name string) interface{} {
 				text[:at], sep, text[at+len(sep):]}}
 		}}
 	case "zfill":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
-			width, _ := pyIntValue(args.pos[0])
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+			width, _ := pyIntValue(pos[0])
 			for int64(utf8.RuneCountInString(text)) < width {
 				text = "0" + text
 			}
 			return text
 		}}
 	case "format":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
-			return pyStringFormat(text, args)
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+			return pyStringFormat(text, pos, kw)
 		}}
 	}
 	panic(&pyExc{typeName: "AttributeError",
@@ -1224,14 +1268,14 @@ func pyIterOrSingle(value interface{}) []interface{} {
 }
 
 // 💡 文字列の分割（区切りなしは空白区切り）
-func pyStringSplit(text, name string, args *pyArgs) interface{} {
+func pyStringSplit(text, name string, pos []interface{}, kw *pyDict) interface{} {
 	maxSplit := -1
-	if len(args.pos) > 1 && args.pos[1] != nil {
-		n, _ := pyIntValue(args.pos[1])
+	if len(pos) > 1 && pos[1] != nil {
+		n, _ := pyIntValue(pos[1])
 		maxSplit = int(n)
 	}
 	var parts []string
-	if len(args.pos) == 0 || args.pos[0] == nil {
+	if len(pos) == 0 || pos[0] == nil {
 		fields := strings.Fields(text)
 		if maxSplit < 0 || len(fields) <= maxSplit {
 			parts = fields
@@ -1248,7 +1292,7 @@ func pyStringSplit(text, name string, args *pyArgs) interface{} {
 				strings.Join(fields[len(fields)-maxSplit:], " "))
 		}
 	} else {
-		sep := pyStr(args.pos[0])
+		sep := pyStr(pos[0])
 		if sep == "" {
 			panic(&pyExc{typeName: "ValueError",
 				args: []interface{}{"empty separator"}})
@@ -1276,7 +1320,7 @@ func pyStringSplit(text, name string, args *pyArgs) interface{} {
 }
 
 // 💡 文字列の format（{} と {0} と {name} 程度）
-func pyStringFormat(format string, args *pyArgs) string {
+func pyStringFormat(format string, pos []interface{}, kw *pyDict) string {
 	var out strings.Builder
 	autoIndex := 0
 	for i := 0; i < len(format); i++ {
@@ -1302,12 +1346,12 @@ func pyStringFormat(format string, args *pyArgs) string {
 		field := format[i+1 : i+end]
 		i += end
 		if field == "" {
-			out.WriteString(pyStr(args.pos[autoIndex]))
+			out.WriteString(pyStr(pos[autoIndex]))
 			autoIndex++
 		} else if index, err := strconv.Atoi(field); err == nil {
-			out.WriteString(pyStr(args.pos[index]))
-		} else if args.kw != nil {
-			value, _ := args.kw.get(field)
+			out.WriteString(pyStr(pos[index]))
+		} else if kw != nil {
+			value, _ := kw.get(field)
 			out.WriteString(pyStr(value))
 		}
 	}
@@ -1318,18 +1362,18 @@ func pyStringFormat(format string, args *pyArgs) string {
 func pyListMethod(list *pyList, name string) interface{} {
 	switch name {
 	case "append":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
-			list.items = append(list.items, args.pos[0])
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+			list.items = append(list.items, pos[0])
 			return nil
 		}}
 	case "extend":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
-			list.items = append(list.items, pyIter(args.pos[0])...)
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+			list.items = append(list.items, pyIter(pos[0])...)
 			return nil
 		}}
 	case "insert":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
-			at, _ := pyIntValue(args.pos[0])
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+			at, _ := pyIntValue(pos[0])
 			if at < 0 {
 				at += int64(len(list.items))
 			}
@@ -1341,27 +1385,27 @@ func pyListMethod(list *pyList, name string) interface{} {
 			}
 			list.items = append(list.items, nil)
 			copy(list.items[at+1:], list.items[at:])
-			list.items[at] = args.pos[1]
+			list.items[at] = pos[1]
 			return nil
 		}}
 	case "pop":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
 			if len(list.items) == 0 {
 				panic(&pyExc{typeName: "IndexError",
 					args: []interface{}{"pop from empty list"}})
 			}
 			at := len(list.items) - 1
-			if len(args.pos) > 0 {
-				at = pyIndexInt(args.pos[0], len(list.items))
+			if len(pos) > 0 {
+				at = pyIndexInt(pos[0], len(list.items))
 			}
 			value := list.items[at]
 			list.items = append(list.items[:at], list.items[at+1:]...)
 			return value
 		}}
 	case "remove":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
 			for i, item := range list.items {
-				if pyEq(item, args.pos[0]) {
+				if pyEq(item, pos[0]) {
 					list.items = append(list.items[:i],
 						list.items[i+1:]...)
 					return nil
@@ -1371,17 +1415,17 @@ func pyListMethod(list *pyList, name string) interface{} {
 				args: []interface{}{"list.remove(x): x not in list"}})
 		}}
 	case "clear":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
 			list.items = nil
 			return nil
 		}}
 	case "sort":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
 			var keyFn interface{}
 			reverse := false
-			if args.kw != nil {
-				keyFn, _ = args.kw.get("key")
-				if value, ok := args.kw.get("reverse"); ok {
+			if kw != nil {
+				keyFn, _ = kw.get("key")
+				if value, ok := kw.get("reverse"); ok {
 					reverse = pyTruthy(value)
 				}
 			}
@@ -1389,26 +1433,26 @@ func pyListMethod(list *pyList, name string) interface{} {
 			return nil
 		}}
 	case "reverse":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
 			for i, j := 0, len(list.items)-1; i < j; i, j = i+1, j-1 {
 				list.items[i], list.items[j] = list.items[j], list.items[i]
 			}
 			return nil
 		}}
 	case "count":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
 			count := int64(0)
 			for _, item := range list.items {
-				if pyEq(item, args.pos[0]) {
+				if pyEq(item, pos[0]) {
 					count++
 				}
 			}
 			return count
 		}}
 	case "index":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
 			for i, item := range list.items {
-				if pyEq(item, args.pos[0]) {
+				if pyEq(item, pos[0]) {
 					return int64(i)
 				}
 			}
@@ -1416,7 +1460,7 @@ func pyListMethod(list *pyList, name string) interface{} {
 				args: []interface{}{"value is not in list"}})
 		}}
 	case "copy":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
 			return &pyList{items: append([]interface{}{}, list.items...)}
 		}}
 	}
@@ -1428,19 +1472,19 @@ func pyListMethod(list *pyList, name string) interface{} {
 func pyTupleMethod(tuple *pyTuple, name string) interface{} {
 	switch name {
 	case "count":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
 			count := int64(0)
 			for _, item := range tuple.items {
-				if pyEq(item, args.pos[0]) {
+				if pyEq(item, pos[0]) {
 					count++
 				}
 			}
 			return count
 		}}
 	case "index":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
 			for i, item := range tuple.items {
-				if pyEq(item, args.pos[0]) {
+				if pyEq(item, pos[0]) {
 					return int64(i)
 				}
 			}
@@ -1456,22 +1500,22 @@ func pyTupleMethod(tuple *pyTuple, name string) interface{} {
 func pyDictMethod(dict *pyDict, name string) interface{} {
 	switch name {
 	case "get":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
-			value, ok := dict.get(args.pos[0])
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+			value, ok := dict.get(pos[0])
 			if !ok {
-				if len(args.pos) > 1 {
-					return args.pos[1]
+				if len(pos) > 1 {
+					return pos[1]
 				}
 				return nil
 			}
 			return value
 		}}
 	case "keys":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
 			return &pyList{items: append([]interface{}{}, dict.keys...)}
 		}}
 	case "values":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
 			out := &pyList{}
 			for _, key := range dict.keys {
 				value, _ := dict.get(key)
@@ -1480,7 +1524,7 @@ func pyDictMethod(dict *pyDict, name string) interface{} {
 			return out
 		}}
 	case "items":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
 			out := &pyList{}
 			for _, key := range dict.keys {
 				value, _ := dict.get(key)
@@ -1490,21 +1534,21 @@ func pyDictMethod(dict *pyDict, name string) interface{} {
 			return out
 		}}
 	case "setdefault":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
-			if value, ok := dict.get(args.pos[0]); ok {
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+			if value, ok := dict.get(pos[0]); ok {
 				return value
 			}
 			var def interface{}
-			if len(args.pos) > 1 {
-				def = args.pos[1]
+			if len(pos) > 1 {
+				def = pos[1]
 			}
-			dict.set(args.pos[0], def)
+			dict.set(pos[0], def)
 			return def
 		}}
 	case "update":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
-			if len(args.pos) > 0 {
-				switch source := args.pos[0].(type) {
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+			if len(pos) > 0 {
+				switch source := pos[0].(type) {
 				case *pyDict:
 					for _, key := range source.keys {
 						value, _ := source.get(key)
@@ -1517,35 +1561,36 @@ func pyDictMethod(dict *pyDict, name string) interface{} {
 					}
 				}
 			}
-			if args.kw != nil {
-				for _, key := range args.kw.keys {
-					value, _ := args.kw.get(key)
+			if kw != nil {
+				for _, key := range kw.keys {
+					value, _ := kw.get(key)
 					dict.set(key, value)
 				}
 			}
 			return nil
 		}}
 	case "pop":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
-			value, ok := dict.get(args.pos[0])
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+			value, ok := dict.get(pos[0])
 			if !ok {
-				if len(args.pos) > 1 {
-					return args.pos[1]
+				if len(pos) > 1 {
+					return pos[1]
 				}
 				panic(&pyExc{typeName: "KeyError",
-					args: []interface{}{args.pos[0]}})
+					args: []interface{}{pos[0]}})
 			}
-			dict.del(args.pos[0])
+			dict.del(pos[0])
 			return value
 		}}
 	case "clear":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
 			dict.keys = nil
-			dict.vals = map[interface{}]interface{}{}
+			dict.values = nil
+			dict.index = nil
 			return nil
 		}}
 	case "copy":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
 			out := newPyDict()
 			for _, key := range dict.keys {
 				value, _ := dict.get(key)
@@ -1562,13 +1607,13 @@ func pyDictMethod(dict *pyDict, name string) interface{} {
 func pySetMethod(set *pySet, name string) interface{} {
 	switch name {
 	case "add":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
-			set.add(args.pos[0])
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+			set.add(pos[0])
 			return nil
 		}}
 	case "update":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
-			for _, arg := range args.pos {
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+			for _, arg := range pos {
 				for _, item := range pyIter(arg) {
 					set.add(item)
 				}
@@ -1576,17 +1621,17 @@ func pySetMethod(set *pySet, name string) interface{} {
 			return nil
 		}}
 	case "discard", "remove":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
-			if !set.has(args.pos[0]) {
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+			if !set.has(pos[0]) {
 				if name == "remove" {
 					panic(&pyExc{typeName: "KeyError",
-						args: []interface{}{args.pos[0]}})
+						args: []interface{}{pos[0]}})
 				}
 				return nil
 			}
-			delete(set.seen, pyKeyOf(args.pos[0]))
+			delete(set.seen, pyKeyOf(pos[0]))
 			for i, item := range set.items {
-				if pyEq(item, args.pos[0]) {
+				if pyEq(item, pos[0]) {
 					set.items = append(set.items[:i], set.items[i+1:]...)
 					break
 				}
@@ -1594,15 +1639,15 @@ func pySetMethod(set *pySet, name string) interface{} {
 			return nil
 		}}
 	case "clear":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
 			set.items = nil
 			set.seen = map[interface{}]bool{}
 			return nil
 		}}
 	case "union", "intersection", "difference":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
 			other := &pySet{}
-			for _, item := range pyIter(args.pos[0]) {
+			for _, item := range pyIter(pos[0]) {
 				other.add(item)
 			}
 			out := &pySet{}
@@ -1630,9 +1675,9 @@ func pySetMethod(set *pySet, name string) interface{} {
 			return out
 		}}
 	case "issubset", "issuperset", "isdisjoint":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
 			other := &pySet{}
-			for _, item := range pyIter(args.pos[0]) {
+			for _, item := range pyIter(pos[0]) {
 				other.add(item)
 			}
 			switch name {
@@ -1660,7 +1705,7 @@ func pySetMethod(set *pySet, name string) interface{} {
 			}
 		}}
 	case "copy":
-		return &pyFunc{name: name, fn: func(args *pyArgs) interface{} {
+		return &pyFunc{name: name, fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
 			out := &pySet{}
 			for _, item := range set.items {
 				out.add(item)
@@ -1933,14 +1978,14 @@ func pyLocalAllowed(host string, port int, entries []interface{}) bool {
 }
 
 // 💡 URLの形と送信先を検査する（http_client.validate_url と同じ文面）
-func pyValidateURL(args *pyArgs) interface{} {
-	rawURL := pyPos(args, 0, "url", pyMissing)
-	allowHosts := pyIter(pyPos(args, 1, "allow_hosts", pyMissing))
-	allowHTTP := pyTruthy(pyPos(args, 2, "allow_http", false))
-	line := pyPos(args, 3, "line", nil)
-	filename := pyPos(args, 4, "filename", nil)
+func pyValidateURL(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+	rawURL := pyPos(pos, kw, 0, "url", pyMissing)
+	allowHosts := pyIter(pyPos(pos, kw, 1, "allow_hosts", pyMissing))
+	allowHTTP := pyTruthy(pyPos(pos, kw, 2, "allow_http", false))
+	line := pyPos(pos, kw, 3, "line", nil)
+	filename := pyPos(pos, kw, 4, "filename", nil)
 	var allowLocal []interface{}
-	if value := pyKw(args, "allow_local", nil); value != nil {
+	if value := pyKw(kw, "allow_local", nil); value != nil {
 		allowLocal = pyIter(value)
 	}
 	fail := func(message string) {
@@ -2069,11 +2114,11 @@ func pyExtensionOf(filename string) string {
 }
 
 // 💡 Botフォルダ内の相対パスだけを受け付ける（paths.py と同じ文面）
-func pyValidateRelativePath(args *pyArgs) interface{} {
-	text := pyStr(pyPos(args, 0, "text", pyMissing))
-	what := pyStr(pyPos(args, 1, "what", pyMissing))
-	extensions := pyPos(args, 2, "extensions", nil)
-	line := pyPos(args, 3, "line", nil)
+func pyValidateRelativePath(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+	text := pyStr(pyPos(pos, kw, 0, "text", pyMissing))
+	what := pyStr(pyPos(pos, kw, 1, "what", pyMissing))
+	extensions := pyPos(pos, kw, 2, "extensions", nil)
+	line := pyPos(pos, kw, 3, "line", nil)
 	cleaned := strings.ReplaceAll(strings.TrimSpace(text), "\\", "/")
 	if strings.Contains(cleaned, "://") ||
 		strings.HasPrefix(cleaned, "http:") ||
@@ -2181,11 +2226,11 @@ func pyParseDailyTime(text string) interface{} {
 }
 
 // 💡 store へ入れる値の型と大きさを検査する（store.py と同じ上限・文面）
-func pyValidateStoreValue(args *pyArgs) interface{} {
-	fieldDecl := pyPos(args, 0, "field_decl", pyMissing).(*pyNode)
-	value := pyPos(args, 1, "value", pyMissing)
-	line := pyPos(args, 2, "line", nil)
-	filename := pyPos(args, 3, "filename", nil)
+func pyValidateStoreValue(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+	fieldDecl := pyPos(pos, kw, 0, "field_decl", pyMissing).(*pyNode)
+	value := pyPos(pos, kw, 1, "value", pyMissing)
+	line := pyPos(pos, kw, 2, "line", nil)
+	filename := pyPos(pos, kw, 3, "filename", nil)
 	typeName := pyStr(fieldDecl.fields["type_name"])
 	fieldName := pyStr(fieldDecl.fields["name"])
 	ok := false
@@ -2220,7 +2265,7 @@ func pyValidateStoreValue(args *pyArgs) interface{} {
 				"（項目は1000件まで、入れ子は8段まで、文字列は" +
 				"4000文字まで）。", line: line, filename: filename})
 		}
-		if len([]rune(pyJSONText(value))) > 65536 {
+		if utf8.RuneCountInString(pyJSONText(value)) > 65536 {
 			panic(&pySabaError{message: "store の項目 " + fieldName +
 				"（辞書）が大きすぎます（65536文字分まで）。",
 				line: line, filename: filename})

@@ -28,14 +28,14 @@ var g_commands_SYSTEM_CHANNEL_FLAGS interface{}
 var g_commands_THREAD_AUTO_ARCHIVE_MINUTES interface{}
 var g_commands__GUILD_ID interface{}
 
-func fn_commands_is_guild_id(args *pyArgs) interface{} {
-	v_text := pyPos(args, 0, "text", pyMissing)
+func fn_commands_is_guild_id(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+	v_text := pyPos(pos, kw, 0, "text", pyMissing)
 	_ = v_text
-	return pyCall(&pyType{name: "bool"}, pyMakeArgs([]interface{}{pyCall(pyGetAttr(g_commands__GUILD_ID, "match"), pyMakeArgs([]interface{}{v_text}, pyKwDict()))}, pyKwDict()))
+	return pyTruthy(pyCall(pyGetAttr(g_commands__GUILD_ID, "match"), []interface{}{v_text}, pyKwDict()))
 }
 
-func fn_commands_resolve_commands(args *pyArgs) interface{} {
-	v_program := pyPos(args, 0, "program", pyMissing)
+func fn_commands_resolve_commands(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+	v_program := pyPos(pos, kw, 0, "program", pyMissing)
 	_ = v_program
 	var v_command interface{}
 	_ = v_command
@@ -50,17 +50,17 @@ func fn_commands_resolve_commands(args *pyArgs) interface{} {
 	}
 	for _, tmp3 := range pyIter(pyGetAttr(v_program, "command_groups")) {
 		v_group = tmp3
-		_ = fn_commands__resolve_group(pyMakeArgs([]interface{}{v_group, pyTupleOf(pyGetAttr(v_group, "name")), pyDictOf()}, pyKwDict()))
+		_ = fn_commands__resolve_group(nil, []interface{}{v_group, pyTupleOf(pyGetAttr(v_group, "name")), pyDictOf()}, pyKwDict())
 	}
 	return nil
 }
 
-func fn_commands__resolve_group(args *pyArgs) interface{} {
-	v_group := pyPos(args, 0, "group", pyMissing)
+func fn_commands__resolve_group(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+	v_group := pyPos(pos, kw, 0, "group", pyMissing)
 	_ = v_group
-	v_path := pyPos(args, 1, "path", pyMissing)
+	v_path := pyPos(pos, kw, 1, "path", pyMissing)
 	_ = v_path
-	v_inherited := pyPos(args, 2, "inherited", pyMissing)
+	v_inherited := pyPos(pos, kw, 2, "inherited", pyMissing)
 	_ = v_inherited
 	var v_command interface{}
 	_ = v_command
@@ -77,10 +77,10 @@ func fn_commands__resolve_group(args *pyArgs) interface{} {
 		if !pyTruthy(tmp2) {
 			return tmp2
 		}
-		tmp3 := (!pyIs(pyCall(pyGetAttr(v_inherited, "get"), pyMakeArgs([]interface{}{"contexts"}, pyKwDict())), nil))
+		tmp3 := (!pyIs(pyDictGet(v_inherited, "contexts", nil), nil))
 		return tmp3
 	}()) {
-		tmp4 := pyCall(&pyType{name: "list"}, pyMakeArgs([]interface{}{pyIndex(v_inherited, "contexts")}, pyKwDict()))
+		tmp4 := pyBuiltin("list", []interface{}{pyIndex(v_inherited, "contexts")}, pyKwDict())
 		pySetAttr(v_group, "contexts", tmp4)
 	}
 	if pyTruthy(func() interface{} {
@@ -88,10 +88,10 @@ func fn_commands__resolve_group(args *pyArgs) interface{} {
 		if !pyTruthy(tmp5) {
 			return tmp5
 		}
-		tmp6 := (!pyIs(pyCall(pyGetAttr(v_inherited, "get"), pyMakeArgs([]interface{}{"installs"}, pyKwDict())), nil))
+		tmp6 := (!pyIs(pyDictGet(v_inherited, "installs", nil), nil))
 		return tmp6
 	}()) {
-		tmp7 := pyCall(&pyType{name: "list"}, pyMakeArgs([]interface{}{pyIndex(v_inherited, "installs")}, pyKwDict()))
+		tmp7 := pyBuiltin("list", []interface{}{pyIndex(v_inherited, "installs")}, pyKwDict())
 		pySetAttr(v_group, "installs", tmp7)
 	}
 	if pyTruthy(func() interface{} {
@@ -99,10 +99,10 @@ func fn_commands__resolve_group(args *pyArgs) interface{} {
 		if !pyTruthy(tmp8) {
 			return tmp8
 		}
-		tmp9 := pyCall(pyGetAttr(v_inherited, "get"), pyMakeArgs([]interface{}{"guild_ids"}, pyKwDict()))
+		tmp9 := pyDictGet(v_inherited, "guild_ids", nil)
 		return tmp9
 	}()) {
-		tmp10 := pyCall(&pyType{name: "list"}, pyMakeArgs([]interface{}{pyIndex(v_inherited, "guild_ids")}, pyKwDict()))
+		tmp10 := pyBuiltin("list", []interface{}{pyIndex(v_inherited, "guild_ids")}, pyKwDict())
 		pySetAttr(v_group, "guild_ids", tmp10)
 	}
 	if pyTruthy(func() interface{} {
@@ -110,25 +110,25 @@ func fn_commands__resolve_group(args *pyArgs) interface{} {
 		if !pyTruthy(tmp11) {
 			return tmp11
 		}
-		tmp12 := pyCall(pyGetAttr(v_inherited, "get"), pyMakeArgs([]interface{}{"guild_only"}, pyKwDict()))
+		tmp12 := pyDictGet(v_inherited, "guild_only", nil)
 		return tmp12
 	}()) {
 		tmp13 := true
 		pySetAttr(v_group, "guild_only", tmp13)
 	}
-	for _, tmp14 := range pyIter(pyCall(pyGetAttr(v_inherited, "get"), pyMakeArgs([]interface{}{"permissions", pyListOf()}, pyKwDict()))) {
+	for _, tmp14 := range pyIter(pyDictGet(v_inherited, "permissions", pyListOf())) {
 		v_permission = tmp14
 		if pyTruthy((!pyIn(v_permission, pyGetAttr(v_group, "permissions")))) {
-			_ = pyCall(pyGetAttr(pyGetAttr(v_group, "permissions"), "append"), pyMakeArgs([]interface{}{v_permission}, pyKwDict()))
+			_ = pyAppend(pyGetAttr(v_group, "permissions"), v_permission)
 		}
 	}
-	for _, tmp15 := range pyIter(pyCall(pyGetAttr(v_inherited, "get"), pyMakeArgs([]interface{}{"bot_permissions", pyListOf()}, pyKwDict()))) {
+	for _, tmp15 := range pyIter(pyDictGet(v_inherited, "bot_permissions", pyListOf())) {
 		v_permission = tmp15
 		if pyTruthy((!pyIn(v_permission, pyGetAttr(v_group, "bot_permissions")))) {
-			_ = pyCall(pyGetAttr(pyGetAttr(v_group, "bot_permissions"), "append"), pyMakeArgs([]interface{}{v_permission}, pyKwDict()))
+			_ = pyAppend(pyGetAttr(v_group, "bot_permissions"), v_permission)
 		}
 	}
-	if pyTruthy(pyCall(pyGetAttr(v_inherited, "get"), pyMakeArgs([]interface{}{"bot_owner_only"}, pyKwDict()))) {
+	if pyTruthy(pyDictGet(v_inherited, "bot_owner_only", nil)) {
 		tmp16 := true
 		pySetAttr(v_group, "bot_owner_only", tmp16)
 	}
@@ -137,10 +137,10 @@ func fn_commands__resolve_group(args *pyArgs) interface{} {
 		if !pyTruthy(tmp17) {
 			return tmp17
 		}
-		tmp18 := pyCall(pyGetAttr(v_inherited, "get"), pyMakeArgs([]interface{}{"channel_ids"}, pyKwDict()))
+		tmp18 := pyDictGet(v_inherited, "channel_ids", nil)
 		return tmp18
 	}()) {
-		tmp19 := pyCall(&pyType{name: "list"}, pyMakeArgs([]interface{}{pyIndex(v_inherited, "channel_ids")}, pyKwDict()))
+		tmp19 := pyBuiltin("list", []interface{}{pyIndex(v_inherited, "channel_ids")}, pyKwDict())
 		pySetAttr(v_group, "channel_ids", tmp19)
 	}
 	if pyTruthy(func() interface{} {
@@ -148,7 +148,7 @@ func fn_commands__resolve_group(args *pyArgs) interface{} {
 		if !pyTruthy(tmp20) {
 			return tmp20
 		}
-		tmp21 := pyCall(pyGetAttr(v_inherited, "get"), pyMakeArgs([]interface{}{"channel_env"}, pyKwDict()))
+		tmp21 := pyDictGet(v_inherited, "channel_env", nil)
 		return tmp21
 	}()) {
 		tmp22 := pyIndex(v_inherited, "channel_env")
@@ -159,17 +159,17 @@ func fn_commands__resolve_group(args *pyArgs) interface{} {
 		if !pyTruthy(tmp23) {
 			return tmp23
 		}
-		tmp24 := (!pyIs(pyCall(pyGetAttr(v_inherited, "get"), pyMakeArgs([]interface{}{"cooldown_seconds"}, pyKwDict())), nil))
+		tmp24 := (!pyIs(pyDictGet(v_inherited, "cooldown_seconds", nil), nil))
 		return tmp24
 	}()) {
 		tmp25 := pyIndex(v_inherited, "cooldown_seconds")
 		pySetAttr(v_group, "cooldown_seconds", tmp25)
-		tmp26 := pyCall(pyGetAttr(v_inherited, "get"), pyMakeArgs([]interface{}{"cooldown_scope", "user"}, pyKwDict()))
+		tmp26 := pyDictGet(v_inherited, "cooldown_scope", "user")
 		pySetAttr(v_group, "cooldown_scope", tmp26)
-		tmp27 := pyCall(pyGetAttr(v_inherited, "get"), pyMakeArgs([]interface{}{"cooldown_rate", int64(1)}, pyKwDict()))
+		tmp27 := pyDictGet(v_inherited, "cooldown_rate", int64(1))
 		pySetAttr(v_group, "cooldown_rate", tmp27)
 	}
-	v_effective = pyDictOf("contexts", pyGetAttr(v_group, "contexts"), "installs", pyGetAttr(v_group, "installs"), "guild_ids", pyGetAttr(v_group, "guild_ids"), "guild_only", pyGetAttr(v_group, "guild_only"), "permissions", pyCall(&pyType{name: "list"}, pyMakeArgs([]interface{}{pyGetAttr(v_group, "permissions")}, pyKwDict())), "bot_permissions", pyCall(&pyType{name: "list"}, pyMakeArgs([]interface{}{pyGetAttr(v_group, "bot_permissions")}, pyKwDict())), "bot_owner_only", pyGetAttr(v_group, "bot_owner_only"), "cooldown_seconds", pyGetAttr(v_group, "cooldown_seconds"), "cooldown_scope", pyGetAttr(v_group, "cooldown_scope"), "cooldown_rate", pyGetAttr(v_group, "cooldown_rate"), "channel_ids", pyCall(&pyType{name: "list"}, pyMakeArgs([]interface{}{pyGetAttr(v_group, "channel_ids")}, pyKwDict())), "channel_env", pyGetAttr(v_group, "channel_env"))
+	v_effective = pyDictOf("contexts", pyGetAttr(v_group, "contexts"), "installs", pyGetAttr(v_group, "installs"), "guild_ids", pyGetAttr(v_group, "guild_ids"), "guild_only", pyGetAttr(v_group, "guild_only"), "permissions", pyBuiltin("list", []interface{}{pyGetAttr(v_group, "permissions")}, pyKwDict()), "bot_permissions", pyBuiltin("list", []interface{}{pyGetAttr(v_group, "bot_permissions")}, pyKwDict()), "bot_owner_only", pyGetAttr(v_group, "bot_owner_only"), "cooldown_seconds", pyGetAttr(v_group, "cooldown_seconds"), "cooldown_scope", pyGetAttr(v_group, "cooldown_scope"), "cooldown_rate", pyGetAttr(v_group, "cooldown_rate"), "channel_ids", pyBuiltin("list", []interface{}{pyGetAttr(v_group, "channel_ids")}, pyKwDict()), "channel_env", pyGetAttr(v_group, "channel_env"))
 	for _, tmp28 := range pyIter(pyGetAttr(v_group, "commands")) {
 		v_command = tmp28
 		tmp29 := pyBinOp("+", v_path, pyTupleOf(pyGetAttr(v_command, "name")))
@@ -182,7 +182,7 @@ func fn_commands__resolve_group(args *pyArgs) interface{} {
 			tmp31 := (!pyIs(pyIndex(v_effective, "contexts"), nil))
 			return tmp31
 		}()) {
-			tmp32 := pyCall(&pyType{name: "list"}, pyMakeArgs([]interface{}{pyIndex(v_effective, "contexts")}, pyKwDict()))
+			tmp32 := pyBuiltin("list", []interface{}{pyIndex(v_effective, "contexts")}, pyKwDict())
 			pySetAttr(v_command, "contexts", tmp32)
 		}
 		if pyTruthy(func() interface{} {
@@ -193,7 +193,7 @@ func fn_commands__resolve_group(args *pyArgs) interface{} {
 			tmp34 := (!pyIs(pyIndex(v_effective, "installs"), nil))
 			return tmp34
 		}()) {
-			tmp35 := pyCall(&pyType{name: "list"}, pyMakeArgs([]interface{}{pyIndex(v_effective, "installs")}, pyKwDict()))
+			tmp35 := pyBuiltin("list", []interface{}{pyIndex(v_effective, "installs")}, pyKwDict())
 			pySetAttr(v_command, "installs", tmp35)
 		}
 		if pyTruthy(func() interface{} {
@@ -204,7 +204,7 @@ func fn_commands__resolve_group(args *pyArgs) interface{} {
 			tmp37 := pyIndex(v_effective, "guild_ids")
 			return tmp37
 		}()) {
-			tmp38 := pyCall(&pyType{name: "list"}, pyMakeArgs([]interface{}{pyIndex(v_effective, "guild_ids")}, pyKwDict()))
+			tmp38 := pyBuiltin("list", []interface{}{pyIndex(v_effective, "guild_ids")}, pyKwDict())
 			pySetAttr(v_command, "guild_ids", tmp38)
 		}
 		if pyTruthy(pyIndex(v_effective, "guild_only")) {
@@ -214,13 +214,13 @@ func fn_commands__resolve_group(args *pyArgs) interface{} {
 		for _, tmp40 := range pyIter(pyIndex(v_effective, "permissions")) {
 			v_permission = tmp40
 			if pyTruthy((!pyIn(v_permission, pyGetAttr(v_command, "permissions")))) {
-				_ = pyCall(pyGetAttr(pyGetAttr(v_command, "permissions"), "append"), pyMakeArgs([]interface{}{v_permission}, pyKwDict()))
+				_ = pyAppend(pyGetAttr(v_command, "permissions"), v_permission)
 			}
 		}
 		for _, tmp41 := range pyIter(pyIndex(v_effective, "bot_permissions")) {
 			v_permission = tmp41
 			if pyTruthy((!pyIn(v_permission, pyGetAttr(v_command, "bot_permissions")))) {
-				_ = pyCall(pyGetAttr(pyGetAttr(v_command, "bot_permissions"), "append"), pyMakeArgs([]interface{}{v_permission}, pyKwDict()))
+				_ = pyAppend(pyGetAttr(v_command, "bot_permissions"), v_permission)
 			}
 		}
 		if pyTruthy(pyIndex(v_effective, "bot_owner_only")) {
@@ -235,7 +235,7 @@ func fn_commands__resolve_group(args *pyArgs) interface{} {
 			tmp44 := pyIndex(v_effective, "channel_ids")
 			return tmp44
 		}()) {
-			tmp45 := pyCall(&pyType{name: "list"}, pyMakeArgs([]interface{}{pyIndex(v_effective, "channel_ids")}, pyKwDict()))
+			tmp45 := pyBuiltin("list", []interface{}{pyIndex(v_effective, "channel_ids")}, pyKwDict())
 			pySetAttr(v_command, "channel_ids", tmp45)
 		}
 		if pyTruthy(func() interface{} {
@@ -267,13 +267,13 @@ func fn_commands__resolve_group(args *pyArgs) interface{} {
 	}
 	for _, tmp54 := range pyIter(pyGetAttr(v_group, "groups")) {
 		v_subgroup = tmp54
-		_ = fn_commands__resolve_group(pyMakeArgs([]interface{}{v_subgroup, pyBinOp("+", v_path, pyTupleOf(pyGetAttr(v_subgroup, "name"))), v_effective}, pyKwDict()))
+		_ = fn_commands__resolve_group(nil, []interface{}{v_subgroup, pyBinOp("+", v_path, pyTupleOf(pyGetAttr(v_subgroup, "name"))), v_effective}, pyKwDict())
 	}
 	return nil
 }
 
-func fn_commands_registration_options(args *pyArgs) interface{} {
-	v_command := pyPos(args, 0, "command", pyMissing)
+func fn_commands_registration_options(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+	v_command := pyPos(pos, kw, 0, "command", pyMissing)
 	_ = v_command
 	return pyBinOp("+", func() interface{} {
 		out := &pyList{}
@@ -302,25 +302,25 @@ func fn_commands_registration_options(args *pyArgs) interface{} {
 	}())
 }
 
-func fn_commands_CooldownTracker___init__(args *pyArgs) interface{} {
-	v_self := pyPos(args, 0, "self", pyMissing)
+func fn_commands_CooldownTracker___init__(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+	v_self := self
 	_ = v_self
 	pySetAttr(v_self, "_uses", pyDictOf())
 	return nil
 }
 
-func fn_commands_CooldownTracker_check(args *pyArgs) interface{} {
-	v_self := pyPos(args, 0, "self", pyMissing)
+func fn_commands_CooldownTracker_check(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+	v_self := self
 	_ = v_self
-	v_command := pyPos(args, 1, "command", pyMissing)
+	v_command := pyPos(pos, kw, 0, "command", pyMissing)
 	_ = v_command
-	v_user_id := pyKw(args, "user_id", pyMissing)
+	v_user_id := pyKw(kw, "user_id", pyMissing)
 	_ = v_user_id
-	v_guild_id := pyKw(args, "guild_id", "")
+	v_guild_id := pyKw(kw, "guild_id", "")
 	_ = v_guild_id
-	v_channel_id := pyKw(args, "channel_id", "")
+	v_channel_id := pyKw(kw, "channel_id", "")
 	_ = v_channel_id
-	v_now := pyKw(args, "now", pyMissing)
+	v_now := pyKw(kw, "now", pyMissing)
 	_ = v_now
 	var v_drop interface{}
 	_ = v_drop
@@ -369,10 +369,10 @@ func fn_commands_CooldownTracker_check(args *pyArgs) interface{} {
 		}
 	}
 	v_key = (pyStr(pyGetAttr(v_command, "kind")) + ":" + pyStr(pyGetAttr(v_command, "qualified_name")) + ":" + pyStr(v_scope) + ":" + pyStr(v_scope_id))
-	v_window = pyCall(pyGetAttr(pyGetAttr(v_self, "_uses"), "get"), pyMakeArgs([]interface{}{v_key, pyListOf()}, pyKwDict()))
+	v_window = pyDictGet(pyGetAttr(v_self, "_uses"), v_key, pyListOf())
 	v_drop = int64(0)
 	for pyTruthy(func() interface{} {
-		tmp5 := (pyCompare(v_drop, pyCall(pyBuiltinValue("len"), pyMakeArgs([]interface{}{v_window}, pyKwDict()))) < 0)
+		tmp5 := (pyCompare(v_drop, pyLen(v_window)) < 0)
 		if !pyTruthy(tmp5) {
 			return tmp5
 		}
@@ -384,38 +384,38 @@ func fn_commands_CooldownTracker_check(args *pyArgs) interface{} {
 	if pyTruthy(v_drop) {
 		pyDelSlice(v_window, nil, v_drop, nil)
 	}
-	if pyTruthy((pyCompare(pyCall(pyBuiltinValue("len"), pyMakeArgs([]interface{}{v_window}, pyKwDict())), pyCall(pyBuiltinValue("max"), pyMakeArgs([]interface{}{int64(1), pyGetAttr(v_command, "cooldown_rate")}, pyKwDict()))) >= 0)) {
+	if pyTruthy((pyCompare(pyLen(v_window), pyBuiltin("max", []interface{}{int64(1), pyGetAttr(v_command, "cooldown_rate")}, pyKwDict())) >= 0)) {
 		v_remaining = pyBinOp("-", v_seconds, pyBinOp("-", v_now, pyIndex(v_window, int64(0))))
 		tmp7 := v_window
 		pySetIndex(pyGetAttr(v_self, "_uses"), v_key, tmp7)
-		return pyCall(pyBuiltinValue("max"), pyMakeArgs([]interface{}{v_remaining, 0.0}, pyKwDict()))
+		return pyBuiltin("max", []interface{}{v_remaining, 0.0}, pyKwDict())
 	}
-	_ = pyCall(pyGetAttr(v_window, "append"), pyMakeArgs([]interface{}{v_now}, pyKwDict()))
+	_ = pyAppend(v_window, v_now)
 	tmp8 := v_window
 	pySetIndex(pyGetAttr(v_self, "_uses"), v_key, tmp8)
 	return 0.0
 }
 
-func fn_commands_CooldownTracker_reset(args *pyArgs) interface{} {
-	v_self := pyPos(args, 0, "self", pyMissing)
+func fn_commands_CooldownTracker_reset(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+	v_self := self
 	_ = v_self
-	_ = pyCall(pyGetAttr(pyGetAttr(v_self, "_uses"), "clear"), pyMakeArgs([]interface{}{}, pyKwDict()))
+	_ = pyClear(pyGetAttr(v_self, "_uses"))
 	return nil
 }
 
-func fn_commands_cooldown_notice(args *pyArgs) interface{} {
-	v_remaining := pyPos(args, 0, "remaining", pyMissing)
+func fn_commands_cooldown_notice(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+	v_remaining := pyPos(pos, kw, 0, "remaining", pyMissing)
 	_ = v_remaining
 	var v_text interface{}
 	_ = v_text
 	var v_wait interface{}
 	_ = v_wait
-	v_wait = pyCall(pyBuiltinValue("max"), pyMakeArgs([]interface{}{int64(1), pyCall(pyGetAttr(&pyModule{name: "math"}, "ceil"), pyMakeArgs([]interface{}{v_remaining}, pyKwDict()))}, pyKwDict()))
+	v_wait = pyBuiltin("max", []interface{}{int64(1), pyCall(pyModuleAttr("math", "ceil"), []interface{}{v_remaining}, pyKwDict())}, pyKwDict())
 	if pyTruthy((pyCompare(v_wait, int64(3600)) >= 0)) {
-		v_text = ("約" + pyStr(pyCall(pyGetAttr(&pyModule{name: "math"}, "ceil"), pyMakeArgs([]interface{}{pyBinOp("/", v_wait, int64(3600))}, pyKwDict()))) + "時間")
+		v_text = ("約" + pyStr(pyCall(pyModuleAttr("math", "ceil"), []interface{}{pyBinOp("/", v_wait, int64(3600))}, pyKwDict())) + "時間")
 	} else {
 		if pyTruthy((pyCompare(v_wait, int64(60)) >= 0)) {
-			v_text = ("約" + pyStr(pyCall(pyGetAttr(&pyModule{name: "math"}, "ceil"), pyMakeArgs([]interface{}{pyBinOp("/", v_wait, int64(60))}, pyKwDict()))) + "分")
+			v_text = ("約" + pyStr(pyCall(pyModuleAttr("math", "ceil"), []interface{}{pyBinOp("/", v_wait, int64(60))}, pyKwDict())) + "分")
 		} else {
 			v_text = ("あと" + pyStr(v_wait) + "秒")
 		}
@@ -423,14 +423,14 @@ func fn_commands_cooldown_notice(args *pyArgs) interface{} {
 	return ("クールダウン中です。" + pyStr(v_text) + "待ってからもう一度試してください。")
 }
 
-func fn_commands_context_notice(args *pyArgs) interface{} {
-	v_command := pyPos(args, 0, "command", pyMissing)
+func fn_commands_context_notice(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+	v_command := pyPos(pos, kw, 0, "command", pyMissing)
 	_ = v_command
-	v_context := pyKw(args, "context", pyMissing)
+	v_context := pyKw(kw, "context", pyMissing)
 	_ = v_context
-	v_install := pyKw(args, "install", pyMissing)
+	v_install := pyKw(kw, "install", pyMissing)
 	_ = v_install
-	v_guild_id := pyKw(args, "guild_id", pyMissing)
+	v_guild_id := pyKw(kw, "guild_id", pyMissing)
 	_ = v_guild_id
 	var v_installs interface{}
 	_ = v_installs
@@ -481,14 +481,14 @@ func fn_commands_context_notice(args *pyArgs) interface{} {
 	return nil
 }
 
-func fn_commands_channel_restriction_ids(args *pyArgs) interface{} {
-	v_command := pyPos(args, 0, "command", pyMissing)
+func fn_commands_channel_restriction_ids(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+	v_command := pyPos(pos, kw, 0, "command", pyMissing)
 	_ = v_command
-	v_program := pyPos(args, 1, "program", pyMissing)
+	v_program := pyPos(pos, kw, 1, "program", pyMissing)
 	_ = v_program
-	v_environ := pyPos(args, 2, "environ", pyMissing)
+	v_environ := pyPos(pos, kw, 2, "environ", pyMissing)
 	_ = v_environ
-	v_shared_store := pyPos(args, 3, "shared_store", nil)
+	v_shared_store := pyPos(pos, kw, 3, "shared_store", nil)
 	_ = v_shared_store
 	var v_bot interface{}
 	_ = v_bot
@@ -521,23 +521,23 @@ func fn_commands_channel_restriction_ids(args *pyArgs) interface{} {
 		v_env_value = &pyFunc{name: "env_value", fn: fn_env_config_env_value}
 		v_override_env_names = &pyFunc{name: "override_env_names", fn: fn_env_config_override_env_names}
 		v_parse_env_list = &pyFunc{name: "parse_env_list", fn: fn_env_config_parse_env_list}
-		v_raw = pyCall(v_env_value, pyMakeArgs([]interface{}{v_program, pyGetAttr(v_command, "channel_env"), v_environ}, pyKwDict()))
+		v_raw = pyCall(v_env_value, []interface{}{v_program, pyGetAttr(v_command, "channel_env"), v_environ}, pyKwDict())
 		if pyTruthy(func() interface{} {
 			tmp3 := (!pyIs(v_raw, nil))
 			if !pyTruthy(tmp3) {
 				return tmp3
 			}
-			tmp4 := pyCall(pyGetAttr(v_raw, "strip"), pyMakeArgs([]interface{}{}, pyKwDict()))
+			tmp4 := pyStrip(v_raw, nil, 0)
 			return tmp4
 		}()) {
-			v_ids = pyCall(v_parse_env_list, pyMakeArgs([]interface{}{v_raw}, pyKwDict()))
+			v_ids = pyCall(v_parse_env_list, []interface{}{v_raw}, pyKwDict())
 			v_bot = pyGetAttr(v_program, "bot")
 			if pyTruthy(func() interface{} {
 				tmp5 := (!pyIs(v_bot, nil))
 				if !pyTruthy(tmp5) {
 					return tmp5
 				}
-				tmp6 := (pyIn(pyGetAttr(v_command, "channel_env"), pyCall(v_override_env_names, pyMakeArgs([]interface{}{v_program}, pyKwDict()))))
+				tmp6 := (pyIn(pyGetAttr(v_command, "channel_env"), pyCall(v_override_env_names, []interface{}{v_program}, pyKwDict())))
 				if !pyTruthy(tmp6) {
 					return tmp6
 				}
@@ -546,7 +546,7 @@ func fn_commands_channel_restriction_ids(args *pyArgs) interface{} {
 			}()) {
 				tmp8, tmp9 := pyTry(
 					func() (string, interface{}) {
-						v_state = pyCall(pyGetAttr(v_shared_store, "get_env_override"), pyMakeArgs([]interface{}{pyGetAttr(v_command, "channel_env")}, pyKwDict()))
+						v_state = pyCall(pyGetAttr(v_shared_store, "get_env_override"), []interface{}{pyGetAttr(v_command, "channel_env")}, pyKwDict())
 						return "", nil
 					},
 					[]pyHandler{{types: []string{"Exception"}, fn: func(exc interface{}) (string, interface{}) {
@@ -561,10 +561,10 @@ func fn_commands_channel_restriction_ids(args *pyArgs) interface{} {
 				}
 				_ = tmp9
 				if pyTruthy((!pyIs(v_state, nil))) {
-					if pyTruthy(pyCall(pyGetAttr(v_state, "get"), pyMakeArgs([]interface{}{"has_set"}, pyKwDict()))) {
-						v_ids = pyCall(v_parse_env_list, pyMakeArgs([]interface{}{pyCall(&pyType{name: "str"}, pyMakeArgs([]interface{}{pyCall(pyGetAttr(v_state, "get"), pyMakeArgs([]interface{}{"set", ""}, pyKwDict()))}, pyKwDict()))}, pyKwDict()))
+					if pyTruthy(pyDictGet(v_state, "has_set", nil)) {
+						v_ids = pyCall(v_parse_env_list, []interface{}{pyStr(pyDictGet(v_state, "set", ""))}, pyKwDict())
 					}
-					v_ids = pyCall(v_effective_env_list, pyMakeArgs([]interface{}{v_ids, v_state}, pyKwDict()))
+					v_ids = pyCall(v_effective_env_list, []interface{}{v_ids, v_state}, pyKwDict())
 				}
 			}
 			return func() interface{} {
@@ -573,7 +573,7 @@ func fn_commands_channel_restriction_ids(args *pyArgs) interface{} {
 				_ = v_item
 				for _, tmp1 := range pyIter(v_ids) {
 					v_item = tmp1
-					if !pyTruthy(pyCall(pyGetAttr(v_item, "isdigit"), pyMakeArgs([]interface{}{}, pyKwDict()))) {
+					if !pyTruthy(pyStrPred(v_item, 0)) {
 						continue
 					}
 					out.items = append(out.items, v_item)
@@ -585,41 +585,41 @@ func fn_commands_channel_restriction_ids(args *pyArgs) interface{} {
 			return pyListOf()
 		}
 	}
-	return pyCall(&pyType{name: "list"}, pyMakeArgs([]interface{}{pyGetAttr(v_command, "channel_ids")}, pyKwDict()))
+	return pyBuiltin("list", []interface{}{pyGetAttr(v_command, "channel_ids")}, pyKwDict())
 }
 
-func fn_commands_channel_notice(args *pyArgs) interface{} {
-	v_command := pyPos(args, 0, "command", pyMissing)
+func fn_commands_channel_notice(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+	v_command := pyPos(pos, kw, 0, "command", pyMissing)
 	_ = v_command
-	v_program := pyPos(args, 1, "program", pyMissing)
+	v_program := pyPos(pos, kw, 1, "program", pyMissing)
 	_ = v_program
-	v_environ := pyPos(args, 2, "environ", pyMissing)
+	v_environ := pyPos(pos, kw, 2, "environ", pyMissing)
 	_ = v_environ
-	v_channel_id := pyPos(args, 3, "channel_id", pyMissing)
+	v_channel_id := pyPos(pos, kw, 3, "channel_id", pyMissing)
 	_ = v_channel_id
-	v_shared_store := pyPos(args, 4, "shared_store", nil)
+	v_shared_store := pyPos(pos, kw, 4, "shared_store", nil)
 	_ = v_shared_store
 	var v_allowed interface{}
 	_ = v_allowed
-	v_allowed = fn_commands_channel_restriction_ids(pyMakeArgs([]interface{}{v_command, v_program, v_environ, v_shared_store}, pyKwDict()))
+	v_allowed = fn_commands_channel_restriction_ids(nil, []interface{}{v_command, v_program, v_environ, v_shared_store}, pyKwDict())
 	if pyTruthy((pyIs(v_allowed, nil))) {
 		return nil
 	}
-	if pyTruthy((pyIn(pyCall(&pyType{name: "str"}, pyMakeArgs([]interface{}{func() interface{} {
+	if pyTruthy((pyIn(pyStr(func() interface{} {
 		tmp1 := v_channel_id
 		if pyTruthy(tmp1) {
 			return tmp1
 		}
 		tmp2 := ""
 		return tmp2
-	}()}, pyKwDict())), v_allowed))) {
+	}()), v_allowed))) {
 		return nil
 	}
 	return g_commands_CHANNEL_NOTICE
 }
 
-func fn_commands_sync_plan(args *pyArgs) interface{} {
-	v_program := pyPos(args, 0, "program", pyMissing)
+func fn_commands_sync_plan(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+	v_program := pyPos(pos, kw, 0, "program", pyMissing)
 	_ = v_program
 	var v_bot interface{}
 	_ = v_bot
@@ -643,7 +643,7 @@ func fn_commands_sync_plan(args *pyArgs) interface{} {
 	_ = v_name
 	var v_top_level interface{}
 	_ = v_top_level
-	_ = fn_commands_resolve_commands(pyMakeArgs([]interface{}{v_program}, pyKwDict()))
+	_ = fn_commands_resolve_commands(nil, []interface{}{v_program}, pyKwDict())
 	v_bot = pyGetAttr(v_program, "bot")
 	v_mode = func() interface{} {
 		if pyTruthy(v_bot) {
@@ -653,8 +653,8 @@ func fn_commands_sync_plan(args *pyArgs) interface{} {
 	}()
 	v_global_names = pyListOf()
 	v_guild_names = pyDictOf()
-	v_label = &pyFunc{name: "label", fn: func(args *pyArgs) interface{} {
-		v_command := pyPos(args, 0, "command", pyMissing)
+	v_label = &pyFunc{name: "label", fn: func(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+		v_command := pyPos(pos, kw, 0, "command", pyMissing)
 		_ = v_command
 		if pyTruthy((pyEq(pyGetAttr(v_command, "kind"), "context_user"))) {
 			return ("user:" + pyStr(pyGetAttr(v_command, "name")))
@@ -667,15 +667,15 @@ func fn_commands_sync_plan(args *pyArgs) interface{} {
 	v_top_level = pyListOf()
 	for _, tmp1 := range pyIter(pyGetAttr(v_program, "commands")) {
 		v_command = tmp1
-		_ = pyCall(pyGetAttr(v_top_level, "append"), pyMakeArgs([]interface{}{pyTupleOf(pyCall(v_label, pyMakeArgs([]interface{}{v_command}, pyKwDict())), pyGetAttr(v_command, "guild_ids"))}, pyKwDict()))
+		_ = pyAppend(v_top_level, pyTupleOf(pyCall(v_label, []interface{}{v_command}, pyKwDict()), pyGetAttr(v_command, "guild_ids")))
 	}
 	for _, tmp2 := range pyIter(pyGetAttr(v_program, "command_groups")) {
 		v_group = tmp2
-		_ = pyCall(pyGetAttr(v_top_level, "append"), pyMakeArgs([]interface{}{pyTupleOf(pyBinOp("+", "/", pyGetAttr(v_group, "name")), pyGetAttr(v_group, "guild_ids"))}, pyKwDict()))
+		_ = pyAppend(v_top_level, pyTupleOf(pyBinOp("+", "/", pyGetAttr(v_group, "name")), pyGetAttr(v_group, "guild_ids")))
 	}
 	for _, tmp3 := range pyIter(pyGetAttr(v_program, "context_menus")) {
 		v_command = tmp3
-		_ = pyCall(pyGetAttr(v_top_level, "append"), pyMakeArgs([]interface{}{pyTupleOf(pyCall(v_label, pyMakeArgs([]interface{}{v_command}, pyKwDict())), pyGetAttr(v_command, "guild_ids"))}, pyKwDict()))
+		_ = pyAppend(v_top_level, pyTupleOf(pyCall(v_label, []interface{}{v_command}, pyKwDict()), pyGetAttr(v_command, "guild_ids")))
 	}
 	for _, tmp4 := range pyIter(v_top_level) {
 		tmp5 := pyUnpack(tmp4, 2)
@@ -684,7 +684,7 @@ func fn_commands_sync_plan(args *pyArgs) interface{} {
 		if pyTruthy(v_guild_ids) {
 			for _, tmp6 := range pyIter(v_guild_ids) {
 				v_guild_id = tmp6
-				_ = pyCall(pyGetAttr(pyCall(pyGetAttr(v_guild_names, "setdefault"), pyMakeArgs([]interface{}{v_guild_id, pyListOf()}, pyKwDict())), "append"), pyMakeArgs([]interface{}{v_name}, pyKwDict()))
+				_ = pyAppend(pySetDefault(v_guild_names, v_guild_id, pyListOf()), v_name)
 			}
 		} else {
 			if pyTruthy(func() interface{} {
@@ -701,36 +701,36 @@ func fn_commands_sync_plan(args *pyArgs) interface{} {
 			}()) {
 				for _, tmp10 := range pyIter(pyGetAttr(v_bot, "sync_guild_ids")) {
 					v_guild_id = tmp10
-					_ = pyCall(pyGetAttr(pyCall(pyGetAttr(v_guild_names, "setdefault"), pyMakeArgs([]interface{}{v_guild_id, pyListOf()}, pyKwDict())), "append"), pyMakeArgs([]interface{}{v_name}, pyKwDict()))
+					_ = pyAppend(pySetDefault(v_guild_names, v_guild_id, pyListOf()), v_name)
 				}
 			} else {
-				_ = pyCall(pyGetAttr(v_global_names, "append"), pyMakeArgs([]interface{}{v_name}, pyKwDict()))
+				_ = pyAppend(v_global_names, v_name)
 			}
 		}
 	}
 	return pyDictOf("mode", v_mode, "global", v_global_names, "guilds", v_guild_names)
 }
 
-func fn_commands_registered_names(args *pyArgs) interface{} {
-	v_program := pyPos(args, 0, "program", pyMissing)
+func fn_commands_registered_names(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+	v_program := pyPos(pos, kw, 0, "program", pyMissing)
 	_ = v_program
-	v_guild_id := pyPos(args, 1, "guild_id", nil)
+	v_guild_id := pyPos(pos, kw, 1, "guild_id", nil)
 	_ = v_guild_id
 	var v_plan interface{}
 	_ = v_plan
-	v_plan = fn_commands_sync_plan(pyMakeArgs([]interface{}{v_program}, pyKwDict()))
+	v_plan = fn_commands_sync_plan(nil, []interface{}{v_program}, pyKwDict())
 	if pyTruthy((pyIs(v_guild_id, nil))) {
-		return pyCall(&pyType{name: "list"}, pyMakeArgs([]interface{}{pyIndex(v_plan, "global")}, pyKwDict()))
+		return pyBuiltin("list", []interface{}{pyIndex(v_plan, "global")}, pyKwDict())
 	}
-	return pyCall(&pyType{name: "list"}, pyMakeArgs([]interface{}{pyCall(pyGetAttr(pyIndex(v_plan, "guilds"), "get"), pyMakeArgs([]interface{}{v_guild_id, pyListOf()}, pyKwDict()))}, pyKwDict()))
+	return pyBuiltin("list", []interface{}{pyDictGet(pyIndex(v_plan, "guilds"), v_guild_id, pyListOf())}, pyKwDict())
 }
 
-func fn_commands_split_prefix_args(args *pyArgs) interface{} {
-	v_text := pyPos(args, 0, "text", pyMissing)
+func fn_commands_split_prefix_args(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+	v_text := pyPos(pos, kw, 0, "text", pyMissing)
 	_ = v_text
 	tmp1, tmp2 := pyTry(
 		func() (string, interface{}) {
-			return "return", pyCall(pyGetAttr(&pyModule{name: "shlex"}, "split"), pyMakeArgs([]interface{}{v_text}, pyKwDict()))
+			return "return", pySplit(&pyModule{name: "shlex"}, v_text, nil, "split")
 		},
 		[]pyHandler{{types: []string{"ValueError"}, fn: func(exc interface{}) (string, interface{}) {
 			v__exc := exc
@@ -745,10 +745,10 @@ func fn_commands_split_prefix_args(args *pyArgs) interface{} {
 	return nil
 }
 
-func fn_commands_usage_text(args *pyArgs) interface{} {
-	v_command := pyPos(args, 0, "command", pyMissing)
+func fn_commands_usage_text(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+	v_command := pyPos(pos, kw, 0, "command", pyMissing)
 	_ = v_command
-	v_prefix := pyPos(args, 1, "prefix", pyMissing)
+	v_prefix := pyPos(pos, kw, 1, "prefix", pyMissing)
 	_ = v_prefix
 	var v_option interface{}
 	_ = v_option
@@ -761,31 +761,31 @@ func fn_commands_usage_text(args *pyArgs) interface{} {
 		v_option = tmp1
 		v_shown = ("<" + pyStr(pyGetAttr(v_option, "name")) + ">")
 		if pyTruthy(pyGetAttr(v_option, "choices")) {
-			v_shown = pyBinOp("+", pyBinOp("+", "<", pyCall(pyGetAttr("|", "join"), pyMakeArgs([]interface{}{func() interface{} {
+			v_shown = pyBinOp("+", pyBinOp("+", "<", pyJoin("|", func() interface{} {
 				out := &pyList{}
 				var v_choice interface{}
 				_ = v_choice
 				for _, tmp1 := range pyIter(pyGetAttr(v_option, "choices")) {
 					v_choice = tmp1
-					out.items = append(out.items, pyCall(&pyType{name: "str"}, pyMakeArgs([]interface{}{pyGetAttr(v_choice, "value")}, pyKwDict())))
+					out.items = append(out.items, pyStr(pyGetAttr(v_choice, "value")))
 				}
 				return out
-			}()}, pyKwDict()))), ">")
+			}())), ">")
 		}
-		_ = pyCall(pyGetAttr(v_parts, "append"), pyMakeArgs([]interface{}{func() interface{} {
+		_ = pyAppend(v_parts, func() interface{} {
 			if pyTruthy(pyGetAttr(v_option, "required")) {
 				return v_shown
 			}
 			return ("[" + pyStr(pySlice(v_shown, int64(1), pyUnaryOp("-", int64(1)), nil)) + "]")
-		}()}, pyKwDict()))
+		}())
 	}
-	return pyCall(pyGetAttr(" ", "join"), pyMakeArgs([]interface{}{v_parts}, pyKwDict()))
+	return pyJoin(" ", v_parts)
 }
 
-func fn_commands_normalize_autocomplete(args *pyArgs) interface{} {
-	v_values := pyPos(args, 0, "values", pyMissing)
+func fn_commands_normalize_autocomplete(self interface{}, pos []interface{}, kw *pyDict) interface{} {
+	v_values := pyPos(pos, kw, 0, "values", pyMissing)
 	_ = v_values
-	v_option := pyPos(args, 1, "option", pyMissing)
+	v_option := pyPos(pos, kw, 1, "option", pyMissing)
 	_ = v_option
 	var v_SabaError interface{}
 	_ = v_SabaError
@@ -800,50 +800,50 @@ func fn_commands_normalize_autocomplete(args *pyArgs) interface{} {
 	var v_value interface{}
 	_ = v_value
 	v_SabaError = pyClasses["SabaError"]
-	if pyTruthy(pyUnaryOp("not", pyCall(pyBuiltinValue("isinstance"), pyMakeArgs([]interface{}{v_values, &pyType{name: "list"}}, pyKwDict())))) {
-		return pyRaiseValue(pyCall(v_SabaError, pyMakeArgs([]interface{}{"autocomplete の関数はリストを返してください（例: return [\"apple\", \"banana\"]）。", pyGetAttr(v_option, "line")}, pyKwDict())))
+	if pyTruthy(pyUnaryOp("not", pyIsInstance(v_values, &pyType{name: "list"}))) {
+		return pyRaiseValue(pyCall(v_SabaError, []interface{}{"autocomplete の関数はリストを返してください（例: return [\"apple\", \"banana\"]）。", pyGetAttr(v_option, "line")}, pyKwDict()))
 	}
 	v_choices = pyListOf()
 	for _, tmp1 := range pyIter(pySlice(v_values, nil, int64(25), nil)) {
 		v_item = tmp1
-		if pyTruthy(pyCall(pyBuiltinValue("isinstance"), pyMakeArgs([]interface{}{v_item, &pyType{name: "dict"}}, pyKwDict()))) {
-			v_name = pyCall(pyGetAttr(v_item, "get"), pyMakeArgs([]interface{}{"name"}, pyKwDict()))
-			v_value = pyCall(pyGetAttr(v_item, "get"), pyMakeArgs([]interface{}{"value", v_name}, pyKwDict()))
+		if pyTruthy(pyIsInstance(v_item, &pyType{name: "dict"})) {
+			v_name = pyDictGet(v_item, "name", nil)
+			v_value = pyDictGet(v_item, "value", v_name)
 		} else {
 			v_name = v_item
 			v_value = v_item
 		}
 		if pyTruthy((pyIn(pyGetAttr(v_option, "type_name"), pySetOf("number", "integer")))) {
 			if pyTruthy(func() interface{} {
-				tmp2 := pyUnaryOp("not", pyCall(pyBuiltinValue("isinstance"), pyMakeArgs([]interface{}{v_value, pyTupleOf(&pyType{name: "int"}, &pyType{name: "float"})}, pyKwDict())))
+				tmp2 := pyUnaryOp("not", pyIsInstance(v_value, pyTupleOf(&pyType{name: "int"}, &pyType{name: "float"})))
 				if pyTruthy(tmp2) {
 					return tmp2
 				}
-				tmp3 := pyCall(pyBuiltinValue("isinstance"), pyMakeArgs([]interface{}{v_value, &pyType{name: "bool"}}, pyKwDict()))
+				tmp3 := pyIsInstance(v_value, &pyType{name: "bool"})
 				return tmp3
 			}()) {
-				return pyRaiseValue(pyCall(v_SabaError, pyMakeArgs([]interface{}{"autocomplete の候補は数値にしてください。", pyGetAttr(v_option, "line")}, pyKwDict())))
+				return pyRaiseValue(pyCall(v_SabaError, []interface{}{"autocomplete の候補は数値にしてください。", pyGetAttr(v_option, "line")}, pyKwDict()))
 			}
 			if pyTruthy((pyEq(pyGetAttr(v_option, "type_name"), "integer"))) {
-				if pyTruthy(pyUnaryOp("not", pyCall(pyGetAttr(pyCall(&pyType{name: "float"}, pyMakeArgs([]interface{}{v_value}, pyKwDict())), "is_integer"), pyMakeArgs([]interface{}{}, pyKwDict())))) {
-					return pyRaiseValue(pyCall(v_SabaError, pyMakeArgs([]interface{}{"autocomplete の候補は整数にしてください。", pyGetAttr(v_option, "line")}, pyKwDict())))
+				if pyTruthy(pyUnaryOp("not", pyIsInteger(pyBuiltin("float", []interface{}{v_value}, pyKwDict())))) {
+					return pyRaiseValue(pyCall(v_SabaError, []interface{}{"autocomplete の候補は整数にしてください。", pyGetAttr(v_option, "line")}, pyKwDict()))
 				}
-				v_value = pyCall(&pyType{name: "int"}, pyMakeArgs([]interface{}{v_value}, pyKwDict()))
+				v_value = pyBuiltin("int", []interface{}{v_value}, pyKwDict())
 			}
-			v_shown = pyCall(&pyType{name: "str"}, pyMakeArgs([]interface{}{v_name}, pyKwDict()))
+			v_shown = pyStr(v_name)
 		} else {
-			if pyTruthy(pyUnaryOp("not", pyCall(pyBuiltinValue("isinstance"), pyMakeArgs([]interface{}{v_value, &pyType{name: "str"}}, pyKwDict())))) {
-				return pyRaiseValue(pyCall(v_SabaError, pyMakeArgs([]interface{}{"autocomplete の候補は文字列にしてください。", pyGetAttr(v_option, "line")}, pyKwDict())))
+			if pyTruthy(pyUnaryOp("not", pyIsInstance(v_value, &pyType{name: "str"}))) {
+				return pyRaiseValue(pyCall(v_SabaError, []interface{}{"autocomplete の候補は文字列にしてください。", pyGetAttr(v_option, "line")}, pyKwDict()))
 			}
-			v_shown = pyCall(&pyType{name: "str"}, pyMakeArgs([]interface{}{v_name}, pyKwDict()))
-			if pyTruthy((pyCompare(pyCall(pyBuiltinValue("len"), pyMakeArgs([]interface{}{v_value}, pyKwDict())), int64(100)) > 0)) {
-				return pyRaiseValue(pyCall(v_SabaError, pyMakeArgs([]interface{}{"autocomplete の候補は100文字以内にしてください。", pyGetAttr(v_option, "line")}, pyKwDict())))
+			v_shown = pyStr(v_name)
+			if pyTruthy((pyCompare(pyLen(v_value), int64(100)) > 0)) {
+				return pyRaiseValue(pyCall(v_SabaError, []interface{}{"autocomplete の候補は100文字以内にしてください。", pyGetAttr(v_option, "line")}, pyKwDict()))
 			}
 		}
-		if pyTruthy(pyUnaryOp("not", pyCall(pyGetAttr(v_shown, "strip"), pyMakeArgs([]interface{}{}, pyKwDict())))) {
-			return pyRaiseValue(pyCall(v_SabaError, pyMakeArgs([]interface{}{"autocomplete の候補名が空です。", pyGetAttr(v_option, "line")}, pyKwDict())))
+		if pyTruthy(pyUnaryOp("not", pyStrip(v_shown, nil, 0))) {
+			return pyRaiseValue(pyCall(v_SabaError, []interface{}{"autocomplete の候補名が空です。", pyGetAttr(v_option, "line")}, pyKwDict()))
 		}
-		_ = pyCall(pyGetAttr(v_choices, "append"), pyMakeArgs([]interface{}{pyDictOf("name", pySlice(v_shown, nil, int64(100), nil), "value", v_value)}, pyKwDict()))
+		_ = pyAppend(v_choices, pyDictOf("name", pySlice(v_shown, nil, int64(100), nil), "value", v_value))
 	}
 	return v_choices
 }
@@ -872,6 +872,6 @@ func init() {
 	g_commands_CONTEXT_NAMES = pySetOf("guild", "bot_dm", "private_channel")
 	g_commands_INSTALL_NAMES = pySetOf("guild", "user")
 	g_commands_COOLDOWN_SCOPES = pySetOf("user", "guild", "channel", "global")
-	g_commands__GUILD_ID = pyCall(pyGetAttr(&pyModule{name: "re"}, "compile"), pyMakeArgs([]interface{}{"^[0-9]{17,20}$"}, pyKwDict()))
+	g_commands__GUILD_ID = pyCall(pyModuleAttr("re", "compile"), []interface{}{"^[0-9]{17,20}$"}, pyKwDict())
 	g_commands_CHANNEL_NOTICE = "このコマンドは決められたチャンネルでだけ使えます。"
 }

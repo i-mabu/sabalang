@@ -16,19 +16,27 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+	"unsafe"
 )
 
 // 📌 Pythonの入れ物に対応する型
 type pyList struct{ items []interface{} }
 type pyTuple struct{ items []interface{} }
+
+// 💡 小さい辞書・集合はmapを作らず並びの線形探索で済ませる
+// 💡 （集合リテラルやキーワード引数が評価のたびに作られるため）
 type pyDict struct {
-	keys []interface{}
-	vals map[interface{}]interface{}
+	keys   []interface{}
+	values []interface{}
+	index  map[interface{}]int
 }
 type pySet struct {
 	items []interface{}
 	seen  map[interface{}]bool
 }
+
+// 💡 mapへ切り替える要素数
+const pyContainerMapThreshold = 24
 
 // 📌 構文木ノードとクラス・関数・型の値
 type pyNode struct {
@@ -36,10 +44,17 @@ type pyNode struct {
 	fields   map[string]interface{}
 	filename interface{}
 	extName  string
+	bound    map[string]interface{}
 }
+
+// 💡 selfは束縛メソッドの受け手（通常の関数ではnil）。
+// 💡 呼び出しのたびに引数用の構造体やself差し込み用の
+// 💡 並びを確保しないための呼び出し規約
 type pyFunc struct {
 	name string
-	fn   func(*pyArgs) interface{}
+	self interface{}
+	fn   func(self interface{}, pos []interface{},
+		kw *pyDict) interface{}
 }
 type pyClass struct {
 	name    string
@@ -97,25 +112,17 @@ func (e *pySabaError) format() string {
 func (e *pySabaError) Error() string { return e.format() }
 
 // 📌 引数の受け渡し
-type pyArgs struct {
-	pos []interface{}
-	kw  *pyDict
-}
-
-// 💡 キーワード引数なしの呼び出し用
-func pyPosArgs(pos ...interface{}) *pyArgs { return &pyArgs{pos: pos} }
-
 // 💡 必須引数の目印
 var pyMissing = &pyType{name: "<missing>"}
 
 // 💡 位置引数を取り出す（キーワード指定も拾う）
-func pyPos(args *pyArgs, index int, name string,
+func pyPos(pos []interface{}, kw *pyDict, index int, name string,
 	def interface{}) interface{} {
-	if index < len(args.pos) {
-		return args.pos[index]
+	if index < len(pos) {
+		return pos[index]
 	}
-	if args.kw != nil {
-		if value, ok := args.kw.get(name); ok {
+	if kw != nil {
+		if value, ok := kw.get(name); ok {
 			return value
 		}
 	}
@@ -127,9 +134,9 @@ func pyPos(args *pyArgs, index int, name string,
 }
 
 // 💡 キーワード専用引数を取り出す
-func pyKw(args *pyArgs, name string, def interface{}) interface{} {
-	if args.kw != nil {
-		if value, ok := args.kw.get(name); ok {
+func pyKw(kw *pyDict, name string, def interface{}) interface{} {
+	if kw != nil {
+		if value, ok := kw.get(name); ok {
 			return value
 		}
 	}
@@ -141,28 +148,28 @@ func pyKw(args *pyArgs, name string, def interface{}) interface{} {
 }
 
 // 💡 可変長位置引数をタプルで返す
-func pyVarargs(args *pyArgs, from int) interface{} {
-	if from >= len(args.pos) {
+func pyVarargs(pos []interface{}, from int) interface{} {
+	if from >= len(pos) {
 		return &pyTuple{}
 	}
-	return &pyTuple{items: append([]interface{}{}, args.pos[from:]...)}
+	return &pyTuple{items: append([]interface{}{}, pos[from:]...)}
 }
 
 // 💡 残りのキーワード引数を辞書で返す
-func pyKwargs(args *pyArgs, known ...string) interface{} {
+func pyKwargs(kw *pyDict, known ...string) interface{} {
 	out := newPyDict()
-	if args.kw == nil {
+	if kw == nil {
 		return out
 	}
 	skip := map[string]bool{}
 	for _, name := range known {
 		skip[name] = true
 	}
-	for _, key := range args.kw.keys {
+	for _, key := range kw.keys {
 		if name, ok := key.(string); ok && skip[name] {
 			continue
 		}
-		value, _ := args.kw.get(key)
+		value, _ := kw.get(key)
 		out.set(key, value)
 	}
 	return out
@@ -170,7 +177,7 @@ func pyKwargs(args *pyArgs, known ...string) interface{} {
 
 // 📌 辞書と集合の基本操作
 func newPyDict() *pyDict {
-	return &pyDict{vals: map[interface{}]interface{}{}}
+	return &pyDict{}
 }
 
 // 💡 キーは等価な値同士で同一視する（数値の型違いも含む）
@@ -184,78 +191,208 @@ func pyKeyOf(value interface{}) interface{} {
 		}
 		return float64(0)
 	case *pyTuple:
-		parts := make([]string, len(v.items))
-		for i, item := range v.items {
-			parts[i] = fmt.Sprintf("%#v", pyKeyOf(item))
+		// 💡 型タグ＋長さ付きで符号化し、要素境界の衝突を避ける
+		var out strings.Builder
+		out.WriteString("\x00tuple\x00")
+		for _, item := range v.items {
+			pyWriteKeyPart(&out, pyKeyOf(item))
 		}
-		return "\x00tuple\x00" + strings.Join(parts, "\x00")
+		return out.String()
 	default:
 		return value
 	}
 }
 
+// 💡 タプルキーの1要素分を書く
+func pyWriteKeyPart(out *strings.Builder, key interface{}) {
+	switch v := key.(type) {
+	case nil:
+		out.WriteString("n;")
+	case float64:
+		out.WriteString("f")
+		out.WriteString(strconv.FormatFloat(v, 'g', -1, 64))
+		out.WriteByte(';')
+	case string:
+		out.WriteString("s")
+		out.WriteString(strconv.Itoa(len(v)))
+		out.WriteByte(':')
+		out.WriteString(v)
+		out.WriteByte(';')
+	default:
+		// 💡 ノード等は同一性で区別する
+		out.WriteString("p")
+		out.WriteString(strconv.FormatInt(pyID(key), 10))
+		out.WriteByte(';')
+	}
+}
+
+// 💡 キーの位置を探す。無ければ -1
+func (d *pyDict) find(key interface{}) int {
+	k := pyKeyOf(key)
+	if d.index != nil {
+		if at, ok := d.index[k]; ok {
+			return at
+		}
+		return -1
+	}
+	for i, existing := range d.keys {
+		if pyKeyOf(existing) == k {
+			return i
+		}
+	}
+	return -1
+}
+
 // 💡 値を引く。無ければ ok が false
 func (d *pyDict) get(key interface{}) (interface{}, bool) {
-	value, ok := d.vals[pyKeyOf(key)]
-	return value, ok
+	if at := d.find(key); at >= 0 {
+		return d.values[at], true
+	}
+	return nil, false
 }
 
 // 💡 挿入順を保って入れる
 func (d *pyDict) set(key, value interface{}) {
-	k := pyKeyOf(key)
-	if _, exists := d.vals[k]; !exists {
-		d.keys = append(d.keys, key)
+	if at := d.find(key); at >= 0 {
+		d.values[at] = value
+		return
 	}
-	d.vals[k] = value
+	if d.index != nil {
+		d.index[pyKeyOf(key)] = len(d.keys)
+	}
+	d.keys = append(d.keys, key)
+	d.values = append(d.values, value)
+	if d.index == nil && len(d.keys) > pyContainerMapThreshold {
+		d.index = make(map[interface{}]int, len(d.keys)*2)
+		for i, existing := range d.keys {
+			d.index[pyKeyOf(existing)] = i
+		}
+	}
 }
 
 // 💡 キーを消す
 func (d *pyDict) del(key interface{}) {
-	k := pyKeyOf(key)
-	if _, exists := d.vals[k]; !exists {
+	at := d.find(key)
+	if at < 0 {
 		panic(&pyExc{typeName: "KeyError", args: []interface{}{key}})
 	}
-	delete(d.vals, k)
-	for i, existing := range d.keys {
-		if pyKeyOf(existing) == k {
-			d.keys = append(d.keys[:i], d.keys[i+1:]...)
-			break
+	d.keys = append(d.keys[:at], d.keys[at+1:]...)
+	d.values = append(d.values[:at], d.values[at+1:]...)
+	if d.index != nil {
+		// 💡 位置がずれるので索引を作り直す（削除はまれ）
+		d.index = make(map[interface{}]int, len(d.keys)*2)
+		for i, existing := range d.keys {
+			d.index[pyKeyOf(existing)] = i
 		}
 	}
 }
 
 // 💡 集合へ足す（重複は無視）
 func (s *pySet) add(value interface{}) {
-	if s.seen == nil {
-		s.seen = map[interface{}]bool{}
+	if s.has(value) {
+		return
 	}
-	k := pyKeyOf(value)
-	if !s.seen[k] {
-		s.seen[k] = true
-		s.items = append(s.items, value)
+	if s.seen != nil {
+		s.seen[pyKeyOf(value)] = true
+	}
+	s.items = append(s.items, value)
+	if s.seen == nil && len(s.items) > pyContainerMapThreshold {
+		s.seen = make(map[interface{}]bool, len(s.items)*2)
+		for _, item := range s.items {
+			s.seen[pyKeyOf(item)] = true
+		}
 	}
 }
 
 // 💡 集合に含まれるか
 func (s *pySet) has(value interface{}) bool {
-	return s.seen[pyKeyOf(value)]
+	k := pyKeyOf(value)
+	if s.seen != nil {
+		return s.seen[k]
+	}
+	for _, item := range s.items {
+		if pyKeyOf(item) == k {
+			return true
+		}
+	}
+	return false
+}
+
+// 📌 大きい文字列の文字位置キャッシュ
+// 💡 字句解析はソース全文へ1文字ずつ添字・スライスで触るため、
+// 💡 毎回全文を走査・変換すると二乗になる。文字のバイト位置表を
+// 💡 文字列ごとに1回だけ作って使い回す。表は文字列本体への参照を
+// 💡 保持するので、同じ先頭ポインタ＋長さは同じ内容を指す
+type pyStringIndex struct {
+	text    string
+	offsets []int
+}
+
+var pyStringCache [4]pyStringIndex
+var pyStringCacheNext int
+
+// 💡 キャッシュ対象にする最小バイト数（小さい文字列は直接走査）
+const pyStringCacheMin = 512
+
+// 💡 文字位置表を引く。対象外の小さい文字列では nil を返す
+func pyRuneOffsets(text string) []int {
+	if len(text) < pyStringCacheMin {
+		return nil
+	}
+	data := unsafe.StringData(text)
+	for i := range pyStringCache {
+		slot := &pyStringCache[i]
+		if slot.offsets != nil && len(slot.text) == len(text) &&
+			unsafe.StringData(slot.text) == data {
+			return slot.offsets
+		}
+	}
+	offsets := make([]int, 0, len(text)/2+2)
+	for at := range text {
+		offsets = append(offsets, at)
+	}
+	offsets = append(offsets, len(text))
+	slot := &pyStringCache[pyStringCacheNext]
+	pyStringCacheNext = (pyStringCacheNext + 1) % len(pyStringCache)
+	slot.text = text
+	slot.offsets = offsets
+	return offsets
+}
+
+// 💡 文字数を数える（大きい文字列は位置表を使い回す）
+func pyRuneCount(text string) int {
+	if offsets := pyRuneOffsets(text); offsets != nil {
+		return len(offsets) - 1
+	}
+	return utf8.RuneCountInString(text)
 }
 
 // 💡 リスト・タプル・辞書・集合・文字列を反復用に開く
 func pyIter(value interface{}) []interface{} {
 	switch v := value.(type) {
 	case *pyList:
-		return append([]interface{}{}, v.items...)
+		out := make([]interface{}, len(v.items))
+		copy(out, v.items)
+		return out
 	case *pyTuple:
-		return append([]interface{}{}, v.items...)
+		out := make([]interface{}, len(v.items))
+		copy(out, v.items)
+		return out
 	case *pyDict:
-		return append([]interface{}{}, v.keys...)
+		out := make([]interface{}, len(v.keys))
+		copy(out, v.keys)
+		return out
 	case *pySet:
-		return append([]interface{}{}, v.items...)
+		out := make([]interface{}, len(v.items))
+		copy(out, v.items)
+		return out
 	case string:
-		out := []interface{}{}
-		for _, r := range v {
-			out = append(out, string(r))
+		// 💡 1文字ずつ部分文字列で切り出す（確保なし）
+		out := make([]interface{}, 0, pyRuneCount(v))
+		for at := 0; at < len(v); {
+			_, size := utf8.DecodeRuneInString(v[at:])
+			out = append(out, v[at:at+size])
+			at += size
 		}
 		return out
 	default:
@@ -268,7 +405,7 @@ func pyIter(value interface{}) []interface{} {
 func pyLen(value interface{}) int64 {
 	switch v := value.(type) {
 	case string:
-		return int64(utf8.RuneCountInString(v))
+		return int64(pyRuneCount(v))
 	case *pyList:
 		return int64(len(v.items))
 	case *pyTuple:
@@ -843,9 +980,11 @@ func pyAugOp(op string, current, value interface{}) interface{} {
 func pyIndex(container, index interface{}) interface{} {
 	switch c := container.(type) {
 	case string:
-		runes := []rune(c)
-		i := pyIndexInt(index, len(runes))
-		return string(runes[i])
+		if offsets := pyRuneOffsets(c); offsets != nil {
+			i := pyIndexInt(index, len(offsets)-1)
+			return c[offsets[i]:offsets[i+1]]
+		}
+		return pyStringCharAt(c, index)
 	case *pyList:
 		return c.items[pyIndexInt(index, len(c.items))]
 	case *pyTuple:
@@ -861,6 +1000,33 @@ func pyIndex(container, index interface{}) interface{} {
 			args: []interface{}{"添字で読めない値です: " +
 				pyTypeName(container)}})
 	}
+}
+
+// 💡 小さい文字列の添字（全文変換せず必要な位置まで走査）
+func pyStringCharAt(text string, index interface{}) string {
+	n, ok := pyIntValue(index)
+	if !ok {
+		panic(&pyExc{typeName: "TypeError",
+			args: []interface{}{"添字は整数にしてください"}})
+	}
+	if n < 0 {
+		n += int64(utf8.RuneCountInString(text))
+	}
+	if n < 0 {
+		panic(&pyExc{typeName: "IndexError",
+			args: []interface{}{"index out of range"}})
+	}
+	at := int64(0)
+	for pos := 0; pos < len(text); {
+		_, size := utf8.DecodeRuneInString(text[pos:])
+		if at == n {
+			return text[pos : pos+size]
+		}
+		at++
+		pos += size
+	}
+	panic(&pyExc{typeName: "IndexError",
+		args: []interface{}{"index out of range"}})
 }
 
 // 💡 添字を範囲内へそろえる（負数は末尾から）
@@ -880,19 +1046,9 @@ func pyIndexInt(index interface{}, size int) int {
 	return int(n)
 }
 
-// 💡 スライス（文字列・リスト・タプル）
-func pySlice(container, lo, hi, step interface{}) interface{} {
-	stride := int64(1)
-	if step != nil {
-		s, ok := pyIntValue(step)
-		if !ok || s == 0 {
-			panic(&pyExc{typeName: "ValueError",
-				args: []interface{}{"slice step cannot be zero"}})
-		}
-		stride = s
-	}
-	items := pyIter(container)
-	size := int64(len(items))
+// 💡 スライスの範囲をPythonの規則でそろえる
+func pySliceBounds(size int64, lo, hi interface{},
+	stride int64) (int64, int64) {
 	bound := func(value interface{}, def int64) int64 {
 		if value == nil {
 			return def
@@ -922,14 +1078,37 @@ func pySlice(container, lo, hi, step interface{}) interface{} {
 		}
 		return n
 	}
-	var start, stop int64
 	if stride > 0 {
-		start = bound(lo, 0)
-		stop = bound(hi, size)
-	} else {
-		start = bound(lo, size-1)
-		stop = bound(hi, -1)
+		return bound(lo, 0), bound(hi, size)
 	}
+	return bound(lo, size-1), bound(hi, -1)
+}
+
+// 💡 スライス（文字列・リスト・タプル）
+func pySlice(container, lo, hi, step interface{}) interface{} {
+	stride := int64(1)
+	if step != nil {
+		s, ok := pyIntValue(step)
+		if !ok || s == 0 {
+			panic(&pyExc{typeName: "ValueError",
+				args: []interface{}{"slice step cannot be zero"}})
+		}
+		stride = s
+	}
+	if text, isStr := container.(string); isStr {
+		return pyStringSlice(text, lo, hi, stride)
+	}
+	var items []interface{}
+	switch c := container.(type) {
+	case *pyList:
+		items = c.items
+	case *pyTuple:
+		items = c.items
+	default:
+		// 💡 辞書・集合は従来どおり反復順で開く
+		items = pyIter(container)
+	}
+	start, stop := pySliceBounds(int64(len(items)), lo, hi, stride)
 	out := []interface{}{}
 	if stride > 0 {
 		for i := start; i < stop; i += stride {
@@ -940,18 +1119,42 @@ func pySlice(container, lo, hi, step interface{}) interface{} {
 			out = append(out, items[i])
 		}
 	}
-	switch container.(type) {
-	case string:
-		parts := make([]string, len(out))
-		for i, item := range out {
-			parts[i], _ = item.(string)
-		}
-		return strings.Join(parts, "")
-	case *pyTuple:
+	if _, isTuple := container.(*pyTuple); isTuple {
 		return &pyTuple{items: out}
-	default:
-		return &pyList{items: out}
 	}
+	return &pyList{items: out}
+}
+
+// 💡 文字列のスライス（全文を1文字ずつの並びへ展開しない）
+func pyStringSlice(text string, lo, hi interface{},
+	stride int64) string {
+	offsets := pyRuneOffsets(text)
+	if offsets == nil {
+		// 💡 小さい文字列は位置表をその場で作る
+		offsets = make([]int, 0, len(text)+1)
+		for at := range text {
+			offsets = append(offsets, at)
+		}
+		offsets = append(offsets, len(text))
+	}
+	start, stop := pySliceBounds(int64(len(offsets)-1), lo, hi, stride)
+	if stride == 1 {
+		if start >= stop {
+			return ""
+		}
+		return text[offsets[start]:offsets[stop]]
+	}
+	var out strings.Builder
+	if stride > 0 {
+		for i := start; i < stop; i += stride {
+			out.WriteString(text[offsets[i]:offsets[i+1]])
+		}
+	} else {
+		for i := start; i > stop; i += stride {
+			out.WriteString(text[offsets[i]:offsets[i+1]])
+		}
+	}
+	return out.String()
 }
 
 // 💡 添字への代入
@@ -1138,7 +1341,7 @@ func pySorted(items []interface{}, keyFn interface{},
 	for i, item := range items {
 		key := item
 		if keyFn != nil {
-			key = pyCall(keyFn, pyPosArgs(item))
+			key = pyCall(keyFn, []interface{}{item}, nil)
 		}
 		entries[i] = entry{value: item, key: key}
 	}
@@ -1179,7 +1382,7 @@ type pyStar struct{ value interface{} }
 
 // 💡 リストリテラル（*展開を含む）
 func pyListOf(items ...interface{}) interface{} {
-	out := &pyList{}
+	out := &pyList{items: make([]interface{}, 0, len(items))}
 	for _, item := range items {
 		if star, ok := item.(*pyStar); ok {
 			out.items = append(out.items, pyIter(star.value)...)
@@ -1192,7 +1395,7 @@ func pyListOf(items ...interface{}) interface{} {
 
 // 💡 タプルリテラル（*展開を含む）
 func pyTupleOf(items ...interface{}) interface{} {
-	out := &pyTuple{}
+	out := &pyTuple{items: make([]interface{}, 0, len(items))}
 	for _, item := range items {
 		if star, ok := item.(*pyStar); ok {
 			out.items = append(out.items, pyIter(star.value)...)
@@ -1205,7 +1408,7 @@ func pyTupleOf(items ...interface{}) interface{} {
 
 // 💡 集合リテラル（*展開を含む）
 func pySetOf(items ...interface{}) interface{} {
-	out := &pySet{}
+	out := &pySet{items: make([]interface{}, 0, len(items))}
 	for _, item := range items {
 		if star, ok := item.(*pyStar); ok {
 			for _, entry := range pyIter(star.value) {
@@ -1220,7 +1423,8 @@ func pySetOf(items ...interface{}) interface{} {
 
 // 💡 辞書リテラル（キーと値の交互、**展開は pyStar で渡す）
 func pyDictOf(pairs ...interface{}) interface{} {
-	out := newPyDict()
+	out := &pyDict{keys: make([]interface{}, 0, len(pairs)/2),
+		values: make([]interface{}, 0, len(pairs)/2)}
 	for i := 0; i < len(pairs); i++ {
 		if star, ok := pairs[i].(*pyStar); ok {
 			if dict, isDict := star.value.(*pyDict); isDict {
@@ -1242,21 +1446,32 @@ func pyKwDict(pairs ...interface{}) *pyDict {
 	if len(pairs) == 0 {
 		return nil
 	}
-	out := newPyDict()
+	out := &pyDict{keys: make([]interface{}, 0, len(pairs)/2),
+		values: make([]interface{}, 0, len(pairs)/2)}
 	for i := 0; i+1 < len(pairs); i += 2 {
 		out.set(pairs[i], pairs[i+1])
 	}
 	return out
 }
 
-// 💡 呼び出し引数の組み立て（*args / **kwargs 展開を含む）
-func pyMakeArgs(pos []interface{}, kw *pyDict) *pyArgs {
-	out := &pyArgs{kw: kw}
+// 💡 呼び出し引数の*展開（無ければ並びをそのまま使う）
+func pyExpandArgs(pos []interface{}) []interface{} {
+	hasStar := false
+	for _, item := range pos {
+		if _, ok := item.(*pyStar); ok {
+			hasStar = true
+			break
+		}
+	}
+	if !hasStar {
+		return pos
+	}
+	out := make([]interface{}, 0, len(pos))
 	for _, item := range pos {
 		if star, ok := item.(*pyStar); ok {
-			out.pos = append(out.pos, pyIter(star.value)...)
+			out = append(out, pyIter(star.value)...)
 		} else {
-			out.pos = append(out.pos, item)
+			out = append(out, item)
 		}
 	}
 	return out

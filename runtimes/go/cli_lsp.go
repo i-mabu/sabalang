@@ -394,7 +394,7 @@ func lspDiagnostics(source, filename string) []interface{} {
 	}
 	parsed, parseErr := compilerCall(func() interface{} {
 		return fn_parser_parse_source(
-			pyPosArgs(source, filename))
+			nil, []interface{}{source, filename}, nil)
 	})
 	var program *pyNode
 	var warnings []string

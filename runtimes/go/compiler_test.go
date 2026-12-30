@@ -155,3 +155,97 @@ func TestImportEscapeRejected(t *testing.T) {
 		t.Errorf("フォルダ外importは拒否されるはずです: %v", err)
 	}
 }
+
+// 🧪 大きい文字列の添字・スライス・長さ（位置表キャッシュ経由）
+func TestLargeStringIndexSlice(t *testing.T) {
+	text := strings.Repeat("あいうえおabc", 200)
+	if got := pyLen(text); got != 1600 {
+		t.Errorf("長さが違います: %d", got)
+	}
+	if got := pyIndex(text, int64(0)); got != "あ" {
+		t.Errorf("先頭が違います: %v", got)
+	}
+	if got := pyIndex(text, int64(-1)); got != "c" {
+		t.Errorf("末尾が違います: %v", got)
+	}
+	if got := pySlice(text, int64(3), int64(8), nil); got != "えおabc" {
+		t.Errorf("スライスが違います: %v", got)
+	}
+	if got := pySlice(text, nil, nil, int64(-1)); got !=
+		strings.Repeat("cbaおえういあ", 200) {
+		t.Errorf("逆順スライスが違います")
+	}
+	if got := pySlice(text, int64(5000), nil, nil); got != "" {
+		t.Errorf("範囲外スライスは空のはずです: %v", got)
+	}
+	// 💡 別の大きい文字列へ切り替えても混ざらない
+	other := strings.Repeat("xyz", 300)
+	if got := pyIndex(other, int64(899)); got != "z" {
+		t.Errorf("切り替え後の添字が違います: %v", got)
+	}
+	if got := pyIndex(text, int64(1)); got != "い" {
+		t.Errorf("戻した後の添字が違います: %v", got)
+	}
+}
+
+// 🧪 小さい辞書・集合からmapへ切り替わっても意味が変わらない
+func TestSmallDictSetGrowth(t *testing.T) {
+	dict := newPyDict()
+	set := &pySet{}
+	for i := int64(0); i < 100; i++ {
+		dict.set(i, i*2)
+		set.add(i)
+		set.add(i)
+	}
+	if got := pyLen(dict); got != 100 {
+		t.Errorf("辞書の件数が違います: %d", got)
+	}
+	if value, ok := dict.get(int64(57)); !ok || value != int64(114) {
+		t.Errorf("辞書の値が違います: %v %v", value, ok)
+	}
+	dict.set(int64(57), "上書き")
+	if value, _ := dict.get(int64(57)); value != "上書き" {
+		t.Errorf("上書きできていません: %v", value)
+	}
+	dict.del(int64(57))
+	if _, ok := dict.get(int64(57)); ok {
+		t.Errorf("削除できていません")
+	}
+	if value, ok := dict.get(int64(58)); !ok || value != int64(116) {
+		t.Errorf("削除後の値が違います: %v %v", value, ok)
+	}
+	if got := pyLen(set); got != 100 {
+		t.Errorf("集合の件数が違います: %d", got)
+	}
+	if !set.has(int64(99)) || set.has(int64(100)) {
+		t.Errorf("集合の判定が違います")
+	}
+	// 💡 数値と真偽値は同じキーとして扱う
+	small := newPyDict()
+	small.set(true, "真")
+	if value, ok := small.get(int64(1)); !ok || value != "真" {
+		t.Errorf("真偽値キーの同一視が違います: %v %v", value, ok)
+	}
+}
+
+// 🧪 メソッド直接実行の受け手違いは通常経路へ戻る
+func TestFastCallFallback(t *testing.T) {
+	list := &pyList{}
+	pyAppend(list, int64(1))
+	pyExtend(list, &pyTuple{items: []interface{}{int64(2)}})
+	if got := pyLen(list); got != 2 {
+		t.Errorf("リストの件数が違います: %d", got)
+	}
+	if got := pyDictGet(&pyDict{}, "無い", "既定"); got != "既定" {
+		t.Errorf("辞書getの既定値が違います: %v", got)
+	}
+	if got := pyStrip("  x  ", nil, 0); got != "x" {
+		t.Errorf("stripが違います: %v", got)
+	}
+	if got := pyStrPred("123", 0); got != true {
+		t.Errorf("isdigitが違います: %v", got)
+	}
+	if got := pyPop(list, 0, nil, nil); got != int64(2) {
+		t.Errorf("popが違います: %v", got)
+	}
+}

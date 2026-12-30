@@ -80,7 +80,7 @@ func nodeQualifiedName(node *pyNode) string {
 // 💡 検査だけを行い、警告の一覧を返す（表示はしない）
 func checkProgramSilent(program *pyNode) ([]string, error) {
 	result, err := compilerCall(func() interface{} {
-		return fn_checker_check_program(pyPosArgs(program))
+		return fn_checker_check_program(nil, []interface{}{program}, nil)
 	})
 	if err != nil {
 		return nil, err
@@ -2592,7 +2592,7 @@ func runDoctor(path string,
 			if resolved, err := compilerCall(
 				func() interface{} {
 					return fn_env_config_resolve_owner_ids(
-						pyPosArgs(program, environDict))
+						nil, []interface{}{program, environDict}, nil)
 				}); err == nil {
 				ownerCount = pyLen(resolved)
 			}
