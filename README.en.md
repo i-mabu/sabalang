@@ -98,7 +98,7 @@ in the Rust sidecar). See
 
 New users should read in this order:
 
-1. [Getting started](GETTING_STARTED.md) to install SabaLang and
+1. [Getting started](GETTING_STARTED.en.md) to install SabaLang and
    run `saba new`, `saba check`, `saba test`, and `saba doctor`
 2. Prepare Discord and confirm `/ping` in a test server
 3. Read samples in the order shown in the
@@ -108,14 +108,14 @@ New users should read in this order:
 4. Use the [syntax outline](docs/syntax.md) and
    [worked examples](docs/worked-examples.md), then read only
    the feature sections you need in the Japanese manual
-5. Check [Troubleshooting](TROUBLESHOOTING.md) when something
-   does not work, and [Support](SUPPORT.md) before asking for help
+5. Check [Troubleshooting](TROUBLESHOOTING.en.md) when something
+   does not work, and [Support](SUPPORT.en.md) before asking for help
 
 ## Usage
 
 ### Standalone binary (recommended)
 
-From the next release, download the single binary for your platform
+Download the single binary for your platform
 (`saba-linux-amd64`, `saba-linux-arm64`, `saba-windows-amd64.exe`,
 or `saba-darwin-arm64`) from the
 [GitHub Releases](https://github.com/sabalang/sabalang/releases)
@@ -268,7 +268,7 @@ pip install ".[image]"
 If `pip` is missing, use `python -m pip` (`py -m pip` on Windows).
 If installation is refused with `externally-managed-environment`,
 use `pipx`, `uv tool`, or a virtual environment instead of forcing
-an OS-wide install. See [Getting started](GETTING_STARTED.md) for
+an OS-wide install. See [Getting started](GETTING_STARTED.en.md) for
 details.
 
 Checking, dry-run, and tests do not need discord.py. During
@@ -319,7 +319,7 @@ Before connecting for real, create the application and bot in the
 Discord Developer Portal, enable only the privileged intents you
 use, select both `bot` and `applications.commands` in the OAuth2
 URL Generator, and invite the bot to a test server. The full
-procedure is in [Getting started](GETTING_STARTED.md).
+procedure is in [Getting started](GETTING_STARTED.en.md).
 
 Pass the token only through the environment. Windows (PowerShell):
 
@@ -380,7 +380,7 @@ saba run --dry-run bot.saba --command ping
 
 The token comes only from the `DISCORD_TOKEN` environment
 variable; never write it in code. See
-[Getting started](GETTING_STARTED.md) for the full setup,
+[Getting started](GETTING_STARTED.en.md) for the full setup,
 including Discord-side preparation.
 
 ## Documentation
@@ -403,8 +403,8 @@ guide is split as follows.
   [安全側の既定値・CLI・IRと実行系](docs/reference.ja.md)
   and the other `docs/*.ja.md` files linked from
   [README.md](README.md)
-- [Getting started](GETTING_STARTED.md) /
-  [Troubleshooting](TROUBLESHOOTING.md) /
+- [Getting started](GETTING_STARTED.en.md) /
+  [Troubleshooting](TROUBLESHOOTING.en.md) /
   [Sample index](examples/README.en.md)
 - [IR format and runtime tiers](IR.md) /
   [Architecture](ARCHITECTURE.md) /
@@ -443,31 +443,31 @@ Windows, use `py scripts/dev.py check` instead of `python3`.
 
 ## Support and security
 
-- [Support](SUPPORT.md) — where to look first and what to include
+- [Support](SUPPORT.en.md) — where to look first and what to include
   when asking for help
-- [Security policy](SECURITY.md) — how to report a vulnerability
+- [Security policy](SECURITY.en.md) — how to report a vulnerability
   without exposing a token
-- [Troubleshooting](TROUBLESHOOTING.md) — symptom-by-symptom fixes
+- [Troubleshooting](TROUBLESHOOTING.en.md) — symptom-by-symptom fixes
 
 ## Links
 
 - Official site: https://sabalang.vercel.app
-- [Getting started](GETTING_STARTED.md) /
+- [Getting started](GETTING_STARTED.en.md) /
   [はじめに](GETTING_STARTED.md)
 - [Japanese manual (reference)](README.md) /
   [English guide](docs/syntax.md)
 - [Sample index](examples/README.en.md) /
   [サンプル索引](examples/README.md)
-- [Troubleshooting](TROUBLESHOOTING.md) /
+- [Troubleshooting](TROUBLESHOOTING.en.md) /
   [トラブルシューティング](TROUBLESHOOTING.md)
 - [IR format and runtimes](IR.md)
 - [Architecture](ARCHITECTURE.md)
 - [Roadmap](ROADMAP.md)
 - [Changelog](CHANGELOG.md)
-- [Contributing](CONTRIBUTING.md) /
-  [コントリビューション](CONTRIBUTING.ja.md)
+- [Contributing](CONTRIBUTING.en.md) /
+  [コントリビューション](CONTRIBUTING.md)
 - [VS Code extension](https://github.com/sabalang/vscode-sabalang)
-- [Support](SUPPORT.md) / [Security policy](SECURITY.md)
+- [Support](SUPPORT.en.md) / [Security policy](SECURITY.en.md)
 
 ## License
 

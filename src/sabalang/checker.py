@@ -3435,7 +3435,8 @@ class Checker:
             stmt, scope, context, permissions, guild_only,
             stmt_options)
 
-    def _check_action_preconditions(self, stmt: ast.ActionStmt, scope: dict[str, str],
+    def _check_action_preconditions(self, stmt: ast.ActionStmt,
+            scope: dict[str, str],
             context: str, permissions: frozenset,
             guild_only: bool) -> bool:
         if stmt.kind == "leave_guild":
@@ -3602,7 +3603,8 @@ class Checker:
             stmt_options = stmt.options
         return stmt_options
 
-    def _check_action_options(self, stmt: ast.ActionStmt, scope: dict[str, str],
+    def _check_action_options(self, stmt: ast.ActionStmt,
+            scope: dict[str, str],
             context: str, permissions: frozenset,
             guild_only: bool,
             stmt_options: dict) -> None:
@@ -3801,7 +3803,8 @@ class Checker:
         "moderated": "_check_action_option_hoist",
     }
 
-    def _check_action_option_reason(self, key: str, expr: Any, stmt: ast.ActionStmt,
+    def _check_action_option_reason(self, key: str, expr: Any,
+            stmt: ast.ActionStmt,
             scope: dict[str, str], context: str,
             permissions: frozenset, guild_only: bool) -> None:
         self._check_text_expr(expr, scope, context, "reason",
@@ -3811,12 +3814,14 @@ class Checker:
             raise self.error(
                 "reason は512文字以内にしてください。", stmt.line)
 
-    def _check_action_option_loop(self, key: str, expr: Any, stmt: ast.ActionStmt,
+    def _check_action_option_loop(self, key: str, expr: Any,
+            stmt: ast.ActionStmt,
             scope: dict[str, str], context: str,
             permissions: frozenset, guild_only: bool) -> None:
         return
 
-    def _check_action_option_system_channel_flags(self, key: str, expr: Any, stmt: ast.ActionStmt,
+    def _check_action_option_system_channel_flags(self, key: str, expr: Any,
+            stmt: ast.ActionStmt,
             scope: dict[str, str], context: str,
             permissions: frozenset, guild_only: bool) -> None:
         self._check_string_list_literal(
@@ -3835,14 +3840,16 @@ class Checker:
         self._check_expr(expr, scope, context,
                          permissions, guild_only)
 
-    def _check_action_option_permissions(self, key: str, expr: Any, stmt: ast.ActionStmt,
+    def _check_action_option_permissions(self, key: str, expr: Any,
+            stmt: ast.ActionStmt,
             scope: dict[str, str], context: str,
             permissions: frozenset, guild_only: bool) -> None:
         self._check_permission_list(
             expr, scope, context, permissions, guild_only,
             stmt.line, key)
 
-    def _check_action_option_name(self, key: str, expr: Any, stmt: ast.ActionStmt,
+    def _check_action_option_name(self, key: str, expr: Any,
+            stmt: ast.ActionStmt,
             scope: dict[str, str], context: str,
             permissions: frozenset, guild_only: bool) -> None:
         self._check_text_expr(expr, scope, context, key,
@@ -3917,7 +3924,8 @@ class Checker:
                     "preferred_locale は ja や en-US のような"
                     "ロケールにしてください。", stmt.line)
 
-    def _check_action_option_category(self, key: str, expr: Any, stmt: ast.ActionStmt,
+    def _check_action_option_category(self, key: str, expr: Any,
+            stmt: ast.ActionStmt,
             scope: dict[str, str], context: str,
             permissions: frozenset, guild_only: bool) -> None:
         category_type = self._check_expr(
@@ -3928,7 +3936,8 @@ class Checker:
                 "category にはカテゴリチャンネルか none が"
                 "必要です。", stmt.line)
 
-    def _check_action_option_tags(self, key: str, expr: Any, stmt: ast.ActionStmt,
+    def _check_action_option_tags(self, key: str, expr: Any,
+            stmt: ast.ActionStmt,
             scope: dict[str, str], context: str,
             permissions: frozenset, guild_only: bool) -> None:
         value_type = self._check_expr(
@@ -3939,7 +3948,8 @@ class Checker:
                 f"（例: {key} [\"a\"]）。", stmt.line)
         self._check_string_list_literal(key, expr, stmt.line)
 
-    def _check_action_option_channel(self, key: str, expr: Any, stmt: ast.ActionStmt,
+    def _check_action_option_channel(self, key: str, expr: Any,
+            stmt: ast.ActionStmt,
             scope: dict[str, str], context: str,
             permissions: frozenset, guild_only: bool) -> None:
         value_type = self._check_expr(
@@ -3950,7 +3960,8 @@ class Checker:
                 f"{key} にはチャンネルか none が必要です。",
                 stmt.line)
 
-    def _check_action_option_hoist(self, key: str, expr: Any, stmt: ast.ActionStmt,
+    def _check_action_option_hoist(self, key: str, expr: Any,
+            stmt: ast.ActionStmt,
             scope: dict[str, str], context: str,
             permissions: frozenset, guild_only: bool) -> None:
         value_type = self._check_expr(
@@ -3960,7 +3971,8 @@ class Checker:
                 f"{key} は true か false にしてください。",
                 stmt.line)
 
-    def _check_action_option_number(self, key: str, expr: Any, stmt: ast.ActionStmt,
+    def _check_action_option_number(self, key: str, expr: Any,
+            stmt: ast.ActionStmt,
             scope: dict[str, str], context: str,
             permissions: frozenset, guild_only: bool) -> None:
         value_type = self._check_expr(
@@ -5535,7 +5547,8 @@ class Checker:
         "create_role": "_check_community_create_channel_role",
     }
 
-    def _check_community_find_channel(self, name: str, expr: ast.Call, scope: dict[str, str],
+    def _check_community_find_channel(self, name: str, expr: ast.Call,
+            scope: dict[str, str],
             context: str, permissions: frozenset,
             guild_only: bool, check: Any) -> str:
         check.require({2}, "(guild, 名前かID)")
@@ -5548,7 +5561,8 @@ class Checker:
         return {"find_channel": "channel", "find_role": "role",
                 "find_member": "member"}[name]
 
-    def _check_community_fetch_member(self, name: str, expr: ast.Call, scope: dict[str, str],
+    def _check_community_fetch_member(self, name: str, expr: ast.Call,
+            scope: dict[str, str],
             context: str, permissions: frozenset,
             guild_only: bool, check: Any) -> str:
         check.require({2}, "(guild, メンバーID)")
@@ -5561,7 +5575,8 @@ class Checker:
                 "書いてください。", expr.line)
         return "member"
 
-    def _check_community_search_members(self, name: str, expr: ast.Call, scope: dict[str, str],
+    def _check_community_search_members(self, name: str, expr: ast.Call,
+            scope: dict[str, str],
             context: str, permissions: frozenset,
             guild_only: bool, check: Any) -> str:
         check.require({3}, "(guild, キーワード, 件数)")
@@ -5576,7 +5591,8 @@ class Checker:
         check.check_limit(expr.args[2], found[2], 100)
         return "list"
 
-    def _check_community_list_members(self, name: str, expr: ast.Call, scope: dict[str, str],
+    def _check_community_list_members(self, name: str, expr: ast.Call,
+            scope: dict[str, str],
             context: str, permissions: frozenset,
             guild_only: bool, check: Any) -> str:
         check.require({2}, "(guild, 件数)")
@@ -5589,7 +5605,8 @@ class Checker:
         check.check_limit(expr.args[1], found[1], 1000)
         return "list"
 
-    def _check_community_list_roles(self, name: str, expr: ast.Call, scope: dict[str, str],
+    def _check_community_list_roles(self, name: str, expr: ast.Call,
+            scope: dict[str, str],
             context: str, permissions: frozenset,
             guild_only: bool, check: Any) -> str:
         check.require({1}, "(guild)")
@@ -5600,7 +5617,8 @@ class Checker:
                 expr.line)
         return "list"
 
-    def _check_community_list_channels(self, name: str, expr: ast.Call, scope: dict[str, str],
+    def _check_community_list_channels(self, name: str, expr: ast.Call,
+            scope: dict[str, str],
             context: str, permissions: frozenset,
             guild_only: bool, check: Any) -> str:
         check.require({1, 2}, "(guild) か (guild, 種類)")
@@ -5626,7 +5644,8 @@ class Checker:
                     expr.line)
         return "list"
 
-    def _check_community_create_dm(self, name: str, expr: ast.Call, scope: dict[str, str],
+    def _check_community_create_dm(self, name: str, expr: ast.Call,
+            scope: dict[str, str],
             context: str, permissions: frozenset,
             guild_only: bool, check: Any) -> str:
         check.require({1}, "(member)")
@@ -5637,7 +5656,8 @@ class Checker:
                 expr.line)
         return "channel"
 
-    def _check_community_role_members(self, name: str, expr: ast.Call, scope: dict[str, str],
+    def _check_community_role_members(self, name: str, expr: ast.Call,
+            scope: dict[str, str],
             context: str, permissions: frozenset,
             guild_only: bool, check: Any) -> str:
         check.require({1}, "(role)")
@@ -5648,7 +5668,8 @@ class Checker:
                 expr.line)
         return "list"
 
-    def _check_community_create_invite(self, name: str, expr: ast.Call, scope: dict[str, str],
+    def _check_community_create_invite(self, name: str, expr: ast.Call,
+            scope: dict[str, str],
             context: str, permissions: frozenset,
             guild_only: bool, check: Any) -> str:
         self._require_permission(
@@ -5684,7 +5705,8 @@ class Checker:
                             "してください（0は無制限）。", expr.line)
         return "invite"
 
-    def _check_community_list_invites(self, name: str, expr: ast.Call, scope: dict[str, str],
+    def _check_community_list_invites(self, name: str, expr: ast.Call,
+            scope: dict[str, str],
             context: str, permissions: frozenset,
             guild_only: bool, check: Any) -> str:
         check.require({1}, "(guild) か (channel)")
@@ -5696,7 +5718,8 @@ class Checker:
                 "書いてください。", expr.line)
         return "list"
 
-    def _check_community_create_webhook(self, name: str, expr: ast.Call, scope: dict[str, str],
+    def _check_community_create_webhook(self, name: str, expr: ast.Call,
+            scope: dict[str, str],
             context: str, permissions: frozenset,
             guild_only: bool, check: Any) -> str:
         self._require_permission(
@@ -5720,7 +5743,8 @@ class Checker:
             check.check_record(expr.args[2], {"reason"})
         return "webhook"
 
-    def _check_community_list_webhooks(self, name: str, expr: ast.Call, scope: dict[str, str],
+    def _check_community_list_webhooks(self, name: str, expr: ast.Call,
+            scope: dict[str, str],
             context: str, permissions: frozenset,
             guild_only: bool, check: Any) -> str:
         self._require_permission(
@@ -5735,7 +5759,8 @@ class Checker:
         return "list"
 
     # 📌 スレッド・フォーラム・ステージ
-    def _check_community_create_thread(self, name: str, expr: ast.Call, scope: dict[str, str],
+    def _check_community_create_thread(self, name: str, expr: ast.Call,
+            scope: dict[str, str],
             context: str, permissions: frozenset,
             guild_only: bool, check: Any) -> str:
         if name == "create_thread":
@@ -5811,7 +5836,8 @@ class Checker:
                 context, expr.line)
         return "thread"
 
-    def _check_community_list_threads(self, name: str, expr: ast.Call, scope: dict[str, str],
+    def _check_community_list_threads(self, name: str, expr: ast.Call,
+            scope: dict[str, str],
             context: str, permissions: frozenset,
             guild_only: bool, check: Any) -> str:
         check.require({1, 2}, "(guild) か (channel, 件数)")
@@ -5825,7 +5851,8 @@ class Checker:
             check.check_limit(expr.args[1], found[1], 100)
         return "list"
 
-    def _check_community_find_thread(self, name: str, expr: ast.Call, scope: dict[str, str],
+    def _check_community_find_thread(self, name: str, expr: ast.Call,
+            scope: dict[str, str],
             context: str, permissions: frozenset,
             guild_only: bool, check: Any) -> str:
         check.require({2}, "(guild, 名前かID)")
@@ -5837,7 +5864,8 @@ class Checker:
                 "書いてください。", expr.line)
         return "thread"
 
-    def _check_community_create_forum_tag(self, name: str, expr: ast.Call, scope: dict[str, str],
+    def _check_community_create_forum_tag(self, name: str, expr: ast.Call,
+            scope: dict[str, str],
             context: str, permissions: frozenset,
             guild_only: bool, check: Any) -> str:
         self._require_permission(
@@ -5859,7 +5887,8 @@ class Checker:
                 "emoji", "moderated", "reason"})
         return "forum_tag"
 
-    def _check_community_list_forum_tags(self, name: str, expr: ast.Call, scope: dict[str, str],
+    def _check_community_list_forum_tags(self, name: str, expr: ast.Call,
+            scope: dict[str, str],
             context: str, permissions: frozenset,
             guild_only: bool, check: Any) -> str:
         check.require({1}, "(channel)")
@@ -5870,7 +5899,8 @@ class Checker:
                 "書いてください。", expr.line)
         return "list"
 
-    def _check_community_start_stage(self, name: str, expr: ast.Call, scope: dict[str, str],
+    def _check_community_start_stage(self, name: str, expr: ast.Call,
+            scope: dict[str, str],
             context: str, permissions: frozenset,
             guild_only: bool, check: Any) -> str:
         self._require_permission(
@@ -5893,7 +5923,8 @@ class Checker:
                 "scheduled_event", "reason"})
         return "stage_instance"
 
-    def _check_community_stage_instance(self, name: str, expr: ast.Call, scope: dict[str, str],
+    def _check_community_stage_instance(self, name: str, expr: ast.Call,
+            scope: dict[str, str],
             context: str, permissions: frozenset,
             guild_only: bool, check: Any) -> str:
         check.require({1}, "(channel)")
@@ -5905,7 +5936,9 @@ class Checker:
         return "stage_instance"
 
     # 📌 スケジュールイベント・監査ログ・AutoMod
-    def _check_community_create_scheduled_event(self, name: str, expr: ast.Call, scope: dict[str, str],
+    def _check_community_create_scheduled_event(
+            self, name: str, expr: ast.Call,
+            scope: dict[str, str],
             context: str, permissions: frozenset,
             guild_only: bool, check: Any) -> str:
         self._require_permission(
@@ -5965,7 +5998,8 @@ class Checker:
                          ".webp"})
         return "scheduled_event"
 
-    def _check_community_list_scheduled_events(self, name: str, expr: ast.Call, scope: dict[str, str],
+    def _check_community_list_scheduled_events(self, name: str, expr: ast.Call,
+            scope: dict[str, str],
             context: str, permissions: frozenset,
             guild_only: bool, check: Any) -> str:
         check.require({1}, "(guild)")
@@ -5976,7 +6010,8 @@ class Checker:
                 "書いてください。", expr.line)
         return "list"
 
-    def _check_community_find_scheduled_event(self, name: str, expr: ast.Call, scope: dict[str, str],
+    def _check_community_find_scheduled_event(self, name: str, expr: ast.Call,
+            scope: dict[str, str],
             context: str, permissions: frozenset,
             guild_only: bool, check: Any) -> str:
         check.require({2}, "(guild, 名前かID)")
@@ -5988,7 +6023,8 @@ class Checker:
                 "形で書いてください。", expr.line)
         return "scheduled_event"
 
-    def _check_community_fetch_audit_logs(self, name: str, expr: ast.Call, scope: dict[str, str],
+    def _check_community_fetch_audit_logs(self, name: str, expr: ast.Call,
+            scope: dict[str, str],
             context: str, permissions: frozenset,
             guild_only: bool, check: Any) -> str:
         self._require_permission(
@@ -6019,7 +6055,8 @@ class Checker:
                             expr.line)
         return "list"
 
-    def _check_community_create_automod_rule(self, name: str, expr: ast.Call, scope: dict[str, str],
+    def _check_community_create_automod_rule(self, name: str, expr: ast.Call,
+            scope: dict[str, str],
             context: str, permissions: frozenset,
             guild_only: bool, check: Any) -> str:
         self._require_permission(
@@ -6083,7 +6120,8 @@ class Checker:
                             "してください。", expr.line)
         return "automod_rule"
 
-    def _check_community_list_automod_rules(self, name: str, expr: ast.Call, scope: dict[str, str],
+    def _check_community_list_automod_rules(self, name: str, expr: ast.Call,
+            scope: dict[str, str],
             context: str, permissions: frozenset,
             guild_only: bool, check: Any) -> str:
         self._require_permission(
@@ -6097,7 +6135,8 @@ class Checker:
         return "list"
 
     # 📌 絵文字・ステッカー・サウンドボード
-    def _check_community_create_emoji(self, name: str, expr: ast.Call, scope: dict[str, str],
+    def _check_community_create_emoji(self, name: str, expr: ast.Call,
+            scope: dict[str, str],
             context: str, permissions: frozenset,
             guild_only: bool, check: Any) -> str:
         self._require_permission(
@@ -6161,7 +6200,8 @@ class Checker:
             "create_soundboard_sound": "soundboard_sound",
         }[name]
 
-    def _check_community_list_emojis(self, name: str, expr: ast.Call, scope: dict[str, str],
+    def _check_community_list_emojis(self, name: str, expr: ast.Call,
+            scope: dict[str, str],
             context: str, permissions: frozenset,
             guild_only: bool, check: Any) -> str:
         check.require({1}, "(guild)")
@@ -6172,7 +6212,8 @@ class Checker:
                 expr.line)
         return "list"
 
-    def _check_community_find_emoji(self, name: str, expr: ast.Call, scope: dict[str, str],
+    def _check_community_find_emoji(self, name: str, expr: ast.Call,
+            scope: dict[str, str],
             context: str, permissions: frozenset,
             guild_only: bool, check: Any) -> str:
         check.require({2}, "(guild, 名前かID)")
@@ -6188,7 +6229,8 @@ class Checker:
         }[name]
 
     # 💡 create_role / create_channel（オプション付き）
-    def _check_community_create_channel_role(self, name: str, expr: ast.Call, scope: dict[str, str],
+    def _check_community_create_channel_role(self, name: str, expr: ast.Call,
+            scope: dict[str, str],
             context: str, permissions: frozenset,
             guild_only: bool, check: Any) -> str:
         self._require_permission(name, permissions, guild_only,
