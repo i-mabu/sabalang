@@ -15,7 +15,6 @@ from sabalang import (
     FakeScheduledEvent,
     FakeSticker,
     FakeThread,
-    FakeWebhook,
     SabaError,
     parse_source,
 )

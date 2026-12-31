@@ -14,7 +14,7 @@ from sabalang.extras import run_external_command
 from sabalang.fake import FakeChannel, FakeGuild, FakeInvite, FakeMember
 from sabalang.migrate import import_rows, load_import_rows
 from sabalang.parser import parse_source
-from sabalang.store import MemoryStore, SqliteStore
+from sabalang.store import MemoryStore
 from sabalang.tts import TextToSpeech
 
 HEADER = '''bot "x" {
