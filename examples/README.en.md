@@ -8,7 +8,7 @@ file (`<name>.test.json`) also have their expected output verified
 by `saba test examples`. The Japanese index
 ([README.md](README.md)) is the reference; where the two differ,
 the Japanese index and the Japanese manual
-([../README.ja.md](../README.ja.md)) take precedence.
+([../README.md](../README.md)) take precedence.
 
 ## How to check
 

@@ -9,7 +9,7 @@ then invite one bot to your own test server.
 
 If something does not work, see
 [Troubleshooting](TROUBLESHOOTING.md). The full
-manual is [README.ja.md](README.ja.md), which takes precedence
+manual is [README.md](README.md), which takes precedence
 where details differ.
 
 ## 1. Check Python
@@ -244,7 +244,7 @@ saba sync bot.saba
    order shown in the [sample index](examples/README.en.md)
 2. Use the syntax outline and examples in [README.md](README.md),
    then read only the feature sections you need in
-   [README.ja.md](README.ja.md), the full Japanese manual
+   [README.md](README.md), the full Japanese manual
 3. When something fails, check
    [Troubleshooting](TROUBLESHOOTING.md) and the output of
    `saba doctor bot.saba`

@@ -11,7 +11,7 @@ Start with these pages, in order:
 2. [Troubleshooting](TROUBLESHOOTING.md) — common symptoms and fixes.
 3. [Sample index](examples/README.en.md) — runnable samples in
    reading order, with difficulty, intents, and permissions.
-4. The [Japanese manual](README.ja.md) is the full reference and
+4. The [Japanese manual](README.md) is the full reference and
    takes precedence where details differ from the English guide
    ([README.md](README.md)).
 
@@ -43,7 +43,7 @@ instead of opening a public issue.
 2. [つまずき対処](TROUBLESHOOTING.ja.md) — よくある症状と直し方。
 3. [サンプル索引](examples/README.md) — 読む順番つきの実行できる
    サンプル。
-4. [README.ja.md](README.ja.md) が詳しい文法の正本です。
+4. [README.md](README.md) が詳しい文法の正本です。
 
 相談の前に、接続なしで次を確認してください。`saba doctor` は
 トークンの値を表示しません。

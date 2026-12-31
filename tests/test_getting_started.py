@@ -9,8 +9,8 @@ ROOT = Path(__file__).resolve().parent.parent
 class GettingStartedTest(unittest.TestCase):
     # 💡 初めての人が読む順番と最短手順がREADMEから辿れること
     def test_readmes_link_getting_started(self) -> None:
-        readme_ja = (ROOT / "README.ja.md").read_text(encoding="utf-8")
-        readme_en = (ROOT / "README.md").read_text(encoding="utf-8")
+        readme_ja = (ROOT / "README.md").read_text(encoding="utf-8")
+        readme_en = (ROOT / "README.en.md").read_text(encoding="utf-8")
         self.assertIn("GETTING_STARTED.ja.md", readme_ja)
         self.assertIn("TROUBLESHOOTING.ja.md", readme_ja)
         self.assertIn("GETTING_STARTED.md", readme_en)
@@ -85,7 +85,7 @@ class GettingStartedTest(unittest.TestCase):
             text = (ROOT / name).read_text(encoding="utf-8")
             for needle in ("SHA256SUMS", "pipx uninstall sabalang"):
                 self.assertIn(needle, text, f"{name}: {needle}")
-        readme_en = (ROOT / "README.md").read_text(encoding="utf-8")
+        readme_en = (ROOT / "README.en.md").read_text(encoding="utf-8")
         self.assertIn("SECURITY.md", readme_en)
         self.assertIn("SUPPORT.md", readme_en)
         # 💡 ライセンス節の後ろへ説明がはみ出していないこと
