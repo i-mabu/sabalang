@@ -1,13 +1,13 @@
 // 📌 Discord実接続（Gateway＋REST API）
 // 💡 外部依存を増やさず、.NET標準ライブラリ
-// （ClientWebSocket＋HttpClient＋System.Text.Json）だけで
-// 接続する。Discord.Netは使わない（依存の固定・監査の
-// 負担を避け、標準ライブラリで安全に配布する判断）。
+// 💡 （ClientWebSocket＋HttpClient＋System.Text.Json）だけで
+// 💡 接続する。Discord.Netは使わない（依存の固定・監査の
+// 💡 負担を避け、標準ライブラリで安全に配布する判断）。
 // 💡 安全機構: 接続先はdiscord.com系に固定し、IRからは
-// 任意のURL・ファイル・プロセスへ触れない。トークンは
-// ランタイムだけが環境変数から読み、ログへ出さない。
-// メンションは許可宣言がない限りallowed_mentionsの
-// parse=[]で無効化する。命令数上限はイベントごとに効く。
+// 💡 任意のURL・ファイル・プロセスへ触れない。トークンは
+// 💡 ランタイムだけが環境変数から読み、ログへ出さない。
+// 💡 メンションは許可宣言がない限りallowed_mentionsの
+// 💡 parse=[]で無効化する。命令数上限はイベントごとに効く。
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -2788,7 +2788,6 @@ internal sealed partial class DiscordBot : IHost
             ? parsed
             : (int?)null;
     }
-
 
     // 💡 Components V2レイアウトをDiscordのcomponents JSONにする
     // 💡 種別番号: section 9 / text 10 / thumbnail 11 /
