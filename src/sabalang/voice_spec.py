@@ -14,6 +14,7 @@ import re
 from typing import Any, Mapping
 
 from .errors import SabaError
+from .numfmt import canonical_number_text
 from .paths import AUDIO_FILE_EXTENSIONS, validate_relative_path
 
 # 📌 音声操作の一覧（この順序を文書・エラー文でも使う）
@@ -124,6 +125,8 @@ def _to_text(value: Any) -> str:
         return "true"
     if value is False:
         return "false"
+    if isinstance(value, (int, float)):
+        return canonical_number_text(value)
     return str(value)
 
 

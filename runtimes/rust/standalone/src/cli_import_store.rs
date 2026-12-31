@@ -38,9 +38,9 @@ impl ImportValue {
     // 💡 保存用JSON文字列（Python json.dumpsと同じ区切り）
     fn json_text(&self) -> String {
         match self {
-            ImportValue::Json(value) => value.to_py_text(),
+            ImportValue::Json(value) => value.to_canonical_py_text(),
             ImportValue::Blob(_) => {
-                JVal::Str(self.py_str()).to_py_text()
+                JVal::Str(self.py_str()).to_canonical_py_text()
             }
         }
     }
@@ -689,7 +689,8 @@ fn validate_import_value(
                     MAX_STORE_STRING_LENGTH
                 ));
             }
-            if json.to_py_text().chars().count() > MAX_STORE_DICT_TEXT
+            if json.to_canonical_py_text().chars().count()
+                > MAX_STORE_DICT_TEXT
             {
                 return Err(format!(
                     "store の項目 {}（辞書）が大きすぎます\

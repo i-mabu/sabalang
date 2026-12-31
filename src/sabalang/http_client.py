@@ -25,6 +25,7 @@ from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from .errors import SabaError
+from .numfmt import canonical_json_dumps
 
 # 📌 上限
 DEFAULT_TIMEOUT = 5.0
@@ -416,8 +417,8 @@ def prepare_request(method: str, url: str,
             line, filename)
     if "json" in opts:
         try:
-            body = json.dumps(
-                opts["json"], ensure_ascii=False).encode("utf-8")
+            body = canonical_json_dumps(
+                opts["json"]).encode("utf-8")
         except (TypeError, ValueError):
             raise SabaError(
                 "http の json には文字列・数値・真偽値・リスト・"

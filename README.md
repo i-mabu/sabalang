@@ -1071,7 +1071,17 @@ and similar Discord operations) stops recompilation with a
 Japanese error explaining the cause and the next step; it is never
 silently dropped, and the Python version runs that code as-is. The
 generated project's own `README.md` explains how to run it. See
-[IR.md](IR.md) for the format and coverage.
+[IR.md](IR.md) for the format and coverage. Numbers use one
+canonical notation in every runtime (the same shape as
+JavaScript's `String(number)` / `JSON.stringify(number)`):
+integral values have no decimal point (`1.0` is written `1`),
+`-0` is `0`, and exponent notation is used only for magnitudes
+of `1e21` or more, or below `1e-6` (for example `1e+21` and
+`1.5e-7`, while `0.00001` stays in fixed notation). This applies
+to `to_text`, dry-run action JSON, store/history/session/reminder
+saved values, HTTP `json` bodies, and Discord payloads. The IR
+file itself keeps its existing notation (`1.0` stays `1.0`) so
+generated IR remains byte-identical across compilers.
 
 ```bash
 saba compile examples/ir-bot.saba --out ir-bot.ir.json

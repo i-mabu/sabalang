@@ -822,7 +822,7 @@ fn migrate_sqlite_store_to_json(
         JVal::Object(pairs) => pairs.len(),
         _ => 0,
     };
-    let text = jval_sorted(&data).to_compact();
+    let text = jval_sorted(&data).to_canonical_compact();
     write_file_atomic_private(Path::new(dest), text.as_bytes())
         .map_err(|error| {
             format!("移行先 {} へ書けません: {}", dest, error)

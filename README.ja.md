@@ -3368,7 +3368,17 @@ reminder・history、Embed／ボタン／選択メニュー／投票／
 ページ送りpayload、edit_message・typing、添字代入、
 純粋な文字列・数値・レコード・リスト・日時組み込みまで
 対応しています。対応範囲と安全機構は[IR.md](IR.md)を
-参照してください。
+参照してください。数値の表記は全実行系で正準表記
+（JavaScriptの `String(number)` /
+`JSON.stringify(number)` と同じ形）にそろえます。整数値は
+小数点を付けず（`1.0` は `1`）、`-0` は `0`、指数表記は
+絶対値が `1e21` 以上か `1e-6` 未満のときだけ使います
+（例: `1e+21`、`1.5e-7`。`0.00001` は固定表記）。
+対象は `to_text`、dry-runアクションのJSON、store・履歴・
+セッション・reminderの保存値、HTTPの `json` 本文、
+Discordへのpayloadです。IRファイル自体は従来表記
+（`1.0` は `1.0` のまま）を保ち、生成IRのバイト一致を
+壊しません。
 
 ```bash
 saba compile examples/ir-bot.saba --out ir-bot.ir.json

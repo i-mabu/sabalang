@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+- 🔢 数値のJSON表記・文字列化を実行系間でそろえた。正準表記は
+  JavaScriptの `String(number)` /
+  `JSON.stringify(number)` と同じ形で、整数値は小数点なし
+  （`1.0` は `1`）、`-0` は `0`、指数表記は絶対値が
+  `1e21` 以上か `1e-6` 未満のときだけ使う（`1e+21` /
+  `1.5e-7`、`0.00001` は固定表記）。Python版が
+  dry-runアクション・store保存値等へ `1.0` / `180.0` /
+  `1e-05` と書いていた差と、Go/Rust版の `to_text` の
+  指数表記の差（`1e-05` / `0.0000001`）を解消し、
+  `to_text`・dry-runアクションJSON・store／履歴／
+  セッション／reminder保存値・HTTP `json` 本文・
+  Discord payload・import-store／migrate-store保存値を
+  Python／Go／Rustで同じ表記にした。有限でない数値は
+  JSONでは `null`。IRファイル自体は従来表記を保ち生成IRの
+  バイト一致は変わらない。`scripts/dry_run_parity.py` は
+  数値表記を吸収せず生JSONテキストで厳密比較する
+
 - 🔧 Python版・Go単体版のIR dry-runをRust単体版へそろえた。
   必須オプションは宣言した型どおりのダミー値（choices・
   数値・真偽・チャンネル・ロール・メンバー・添付等）になり、
