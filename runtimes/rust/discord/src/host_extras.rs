@@ -1,7 +1,9 @@
 // 📌 実接続ホスト拡張（メディア実ファイル・外部コマンド）
 // 💡 依存クレートを増やさず、PNG（inflate/deflate自前）・BMP・
-// 💡 GIF（先頭フレーム）を読み書きする。JPEG・WebPは寸法取得
-// 💡 （image_info）だけ対応し、画素の復号・符号化は明示エラーに
+// 💡 GIF（全フレーム）・JPEG（ベースラインDCT）・WebP
+// 💡 （VP8Lロスレス、アニメーション含む）を読み書きし、
+// 💡 埋め込みビットマップフォントで文字も描く。
+// 💡 プログレッシブJPEG・ロッシーWebP（VP8）等は明示エラーに
 // 💡 する（Python版Pillow有り・Go版標準ライブラリとの差）
 // 🔐 ファイルはBotフォルダ配下の相対パスだけ（safe_local_path）
 // 🔐 外部コマンドはbot宣言の許可リストだけをシェルなしで実行する
@@ -12,6 +14,7 @@ const MEDIA_MAX_PIXELS: usize = 16_000_000;
 const MEDIA_MAX_BYTES: usize = 25_000_000;
 
 // 💡 RGBA画像（行優先・左上原点）
+#[derive(Clone)]
 struct RgbaImage {
     width: usize,
     height: usize,
@@ -48,6 +51,58 @@ impl RgbaImage {
             self.pixels[index] = color;
         }
     }
+}
+
+// 💡 アニメーションの1フレーム（合成済み全画面と表示時間）
+#[derive(Clone)]
+struct MediaFrame {
+    image: RgbaImage,
+    delay_ms: u32,
+}
+
+// 💡 全フレーム保持の画像（静止画は1フレーム）
+#[derive(Clone)]
+struct AnimatedImage {
+    width: usize,
+    height: usize,
+    frames: Vec<MediaFrame>,
+    loop_count: Option<u16>,
+}
+
+impl AnimatedImage {
+    // 💡 静止画を1フレームのアニメーションにする
+    fn single(image: RgbaImage) -> AnimatedImage {
+        AnimatedImage {
+            width: image.width,
+            height: image.height,
+            frames: vec![MediaFrame {
+                image,
+                delay_ms: 0,
+            }],
+            loop_count: None,
+        }
+    }
+
+    // 💡 先頭フレーム
+    fn first(&self) -> &RgbaImage {
+        &self.frames[0].image
+    }
+}
+
+// 💡 フレーム数と総画素数の上限を確かめる
+fn media_check_animation(
+    frames: &[MediaFrame],
+) -> Result<(), String> {
+    let total: usize = frames
+        .iter()
+        .map(|frame| frame.image.width * frame.image.height)
+        .sum();
+    if frames.len() > 1024 || total > 32_000_000 {
+        return Err(
+            "アニメーションのフレームが多すぎます。".to_string()
+        );
+    }
+    Ok(())
 }
 
 // 💡 寸法が上限内か確かめる
@@ -1147,7 +1202,7 @@ fn bmp_encode(image: &RgbaImage) -> Vec<u8> {
     out
 }
 
-// 📌 GIF読み書き（先頭フレーム）
+// 📌 GIF読み書き（全フレーム・遅延・ループ保持）
 // 💡 GIFの寸法だけ読む
 fn gif_size(data: &[u8]) -> Option<(usize, usize)> {
     if data.len() < 10
@@ -1247,8 +1302,8 @@ fn gif_lzw_decode(
     Ok(out)
 }
 
-// 💡 GIFをRGBAへ復号する（アニメーションは先頭フレームだけ）
-fn gif_decode(data: &[u8]) -> Result<RgbaImage, String> {
+// 💡 GIFを全フレーム復号する（処分方法を反映して合成済みで返す）
+fn gif_decode_all(data: &[u8]) -> Result<AnimatedImage, String> {
     let bad = || "GIF ファイルが読めませんでした。".to_string();
     let (width, height) = gif_size(data).ok_or_else(bad)?;
     media_check_dims(width, height)?;
@@ -1264,16 +1319,23 @@ fn gif_decode(data: &[u8]) -> Result<RgbaImage, String> {
         }
         pos += count * 3;
     }
+    // 💡 次フレームへ効く図形制御（遅延・処分・透明色）
+    let mut delay_ms = 0u32;
+    let mut disposal = 0u8;
     let mut transparent: Option<usize> = None;
+    let mut loop_count: Option<u16> = None;
     let mut canvas = RgbaImage::filled(width, height, [0, 0, 0, 0]);
-    let mut frames = 0usize;
+    let mut previous_canvas: Option<RgbaImage> = None;
+    let mut pending_disposal: Option<(u8, usize, usize, usize, usize)> =
+        None;
+    let mut frames: Vec<MediaFrame> = Vec::new();
     while pos < data.len() {
         match data[pos] {
             0x3b => break,
             0x21 => {
-                // 💡 拡張ブロック（図形制御で透明色を読む）
                 let label = *data.get(pos + 1).ok_or_else(bad)?;
                 pos += 2;
+                let mut first_block = true;
                 loop {
                     let size =
                         *data.get(pos).ok_or_else(bad)? as usize;
@@ -1283,14 +1345,65 @@ fn gif_decode(data: &[u8]) -> Result<RgbaImage, String> {
                     }
                     let block =
                         data.get(pos..pos + size).ok_or_else(bad)?;
-                    if label == 0xf9 && size >= 4 && block[0] & 1 != 0
+                    if label == 0xf9 && size >= 4 {
+                        disposal = (block[0] >> 2) & 0x07;
+                        delay_ms = u16::from_le_bytes([
+                            block[1], block[2],
+                        ]) as u32
+                            * 10;
+                        transparent = if block[0] & 1 != 0 {
+                            Some(block[3] as usize)
+                        } else {
+                            None
+                        };
+                    } else if label == 0xff
+                        && first_block
+                        && size >= 11
+                        && (&block[..8] == b"NETSCAPE"
+                            || &block[..8] == b"ANIMEXTS")
                     {
-                        transparent = Some(block[3] as usize);
+                        // 💡 繰り返し回数は次の副ブロックで読む
+                        loop_count = Some(0);
+                    } else if label == 0xff
+                        && loop_count == Some(0)
+                        && size >= 3
+                        && block[0] == 1
+                    {
+                        loop_count = Some(u16::from_le_bytes([
+                            block[1], block[2],
+                        ]));
                     }
+                    first_block = false;
                     pos += size;
                 }
             }
             0x2c => {
+                // 💡 前フレームの処分を反映してから描く
+                if let Some((method, left, top, w, h)) =
+                    pending_disposal.take()
+                {
+                    match method {
+                        2 => {
+                            for y in top..top + h {
+                                for x in left..left + w {
+                                    canvas.set(
+                                        x as i64,
+                                        y as i64,
+                                        [0, 0, 0, 0],
+                                    );
+                                }
+                            }
+                        }
+                        3 => {
+                            if let Some(saved) =
+                                previous_canvas.take()
+                            {
+                                canvas = saved;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 let header =
                     data.get(pos + 1..pos + 10).ok_or_else(bad)?;
                 let left =
@@ -1345,6 +1458,9 @@ fn gif_decode(data: &[u8]) -> Result<RgbaImage, String> {
                 if indices.len() < frame_w * frame_h {
                     return Err(bad());
                 }
+                if disposal == 3 {
+                    previous_canvas = Some(canvas.clone());
+                }
                 // 💡 インタレース行順を戻す
                 let row_order: Vec<usize> =
                     if frame_packed & 0x40 != 0 {
@@ -1383,22 +1499,40 @@ fn gif_decode(data: &[u8]) -> Result<RgbaImage, String> {
                         );
                     }
                 }
-                frames += 1;
-                // 💡 先頭フレームだけ使う
-                break;
+                frames.push(MediaFrame {
+                    image: canvas.clone(),
+                    delay_ms,
+                });
+                media_check_animation(&frames)?;
+                pending_disposal =
+                    Some((disposal, left, top, frame_w, frame_h));
+                // 💡 図形制御は次フレーム用に初期化する
+                delay_ms = 0;
+                disposal = 0;
+                transparent = None;
             }
             _ => return Err(bad()),
         }
     }
-    if frames == 0 {
+    if frames.is_empty() {
         return Err(bad());
     }
-    Ok(canvas)
+    Ok(AnimatedImage {
+        width,
+        height,
+        frames,
+        loop_count,
+    })
 }
 
-// 💡 RGBA画像をGIFへ符号化する（256色へ減色、半透明は不透明化）
-fn gif_encode(image: &RgbaImage) -> Vec<u8> {
-    // 💡 色が256色以内ならそのまま、超えたら3-3-2bitへ減色する
+// 💡 GIFをRGBAへ復号する（先頭フレーム）
+fn gif_decode(data: &[u8]) -> Result<RgbaImage, String> {
+    Ok(gif_decode_all(data)?.frames.remove(0).image)
+}
+
+// 💡 RGBA画像を256色パレットと索引列へ減色する
+// 💡 半透明は透明枠へ寄せ、不透明色が256色を超えたら3-3-2bit格子
+fn gif_quantize(image: &RgbaImage) -> (Vec<[u8; 3]>, Vec<u8>, bool) {
     let mut palette: Vec<[u8; 3]> = Vec::new();
     let mut exact: HashMap<[u8; 3], u8> = HashMap::new();
     let has_transparent =
@@ -1466,17 +1600,21 @@ fn gif_encode(image: &RgbaImage) -> Vec<u8> {
     while palette.len() < 256 {
         palette.push([0, 0, 0]);
     }
-    // 💡 LZW符号化（最小コード8bit）
+    (palette, indices, has_transparent)
+}
+
+// 💡 索引列をGIFのLZW列へ符号化する（最小コード8bit）
+fn gif_lzw_encode(indices: &[u8]) -> Vec<u8> {
     let mut compressed: Vec<u8> = Vec::new();
     let (mut current, mut used) = (0u32, 0u32);
     let mut code_size = 9u32;
     let mut table: HashMap<(u16, u8), u16> = HashMap::new();
     let mut next_code = 258u16;
     let write_code = |code: u16,
-                          size: u32,
-                          compressed: &mut Vec<u8>,
-                          current: &mut u32,
-                          used: &mut u32| {
+                      size: u32,
+                      compressed: &mut Vec<u8>,
+                      current: &mut u32,
+                      used: &mut u32| {
         *current |= (code as u32) << *used;
         *used += size;
         while *used >= 8 {
@@ -1546,34 +1684,86 @@ fn gif_encode(image: &RgbaImage) -> Vec<u8> {
     if used > 0 {
         compressed.push((current & 0xff) as u8);
     }
+    compressed
+}
+
+// 💡 アニメーションGIFへ符号化する（全フレーム・遅延・ループ）
+fn gif_encode_animated(animation: &AnimatedImage) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(b"GIF89a");
-    out.extend_from_slice(&(image.width as u16).to_le_bytes());
-    out.extend_from_slice(&(image.height as u16).to_le_bytes());
-    out.extend_from_slice(&[0xf7, 0, 0]);
-    for rgb in &palette {
-        out.extend_from_slice(rgb);
+    out.extend_from_slice(&(animation.width as u16).to_le_bytes());
+    out.extend_from_slice(&(animation.height as u16).to_le_bytes());
+    // 💡 全体パレットは持たず、フレームごとの局所パレットを使う
+    out.extend_from_slice(&[0x70, 0, 0]);
+    if animation.frames.len() > 1 {
+        if let Some(loop_count) = animation.loop_count {
+            out.extend_from_slice(b"\x21\xff\x0bNETSCAPE2.0\x03\x01");
+            out.extend_from_slice(&loop_count.to_le_bytes());
+            out.push(0);
+        }
     }
-    if has_transparent {
-        out.extend_from_slice(&[0x21, 0xf9, 4, 1, 0, 0, 0, 0]);
+    for frame in &animation.frames {
+        let (palette, indices, has_transparent) =
+            gif_quantize(&frame.image);
+        // 💡 図形制御（遅延・透明・処分）
+        // 💡 合成済み全画面フレームなので、透明があれば背景へ戻す
+        let disposal: u8 = if has_transparent { 2 } else { 1 };
+        let delay_cs =
+            ((frame.delay_ms + 5) / 10).min(u16::MAX as u32) as u16;
+        out.extend_from_slice(&[
+            0x21,
+            0xf9,
+            4,
+            (disposal << 2) | u8::from(has_transparent),
+        ]);
+        out.extend_from_slice(&delay_cs.to_le_bytes());
+        out.extend_from_slice(&[0, 0]);
+        out.push(0x2c);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(
+            &(frame.image.width as u16).to_le_bytes(),
+        );
+        out.extend_from_slice(
+            &(frame.image.height as u16).to_le_bytes(),
+        );
+        out.push(0x87);
+        for rgb in &palette {
+            out.extend_from_slice(rgb);
+        }
+        out.push(8);
+        let compressed = gif_lzw_encode(&indices);
+        for chunk in compressed.chunks(255) {
+            out.push(chunk.len() as u8);
+            out.extend_from_slice(chunk);
+        }
+        out.push(0);
     }
-    out.push(0x2c);
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&(image.width as u16).to_le_bytes());
-    out.extend_from_slice(&(image.height as u16).to_le_bytes());
-    out.push(0);
-    out.push(8);
-    for chunk in compressed.chunks(255) {
-        out.push(chunk.len() as u8);
-        out.extend_from_slice(chunk);
-    }
-    out.push(0);
     out.push(0x3b);
     out
 }
 
-// 📌 JPEG・WebPの寸法だけ読む（画素復号は未対応）
+// 💡 RGBA画像をGIFへ符号化する（256色へ減色、半透明は透明化）
+fn gif_encode(image: &RgbaImage) -> Vec<u8> {
+    gif_encode_animated(&AnimatedImage::single(image.clone()))
+}
+
+// 📌 JPEG読み書き（ベースラインDCT自前コーデック）
+// 💡 復号はSOF0/SOF1（8bit・Huffman）の逐次DCTに対応し、
+// 💡 グレースケール・YCbCr・RGB・CMYK/YCCK、任意の標本化率、
+// 💡 リスタートマーカーを読む。プログレッシブ（SOF2）・算術符号・
+// 💡 ロスレス・12bitは明示エラーにする
+// 💡 符号化は品質90・4:2:0のベースラインで、alphaは落とす
+// 💡 （Python版のconvert("RGB")と同じ）
+
+// 💡 JPEGのジグザグ走査順
+const JPEG_ZIGZAG: [usize; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19,
+    26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42,
+    49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
+    52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+];
+
 // 💡 JPEGのSOFから寸法を読む
 fn jpeg_size(data: &[u8]) -> Option<(usize, usize)> {
     if data.len() < 4 || !data.starts_with(&[0xff, 0xd8]) {
@@ -1619,6 +1809,1217 @@ fn jpeg_size(data: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
+// 💡 JPEG用Huffman表（正準符号）
+#[derive(Clone)]
+struct JpegHuff {
+    counts: [u16; 16],
+    symbols: Vec<u8>,
+    min_code: [i32; 16],
+    max_code: [i32; 16],
+    value_ptr: [usize; 16],
+}
+
+impl JpegHuff {
+    // 💡 コード長ごとの個数と記号列から表を作る
+    fn new(counts: [u16; 16], symbols: Vec<u8>) -> JpegHuff {
+        let mut min_code = [0i32; 16];
+        let mut max_code = [-1i32; 16];
+        let mut value_ptr = [0usize; 16];
+        let (mut code, mut index) = (0i32, 0usize);
+        for len in 0..16 {
+            if counts[len] > 0 {
+                value_ptr[len] = index;
+                min_code[len] = code;
+                index += counts[len] as usize;
+                code += counts[len] as i32;
+                max_code[len] = code - 1;
+            }
+            code <<= 1;
+        }
+        JpegHuff {
+            counts,
+            symbols,
+            min_code,
+            max_code,
+            value_ptr,
+        }
+    }
+
+    // 💡 符号化用の記号→(コード,長さ)表を作る
+    fn encode_table(&self) -> [(u32, u32); 256] {
+        let mut table = [(0u32, 0u32); 256];
+        let (mut code, mut index) = (0u32, 0usize);
+        for len in 0..16 {
+            for _ in 0..self.counts[len] {
+                table[self.symbols[index] as usize] =
+                    (code, len as u32 + 1);
+                code += 1;
+                index += 1;
+            }
+            code <<= 1;
+        }
+        table
+    }
+}
+
+// 💡 JPEGエントロピー列のビット読み手（FF00詰めとマーカー処理）
+struct JpegBitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    acc: u32,
+    bits: u32,
+    marker: Option<u8>,
+}
+
+impl<'a> JpegBitReader<'a> {
+    // 💡 読み手を作る
+    fn new(data: &'a [u8], pos: usize) -> JpegBitReader<'a> {
+        JpegBitReader {
+            data,
+            pos,
+            acc: 0,
+            bits: 0,
+            marker: None,
+        }
+    }
+
+    // 💡 1ビット読む（マーカー到達後は1で埋める）
+    fn bit(&mut self) -> u32 {
+        if self.bits == 0 {
+            self.acc = 0xff;
+            self.bits = 8;
+            if self.marker.is_none() && self.pos < self.data.len() {
+                let byte = self.data[self.pos];
+                if byte == 0xff {
+                    // 💡 FFの連続は詰め物として読み飛ばす
+                    let mut next = self.pos + 1;
+                    while next < self.data.len()
+                        && self.data[next] == 0xff
+                    {
+                        next += 1;
+                    }
+                    if next < self.data.len() {
+                        let marker = self.data[next];
+                        if marker == 0 {
+                            self.pos = next + 1;
+                        } else {
+                            self.marker = Some(marker);
+                            self.pos = next + 1;
+                            return 1;
+                        }
+                    } else {
+                        self.pos = next;
+                    }
+                } else {
+                    self.acc = byte as u32;
+                    self.pos += 1;
+                }
+            }
+        }
+        self.bits -= 1;
+        (self.acc >> self.bits) & 1
+    }
+
+    // 💡 nビットを符号なしで読む
+    fn receive(&mut self, count: u32) -> i32 {
+        let mut value = 0i32;
+        for _ in 0..count {
+            value = (value << 1) | self.bit() as i32;
+        }
+        value
+    }
+
+    // 💡 Huffman記号を1つ読む
+    fn decode(&mut self, table: &JpegHuff) -> Option<u8> {
+        let mut code = self.bit() as i32;
+        for len in 0..16 {
+            if table.max_code[len] >= 0
+                && code <= table.max_code[len]
+            {
+                let index = table.value_ptr[len]
+                    + (code - table.min_code[len]) as usize;
+                return table.symbols.get(index).copied();
+            }
+            code = (code << 1) | self.bit() as i32;
+        }
+        None
+    }
+
+    // 💡 リスタート境界でマーカーを確かめてビット位置を捨てる
+    fn restart(&mut self, expected: u8) -> Result<(), String> {
+        self.bits = 0;
+        if self.marker.is_none() {
+            // 💡 まだ読んでいないマーカーを探す
+            while self.pos + 1 < self.data.len() {
+                if self.data[self.pos] == 0xff
+                    && self.data[self.pos + 1] != 0
+                    && self.data[self.pos + 1] != 0xff
+                {
+                    self.marker = Some(self.data[self.pos + 1]);
+                    self.pos += 2;
+                    break;
+                }
+                self.pos += 1;
+            }
+        }
+        match self.marker.take() {
+            Some(marker) if marker == expected => Ok(()),
+            _ => Err("JPEG ファイルが壊れています。".to_string()),
+        }
+    }
+}
+
+// 💡 JPEGの成分1つ分
+struct JpegComponent {
+    id: u8,
+    h: usize,
+    v: usize,
+    quant: usize,
+    dc_table: usize,
+    ac_table: usize,
+    dc_pred: i32,
+    sample_w: usize,
+    sample_h: usize,
+    plane_w: usize,
+    plane: Vec<u8>,
+}
+
+// 💡 逆DCTの余弦表
+fn jpeg_cos_table() -> [[f64; 8]; 8] {
+    let mut table = [[0.0f64; 8]; 8];
+    for (u, row) in table.iter_mut().enumerate() {
+        for (x, slot) in row.iter_mut().enumerate() {
+            *slot = ((2 * x + 1) as f64 * u as f64
+                * std::f64::consts::PI
+                / 16.0)
+                .cos();
+        }
+    }
+    table
+}
+
+// 💡 8x8ブロックを逆DCTして成分面へ書く
+fn jpeg_idct_block(
+    coeffs: &[i32; 64],
+    cos: &[[f64; 8]; 8],
+    plane: &mut [u8],
+    plane_w: usize,
+    block_x: usize,
+    block_y: usize,
+) {
+    // 💡 行方向の1次元逆DCT
+    let mut tmp = [0.0f64; 64];
+    for y in 0..8 {
+        for x in 0..8 {
+            let mut sum = 0.0;
+            for u in 0..8 {
+                let cu = if u == 0 {
+                    std::f64::consts::FRAC_1_SQRT_2
+                } else {
+                    1.0
+                };
+                sum += cu * coeffs[y * 8 + u] as f64 * cos[u][x];
+            }
+            tmp[y * 8 + x] = sum * 0.5;
+        }
+    }
+    // 💡 列方向の1次元逆DCTとレベルシフト
+    for y in 0..8 {
+        for x in 0..8 {
+            let mut sum = 0.0;
+            for v in 0..8 {
+                let cv = if v == 0 {
+                    std::f64::consts::FRAC_1_SQRT_2
+                } else {
+                    1.0
+                };
+                sum += cv * tmp[v * 8 + x] * cos[v][y];
+            }
+            let value = (sum * 0.5 + 128.0).round();
+            let px = block_x * 8 + x;
+            let py = block_y * 8 + y;
+            if px < plane_w {
+                plane[py * plane_w + px] =
+                    value.clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+// 💡 ブロック1つ分の係数を復号する
+#[allow(clippy::too_many_arguments)]
+fn jpeg_decode_block(
+    reader: &mut JpegBitReader,
+    dc: &JpegHuff,
+    ac: &JpegHuff,
+    quant: &[i32; 64],
+    dc_pred: &mut i32,
+    coeffs: &mut [i32; 64],
+) -> Result<(), String> {
+    let bad = || "JPEG ファイルが壊れています。".to_string();
+    *coeffs = [0; 64];
+    let size = reader.decode(dc).ok_or_else(bad)? as u32;
+    if size > 15 {
+        return Err(bad());
+    }
+    let diff = if size == 0 {
+        0
+    } else {
+        let value = reader.receive(size);
+        if value < (1 << (size - 1)) {
+            value - ((1 << size) - 1)
+        } else {
+            value
+        }
+    };
+    *dc_pred += diff;
+    coeffs[0] = *dc_pred * quant[0];
+    let mut index = 1usize;
+    while index < 64 {
+        let run_size = reader.decode(ac).ok_or_else(bad)?;
+        let run = (run_size >> 4) as usize;
+        let size = (run_size & 0x0f) as u32;
+        if size == 0 {
+            if run != 15 {
+                break;
+            }
+            index += 16;
+            continue;
+        }
+        index += run;
+        if index >= 64 || size > 15 {
+            return Err(bad());
+        }
+        let value = reader.receive(size);
+        let value = if value < (1 << (size - 1)) {
+            value - ((1 << size) - 1)
+        } else {
+            value
+        };
+        coeffs[JPEG_ZIGZAG[index]] =
+            value * quant[JPEG_ZIGZAG[index]];
+        index += 1;
+    }
+    Ok(())
+}
+
+// 💡 成分面を双線形補間で標本化する
+fn jpeg_sample(
+    component: &JpegComponent,
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+) -> f64 {
+    let sample_w = component.sample_w;
+    let sample_h = component.sample_h;
+    let fx = (x as f64 + 0.5) * component.sample_w as f64
+        / width as f64
+        - 0.5;
+    let fy = (y as f64 + 0.5) * component.sample_h as f64
+        / height as f64
+        - 0.5;
+    let x0 = fx.floor().clamp(0.0, (sample_w - 1) as f64) as usize;
+    let y0 = fy.floor().clamp(0.0, (sample_h - 1) as f64) as usize;
+    let x1 = (x0 + 1).min(sample_w - 1);
+    let y1 = (y0 + 1).min(sample_h - 1);
+    let tx = (fx - x0 as f64).clamp(0.0, 1.0);
+    let ty = (fy - y0 as f64).clamp(0.0, 1.0);
+    let at = |px: usize, py: usize| {
+        component.plane[py * component.plane_w + px] as f64
+    };
+    (at(x0, y0) * (1.0 - tx) + at(x1, y0) * tx) * (1.0 - ty)
+        + (at(x0, y1) * (1.0 - tx) + at(x1, y1) * tx) * ty
+}
+
+// 💡 JPEGをRGBAへ復号する（ベースラインDCT）
+fn jpeg_decode(data: &[u8]) -> Result<RgbaImage, String> {
+    let bad = || "JPEG ファイルが読めませんでした。".to_string();
+    if !data.starts_with(&[0xff, 0xd8]) {
+        return Err(bad());
+    }
+    let mut quant_tables: [Option<[i32; 64]>; 4] = [None; 4];
+    let mut dc_tables: [Option<JpegHuff>; 4] =
+        [None, None, None, None];
+    let mut ac_tables: [Option<JpegHuff>; 4] =
+        [None, None, None, None];
+    let mut restart_interval = 0usize;
+    let mut adobe_transform: Option<u8> = None;
+    let mut frame: Option<(usize, usize, Vec<JpegComponent>)> =
+        None;
+    let mut pos = 2usize;
+    loop {
+        // 💡 マーカーを探す（詰め物のFFは読み飛ばす）
+        if pos + 1 >= data.len() || data[pos] != 0xff {
+            return Err(bad());
+        }
+        let mut marker = data[pos + 1];
+        while marker == 0xff {
+            pos += 1;
+            if pos + 1 >= data.len() {
+                return Err(bad());
+            }
+            marker = data[pos + 1];
+        }
+        pos += 2;
+        match marker {
+            0xd9 => return Err(bad()),
+            0x01 | 0xd0..=0xd8 => continue,
+            0xda => {
+                // 💡 SOS: スキャン開始。ここからエントロピー列を読む
+                let (width, height, mut components) =
+                    frame.take().ok_or_else(bad)?;
+                let length = u16::from_be_bytes([
+                    *data.get(pos).ok_or_else(bad)?,
+                    *data.get(pos + 1).ok_or_else(bad)?,
+                ]) as usize;
+                let header = data
+                    .get(pos + 2..pos + length)
+                    .ok_or_else(bad)?;
+                let scan_count =
+                    *header.first().ok_or_else(bad)? as usize;
+                if scan_count == 0
+                    || scan_count > components.len()
+                    || header.len() < 1 + scan_count * 2 + 3
+                {
+                    return Err(bad());
+                }
+                let mut scan: Vec<usize> = Vec::new();
+                for index in 0..scan_count {
+                    let id = header[1 + index * 2];
+                    let tables = header[2 + index * 2];
+                    let component = components
+                        .iter_mut()
+                        .find(|c| c.id == id)
+                        .ok_or_else(bad)?;
+                    component.dc_table = (tables >> 4) as usize;
+                    component.ac_table = (tables & 0x0f) as usize;
+                    scan.push(
+                        components
+                            .iter()
+                            .position(|c| c.id == id)
+                            .ok_or_else(bad)?,
+                    );
+                }
+                let tail = &header[1 + scan_count * 2..];
+                if tail[0] != 0 || tail[1] != 63 || tail[2] != 0 {
+                    return Err(
+                        "このJPEGは加工できません\
+                         （逐次DCT以外）。PNG・GIF・BMPへ変換するか、\
+                         Python版（Pillow）を使ってください。"
+                            .to_string(),
+                    );
+                }
+                let cos = jpeg_cos_table();
+                let mut reader =
+                    JpegBitReader::new(data, pos + length);
+                let h_max = components
+                    .iter()
+                    .map(|c| c.h)
+                    .max()
+                    .unwrap_or(1);
+                let v_max = components
+                    .iter()
+                    .map(|c| c.v)
+                    .max()
+                    .unwrap_or(1);
+                // 💡 MCU（非インターリーブ時はブロック）の並びを作る
+                let mut units: Vec<Vec<(usize, usize, usize)>> =
+                    Vec::new();
+                if scan.len() == 1 {
+                    let index = scan[0];
+                    let component = &components[index];
+                    let blocks_x =
+                        component.sample_w.div_ceil(8);
+                    let blocks_y =
+                        component.sample_h.div_ceil(8);
+                    for by in 0..blocks_y {
+                        for bx in 0..blocks_x {
+                            units.push(vec![(index, bx, by)]);
+                        }
+                    }
+                } else {
+                    let mcus_x = width.div_ceil(h_max * 8);
+                    let mcus_y = height.div_ceil(v_max * 8);
+                    for my in 0..mcus_y {
+                        for mx in 0..mcus_x {
+                            let mut unit = Vec::new();
+                            for &index in &scan {
+                                let component = &components[index];
+                                for by in 0..component.v {
+                                    for bx in 0..component.h {
+                                        unit.push((
+                                            index,
+                                            mx * component.h + bx,
+                                            my * component.v + by,
+                                        ));
+                                    }
+                                }
+                            }
+                            units.push(unit);
+                        }
+                    }
+                }
+                let mut coeffs = [0i32; 64];
+                for (unit_index, unit) in units.iter().enumerate() {
+                    if restart_interval > 0
+                        && unit_index > 0
+                        && unit_index % restart_interval == 0
+                    {
+                        let expected = 0xd0
+                            + ((unit_index / restart_interval - 1)
+                                % 8) as u8;
+                        reader.restart(expected)?;
+                        for component in components.iter_mut() {
+                            component.dc_pred = 0;
+                        }
+                    }
+                    for &(index, bx, by) in unit {
+                        let (dc_index, ac_index, quant_index) = {
+                            let component = &components[index];
+                            (
+                                component.dc_table,
+                                component.ac_table,
+                                component.quant,
+                            )
+                        };
+                        let dc = dc_tables
+                            .get(dc_index)
+                            .and_then(|t| t.as_ref())
+                            .ok_or_else(bad)?;
+                        let ac = ac_tables
+                            .get(ac_index)
+                            .and_then(|t| t.as_ref())
+                            .ok_or_else(bad)?;
+                        let quant = quant_tables
+                            .get(quant_index)
+                            .and_then(|t| t.as_ref())
+                            .ok_or_else(bad)?;
+                        let component = &mut components[index];
+                        jpeg_decode_block(
+                            &mut reader,
+                            dc,
+                            ac,
+                            quant,
+                            &mut component.dc_pred,
+                            &mut coeffs,
+                        )?;
+                        let plane_w = component.plane_w;
+                        jpeg_idct_block(
+                            &coeffs,
+                            &cos,
+                            &mut component.plane,
+                            plane_w,
+                            bx,
+                            by,
+                        );
+                    }
+                }
+                if let Some(marker) = reader.marker {
+                    if marker != 0xd9 && !(0xd0..=0xd7).contains(&marker)
+                    {
+                        return Err(bad());
+                    }
+                }
+                // 💡 色変換してRGBAへ
+                let mut image = RgbaImage::filled(
+                    width,
+                    height,
+                    [0, 0, 0, 255],
+                );
+                let ids: Vec<u8> =
+                    components.iter().map(|c| c.id).collect();
+                for y in 0..height {
+                    for x in 0..width {
+                        let sample = |index: usize| {
+                            jpeg_sample(
+                                &components[index],
+                                x,
+                                y,
+                                width,
+                                height,
+                            )
+                        };
+                        let clamp = |value: f64| {
+                            value.round().clamp(0.0, 255.0) as u8
+                        };
+                        let pixel = match components.len() {
+                            1 => {
+                                let gray = clamp(sample(0));
+                                [gray, gray, gray, 255]
+                            }
+                            3 => {
+                                let (a, b, c) =
+                                    (sample(0), sample(1), sample(2));
+                                if adobe_transform == Some(0)
+                                    || ids == [b'R', b'G', b'B']
+                                {
+                                    [
+                                        clamp(a),
+                                        clamp(b),
+                                        clamp(c),
+                                        255,
+                                    ]
+                                } else {
+                                    [
+                                        clamp(
+                                            a + 1.402 * (c - 128.0),
+                                        ),
+                                        clamp(
+                                            a - 0.34414 * (b - 128.0)
+                                                - 0.71414
+                                                    * (c - 128.0),
+                                        ),
+                                        clamp(
+                                            a + 1.772 * (b - 128.0),
+                                        ),
+                                        255,
+                                    ]
+                                }
+                            }
+                            4 => {
+                                let (a, b, c, k) = (
+                                    sample(0),
+                                    sample(1),
+                                    sample(2),
+                                    sample(3),
+                                );
+                                if adobe_transform == Some(2) {
+                                    // 💡 YCCK: YCbCrへ戻してからKを掛ける
+                                    let r = a + 1.402 * (c - 128.0);
+                                    let g = a
+                                        - 0.34414 * (b - 128.0)
+                                        - 0.71414 * (c - 128.0);
+                                    let bl =
+                                        a + 1.772 * (b - 128.0);
+                                    [
+                                        clamp(r * k / 255.0),
+                                        clamp(g * k / 255.0),
+                                        clamp(bl * k / 255.0),
+                                        255,
+                                    ]
+                                } else {
+                                    // 💡 CMYK（Adobe形式は反転して格納）
+                                    let (c, m, yv, k) =
+                                        if adobe_transform
+                                            == Some(0)
+                                        {
+                                            (
+                                                255.0 - a,
+                                                255.0 - b,
+                                                255.0 - c,
+                                                255.0 - k,
+                                            )
+                                        } else {
+                                            (a, b, c, k)
+                                        };
+                                    [
+                                        clamp(
+                                            (255.0 - c)
+                                                * (255.0 - k)
+                                                / 255.0,
+                                        ),
+                                        clamp(
+                                            (255.0 - m)
+                                                * (255.0 - k)
+                                                / 255.0,
+                                        ),
+                                        clamp(
+                                            (255.0 - yv)
+                                                * (255.0 - k)
+                                                / 255.0,
+                                        ),
+                                        255,
+                                    ]
+                                }
+                            }
+                            _ => return Err(bad()),
+                        };
+                        image.set(x as i64, y as i64, pixel);
+                    }
+                }
+                return Ok(image);
+            }
+            _ => {
+                let length = u16::from_be_bytes([
+                    *data.get(pos).ok_or_else(bad)?,
+                    *data.get(pos + 1).ok_or_else(bad)?,
+                ]) as usize;
+                if length < 2 || pos + length > data.len() {
+                    return Err(bad());
+                }
+                let body = &data[pos + 2..pos + length];
+                match marker {
+                    0xdb => {
+                        // 💡 DQT（量子化表、8bit/16bit）
+                        let mut at = 0usize;
+                        while at < body.len() {
+                            let info = body[at];
+                            at += 1;
+                            let precision = info >> 4;
+                            let id = (info & 0x0f) as usize;
+                            if id >= 4 {
+                                return Err(bad());
+                            }
+                            let mut table = [0i32; 64];
+                            for slot in table.iter_mut() {
+                                *slot = if precision == 0 {
+                                    let value = *body
+                                        .get(at)
+                                        .ok_or_else(bad)?
+                                        as i32;
+                                    at += 1;
+                                    value
+                                } else if precision == 1 {
+                                    let value = u16::from_be_bytes([
+                                        *body.get(at).ok_or_else(bad)?,
+                                        *body
+                                            .get(at + 1)
+                                            .ok_or_else(bad)?,
+                                    ]) as i32;
+                                    at += 2;
+                                    value
+                                } else {
+                                    return Err(bad());
+                                };
+                            }
+                            // 💡 表はジグザグ順で格納されている
+                            let mut ordered = [0i32; 64];
+                            for (index, value) in
+                                table.iter().enumerate()
+                            {
+                                ordered[JPEG_ZIGZAG[index]] = *value;
+                            }
+                            quant_tables[id] = Some(ordered);
+                        }
+                    }
+                    0xc4 => {
+                        // 💡 DHT（Huffman表）
+                        let mut at = 0usize;
+                        while at < body.len() {
+                            let info = body[at];
+                            at += 1;
+                            let class = info >> 4;
+                            let id = (info & 0x0f) as usize;
+                            if id >= 4 || class > 1 {
+                                return Err(bad());
+                            }
+                            let mut counts = [0u16; 16];
+                            let mut total = 0usize;
+                            for count in counts.iter_mut() {
+                                *count = *body
+                                    .get(at)
+                                    .ok_or_else(bad)?
+                                    as u16;
+                                total += *count as usize;
+                                at += 1;
+                            }
+                            if total > 256
+                                || at + total > body.len()
+                            {
+                                return Err(bad());
+                            }
+                            let symbols =
+                                body[at..at + total].to_vec();
+                            at += total;
+                            let table =
+                                JpegHuff::new(counts, symbols);
+                            if class == 0 {
+                                dc_tables[id] = Some(table);
+                            } else {
+                                ac_tables[id] = Some(table);
+                            }
+                        }
+                    }
+                    0xdd => {
+                        // 💡 DRI（リスタート間隔）
+                        if body.len() >= 2 {
+                            restart_interval =
+                                u16::from_be_bytes([body[0], body[1]])
+                                    as usize;
+                        }
+                    }
+                    0xee => {
+                        // 💡 APP14（Adobeの色変換方式）
+                        if body.len() >= 12
+                            && &body[..5] == b"Adobe"
+                        {
+                            adobe_transform = Some(body[11]);
+                        }
+                    }
+                    0xc0 | 0xc1 => {
+                        // 💡 SOF0/SOF1（ベースライン/拡張逐次・Huffman）
+                        if body.len() < 6 {
+                            return Err(bad());
+                        }
+                        let precision = body[0];
+                        if precision != 8 {
+                            return Err(format!(
+                                "このJPEGは加工できません\
+                                 （{}bit）。PNG・GIF・BMPへ変換するか、\
+                                 Python版（Pillow）を使ってください。",
+                                precision
+                            ));
+                        }
+                        let height = u16::from_be_bytes([
+                            body[1], body[2],
+                        ]) as usize;
+                        let width = u16::from_be_bytes([
+                            body[3], body[4],
+                        ]) as usize;
+                        media_check_dims(width, height)?;
+                        let count = body[5] as usize;
+                        if !(1..=4).contains(&count)
+                            || body.len() < 6 + count * 3
+                        {
+                            return Err(bad());
+                        }
+                        let mut raw: Vec<(u8, usize, usize, usize)> =
+                            Vec::new();
+                        for index in 0..count {
+                            let at = 6 + index * 3;
+                            let sampling = body[at + 1];
+                            let (h, v) = (
+                                (sampling >> 4) as usize,
+                                (sampling & 0x0f) as usize,
+                            );
+                            if !(1..=4).contains(&h)
+                                || !(1..=4).contains(&v)
+                            {
+                                return Err(bad());
+                            }
+                            raw.push((
+                                body[at],
+                                h,
+                                v,
+                                body[at + 2] as usize,
+                            ));
+                        }
+                        let h_max =
+                            raw.iter().map(|c| c.1).max().unwrap();
+                        let v_max =
+                            raw.iter().map(|c| c.2).max().unwrap();
+                        let components = raw
+                            .into_iter()
+                            .map(|(id, h, v, quant)| {
+                                let sample_w = (width * h)
+                                    .div_ceil(h_max);
+                                let sample_h = (height * v)
+                                    .div_ceil(v_max);
+                                let plane_w =
+                                    sample_w.div_ceil(8) * 8;
+                                let plane_h =
+                                    sample_h.div_ceil(8) * 8;
+                                JpegComponent {
+                                    id,
+                                    h,
+                                    v,
+                                    quant,
+                                    dc_table: 0,
+                                    ac_table: 0,
+                                    dc_pred: 0,
+                                    sample_w,
+                                    sample_h,
+                                    plane_w,
+                                    plane: vec![
+                                        0;
+                                        plane_w * plane_h
+                                    ],
+                                }
+                            })
+                            .collect();
+                        frame = Some((width, height, components));
+                    }
+                    0xc2 => {
+                        return Err(
+                            "プログレッシブJPEGは加工できません。\
+                             PNG・GIF・BMPへ変換するか、Python版\
+                             （Pillow）を使ってください。"
+                                .to_string(),
+                        );
+                    }
+                    0xc3 | 0xc5 | 0xc6 | 0xc7 | 0xc9 | 0xca | 0xcb
+                    | 0xcd | 0xce | 0xcf => {
+                        return Err(
+                            "このJPEGは加工できません\
+                             （ロスレス・算術符号等）。PNG・GIF・BMPへ\
+                             変換するか、Python版（Pillow）を\
+                             使ってください。"
+                                .to_string(),
+                        );
+                    }
+                    _ => {}
+                }
+                pos += length;
+            }
+        }
+    }
+}
+
+// 💡 符号化用の量子化表（JPEG Annex Kの標準表）
+const JPEG_QUANT_LUM: [i32; 64] = [
+    16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55,
+    14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62,
+    18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113,
+    92, 49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112,
+    100, 103, 99,
+];
+const JPEG_QUANT_CHROM: [i32; 64] = [
+    17, 18, 24, 47, 99, 99, 99, 99, 18, 21, 26, 66, 99, 99, 99, 99,
+    24, 26, 56, 99, 99, 99, 99, 99, 47, 66, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+];
+
+// 💡 符号化用の標準Huffman表（Annex K）
+fn jpeg_standard_tables() -> (JpegHuff, JpegHuff, JpegHuff, JpegHuff) {
+    let dc_lum = JpegHuff::new(
+        [0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0],
+        (0..12).collect(),
+    );
+    let dc_chrom = JpegHuff::new(
+        [0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0],
+        (0..12).collect(),
+    );
+    let ac_lum = JpegHuff::new(
+        [0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 125],
+        vec![
+            0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21,
+            0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07, 0x22, 0x71,
+            0x14, 0x32, 0x81, 0x91, 0xa1, 0x08, 0x23, 0x42, 0xb1,
+            0xc1, 0x15, 0x52, 0xd1, 0xf0, 0x24, 0x33, 0x62, 0x72,
+            0x82, 0x09, 0x0a, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x25,
+            0x26, 0x27, 0x28, 0x29, 0x2a, 0x34, 0x35, 0x36, 0x37,
+            0x38, 0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48,
+            0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59,
+            0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a,
+            0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x83,
+            0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x92, 0x93,
+            0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3,
+            0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3,
+            0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3,
+            0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3,
+            0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe1, 0xe2,
+            0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf1,
+            0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa,
+        ],
+    );
+    let ac_chrom = JpegHuff::new(
+        [0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 119],
+        vec![
+            0x00, 0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21, 0x31,
+            0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71, 0x13, 0x22,
+            0x32, 0x81, 0x08, 0x14, 0x42, 0x91, 0xa1, 0xb1, 0xc1,
+            0x09, 0x23, 0x33, 0x52, 0xf0, 0x15, 0x62, 0x72, 0xd1,
+            0x0a, 0x16, 0x24, 0x34, 0xe1, 0x25, 0xf1, 0x17, 0x18,
+            0x19, 0x1a, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x35, 0x36,
+            0x37, 0x38, 0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47,
+            0x48, 0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58,
+            0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
+            0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a,
+            0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a,
+            0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a,
+            0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa,
+            0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba,
+            0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca,
+            0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda,
+            0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea,
+            0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa,
+        ],
+    );
+    (dc_lum, ac_lum, dc_chrom, ac_chrom)
+}
+
+// 💡 JPEGエントロピー列のビット書き手（FFへ00を詰める）
+struct JpegBitWriter {
+    out: Vec<u8>,
+    acc: u32,
+    bits: u32,
+}
+
+impl JpegBitWriter {
+    // 💡 書き手を作る
+    fn new() -> JpegBitWriter {
+        JpegBitWriter {
+            out: Vec::new(),
+            acc: 0,
+            bits: 0,
+        }
+    }
+
+    // 💡 コードを書く
+    fn write(&mut self, code: u32, length: u32) {
+        self.acc = (self.acc << length) | code;
+        self.bits += length;
+        while self.bits >= 8 {
+            self.bits -= 8;
+            let byte = (self.acc >> self.bits) as u8;
+            self.out.push(byte);
+            if byte == 0xff {
+                self.out.push(0);
+            }
+        }
+        self.acc &= (1u32 << self.bits) - 1;
+    }
+
+    // 💡 残りを1で埋めて終える
+    fn finish(mut self) -> Vec<u8> {
+        if self.bits > 0 {
+            let pad = 8 - self.bits;
+            self.write((1u32 << pad) - 1, pad);
+        }
+        self.out
+    }
+}
+
+// 💡 係数の大きさカテゴリ（ビット数）
+fn jpeg_magnitude(value: i32) -> u32 {
+    let mut value = value.unsigned_abs();
+    let mut size = 0;
+    while value > 0 {
+        size += 1;
+        value >>= 1;
+    }
+    size
+}
+
+// 💡 RGBA画像をJPEGへ符号化する（品質90・4:2:0・alphaは落とす）
+fn jpeg_encode(image: &RgbaImage) -> Vec<u8> {
+    let (width, height) = (image.width, image.height);
+    // 💡 品質90の量子化表（標準表を20%へ縮小）
+    let scale = |table: &[i32; 64]| {
+        let mut scaled = [0i32; 64];
+        for (slot, value) in scaled.iter_mut().zip(table.iter()) {
+            *slot = ((value * 20 + 50) / 100).clamp(1, 255);
+        }
+        scaled
+    };
+    let quant_lum = scale(&JPEG_QUANT_LUM);
+    let quant_chrom = scale(&JPEG_QUANT_CHROM);
+    let (dc_lum, ac_lum, dc_chrom, ac_chrom) =
+        jpeg_standard_tables();
+    // 💡 YCbCr面を作る（色差は2x2平均で間引く）
+    let padded_w = width.div_ceil(16) * 16;
+    let padded_h = height.div_ceil(16) * 16;
+    let mut lum = vec![0.0f64; padded_w * padded_h];
+    let mut cb = vec![0.0f64; (padded_w / 2) * (padded_h / 2)];
+    let mut cr = vec![0.0f64; (padded_w / 2) * (padded_h / 2)];
+    for y in 0..padded_h {
+        for x in 0..padded_w {
+            let pixel = image.get(
+                x.min(width - 1),
+                y.min(height - 1),
+            );
+            let (r, g, b) = (
+                pixel[0] as f64,
+                pixel[1] as f64,
+                pixel[2] as f64,
+            );
+            lum[y * padded_w + x] =
+                0.299 * r + 0.587 * g + 0.114 * b;
+            let at = (y / 2) * (padded_w / 2) + x / 2;
+            cb[at] += (-0.16874 * r - 0.33126 * g + 0.5 * b
+                + 128.0)
+                / 4.0;
+            cr[at] += (0.5 * r - 0.41869 * g - 0.08131 * b
+                + 128.0)
+                / 4.0;
+        }
+    }
+    let cos = jpeg_cos_table();
+    let mut writer = JpegBitWriter::new();
+    let dc_lum_enc = dc_lum.encode_table();
+    let ac_lum_enc = ac_lum.encode_table();
+    let dc_chrom_enc = dc_chrom.encode_table();
+    let ac_chrom_enc = ac_chrom.encode_table();
+    let mut dc_preds = [0i32; 3];
+    // 💡 ブロック1つを順DCT・量子化・Huffman符号化する
+    let encode_block = |writer: &mut JpegBitWriter,
+                            plane: &[f64],
+                            plane_w: usize,
+                            block_x: usize,
+                            block_y: usize,
+                            quant: &[i32; 64],
+                            dc_enc: &[(u32, u32); 256],
+                            ac_enc: &[(u32, u32); 256],
+                            dc_pred: &mut i32| {
+        let mut tmp = [0.0f64; 64];
+        for y in 0..8 {
+            for u in 0..8 {
+                let cu = if u == 0 {
+                    std::f64::consts::FRAC_1_SQRT_2
+                } else {
+                    1.0
+                };
+                let mut sum = 0.0;
+                for x in 0..8 {
+                    sum += (plane[(block_y * 8 + y) * plane_w
+                        + block_x * 8
+                        + x]
+                        - 128.0)
+                        * cos[u][x];
+                }
+                tmp[y * 8 + u] = sum * cu * 0.5;
+            }
+        }
+        let mut coeffs = [0i32; 64];
+        for v in 0..8 {
+            for u in 0..8 {
+                let cv = if v == 0 {
+                    std::f64::consts::FRAC_1_SQRT_2
+                } else {
+                    1.0
+                };
+                let mut sum = 0.0;
+                for y in 0..8 {
+                    sum += tmp[y * 8 + u] * cos[v][y];
+                }
+                let value = sum * cv * 0.5;
+                coeffs[v * 8 + u] =
+                    (value / quant[v * 8 + u] as f64).round() as i32;
+            }
+        }
+        let diff = coeffs[0] - *dc_pred;
+        *dc_pred = coeffs[0];
+        let size = jpeg_magnitude(diff);
+        let (code, length) = dc_enc[size as usize];
+        writer.write(code, length);
+        if size > 0 {
+            let bits = if diff < 0 {
+                diff + (1 << size) - 1
+            } else {
+                diff
+            };
+            writer.write(bits as u32, size);
+        }
+        let mut run = 0usize;
+        for index in 1..64 {
+            let value = coeffs[JPEG_ZIGZAG[index]];
+            if value == 0 {
+                run += 1;
+                continue;
+            }
+            while run > 15 {
+                let (code, length) = ac_enc[0xf0];
+                writer.write(code, length);
+                run -= 16;
+            }
+            let size = jpeg_magnitude(value);
+            let symbol = ((run as u8) << 4) | size as u8;
+            let (code, length) = ac_enc[symbol as usize];
+            writer.write(code, length);
+            let bits = if value < 0 {
+                value + (1 << size) - 1
+            } else {
+                value
+            };
+            writer.write(bits as u32, size);
+            run = 0;
+        }
+        if run > 0 {
+            let (code, length) = ac_enc[0x00];
+            writer.write(code, length);
+        }
+    };
+    for my in 0..padded_h / 16 {
+        for mx in 0..padded_w / 16 {
+            for by in 0..2 {
+                for bx in 0..2 {
+                    encode_block(
+                        &mut writer,
+                        &lum,
+                        padded_w,
+                        mx * 2 + bx,
+                        my * 2 + by,
+                        &quant_lum,
+                        &dc_lum_enc,
+                        &ac_lum_enc,
+                        &mut dc_preds[0],
+                    );
+                }
+            }
+            encode_block(
+                &mut writer,
+                &cb,
+                padded_w / 2,
+                mx,
+                my,
+                &quant_chrom,
+                &dc_chrom_enc,
+                &ac_chrom_enc,
+                &mut dc_preds[1],
+            );
+            encode_block(
+                &mut writer,
+                &cr,
+                padded_w / 2,
+                mx,
+                my,
+                &quant_chrom,
+                &dc_chrom_enc,
+                &ac_chrom_enc,
+                &mut dc_preds[2],
+            );
+        }
+    }
+    let entropy = writer.finish();
+    // 💡 セグメントを組み立てる
+    let mut out = vec![0xff, 0xd8];
+    let segment = |out: &mut Vec<u8>, marker: u8, body: &[u8]| {
+        out.extend_from_slice(&[0xff, marker]);
+        out.extend_from_slice(
+            &((body.len() + 2) as u16).to_be_bytes(),
+        );
+        out.extend_from_slice(body);
+    };
+    segment(
+        &mut out,
+        0xe0,
+        b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0",
+    );
+    for (id, quant) in [(0u8, &quant_lum), (1, &quant_chrom)] {
+        let mut body = vec![id];
+        for index in 0..64 {
+            body.push(quant[JPEG_ZIGZAG[index]] as u8);
+        }
+        segment(&mut out, 0xdb, &body);
+    }
+    let mut sof = vec![8u8];
+    sof.extend_from_slice(&(height as u16).to_be_bytes());
+    sof.extend_from_slice(&(width as u16).to_be_bytes());
+    sof.extend_from_slice(&[3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]);
+    segment(&mut out, 0xc0, &sof);
+    for (info, table) in [
+        (0x00u8, &dc_lum),
+        (0x10, &ac_lum),
+        (0x01, &dc_chrom),
+        (0x11, &ac_chrom),
+    ] {
+        let mut body = vec![info];
+        for count in table.counts {
+            body.push(count as u8);
+        }
+        body.extend_from_slice(&table.symbols);
+        segment(&mut out, 0xc4, &body);
+    }
+    segment(
+        &mut out,
+        0xda,
+        &[3, 1, 0x00, 2, 0x11, 3, 0x11, 0, 63, 0],
+    );
+    out.extend_from_slice(&entropy);
+    out.extend_from_slice(&[0xff, 0xd9]);
+    out
+}
+
+// 📌 WebP読み書き（VP8Lロスレス自前コーデック）
+// 💡 復号はVP8L（変換4種・メタHuffman・LZ77・色キャッシュ全部）と
+// 💡 VP8X容器、アニメーション（ANMFのVP8Lフレーム）に対応する
+// 💡 VP8ロッシー（不可逆）はDCT・確率符号化が大きく依存なしでは
+// 💡 担えないため明示エラーにする。符号化はVP8L（緑差分変換＋
+// 💡 LZ77＋Huffman）で、alphaを保持する。アニメーションは
+// 💡 VP8X＋ANIM＋ANMF（VP8Lフレーム）で書く
+
 // 💡 WebPのヘッダから寸法を読む
 fn webp_size(data: &[u8]) -> Option<(usize, usize)> {
     if data.len() < 21
@@ -1657,6 +3058,1533 @@ fn webp_size(data: &[u8]) -> Option<(usize, usize)> {
     }
 }
 
+// 💡 VP8Lのビット読み手（LSB優先）
+struct Vp8lReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    acc: u32,
+    bits: u32,
+}
+
+impl<'a> Vp8lReader<'a> {
+    // 💡 読み手を作る
+    fn new(data: &'a [u8]) -> Vp8lReader<'a> {
+        Vp8lReader {
+            data,
+            pos: 0,
+            acc: 0,
+            bits: 0,
+        }
+    }
+
+    // 💡 nビット読む（足りなければエラー）
+    fn read(&mut self, count: u32) -> Result<u32, String> {
+        while self.bits < count {
+            let byte = *self
+                .data
+                .get(self.pos)
+                .ok_or_else(|| "WebP ファイルが壊れています。".to_string())?;
+            self.pos += 1;
+            self.acc |= (byte as u32) << self.bits;
+            self.bits += 8;
+        }
+        let value = if count == 0 {
+            0
+        } else {
+            self.acc & ((1u32 << count) - 1)
+        };
+        self.acc >>= count;
+        self.bits -= count;
+        Ok(value)
+    }
+}
+
+// 💡 VP8Lの正準Huffman符号
+struct Vp8lHuff {
+    counts: [u16; 16],
+    symbols: Vec<u16>,
+    single: Option<u16>,
+}
+
+impl Vp8lHuff {
+    // 💡 コード長列から符号を作る（完全性も確かめる）
+    fn from_lengths(lengths: &[u8]) -> Result<Vp8lHuff, String> {
+        let bad =
+            || "WebP ファイルが壊れています。".to_string();
+        let mut counts = [0u16; 16];
+        let mut used = 0usize;
+        let mut single = None;
+        for (symbol, length) in lengths.iter().enumerate() {
+            if *length > 15 {
+                return Err(bad());
+            }
+            if *length > 0 {
+                counts[*length as usize] += 1;
+                used += 1;
+                single = Some(symbol as u16);
+            }
+        }
+        if used == 0 {
+            return Err(bad());
+        }
+        if used == 1 {
+            // 💡 記号1つだけの符号はビットを読まない
+            return Ok(Vp8lHuff {
+                counts,
+                symbols: Vec::new(),
+                single,
+            });
+        }
+        // 💡 Kraft和がちょうど1か確かめる
+        let mut left: i32 = 1;
+        for len in 1..16 {
+            left <<= 1;
+            left -= counts[len] as i32;
+            if left < 0 {
+                return Err(bad());
+            }
+        }
+        if left != 0 {
+            return Err(bad());
+        }
+        let mut symbols = Vec::with_capacity(used);
+        for len in 1..16 {
+            for (symbol, length) in lengths.iter().enumerate() {
+                if *length as usize == len {
+                    symbols.push(symbol as u16);
+                }
+            }
+        }
+        Ok(Vp8lHuff {
+            counts,
+            symbols,
+            single: None,
+        })
+    }
+
+    // 💡 記号を1つ読む
+    fn decode(
+        &self,
+        reader: &mut Vp8lReader,
+    ) -> Result<u16, String> {
+        if let Some(symbol) = self.single {
+            return Ok(symbol);
+        }
+        let (mut code, mut first, mut index) = (0i32, 0i32, 0usize);
+        for len in 1..16 {
+            code = (code << 1) | reader.read(1)? as i32;
+            let count = self.counts[len] as i32;
+            if code - first < count {
+                return Ok(
+                    self.symbols[index + (code - first) as usize]
+                );
+            }
+            index += count as usize;
+            first = (first + count) << 1;
+        }
+        Err("WebP ファイルが壊れています。".to_string())
+    }
+}
+
+// 💡 コード長符号の格納順
+const VP8L_CL_ORDER: [usize; 19] = [
+    17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+];
+
+// 💡 Huffman符号を1つ読む（単純形式と通常形式）
+fn vp8l_read_huff(
+    reader: &mut Vp8lReader,
+    alphabet: usize,
+) -> Result<Vp8lHuff, String> {
+    let bad = || "WebP ファイルが壊れています。".to_string();
+    if reader.read(1)? == 1 {
+        // 💡 単純形式（記号1〜2個、各長さ1）
+        let count = reader.read(1)? as usize + 1;
+        let first_is_8bit = reader.read(1)? == 1;
+        let first = if first_is_8bit {
+            reader.read(8)? as usize
+        } else {
+            reader.read(1)? as usize
+        };
+        if first >= alphabet {
+            return Err(bad());
+        }
+        let mut lengths = vec![0u8; alphabet];
+        lengths[first] = 1;
+        if count == 2 {
+            let second = reader.read(8)? as usize;
+            if second >= alphabet {
+                return Err(bad());
+            }
+            lengths[second] = 1;
+        }
+        return Vp8lHuff::from_lengths(&lengths);
+    }
+    // 💡 通常形式（コード長自体をHuffman符号化）
+    let num_cl = reader.read(4)? as usize + 4;
+    let mut cl_lengths = [0u8; 19];
+    for index in 0..num_cl {
+        cl_lengths[VP8L_CL_ORDER[index]] = reader.read(3)? as u8;
+    }
+    let cl_code = Vp8lHuff::from_lengths(&cl_lengths)?;
+    let max_symbol = if reader.read(1)? == 1 {
+        let nbits = 2 + 2 * reader.read(3)?;
+        2 + reader.read(nbits)? as usize
+    } else {
+        alphabet
+    };
+    if max_symbol > alphabet {
+        return Err(bad());
+    }
+    let mut lengths = vec![0u8; alphabet];
+    let mut previous = 8u8;
+    let mut index = 0usize;
+    while index < max_symbol {
+        let symbol = cl_code.decode(reader)?;
+        match symbol {
+            0..=15 => {
+                lengths[index] = symbol as u8;
+                if symbol != 0 {
+                    previous = symbol as u8;
+                }
+                index += 1;
+            }
+            16 => {
+                let repeat = 3 + reader.read(2)? as usize;
+                if index + repeat > max_symbol {
+                    return Err(bad());
+                }
+                for slot in
+                    lengths[index..index + repeat].iter_mut()
+                {
+                    *slot = previous;
+                }
+                index += repeat;
+            }
+            17 => {
+                let repeat = 3 + reader.read(3)? as usize;
+                if index + repeat > max_symbol {
+                    return Err(bad());
+                }
+                index += repeat;
+            }
+            18 => {
+                let repeat = 11 + reader.read(7)? as usize;
+                if index + repeat > max_symbol {
+                    return Err(bad());
+                }
+                index += repeat;
+            }
+            _ => return Err(bad()),
+        }
+    }
+    Vp8lHuff::from_lengths(&lengths)
+}
+
+// 💡 LZ77の長さ・距離の接頭符号を値へ戻す
+fn vp8l_prefix_value(
+    reader: &mut Vp8lReader,
+    prefix: u32,
+) -> Result<usize, String> {
+    if prefix < 4 {
+        return Ok(prefix as usize + 1);
+    }
+    let extra = (prefix - 2) >> 1;
+    let offset = (2 + (prefix & 1)) << extra;
+    Ok((offset + reader.read(extra)? + 1) as usize)
+}
+
+// 💡 距離コード1〜120の近傍位置（xi, yi）
+const VP8L_PLANE: [(i32, i32); 120] = [
+    (0, 1), (1, 0), (1, 1), (-1, 1), (0, 2), (2, 0), (1, 2),
+    (-1, 2), (2, 1), (-2, 1), (2, 2), (-2, 2), (0, 3), (3, 0),
+    (1, 3), (-1, 3), (3, 1), (-3, 1), (2, 3), (-2, 3), (3, 2),
+    (-3, 2), (0, 4), (4, 0), (1, 4), (-1, 4), (4, 1), (-4, 1),
+    (3, 3), (-3, 3), (2, 4), (-2, 4), (4, 2), (-4, 2), (0, 5),
+    (3, 4), (-3, 4), (4, 3), (-4, 3), (5, 0), (1, 5), (-1, 5),
+    (5, 1), (-5, 1), (2, 5), (-2, 5), (5, 2), (-5, 2), (4, 4),
+    (-4, 4), (3, 5), (-3, 5), (5, 3), (-5, 3), (0, 6), (6, 0),
+    (1, 6), (-1, 6), (6, 1), (-6, 1), (2, 6), (-2, 6), (6, 2),
+    (-6, 2), (4, 5), (-4, 5), (5, 4), (-5, 4), (3, 6), (-3, 6),
+    (6, 3), (-6, 3), (0, 7), (7, 0), (1, 7), (-1, 7), (5, 5),
+    (-5, 5), (7, 1), (-7, 1), (4, 6), (-4, 6), (6, 4), (-6, 4),
+    (2, 7), (-2, 7), (7, 2), (-7, 2), (3, 7), (-3, 7), (7, 3),
+    (-7, 3), (5, 6), (-5, 6), (6, 5), (-6, 5), (8, 0), (4, 7),
+    (-4, 7), (7, 4), (-7, 4), (8, 1), (8, 2), (6, 6), (-6, 6),
+    (8, 3), (5, 7), (-5, 7), (7, 5), (-7, 5), (8, 4), (6, 7),
+    (-6, 7), (7, 6), (-7, 6), (8, 5), (7, 7), (-7, 7), (8, 6),
+    (8, 7),
+];
+
+// 💡 部分画像の寸法（タイル単位への切り上げ）
+fn vp8l_subsample(size: usize, bits: u32) -> usize {
+    (size + (1usize << bits) - 1) >> bits
+}
+
+// 💡 エントロピー符号化画像をARGB列へ復号する
+// 💡 is_mainのときだけメタHuffman（複数符号群）を許す
+fn vp8l_decode_entropy(
+    reader: &mut Vp8lReader,
+    width: usize,
+    height: usize,
+    is_main: bool,
+) -> Result<Vec<u32>, String> {
+    let bad = || "WebP ファイルが壊れています。".to_string();
+    media_check_dims(width, height)?;
+    // 💡 色キャッシュ情報
+    let cache_bits = if reader.read(1)? == 1 {
+        let bits = reader.read(4)?;
+        if bits == 0 || bits > 11 {
+            return Err(bad());
+        }
+        bits
+    } else {
+        0
+    };
+    let cache_size = if cache_bits == 0 {
+        0
+    } else {
+        1usize << cache_bits
+    };
+    // 💡 メタHuffman（符号群の選択画像）
+    let mut prefix_bits = 0u32;
+    let mut entropy_image: Vec<u32> = Vec::new();
+    let mut entropy_w = 0usize;
+    let mut group_count = 1usize;
+    if is_main && reader.read(1)? == 1 {
+        prefix_bits = reader.read(3)? + 2;
+        entropy_w = vp8l_subsample(width, prefix_bits);
+        let entropy_h = vp8l_subsample(height, prefix_bits);
+        entropy_image = vp8l_decode_entropy(
+            reader, entropy_w, entropy_h, false,
+        )?;
+        group_count = entropy_image
+            .iter()
+            .map(|pixel| ((pixel >> 8) & 0xffff) as usize + 1)
+            .max()
+            .unwrap_or(1);
+        if group_count > 65536 {
+            return Err(bad());
+        }
+    }
+    // 💡 符号群（緑・赤・青・alpha・距離）を読む
+    let green_alphabet = 256 + 24 + cache_size;
+    let mut groups: Vec<[Vp8lHuff; 5]> = Vec::new();
+    for _ in 0..group_count {
+        groups.push([
+            vp8l_read_huff(reader, green_alphabet)?,
+            vp8l_read_huff(reader, 256)?,
+            vp8l_read_huff(reader, 256)?,
+            vp8l_read_huff(reader, 256)?,
+            vp8l_read_huff(reader, 40)?,
+        ]);
+    }
+    let total = width * height;
+    let mut pixels: Vec<u32> = Vec::with_capacity(total);
+    let mut cache = vec![0u32; cache_size];
+    let cache_insert = |cache: &mut [u32], pixel: u32| {
+        if cache_bits > 0 {
+            let index = (0x1e35_a7bdu32.wrapping_mul(pixel)
+                >> (32 - cache_bits)) as usize;
+            cache[index] = pixel;
+        }
+    };
+    while pixels.len() < total {
+        let group = if entropy_image.is_empty() {
+            0
+        } else {
+            let x = pixels.len() % width;
+            let y = pixels.len() / width;
+            let at = (y >> prefix_bits) * entropy_w
+                + (x >> prefix_bits);
+            ((entropy_image[at] >> 8) & 0xffff) as usize
+        };
+        let codes = &groups[group];
+        let symbol = codes[0].decode(reader)? as usize;
+        if symbol < 256 {
+            let red = codes[1].decode(reader)? as u32;
+            let blue = codes[2].decode(reader)? as u32;
+            let alpha = codes[3].decode(reader)? as u32;
+            let pixel = (alpha << 24)
+                | (red << 16)
+                | ((symbol as u32) << 8)
+                | blue;
+            pixels.push(pixel);
+            cache_insert(&mut cache, pixel);
+        } else if symbol < 280 {
+            let length =
+                vp8l_prefix_value(reader, (symbol - 256) as u32)?;
+            let dist_symbol = codes[4].decode(reader)?;
+            let dist_code =
+                vp8l_prefix_value(reader, dist_symbol as u32)?;
+            let distance = if dist_code > 120 {
+                dist_code - 120
+            } else {
+                let (xi, yi) = VP8L_PLANE[dist_code - 1];
+                (yi * width as i32 + xi).max(1) as usize
+            };
+            if distance == 0
+                || distance > pixels.len()
+                || pixels.len() + length > total
+            {
+                return Err(bad());
+            }
+            for _ in 0..length {
+                let pixel = pixels[pixels.len() - distance];
+                pixels.push(pixel);
+                cache_insert(&mut cache, pixel);
+            }
+        } else {
+            let index = symbol - 280;
+            if index >= cache_size {
+                return Err(bad());
+            }
+            let pixel = cache[index];
+            pixels.push(pixel);
+            cache_insert(&mut cache, pixel);
+        }
+    }
+    Ok(pixels)
+}
+
+// 💡 VP8L変換の種類と付随データ
+enum Vp8lTransform {
+    Predictor {
+        bits: u32,
+        tiles: Vec<u32>,
+        tiles_w: usize,
+    },
+    Color {
+        bits: u32,
+        tiles: Vec<u32>,
+        tiles_w: usize,
+    },
+    SubtractGreen,
+    ColorIndex {
+        palette: Vec<u32>,
+        width_bits: u32,
+    },
+}
+
+// 💡 ARGBの各成分を符号なしで足す
+fn vp8l_add_argb(a: u32, b: u32) -> u32 {
+    let mut out = 0u32;
+    for shift in [0, 8, 16, 24] {
+        let sum = (((a >> shift) & 0xff)
+            .wrapping_add((b >> shift) & 0xff))
+            & 0xff;
+        out |= sum << shift;
+    }
+    out
+}
+
+// 💡 予測子の平均（成分ごと）
+fn vp8l_average(a: u32, b: u32) -> u32 {
+    let mut out = 0u32;
+    for shift in [0, 8, 16, 24] {
+        let value =
+            (((a >> shift) & 0xff) + ((b >> shift) & 0xff)) / 2;
+        out |= value << shift;
+    }
+    out
+}
+
+// 💡 予測モードから予測画素を作る
+fn vp8l_predict(
+    mode: u32,
+    left: u32,
+    top: u32,
+    top_left: u32,
+    top_right: u32,
+) -> u32 {
+    let clamp = |value: i32| value.clamp(0, 255) as u32;
+    match mode {
+        1 => left,
+        2 => top,
+        3 => top_right,
+        4 => top_left,
+        5 => vp8l_average(vp8l_average(left, top_right), top),
+        6 => vp8l_average(left, top_left),
+        7 => vp8l_average(left, top),
+        8 => vp8l_average(top_left, top),
+        9 => vp8l_average(top, top_right),
+        10 => vp8l_average(
+            vp8l_average(left, top_left),
+            vp8l_average(top, top_right),
+        ),
+        11 => {
+            // 💡 左と上のうち左上からの外挿に近い方
+            let mut dist_left = 0i32;
+            let mut dist_top = 0i32;
+            for shift in [0, 8, 16, 24] {
+                let l = ((left >> shift) & 0xff) as i32;
+                let t = ((top >> shift) & 0xff) as i32;
+                let tl = ((top_left >> shift) & 0xff) as i32;
+                let estimate = l + t - tl;
+                dist_left += (estimate - l).abs();
+                dist_top += (estimate - t).abs();
+            }
+            if dist_left < dist_top {
+                left
+            } else {
+                top
+            }
+        }
+        12 => {
+            let mut out = 0u32;
+            for shift in [0, 8, 16, 24] {
+                let value = ((left >> shift) & 0xff) as i32
+                    + ((top >> shift) & 0xff) as i32
+                    - ((top_left >> shift) & 0xff) as i32;
+                out |= clamp(value) << shift;
+            }
+            out
+        }
+        13 => {
+            let average = vp8l_average(left, top);
+            let mut out = 0u32;
+            for shift in [0, 8, 16, 24] {
+                let a = ((average >> shift) & 0xff) as i32;
+                let b = ((top_left >> shift) & 0xff) as i32;
+                out |= clamp(a + (a - b) / 2) << shift;
+            }
+            out
+        }
+        // 💡 0と14・15は黒
+        _ => 0xff00_0000,
+    }
+}
+
+// 💡 VP8Lビット列をRGBAへ復号する
+fn vp8l_decode(data: &[u8]) -> Result<RgbaImage, String> {
+    let bad = || "WebP ファイルが読めませんでした。".to_string();
+    let mut reader = Vp8lReader::new(data);
+    if reader.read(8)? != 0x2f {
+        return Err(bad());
+    }
+    let width = reader.read(14)? as usize + 1;
+    let height = reader.read(14)? as usize + 1;
+    let _alpha_used = reader.read(1)?;
+    if reader.read(3)? != 0 {
+        return Err(bad());
+    }
+    media_check_dims(width, height)?;
+    // 💡 変換の並びを読む（各種類は1回まで）
+    let mut transforms: Vec<Vp8lTransform> = Vec::new();
+    let mut seen = [false; 4];
+    let mut current_w = width;
+    while reader.read(1)? == 1 {
+        let kind = reader.read(2)? as usize;
+        if seen[kind] {
+            return Err(bad());
+        }
+        seen[kind] = true;
+        match kind {
+            0 | 1 => {
+                let bits = reader.read(3)? + 2;
+                let tiles_w = vp8l_subsample(current_w, bits);
+                let tiles_h = vp8l_subsample(height, bits);
+                let tiles = vp8l_decode_entropy(
+                    &mut reader, tiles_w, tiles_h, false,
+                )?;
+                transforms.push(if kind == 0 {
+                    Vp8lTransform::Predictor {
+                        bits,
+                        tiles,
+                        tiles_w,
+                    }
+                } else {
+                    Vp8lTransform::Color {
+                        bits,
+                        tiles,
+                        tiles_w,
+                    }
+                });
+            }
+            2 => transforms.push(Vp8lTransform::SubtractGreen),
+            _ => {
+                let palette_size = reader.read(8)? as usize + 1;
+                let raw = vp8l_decode_entropy(
+                    &mut reader,
+                    palette_size,
+                    1,
+                    false,
+                )?;
+                // 💡 パレットは差分符号化されている
+                let mut palette = Vec::with_capacity(palette_size);
+                let mut current = 0u32;
+                for entry in raw {
+                    current = vp8l_add_argb(current, entry);
+                    palette.push(current);
+                }
+                let width_bits = match palette_size {
+                    1 | 2 => 3,
+                    3 | 4 => 2,
+                    5..=16 => 1,
+                    _ => 0,
+                };
+                current_w = vp8l_subsample(current_w, width_bits);
+                transforms.push(Vp8lTransform::ColorIndex {
+                    palette,
+                    width_bits,
+                });
+            }
+        }
+    }
+    let mut pixels = vp8l_decode_entropy(
+        &mut reader,
+        current_w,
+        height,
+        true,
+    )?;
+    // 💡 変換を逆順に解く
+    for transform in transforms.iter().rev() {
+        match transform {
+            Vp8lTransform::SubtractGreen => {
+                for pixel in pixels.iter_mut() {
+                    let green = (*pixel >> 8) & 0xff;
+                    let red = ((*pixel >> 16) & 0xff)
+                        .wrapping_add(green);
+                    let blue = (*pixel & 0xff).wrapping_add(green);
+                    *pixel = (*pixel & 0xff00_ff00)
+                        | ((red & 0xff) << 16)
+                        | (blue & 0xff);
+                }
+            }
+            Vp8lTransform::Color {
+                bits,
+                tiles,
+                tiles_w,
+            } => {
+                for y in 0..height {
+                    for x in 0..current_w {
+                        let tile = tiles[(y >> bits) * tiles_w
+                            + (x >> bits)];
+                        // 💡 赤=red_to_blue、緑=green_to_blue、
+                        // 💡 青=green_to_red の乗数
+                        let green_to_red =
+                            (tile & 0xff) as u8 as i8 as i32;
+                        let green_to_blue =
+                            ((tile >> 8) & 0xff) as u8 as i8 as i32;
+                        let red_to_blue =
+                            ((tile >> 16) & 0xff) as u8 as i8
+                                as i32;
+                        let at = y * current_w + x;
+                        let pixel = pixels[at];
+                        // 💡 deltaは乗数も色値も符号付き8bitで計算する
+                        let green =
+                            ((pixel >> 8) & 0xff) as u8 as i8 as i32;
+                        let mut red =
+                            ((pixel >> 16) & 0xff) as i32;
+                        let mut blue = (pixel & 0xff) as i32;
+                        red += (green_to_red * green) >> 5;
+                        blue += (green_to_blue * green) >> 5;
+                        blue += (red_to_blue
+                            * ((red & 0xff) as u8 as i8 as i32))
+                            >> 5;
+                        pixels[at] = (pixel & 0xff00_ff00)
+                            | (((red as u32) & 0xff) << 16)
+                            | ((blue as u32) & 0xff);
+                    }
+                }
+            }
+            Vp8lTransform::Predictor {
+                bits,
+                tiles,
+                tiles_w,
+            } => {
+                for y in 0..height {
+                    for x in 0..current_w {
+                        let at = y * current_w + x;
+                        let prediction = if x == 0 && y == 0 {
+                            0xff00_0000
+                        } else if y == 0 {
+                            pixels[at - 1]
+                        } else if x == 0 {
+                            pixels[at - current_w]
+                        } else {
+                            let mode = (tiles[(y >> bits)
+                                * tiles_w
+                                + (x >> bits)]
+                                >> 8)
+                                & 0x0f;
+                            let top_right = if x + 1 < current_w {
+                                pixels[at - current_w + 1]
+                            } else {
+                                pixels[y * current_w]
+                            };
+                            vp8l_predict(
+                                mode,
+                                pixels[at - 1],
+                                pixels[at - current_w],
+                                pixels[at - current_w - 1],
+                                top_right,
+                            )
+                        };
+                        pixels[at] =
+                            vp8l_add_argb(prediction, pixels[at]);
+                    }
+                }
+            }
+            Vp8lTransform::ColorIndex {
+                palette,
+                width_bits,
+            } => {
+                let mut expanded =
+                    Vec::with_capacity(width * height);
+                let per_pixel = 1usize << width_bits;
+                let mask = (1u32 << (8 >> width_bits)) - 1;
+                for y in 0..height {
+                    for x in 0..width {
+                        let stored = pixels
+                            [y * current_w + x / per_pixel];
+                        let shift =
+                            (x % per_pixel) as u32 * (8 >> width_bits);
+                        let index =
+                            ((stored >> 8) >> shift) & mask;
+                        expanded.push(
+                            palette
+                                .get(index as usize)
+                                .copied()
+                                .unwrap_or(0),
+                        );
+                    }
+                }
+                pixels = expanded;
+                current_w = width;
+            }
+        }
+    }
+    let mut image = RgbaImage::filled(width, height, [0, 0, 0, 0]);
+    for (index, pixel) in pixels.iter().enumerate() {
+        image.pixels[index] = [
+            (pixel >> 16) as u8,
+            (pixel >> 8) as u8,
+            *pixel as u8,
+            (pixel >> 24) as u8,
+        ];
+    }
+    Ok(image)
+}
+
+// 💡 RIFFチャンクを列挙する（種類, 中身）
+fn webp_chunks(data: &[u8]) -> Result<Vec<([u8; 4], &[u8])>, String> {
+    let bad = || "WebP ファイルが読めませんでした。".to_string();
+    if data.len() < 12
+        || !data.starts_with(b"RIFF")
+        || &data[8..12] != b"WEBP"
+    {
+        return Err(bad());
+    }
+    let mut chunks = Vec::new();
+    let mut pos = 12usize;
+    while pos + 8 <= data.len() {
+        let kind: [u8; 4] =
+            data[pos..pos + 4].try_into().map_err(|_| bad())?;
+        let size = u32::from_le_bytes([
+            data[pos + 4],
+            data[pos + 5],
+            data[pos + 6],
+            data[pos + 7],
+        ]) as usize;
+        let body = data
+            .get(pos + 8..pos + 8 + size)
+            .ok_or_else(bad)?;
+        chunks.push((kind, body));
+        pos += 8 + size + (size & 1);
+    }
+    Ok(chunks)
+}
+
+// 💡 VP8ロッシーへの明示エラー文
+fn webp_lossy_error() -> String {
+    "ロッシーWebP（VP8）の加工はこの実行系では未対応です。\
+     ロスレスWebP（VP8L）・PNG・GIF・BMPへ変換するか、\
+     Python版（Pillow）を使ってください。"
+        .to_string()
+}
+
+// 💡 WebPを全フレーム復号する（VP8Lとアニメーション）
+fn webp_decode_all(data: &[u8]) -> Result<AnimatedImage, String> {
+    let bad = || "WebP ファイルが読めませんでした。".to_string();
+    let chunks = webp_chunks(data)?;
+    let mut canvas_size: Option<(usize, usize)> = None;
+    let mut loop_count: Option<u16> = None;
+    let mut frames: Vec<MediaFrame> = Vec::new();
+    let mut canvas: Option<RgbaImage> = None;
+    let mut pending_disposal: Option<(bool, usize, usize, usize, usize)> =
+        None;
+    for (kind, body) in &chunks {
+        match kind {
+            b"VP8L" => {
+                let image = vp8l_decode(body)?;
+                return Ok(AnimatedImage::single(image));
+            }
+            b"VP8 " => return Err(webp_lossy_error()),
+            b"VP8X" => {
+                if body.len() < 10 {
+                    return Err(bad());
+                }
+                let width = (body[4] as usize
+                    | (body[5] as usize) << 8
+                    | (body[6] as usize) << 16)
+                    + 1;
+                let height = (body[7] as usize
+                    | (body[8] as usize) << 8
+                    | (body[9] as usize) << 16)
+                    + 1;
+                media_check_dims(width, height)?;
+                canvas_size = Some((width, height));
+            }
+            b"ANIM" => {
+                if body.len() >= 6 {
+                    loop_count = Some(u16::from_le_bytes([
+                        body[4], body[5],
+                    ]));
+                }
+            }
+            b"ANMF" => {
+                let (width, height) =
+                    canvas_size.ok_or_else(bad)?;
+                if body.len() < 16 {
+                    return Err(bad());
+                }
+                let read24 = |at: usize| {
+                    body[at] as usize
+                        | (body[at + 1] as usize) << 8
+                        | (body[at + 2] as usize) << 16
+                };
+                let frame_x = read24(0) * 2;
+                let frame_y = read24(3) * 2;
+                let frame_w = read24(6) + 1;
+                let frame_h = read24(9) + 1;
+                let duration = read24(12) as u32;
+                let flags = body[15];
+                let dispose_to_bg = flags & 1 != 0;
+                let no_blend = flags & 2 != 0;
+                // 💡 フレーム内チャンクからVP8Lを探す
+                let mut frame_image: Option<RgbaImage> = None;
+                let mut pos = 16usize;
+                while pos + 8 <= body.len() {
+                    let sub_kind = &body[pos..pos + 4];
+                    let size = u32::from_le_bytes([
+                        body[pos + 4],
+                        body[pos + 5],
+                        body[pos + 6],
+                        body[pos + 7],
+                    ]) as usize;
+                    let sub = body
+                        .get(pos + 8..pos + 8 + size)
+                        .ok_or_else(bad)?;
+                    match sub_kind {
+                        b"VP8L" => {
+                            frame_image = Some(vp8l_decode(sub)?);
+                        }
+                        b"VP8 " => {
+                            return Err(webp_lossy_error())
+                        }
+                        _ => {}
+                    }
+                    pos += 8 + size + (size & 1);
+                }
+                let frame_image = frame_image.ok_or_else(bad)?;
+                let canvas = canvas.get_or_insert_with(|| {
+                    RgbaImage::filled(width, height, [0, 0, 0, 0])
+                });
+                if let Some((dispose, x, y, w, h)) =
+                    pending_disposal.take()
+                {
+                    if dispose {
+                        for py in y..y + h {
+                            for px in x..x + w {
+                                canvas.set(
+                                    px as i64,
+                                    py as i64,
+                                    [0, 0, 0, 0],
+                                );
+                            }
+                        }
+                    }
+                }
+                for y in 0..frame_h.min(frame_image.height) {
+                    for x in 0..frame_w.min(frame_image.width) {
+                        let pixel = frame_image.get(x, y);
+                        let (dx, dy) = (frame_x + x, frame_y + y);
+                        if dx >= width || dy >= height {
+                            continue;
+                        }
+                        if no_blend || pixel[3] == 255 {
+                            canvas.set(
+                                dx as i64,
+                                dy as i64,
+                                pixel,
+                            );
+                        } else if pixel[3] > 0 {
+                            let under = canvas.get(dx, dy);
+                            let ratio = pixel[3] as f64 / 255.0;
+                            canvas.set(dx as i64, dy as i64, [
+                                (pixel[0] as f64 * ratio
+                                    + under[0] as f64
+                                        * (1.0 - ratio))
+                                    as u8,
+                                (pixel[1] as f64 * ratio
+                                    + under[1] as f64
+                                        * (1.0 - ratio))
+                                    as u8,
+                                (pixel[2] as f64 * ratio
+                                    + under[2] as f64
+                                        * (1.0 - ratio))
+                                    as u8,
+                                under[3].max(pixel[3]),
+                            ]);
+                        }
+                    }
+                }
+                frames.push(MediaFrame {
+                    image: canvas.clone(),
+                    delay_ms: duration,
+                });
+                media_check_animation(&frames)?;
+                pending_disposal = Some((
+                    dispose_to_bg,
+                    frame_x,
+                    frame_y,
+                    frame_w,
+                    frame_h,
+                ));
+            }
+            _ => {}
+        }
+    }
+    if frames.is_empty() {
+        // 💡 VP8Xだけで中身が無い、またはALPH付きロッシー等
+        return Err(webp_lossy_error());
+    }
+    let (width, height) = canvas_size.ok_or_else(bad)?;
+    Ok(AnimatedImage {
+        width,
+        height,
+        frames,
+        loop_count,
+    })
+}
+
+// 💡 VP8Lのビット書き手（LSB優先）
+struct Vp8lWriter {
+    out: Vec<u8>,
+    acc: u32,
+    bits: u32,
+}
+
+impl Vp8lWriter {
+    // 💡 書き手を作る
+    fn new() -> Vp8lWriter {
+        Vp8lWriter {
+            out: Vec::new(),
+            acc: 0,
+            bits: 0,
+        }
+    }
+
+    // 💡 値をLSB優先で書く
+    fn write(&mut self, value: u32, count: u32) {
+        if count == 0 {
+            return;
+        }
+        self.acc |= (value & ((1u32 << count) - 1)) << self.bits;
+        self.bits += count;
+        while self.bits >= 8 {
+            self.out.push((self.acc & 0xff) as u8);
+            self.acc >>= 8;
+            self.bits -= 8;
+        }
+    }
+
+    // 💡 Huffmanコードを書く（最上位ビットから）
+    fn write_code(&mut self, code: u32, length: u32) {
+        let reversed = code.reverse_bits() >> (32 - length);
+        self.write(reversed, length);
+    }
+
+    // 💡 残りを0で埋めて終える
+    fn finish(mut self) -> Vec<u8> {
+        if self.bits > 0 {
+            self.out.push((self.acc & 0xff) as u8);
+        }
+        self.out
+    }
+}
+
+// 💡 長さ制限付きHuffmanコード長をpackage-mergeで求める
+fn vp8l_huffman_lengths(freqs: &[u64], max_len: u8) -> Vec<u8> {
+    let mut lengths = vec![0u8; freqs.len()];
+    let used: Vec<usize> = (0..freqs.len())
+        .filter(|index| freqs[*index] > 0)
+        .collect();
+    if used.is_empty() {
+        return lengths;
+    }
+    if used.len() == 1 {
+        lengths[used[0]] = 1;
+        return lengths;
+    }
+    // 💡 葉は頻度順。同頻度は記号順で決定的にする
+    let mut leaves: Vec<(u64, Vec<usize>)> = used
+        .iter()
+        .map(|index| (freqs[*index], vec![*index]))
+        .collect();
+    leaves.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    let mut list = leaves.clone();
+    for _ in 1..max_len {
+        // 💡 隣同士を束ねて葉と併合する
+        let mut packages: Vec<(u64, Vec<usize>)> = Vec::new();
+        let mut index = 0;
+        while index + 1 < list.len() {
+            let mut symbols = list[index].1.clone();
+            symbols.extend_from_slice(&list[index + 1].1);
+            packages.push((
+                list[index].0 + list[index + 1].0,
+                symbols,
+            ));
+            index += 2;
+        }
+        let mut merged = leaves.clone();
+        merged.extend(packages);
+        merged.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        list = merged;
+    }
+    // 💡 先頭2n-2個に現れた回数がコード長になる
+    for (_, symbols) in list.iter().take(2 * used.len() - 2) {
+        for symbol in symbols {
+            lengths[*symbol] += 1;
+        }
+    }
+    lengths
+}
+
+// 💡 コード長列から正準コードを作る
+fn vp8l_canonical_codes(lengths: &[u8]) -> Vec<(u32, u32)> {
+    let mut codes = vec![(0u32, 0u32); lengths.len()];
+    let mut next_code = [0u32; 16];
+    let mut code = 0u32;
+    for len in 1..16 {
+        next_code[len] = code;
+        let count = lengths.iter().filter(|l| **l as usize == len).count();
+        code = (code + count as u32) << 1;
+    }
+    for (symbol, length) in lengths.iter().enumerate() {
+        if *length > 0 {
+            let len = *length as usize;
+            codes[symbol] = (next_code[len], len as u32);
+            next_code[len] += 1;
+        }
+    }
+    codes
+}
+
+// 💡 Huffman符号を1つ書く（単純形式が使えれば使う）
+fn vp8l_write_huff(writer: &mut Vp8lWriter, lengths: &[u8]) {
+    let used: Vec<usize> = (0..lengths.len())
+        .filter(|index| lengths[*index] > 0)
+        .collect();
+    if used.len() <= 2 && used.iter().all(|symbol| *symbol <= 255) {
+        writer.write(1, 1);
+        writer.write((used.len() - 1) as u32, 1);
+        let first = used[0];
+        if first <= 1 {
+            writer.write(0, 1);
+            writer.write(first as u32, 1);
+        } else {
+            writer.write(1, 1);
+            writer.write(first as u32, 8);
+        }
+        if used.len() == 2 {
+            writer.write(used[1] as u32, 8);
+        }
+        return;
+    }
+    // 💡 通常形式: 長さ列を繰り返し記号で圧縮する
+    let max_symbol = lengths.len();
+    let mut tokens: Vec<(u8, u32, u32)> = Vec::new();
+    let mut previous = 8u8;
+    let mut index = 0usize;
+    while index < max_symbol {
+        let length = lengths[index];
+        let mut run = 1usize;
+        while index + run < max_symbol
+            && lengths[index + run] == length
+        {
+            run += 1;
+        }
+        if length == 0 {
+            let mut rest = run;
+            while rest >= 11 {
+                let take = rest.min(138);
+                tokens.push((18, (take - 11) as u32, 7));
+                rest -= take;
+            }
+            if rest >= 3 {
+                tokens.push((17, (rest - 3) as u32, 3));
+                rest = 0;
+            }
+            for _ in 0..rest {
+                tokens.push((0, 0, 0));
+            }
+        } else {
+            let mut rest = run;
+            if length == previous && rest >= 3 {
+                // 💡 先頭から前回値の繰り返しで書ける
+            } else {
+                tokens.push((length, 0, 0));
+                rest -= 1;
+            }
+            while rest >= 3 {
+                let take = rest.min(6);
+                tokens.push((16, (take - 3) as u32, 2));
+                rest -= take;
+            }
+            for _ in 0..rest {
+                tokens.push((length, 0, 0));
+            }
+            previous = length;
+        }
+        index += run;
+    }
+    // 💡 コード長符号自体のHuffman（最大7bit）
+    let mut cl_freqs = [0u64; 19];
+    for (symbol, _, _) in &tokens {
+        cl_freqs[*symbol as usize] += 1;
+    }
+    let cl_lengths = vp8l_huffman_lengths(&cl_freqs, 7);
+    let cl_codes = vp8l_canonical_codes(&cl_lengths);
+    writer.write(0, 1);
+    // 💡 格納順の末尾の0は省く（最低4個）
+    let mut num_cl = 19usize;
+    while num_cl > 4 && cl_lengths[VP8L_CL_ORDER[num_cl - 1]] == 0 {
+        num_cl -= 1;
+    }
+    writer.write((num_cl - 4) as u32, 4);
+    for index in 0..num_cl {
+        writer.write(cl_lengths[VP8L_CL_ORDER[index]] as u32, 3);
+    }
+    if max_symbol < lengths.len() {
+        // 💡 末尾の0を省く切り詰め指定
+        writer.write(1, 1);
+        let value = (max_symbol - 2) as u32;
+        let mut nbits = 2u32;
+        while (1u32 << nbits) <= value {
+            nbits += 2;
+        }
+        writer.write((nbits - 2) / 2, 3);
+        writer.write(value, nbits);
+    } else {
+        writer.write(0, 1);
+    }
+    let single_cl = cl_freqs.iter().filter(|f| **f > 0).count() == 1;
+    for (symbol, extra, extra_bits) in &tokens {
+        if !single_cl {
+            let (code, length) = cl_codes[*symbol as usize];
+            writer.write_code(code, length);
+        }
+        if *extra_bits > 0 {
+            writer.write(*extra, *extra_bits);
+        }
+    }
+}
+
+// 💡 値の接頭符号と追加ビットを求める
+fn vp8l_prefix_encode(value: usize) -> (u32, u32, u32) {
+    // 💡 戻り値は(接頭符号, 追加ビット値, 追加ビット数)
+    if value <= 4 {
+        return ((value - 1) as u32, 0, 0);
+    }
+    let mut prefix = 4u32;
+    loop {
+        let extra = (prefix - 2) >> 1;
+        let offset = ((2 + (prefix & 1)) << extra) as usize;
+        let span = 1usize << extra;
+        if value >= offset + 1 && value < offset + 1 + span {
+            return (prefix, (value - offset - 1) as u32, extra);
+        }
+        prefix += 1;
+    }
+}
+
+// 💡 エントロピー符号化画像を書く（色キャッシュ・メタHuffmanなし）
+fn vp8l_write_entropy(
+    mut writer: &mut Vp8lWriter,
+    pixels: &[u32],
+    width: usize,
+    is_main: bool,
+) {
+    // 💡 色キャッシュなし
+    writer.write(0, 1);
+    if is_main {
+        // 💡 メタHuffmanなし（符号群は1つ）
+        writer.write(0, 1);
+    }
+    // 💡 LZ77の一致探し（画素ハッシュで直近候補だけ見る）
+    enum Token {
+        Literal(u32),
+        Match(usize, usize),
+    }
+    let mut tokens: Vec<Token> = Vec::new();
+    let mut table: HashMap<u32, usize> = HashMap::new();
+    let mut index = 0usize;
+    while index < pixels.len() {
+        let pixel = pixels[index];
+        let mut best: Option<(usize, usize)> = None;
+        if index > 0 {
+            let candidates = [
+                table.get(&pixel).copied(),
+                Some(index - 1),
+                if index >= width {
+                    Some(index - width)
+                } else {
+                    None
+                },
+            ];
+            for candidate in candidates.into_iter().flatten() {
+                if candidate >= index {
+                    continue;
+                }
+                let distance = index - candidate;
+                let mut length = 0usize;
+                while index + length < pixels.len()
+                    && length < 4096
+                    && pixels[index + length]
+                        == pixels[index + length - distance]
+                {
+                    length += 1;
+                }
+                if length >= 3
+                    && best.map_or(true, |(best_len, _)| {
+                        length > best_len
+                    })
+                {
+                    best = Some((length, distance));
+                }
+            }
+        }
+        table.insert(pixel, index);
+        match best {
+            Some((length, distance)) => {
+                // 💡 一致範囲の画素も候補へ入れて次へ活かす
+                for at in index + 1..index + length {
+                    table.insert(pixels[at], at);
+                }
+                tokens.push(Token::Match(length, distance));
+                index += length;
+            }
+            None => {
+                tokens.push(Token::Literal(pixel));
+                index += 1;
+            }
+        }
+    }
+    // 💡 頻度を数えてHuffman符号を作る
+    let mut green_freqs = vec![0u64; 280];
+    let mut red_freqs = vec![0u64; 256];
+    let mut blue_freqs = vec![0u64; 256];
+    let mut alpha_freqs = vec![0u64; 256];
+    let mut dist_freqs = vec![0u64; 40];
+    for token in &tokens {
+        match token {
+            Token::Literal(pixel) => {
+                green_freqs[((pixel >> 8) & 0xff) as usize] += 1;
+                red_freqs[((pixel >> 16) & 0xff) as usize] += 1;
+                blue_freqs[(pixel & 0xff) as usize] += 1;
+                alpha_freqs[((pixel >> 24) & 0xff) as usize] += 1;
+            }
+            Token::Match(length, distance) => {
+                let (prefix, _, _) = vp8l_prefix_encode(*length);
+                green_freqs[256 + prefix as usize] += 1;
+                let (prefix, _, _) =
+                    vp8l_prefix_encode(distance + 120);
+                dist_freqs[prefix as usize] += 1;
+            }
+        }
+    }
+    if dist_freqs.iter().all(|freq| *freq == 0) {
+        dist_freqs[0] = 1;
+    }
+    let green_lengths = vp8l_huffman_lengths(&green_freqs, 15);
+    let red_lengths = vp8l_huffman_lengths(&red_freqs, 15);
+    let blue_lengths = vp8l_huffman_lengths(&blue_freqs, 15);
+    let alpha_lengths = vp8l_huffman_lengths(&alpha_freqs, 15);
+    let dist_lengths = vp8l_huffman_lengths(&dist_freqs, 15);
+    let green_codes = vp8l_canonical_codes(&green_lengths);
+    let red_codes = vp8l_canonical_codes(&red_lengths);
+    let blue_codes = vp8l_canonical_codes(&blue_lengths);
+    let alpha_codes = vp8l_canonical_codes(&alpha_lengths);
+    let dist_codes = vp8l_canonical_codes(&dist_lengths);
+    vp8l_write_huff(&mut writer, &green_lengths);
+    vp8l_write_huff(&mut writer, &red_lengths);
+    vp8l_write_huff(&mut writer, &blue_lengths);
+    vp8l_write_huff(&mut writer, &alpha_lengths);
+    vp8l_write_huff(&mut writer, &dist_lengths);
+    let write_symbol = |writer: &mut Vp8lWriter,
+                        codes: &[(u32, u32)],
+                        symbol: usize| {
+        let (code, length) = codes[symbol];
+        // 💡 記号1つだけの符号はビットを書かない
+        if length > 1
+            || codes.iter().filter(|(_, len)| *len > 0).count() > 1
+        {
+            writer.write_code(code, length);
+        }
+    };
+    for token in &tokens {
+        match token {
+            Token::Literal(pixel) => {
+                write_symbol(
+                    &mut writer,
+                    &green_codes,
+                    ((pixel >> 8) & 0xff) as usize,
+                );
+                write_symbol(
+                    &mut writer,
+                    &red_codes,
+                    ((pixel >> 16) & 0xff) as usize,
+                );
+                write_symbol(
+                    &mut writer,
+                    &blue_codes,
+                    (pixel & 0xff) as usize,
+                );
+                write_symbol(
+                    &mut writer,
+                    &alpha_codes,
+                    ((pixel >> 24) & 0xff) as usize,
+                );
+            }
+            Token::Match(length, distance) => {
+                let (prefix, extra, extra_bits) =
+                    vp8l_prefix_encode(*length);
+                write_symbol(
+                    &mut writer,
+                    &green_codes,
+                    256 + prefix as usize,
+                );
+                writer.write(extra, extra_bits);
+                let (prefix, extra, extra_bits) =
+                    vp8l_prefix_encode(distance + 120);
+                write_symbol(
+                    &mut writer,
+                    &dist_codes,
+                    prefix as usize,
+                );
+                writer.write(extra, extra_bits);
+            }
+        }
+    }
+
+}
+
+// 💡 RGBA画像をVP8Lビット列へ符号化する
+// 💡 予測変換（タイルごとに最適モード選択）と緑差分変換を使う
+fn vp8l_encode(image: &RgbaImage) -> Vec<u8> {
+    let (width, height) = (image.width, image.height);
+    let argb: Vec<u32> = image
+        .pixels
+        .iter()
+        .map(|pixel| {
+            ((pixel[3] as u32) << 24)
+                | ((pixel[0] as u32) << 16)
+                | ((pixel[1] as u32) << 8)
+                | pixel[2] as u32
+        })
+        .collect();
+    // 💡 タイルごとに予測モードを選ぶ
+    let bits = 4u32;
+    let tiles_w = vp8l_subsample(width, bits);
+    let tiles_h = vp8l_subsample(height, bits);
+    let predict_at = |mode: u32, x: usize, y: usize| -> u32 {
+        let at = y * width + x;
+        if x == 0 && y == 0 {
+            0xff00_0000
+        } else if y == 0 {
+            argb[at - 1]
+        } else if x == 0 {
+            argb[at - width]
+        } else {
+            let top_right = if x + 1 < width {
+                argb[at - width + 1]
+            } else {
+                argb[y * width]
+            };
+            vp8l_predict(
+                mode,
+                argb[at - 1],
+                argb[at - width],
+                argb[at - width - 1],
+                top_right,
+            )
+        }
+    };
+    let mut tiles: Vec<u32> = Vec::with_capacity(tiles_w * tiles_h);
+    let mut modes: Vec<u32> = Vec::with_capacity(tiles_w * tiles_h);
+    for tile_y in 0..tiles_h {
+        for tile_x in 0..tiles_w {
+            let mut best_mode = 1u32;
+            let mut best_cost = u64::MAX;
+            for mode in 1..=13u32 {
+                let mut cost = 0u64;
+                for y in tile_y << bits
+                    ..((tile_y + 1) << bits).min(height)
+                {
+                    for x in tile_x << bits
+                        ..((tile_x + 1) << bits).min(width)
+                    {
+                        let prediction = predict_at(mode, x, y);
+                        let pixel = argb[y * width + x];
+                        for shift in [0, 8, 16] {
+                            let residual = (((pixel >> shift)
+                                & 0xff)
+                                .wrapping_sub(
+                                    (prediction >> shift) & 0xff,
+                                ))
+                                & 0xff;
+                            cost += residual
+                                .min(256 - residual as u32)
+                                as u64;
+                        }
+                    }
+                }
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_mode = mode;
+                }
+            }
+            modes.push(best_mode);
+            tiles.push(0xff00_0000 | (best_mode << 8));
+        }
+    }
+    // 💡 予測残差へ緑差分変換を掛けた列
+    let mut pixels: Vec<u32> = Vec::with_capacity(argb.len());
+    for y in 0..height {
+        for x in 0..width {
+            let mode = modes[(y >> bits) * tiles_w + (x >> bits)];
+            let prediction = predict_at(mode, x, y);
+            let pixel = argb[y * width + x];
+            let mut residual = 0u32;
+            for shift in [0, 8, 16, 24] {
+                let value = (((pixel >> shift) & 0xff)
+                    .wrapping_sub((prediction >> shift) & 0xff))
+                    & 0xff;
+                residual |= value << shift;
+            }
+            let green = (residual >> 8) & 0xff;
+            let red = ((residual >> 16) & 0xff)
+                .wrapping_sub(green);
+            let blue = (residual & 0xff).wrapping_sub(green);
+            pixels.push(
+                (residual & 0xff00_ff00)
+                    | ((red & 0xff) << 16)
+                    | (blue & 0xff),
+            );
+        }
+    }
+    let mut writer = Vp8lWriter::new();
+    writer.write(0x2f, 8);
+    writer.write((width - 1) as u32, 14);
+    writer.write((height - 1) as u32, 14);
+    let alpha_used =
+        image.pixels.iter().any(|pixel| pixel[3] < 255);
+    writer.write(u32::from(alpha_used), 1);
+    writer.write(0, 3);
+    // 💡 変換は予測と緑差分
+    writer.write(1, 1);
+    writer.write(0, 2);
+    writer.write(bits - 2, 3);
+    vp8l_write_entropy(&mut writer, &tiles, tiles_w, false);
+    writer.write(1, 1);
+    writer.write(2, 2);
+    writer.write(0, 1);
+    vp8l_write_entropy(&mut writer, &pixels, width, true);
+    writer.finish()
+}
+
+// 💡 RIFFチャンクを書く
+fn webp_chunk(out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
+    out.extend_from_slice(kind);
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(body);
+    if body.len() % 2 == 1 {
+        out.push(0);
+    }
+}
+
+// 💡 RIFF容器で包む
+fn webp_wrap(chunks: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&((chunks.len() + 4) as u32).to_le_bytes());
+    out.extend_from_slice(b"WEBP");
+    out.extend_from_slice(chunks);
+    out
+}
+
+// 💡 RGBA画像をWebP（VP8L）へ符号化する
+fn webp_encode(image: &RgbaImage) -> Vec<u8> {
+    let mut chunks = Vec::new();
+    webp_chunk(&mut chunks, b"VP8L", &vp8l_encode(image));
+    webp_wrap(&chunks)
+}
+
+// 💡 アニメーションWebPへ符号化する（VP8X＋ANIM＋ANMF）
+fn webp_encode_animated(animation: &AnimatedImage) -> Vec<u8> {
+    if animation.frames.len() <= 1 {
+        return webp_encode(animation.first());
+    }
+    let mut chunks = Vec::new();
+    let alpha_used = animation.frames.iter().any(|frame| {
+        frame.image.pixels.iter().any(|pixel| pixel[3] < 255)
+    });
+    // 💡 VP8X（alpha・アニメーション旗と画布寸法）
+    let mut vp8x = vec![
+        (if alpha_used { 0x10 } else { 0 }) | 0x02,
+        0,
+        0,
+        0,
+    ];
+    for size in [animation.width - 1, animation.height - 1] {
+        vp8x.extend_from_slice(&[
+            (size & 0xff) as u8,
+            ((size >> 8) & 0xff) as u8,
+            ((size >> 16) & 0xff) as u8,
+        ]);
+    }
+    webp_chunk(&mut chunks, b"VP8X", &vp8x);
+    // 💡 ANIM（背景色は透明、繰り返し回数）
+    let mut anim = vec![0u8; 4];
+    anim.extend_from_slice(
+        &animation.loop_count.unwrap_or(0).to_le_bytes(),
+    );
+    webp_chunk(&mut chunks, b"ANIM", &anim);
+    for frame in &animation.frames {
+        let mut anmf = Vec::new();
+        let write24 = |out: &mut Vec<u8>, value: usize| {
+            out.extend_from_slice(&[
+                (value & 0xff) as u8,
+                ((value >> 8) & 0xff) as u8,
+                ((value >> 16) & 0xff) as u8,
+            ]);
+        };
+        write24(&mut anmf, 0);
+        write24(&mut anmf, 0);
+        write24(&mut anmf, frame.image.width - 1);
+        write24(&mut anmf, frame.image.height - 1);
+        write24(&mut anmf, frame.delay_ms as usize);
+        // 💡 処分=背景へ戻す、合成=しない（全画面合成済みのため）
+        anmf.push(0x03);
+        webp_chunk(&mut anmf, b"VP8L", &vp8l_encode(&frame.image));
+        webp_chunk(&mut chunks, b"ANMF", &anmf);
+    }
+    webp_wrap(&chunks)
+}
+
+// 📌 形式判定と読み書きの入口
 // 💡 形式を中身から判定して寸法を読む
 fn media_image_size(
     data: &[u8],
@@ -1673,30 +4601,29 @@ fn media_image_size(
         })
 }
 
-// 💡 画像バイト列をRGBAへ復号する（形式は中身で判定）
-fn media_decode(data: &[u8]) -> Result<RgbaImage, String> {
+// 💡 画像バイト列を全フレーム復号する（形式は中身で判定）
+fn media_decode_all(data: &[u8]) -> Result<AnimatedImage, String> {
     if data.starts_with(b"\x89PNG\r\n\x1a\n") {
-        png_decode(data)
+        Ok(AnimatedImage::single(png_decode(data)?))
     } else if data.starts_with(b"GIF8") {
-        gif_decode(data)
+        gif_decode_all(data)
     } else if data.starts_with(b"BM") {
-        bmp_decode(data)
+        Ok(AnimatedImage::single(bmp_decode(data)?))
     } else if data.starts_with(&[0xff, 0xd8]) {
-        Err("JPEG画像の加工はこの実行系では未対応です。\
-             PNG・GIF・BMPへ変換するか、Python版（Pillow）・\
-             Go単体版を使ってください。"
-            .to_string())
+        Ok(AnimatedImage::single(jpeg_decode(data)?))
     } else if data.len() >= 12
         && data.starts_with(b"RIFF")
         && &data[8..12] == b"WEBP"
     {
-        Err("WebP画像の加工はこの実行系では未対応です。\
-             PNG・GIF・BMPへ変換するか、Python版（Pillow）を\
-             使ってください。"
-            .to_string())
+        webp_decode_all(data)
     } else {
         Err("画像ファイルが読めませんでした。".to_string())
     }
+}
+
+// 💡 画像バイト列をRGBAへ復号する（先頭フレーム）
+fn media_decode(data: &[u8]) -> Result<RgbaImage, String> {
+    Ok(media_decode_all(data)?.frames.remove(0).image)
 }
 
 // 💡 RGBA画像を拡張子の形式で符号化する
@@ -1708,17 +4635,22 @@ fn media_encode(
         "png" => Ok(png_encode(image)),
         "gif" => Ok(gif_encode(image)),
         "bmp" => Ok(bmp_encode(image)),
-        "jpg" | "jpeg" => Err(
-            "JPEG形式への出力はこの実行系では未対応です。\
-             出力先を .png / .gif / .bmp にしてください。"
-                .to_string(),
-        ),
-        "webp" => Err(
-            "WebP形式への出力はこの実行系では未対応です。\
-             出力先を .png / .gif / .bmp にしてください。"
-                .to_string(),
-        ),
+        "jpg" | "jpeg" => Ok(jpeg_encode(image)),
+        "webp" => Ok(webp_encode(image)),
         _ => Err("出力先は画像ファイルにしてください。".to_string()),
+    }
+}
+
+// 💡 全フレームを拡張子の形式で符号化する
+// 💡 GIF・WebPはアニメーションを保ち、他形式は先頭フレームだけ
+fn media_encode_all(
+    animation: &AnimatedImage,
+    extension: &str,
+) -> Result<Vec<u8>, String> {
+    match extension {
+        "gif" => Ok(gif_encode_animated(animation)),
+        "webp" => Ok(webp_encode_animated(animation)),
+        _ => media_encode(animation.first(), extension),
     }
 }
 
@@ -1917,6 +4849,20 @@ fn media_save(
     dest: &str,
     options: &Value,
 ) -> Result<Value, String> {
+    media_save_all(
+        &AnimatedImage::single(image.clone()),
+        dest,
+        options,
+    )
+}
+
+// 💡 全フレームを出力先へ実ファイルで書き、記述子を返す
+fn media_save_all(
+    animation: &AnimatedImage,
+    dest: &str,
+    options: &Value,
+) -> Result<Value, String> {
+    let image = animation.first();
     let (full, clean) = safe_local_path(dest)?;
     let extension = filename_extension(&clean);
     if !matches!(
@@ -1932,7 +4878,7 @@ fn media_save(
             dest
         ));
     }
-    let data = media_encode(image, &extension)?;
+    let data = media_encode_all(animation, &extension)?;
     if data.len() > MEDIA_MAX_BYTES {
         return Err(format!(
             "生成した画像が大きすぎます（{}バイトまで）。",
@@ -1988,8 +4934,230 @@ fn media_save(
     Ok(record)
 }
 
-// 💡 カード風画像を作る（Python版Pillow無しと同じ模様）
-// 💡 textは文字描画せず模様の種にする（フォントを持たないため）
+// 📌 文字描画（埋め込みビットマップフォント）
+// 💡 Noto Sans CJK JP（SIL Open Font License 1.1）から抽出した
+// 💡 16x16・4階調グリフをzlib圧縮で埋め込む（host_font.bin、
+// 💡 生成はscripts/generate_media_font.py）。収録はASCII・
+// 💡 Latin-1・半角カナ・JIS X 0208第一水準までで、範囲外の
+// 💡 文字は豆腐（□）で描く。Python版のPillow文字描画
+// 💡 （make_imageのtext、frame_imageのプレート）へ合わせる
+
+// 💡 埋め込みフォント（zlib圧縮済み）
+const MEDIA_FONT_PACKED: &[u8] = include_bytes!("host_font.bin");
+
+// 💡 展開済みフォント（コードポイント順の索引とビットマップ）
+struct MediaFont {
+    entries: Vec<(u32, bool, usize)>,
+    bitmaps: Vec<u8>,
+}
+
+// 💡 フォントを一度だけ展開する
+fn media_font() -> &'static MediaFont {
+    static FONT: std::sync::OnceLock<MediaFont> =
+        std::sync::OnceLock::new();
+    FONT.get_or_init(|| {
+        let raw = zlib_inflate(MEDIA_FONT_PACKED, 1_000_000)
+            .unwrap_or_default();
+        let mut entries = Vec::new();
+        let mut bitmaps = Vec::new();
+        if raw.len() >= 4 {
+            let count = u32::from_le_bytes([
+                raw[0], raw[1], raw[2], raw[3],
+            ]) as usize;
+            let mut offset = 4 + count * 5;
+            for index in 0..count {
+                let at = 4 + index * 5;
+                if at + 5 > raw.len() || offset > raw.len() {
+                    break;
+                }
+                let code = u32::from_le_bytes([
+                    raw[at],
+                    raw[at + 1],
+                    raw[at + 2],
+                    raw[at + 3],
+                ]);
+                let wide = raw[at + 4] == 2;
+                entries.push((code, wide, offset));
+                offset += if wide { 64 } else { 32 };
+            }
+            bitmaps = raw;
+        }
+        MediaFont { entries, bitmaps }
+    })
+}
+
+// 💡 文字のグリフ（全角かどうかと2bit階調ビットマップ）
+fn media_glyph(ch: char) -> Option<(bool, &'static [u8])> {
+    let font = media_font();
+    let code = ch as u32;
+    let index = font
+        .entries
+        .binary_search_by_key(&code, |entry| entry.0)
+        .ok()?;
+    let (_, wide, offset) = font.entries[index];
+    let size = if wide { 64 } else { 32 };
+    font.bitmaps
+        .get(offset..offset + size)
+        .map(|bitmap| (wide, bitmap))
+}
+
+// 💡 文字の送り幅（半角8・全角16。未収録は文字種で決める）
+fn media_char_width(ch: char) -> usize {
+    if let Some((wide, _)) = media_glyph(ch) {
+        return if wide { 16 } else { 8 };
+    }
+    // 💡 CJK・かな・全角形は全角、それ以外は半角の豆腐にする
+    if (ch as u32) >= 0x1100 {
+        16
+    } else {
+        8
+    }
+}
+
+// 💡 文字列の描画幅（改行は行ごとに最大）
+fn media_text_width(text: &str) -> usize {
+    text.split('\n')
+        .map(|line| {
+            line.chars().map(media_char_width).sum::<usize>()
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+// 💡 文字列を描く（倍率は整数、4階調で重ねる）。描画幅を返す
+fn media_draw_text(
+    image: &mut RgbaImage,
+    x: i64,
+    y: i64,
+    text: &str,
+    scale: usize,
+    color: [u8; 3],
+) -> usize {
+    let scale = scale.max(1);
+    let mut max_width = 0usize;
+    let mut line_y = y;
+    for line in text.split('\n') {
+        let mut cursor = x;
+        for ch in line.chars() {
+            if ch == '\t' || ch.is_control() {
+                cursor += 8 * scale as i64;
+                continue;
+            }
+            let width = media_char_width(ch);
+            match media_glyph(ch) {
+                Some((_, bitmap)) => {
+                    let row_bytes = width / 4;
+                    for row in 0..16usize {
+                        for col in 0..width {
+                            let byte =
+                                bitmap[row * row_bytes + col / 4];
+                            let level =
+                                (byte >> (6 - (col % 4) * 2)) & 3;
+                            if level == 0 {
+                                continue;
+                            }
+                            let ratio = level as f64 / 3.0;
+                            for dy in 0..scale {
+                                for dx in 0..scale {
+                                    let px = cursor
+                                        + (col * scale + dx) as i64;
+                                    let py = line_y
+                                        + (row * scale + dy) as i64;
+                                    if px < 0 || py < 0 {
+                                        continue;
+                                    }
+                                    let under = image.get(
+                                        px as usize,
+                                        py as usize,
+                                    );
+                                    image.set(px, py, [
+                                        (color[0] as f64 * ratio
+                                            + under[0] as f64
+                                                * (1.0 - ratio))
+                                            as u8,
+                                        (color[1] as f64 * ratio
+                                            + under[1] as f64
+                                                * (1.0 - ratio))
+                                            as u8,
+                                        (color[2] as f64 * ratio
+                                            + under[2] as f64
+                                                * (1.0 - ratio))
+                                            as u8,
+                                        under[3]
+                                            .max(level * 85),
+                                    ]);
+                                }
+                            }
+                        }
+                    }
+                }
+                None => {
+                    // 💡 未収録文字は豆腐（□）で描く
+                    let w = (width * scale) as i64;
+                    let h = (16 * scale) as i64;
+                    let inset = scale as i64;
+                    for px in cursor + inset..cursor + w - inset {
+                        for py in [
+                            line_y + inset,
+                            line_y + h - inset - 1,
+                        ] {
+                            image.set(
+                                px,
+                                py,
+                                [color[0], color[1], color[2], 255],
+                            );
+                        }
+                    }
+                    for py in line_y + inset..line_y + h - inset {
+                        for px in [
+                            cursor + inset,
+                            cursor + w - inset - 1,
+                        ] {
+                            image.set(
+                                px,
+                                py,
+                                [color[0], color[1], color[2], 255],
+                            );
+                        }
+                    }
+                }
+            }
+            cursor += (width * scale) as i64;
+        }
+        max_width = max_width.max((cursor - x).max(0) as usize);
+        line_y += (18 * scale) as i64;
+    }
+    max_width
+}
+
+// 💡 幅へ収まるよう倍率を下げ、なお溢れたら末尾を…で切る
+fn media_fit_text(
+    text: &str,
+    mut scale: usize,
+    max_width: usize,
+) -> (String, usize) {
+    while scale > 1 && media_text_width(text) * scale > max_width {
+        scale -= 1;
+    }
+    if media_text_width(text) * scale <= max_width {
+        return (text.to_string(), scale);
+    }
+    let mut fitted = String::new();
+    for ch in text.chars() {
+        let candidate = format!("{}{}…", fitted, ch);
+        if media_text_width(&candidate) * scale > max_width {
+            break;
+        }
+        fitted.push(ch);
+    }
+    if fitted.is_empty() {
+        (String::new(), scale)
+    } else {
+        (format!("{}…", fitted), scale)
+    }
+}
+
+// 💡 カード風画像を作る（Python版Pillow有りと同じく文字を描く）
 fn media_make_image(
     width: usize,
     height: usize,
@@ -2022,19 +5190,10 @@ fn media_make_image(
     } else {
         media_parse_color(&accent_text, "accent")?
     };
-    let text = field_text(options, "text");
-    // 💡 文字由来の模様種（FNV-1aを広げた決定的な列）
-    let mut seed = [0u8; 32];
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in text.bytes() {
-        hash ^= byte as u64;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    for (index, slot) in seed.iter_mut().enumerate() {
-        hash ^= (index as u64).wrapping_add(0x9e37_79b9);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        *slot = (hash >> 32) as u8;
-    }
+    let text: String = field_text(options, "text")
+        .chars()
+        .take(100)
+        .collect();
     let band = (height / 8).max(8);
     let top = (height / 40).max(4);
     let mut image = RgbaImage::filled(width, height, base);
@@ -2049,16 +5208,23 @@ fn media_make_image(
             );
             if y >= height - band || y < top {
                 color = accent;
-            } else if !text.is_empty()
-                && seed[(x / 32 + y / 32) % seed.len()] % 5 == 0
-                && y > band
-            {
-                for channel in color.iter_mut().take(3) {
-                    *channel = channel.saturating_add(40);
-                }
             }
             image.set(x as i64, y as i64, color);
         }
+    }
+    // 💡 文字は白で左寄せ（Python版Pillowの位置に合わせる）
+    if !text.is_empty() {
+        let scale = (height / 160).clamp(1, 4);
+        let (fitted, scale) =
+            media_fit_text(&text, scale, width * 7 / 8);
+        media_draw_text(
+            &mut image,
+            (width / 16) as i64,
+            (height / 3) as i64,
+            &fitted,
+            scale,
+            [255, 255, 255],
+        );
     }
     Ok(image)
 }
@@ -2194,7 +5360,6 @@ fn media_process(
 }
 
 // 💡 額縁を付ける（Python版frame_image_bytesの描画に寄せる）
-// 💡 プレートの文字は描かず地だけ描く（フォントを持たないため）
 fn media_frame(
     source: RgbaImage,
     options: &Value,
@@ -2284,14 +5449,15 @@ fn media_frame(
     .map_err(|error| flow_message(&error))?;
     let (total_w, total_h) = (total_w as usize, total_h as usize);
     media_check_dims(total_w, total_h)?;
-    // 💡 (暗い色, 基本色, 明るい色, 縁取り, プレート地)
-    let (dark, base, light, trim, plate_bg) = match style {
+    // 💡 (暗い色, 基本色, 明るい色, 縁取り, プレート地, プレート文字)
+    let (dark, base, light, trim, plate_bg, plate_fg) = match style {
         "wood" => (
             [62, 36, 18],
             [107, 63, 34],
             [156, 102, 58],
             [214, 176, 128],
             [84, 52, 28],
+            [246, 230, 205],
         ),
         "black" => (
             [8, 8, 10],
@@ -2299,6 +5465,7 @@ fn media_frame(
             [74, 74, 84],
             [150, 150, 160],
             [38, 38, 44],
+            [235, 235, 240],
         ),
         "white" => (
             [176, 168, 152],
@@ -2306,6 +5473,7 @@ fn media_frame(
             [255, 253, 248],
             [198, 188, 168],
             [240, 236, 226],
+            [84, 76, 62],
         ),
         "silver" => (
             [110, 118, 128],
@@ -2313,6 +5481,7 @@ fn media_frame(
             [238, 242, 246],
             [255, 255, 255],
             [150, 158, 168],
+            [32, 38, 46],
         ),
         _ => (
             [122, 82, 8],
@@ -2320,6 +5489,7 @@ fn media_frame(
             [246, 211, 101],
             [255, 242, 176],
             [146, 104, 24],
+            [255, 246, 214],
         ),
     };
     let frame_w = if frame_width_option == 0 {
@@ -2523,7 +5693,7 @@ fn media_frame(
             canvas.set(ix + x as i64, iy + y as i64, blended);
         }
     }
-    // 💡 プレート地（文字は描かない）
+    // 💡 プレート地と題名・作者の文字
     if plate_lines > 0 {
         let plate_h = ((if plate_lines > 1 { 58.0 } else { 42.0 })
             * scale)
@@ -2542,6 +5712,47 @@ fn media_frame(
             plate_y + plate_h,
             [plate_bg[0], plate_bg[1], plate_bg[2], 255],
         );
+        // 💡 題名は大きく、作者は小さく中央へ刻む
+        // 💡 （Python版の24/18px比に寄せ、収まらなければ縮める）
+        let lines: Vec<(&String, usize)> = [
+            (&title, (24.0 * scale / 16.0).round() as usize),
+            (&author, (18.0 * scale / 16.0).round() as usize),
+        ]
+        .into_iter()
+        .filter(|(text, _)| !text.is_empty())
+        .map(|(text, size)| (text, size.max(1)))
+        .collect();
+        let mut sizes: Vec<usize> =
+            lines.iter().map(|(_, size)| *size).collect();
+        while sizes.iter().map(|size| size * 18).sum::<usize>()
+            > plate_h as usize
+            && sizes.iter().any(|size| *size > 1)
+        {
+            for size in sizes.iter_mut() {
+                *size = size.saturating_sub(1).max(1);
+            }
+        }
+        let total_h: usize =
+            sizes.iter().map(|size| size * 18).sum();
+        let mut cursor =
+            plate_y + (plate_h - total_h as i64) / 2;
+        for ((text, _), size) in lines.iter().zip(sizes.iter()) {
+            let (fitted, fitted_scale) = media_fit_text(
+                text,
+                *size,
+                (plate_w - 16).max(16) as usize,
+            );
+            let text_w = media_text_width(&fitted) * fitted_scale;
+            media_draw_text(
+                &mut canvas,
+                plate_x + (plate_w - text_w as i64) / 2,
+                cursor,
+                &fitted,
+                fitted_scale,
+                plate_fg,
+            );
+            cursor += (size * 18) as i64;
+        }
     }
     Ok(canvas)
 }
@@ -2647,8 +5858,14 @@ fn media_live(name: &str, args: &[Value]) -> Result<Value, String> {
             let options = media_options(args, 2);
             let (data, _) = media_source_bytes(&args[0])?;
             media_check_max_size(&options, data.len())?;
-            let image = media_process(media_decode(&data)?, &options)?;
-            media_save(&image, &to_text(&args[1]), &options)
+            let mut animation = media_decode_all(&data)?;
+            for frame in animation.frames.iter_mut() {
+                frame.image =
+                    media_process(frame.image.clone(), &options)?;
+            }
+            animation.width = animation.first().width;
+            animation.height = animation.first().height;
+            media_save_all(&animation, &to_text(&args[1]), &options)
         }
         "overlay_image" => {
             if args.len() < 3 {
@@ -2665,8 +5882,8 @@ fn media_live(name: &str, args: &[Value]) -> Result<Value, String> {
                 &options,
                 base_data.len().max(over_data.len()),
             )?;
-            let mut base = media_decode(&base_data)?;
-            let mut over = media_decode(&over_data)?;
+            let mut base = media_decode_all(&base_data)?;
+            let mut over = media_decode_all(&over_data)?;
             let target_w = media_int(&field(&options, "width"));
             let target_h = media_int(&field(&options, "height"));
             if target_w > 0 || target_h > 0 {
@@ -2681,43 +5898,55 @@ fn media_live(name: &str, args: &[Value]) -> Result<Value, String> {
                     base.height
                 };
                 media_check_dims(width, height)?;
-                over = media_resize(&over, width, height);
+                for frame in over.frames.iter_mut() {
+                    frame.image =
+                        media_resize(&frame.image, width, height);
+                }
+                over.width = width;
+                over.height = height;
             }
             let pos_x = media_int(&field(&options, "x"));
             let pos_y = media_int(&field(&options, "y"));
-            for y in 0..over.height {
-                for x in 0..over.width {
-                    let dx = pos_x + x as i64;
-                    let dy = pos_y + y as i64;
-                    if dx < 0
-                        || dy < 0
-                        || dx as usize >= base.width
-                        || dy as usize >= base.height
-                    {
-                        continue;
+            // 💡 土台の各フレームへ重ね画像を合成する
+            // 💡 （重ね側もアニメーションなら循環させる）
+            for (index, frame) in base.frames.iter_mut().enumerate() {
+                let over_image =
+                    &over.frames[index % over.frames.len()].image;
+                let base_image = &mut frame.image;
+                for y in 0..over_image.height {
+                    for x in 0..over_image.width {
+                        let dx = pos_x + x as i64;
+                        let dy = pos_y + y as i64;
+                        if dx < 0
+                            || dy < 0
+                            || dx as usize >= base_image.width
+                            || dy as usize >= base_image.height
+                        {
+                            continue;
+                        }
+                        let pixel = over_image.get(x, y);
+                        if pixel[3] == 0 {
+                            continue;
+                        }
+                        let under =
+                            base_image.get(dx as usize, dy as usize);
+                        let ratio = pixel[3] as f64 / 255.0;
+                        base_image.set(dx, dy, [
+                            (pixel[0] as f64 * ratio
+                                + under[0] as f64 * (1.0 - ratio))
+                                as u8,
+                            (pixel[1] as f64 * ratio
+                                + under[1] as f64 * (1.0 - ratio))
+                                as u8,
+                            (pixel[2] as f64 * ratio
+                                + under[2] as f64 * (1.0 - ratio))
+                                as u8,
+                            under[3].max(pixel[3]),
+                        ]);
                     }
-                    let pixel = over.get(x, y);
-                    if pixel[3] == 0 {
-                        continue;
-                    }
-                    let under =
-                        base.get(dx as usize, dy as usize);
-                    let ratio = pixel[3] as f64 / 255.0;
-                    base.set(dx, dy, [
-                        (pixel[0] as f64 * ratio
-                            + under[0] as f64 * (1.0 - ratio))
-                            as u8,
-                        (pixel[1] as f64 * ratio
-                            + under[1] as f64 * (1.0 - ratio))
-                            as u8,
-                        (pixel[2] as f64 * ratio
-                            + under[2] as f64 * (1.0 - ratio))
-                            as u8,
-                        under[3].max(pixel[3]),
-                    ]);
                 }
             }
-            media_save(&base, &to_text(&args[2]), &options)
+            media_save_all(&base, &to_text(&args[2]), &options)
         }
         "frame_image" => {
             if args.len() < 2 {
@@ -2729,9 +5958,14 @@ fn media_live(name: &str, args: &[Value]) -> Result<Value, String> {
             let options = media_options(args, 2);
             let (data, _) = media_source_bytes(&args[0])?;
             media_check_max_size(&options, data.len())?;
-            let image =
-                media_frame(media_decode(&data)?, &options)?;
-            media_save(&image, &to_text(&args[1]), &options)
+            let mut animation = media_decode_all(&data)?;
+            for frame in animation.frames.iter_mut() {
+                frame.image =
+                    media_frame(frame.image.clone(), &options)?;
+            }
+            animation.width = animation.first().width;
+            animation.height = animation.first().height;
+            media_save_all(&animation, &to_text(&args[1]), &options)
         }
         _ => Err(format!("{} に対応していません。", name)),
     }

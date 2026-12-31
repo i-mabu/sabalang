@@ -140,8 +140,13 @@ the transfer layer, speaker list, transcription, recording
 deletion, and status checks; joining a voice channel returns
 an explicit DAVE error and directs you to the Python sidecar.
 On a real connection it also generates/processes media files
-(PNG/BMP/GIF read/write; JPEG/WebP are size-only via
-`image_info`, with no pixel decode or JPEG/WebP output), runs
+(PNG/BMP/GIF/JPEG/WebP read/write with in-tree codecs;
+baseline JPEG and lossless WebP (VP8L) are supported, while
+progressive JPEG and lossy WebP (VP8) return explicit errors.
+GIF/WebP animation frames, delays, and loop counts are kept
+through processing, and `make_image` / `frame_image` draw text
+with an embedded bitmap font covering ASCII and JIS level-1
+kanji), runs
 allowlisted `run_external` commands without a shell, and sends
 Components V2 layouts.
 

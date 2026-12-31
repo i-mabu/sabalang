@@ -64,9 +64,15 @@
   check・compileともGo単体版より速くなった。Rust実行系へ
   メディア・外部実行・辞書置換等の組み込みとComponents V2
   レイアウト評価も追加した。実接続ホスト側も実装し、
-  メディア実ファイル生成・加工（PNG・BMP・GIFの読み書き。
-  JPEG・WebPは寸法取得のみで画素加工・出力は明示エラー、
-  GIFは先頭フレームのみ、文字描画なし）、bot宣言
+  メディア実ファイル生成・加工（PNG・BMP・GIF・JPEG・WebPの
+  読み書きを自前コーデックで対応。JPEGはベースラインDCTの
+  復号・符号化（プログレッシブ等は明示エラー）、WebPは
+  ロスレスVP8Lの復号・符号化（ロッシーVP8は明示エラー）。
+  GIF・WebPのアニメーションは全フレーム・遅延・ループを
+  加工・合成・額縁でも保持する。make_imageのtextと
+  frame_imageのtitle・authorはASCII・かな・JIS第一水準漢字を
+  収めた埋め込みビットマップフォント（Noto Sans CJK由来、
+  SIL Open Font License 1.1）で描画する）、bot宣言
   external_commandsの許可リストだけをシェルなし・
   入出力上限・タイムアウト・最小環境変数で実行する
   run_external、Components V2（container / text /
