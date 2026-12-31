@@ -731,7 +731,7 @@ class Runtime:
             if not isinstance(view, StoreScopeView):
                 raise self.error(
                     "reset できるのは store の項目だけです。", stmt.line)
-            value = view.reset_field(
+            value = await view.reset_field_async(
                 stmt.target.name, stmt.line, self.program.filename)
             self.result.actions.append(Action(
                 kind="store_reset",
@@ -1832,22 +1832,22 @@ class Runtime:
                 # 💡 ポイント加減のような競合で値が消えないよう、
                 # 現在値の読み取りから保存までを保存先側で完結させる
                 delta = value if stmt.op == "+=" else -value
-                saved = view.add_field(
+                saved = await view.add_field_async(
                     stmt.target.name, delta, stmt.line,
                     self.program.filename)
             elif (stmt.op == "+=" and field_decl is not None
                     and field_decl.type_name == "string"):
-                saved = view.add_field(
+                saved = await view.add_field_async(
                     stmt.target.name, to_text(value), stmt.line,
                     self.program.filename)
             else:
                 if stmt.op != "=":
-                    current = view.get_field(
+                    current = await view.get_field_async(
                         stmt.target.name, stmt.line,
                         self.program.filename)
                     value = self._augmented(
                         current, value, stmt.op, stmt.line)
-                saved = view.set_field(
+                saved = await view.set_field_async(
                     stmt.target.name, value, stmt.line,
                     self.program.filename)
             self.result.actions.append(Action(
@@ -2980,7 +2980,7 @@ class Runtime:
             return self.env[expr.name]
         if isinstance(expr, ast.Property):
             target = await self.eval_expr(expr.target)
-            return self._get_property(target, expr.name, expr.line)
+            return await self._get_property(target, expr.name, expr.line)
         if isinstance(expr, ast.Unary):
             value = await self.eval_expr(expr.operand)
             if expr.op == "exists":
@@ -3085,6 +3085,21 @@ class Runtime:
         if not isinstance(value, list):
             raise self.error(f"{name} の引数はリストにしてください。", line)
         return value
+
+    # 📌 store呼び出し（SQLiteは専用スレッドで実行する）
+    async def _store_call(self, backend: Any, method: str,
+                          *args: Any, **kwargs: Any) -> Any:
+        """保存先の同期操作を呼ぶ。
+
+        SQLiteは他プロセスとの競合で busy_timeout（5秒）まで
+        待つことがあるため専用スレッドへ逃がし、イベント
+        ループを止めない。メモリ保存はその場で実行する。
+        """
+        func = getattr(backend, method)
+        run_async = getattr(backend, "run_async", None)
+        if run_async is None:
+            return func(*args, **kwargs)
+        return await run_async(func, *args, **kwargs)
 
     def _history_decl(self, name: Any, line: int) -> Any:
         decl = next((d for d in self.program.histories
@@ -3773,22 +3788,23 @@ class Runtime:
             raise self.error(
                 f"reminder {name} はサーバー内だけで予約できます。",
                 line)
-        count_total = self.store.count_reminders()
+        count_total = await self._store_call(
+            self.store, "count_reminders")
         if count_total >= 10000:
             raise self.error(
                 "未実行のリマインダーが上限（10000件）に"
                 "達しています。", line)
-        if member_id and self.store.count_reminders(
+        if member_id and await self._store_call(self.store, "count_reminders",
                 guild_id or None, member_id) >= 100:
             raise self.error(
                 "未実行のリマインダーは1人100件までです。", line)
-        if guild_id and self.store.count_reminders(
+        if guild_id and await self._store_call(self.store, "count_reminders",
                 guild_id) >= 1000:
             raise self.error(
                 "未実行のリマインダーは1サーバー1000件までです。",
                 line)
         due_at = self._now_utc().timestamp() + delay
-        record = self.store.schedule_reminder(
+        record = await self._store_call(self.store, "schedule_reminder",
             name, due_at, guild_id, channel_id, member_id, payload,
             guild_name=str(getattr(guild, "name", "") or ""),
             channel_name=str(getattr(channel, "name", "") or ""),
@@ -3828,7 +3844,7 @@ class Runtime:
         if name == "cancel_reminder":
             self._require_args(name, args, {1}, line)
             reminder_id = to_text(args[0]).strip()
-            cancelled = self.store.cancel_reminder(
+            cancelled = await self._store_call(self.store, "cancel_reminder",
                 reminder_id, guild_id, member_id)
             if cancelled:
                 self.result.actions.append(Action(
@@ -3844,11 +3860,13 @@ class Runtime:
                     "list_reminders の件数は1〜100にしてください。",
                     line)
             return [self._public_reminder(record)
-                    for record in self.store.list_reminders(
+                    for record in await self._store_call(
+                        self.store, "list_reminders",
                         guild_id, member_id, limit)]
         if name == "reminder_count":
             self._require_args(name, args, {0}, line)
-            return self.store.count_reminders(guild_id, member_id)
+            return await self._store_call(
+                self.store, "count_reminders", guild_id, member_id)
         raise self.error(f"{name} は呼び出せません。", line)
 
     # 📌 環境変数とBotオーナー
@@ -3902,7 +3920,7 @@ class Runtime:
                 "この保存先では環境変数の上書きを使えません。", line)
         return self.shared_store
 
-    def _env_override_state(self, env_name: str,
+    async def _env_override_state(self, env_name: str,
                             line: int) -> dict[str, Any] | None:
         """上書き宣言がある名前の状態。無ければ None。"""
         if env_name not in override_env_names(self.program):
@@ -3910,24 +3928,25 @@ class Runtime:
         backend = self._env_override_backend(
             "env", env_name, line)
         try:
-            return backend.get_env_override(env_name)
+            return await self._store_call(
+                backend, "get_env_override", env_name)
         except SabaError as exc:
             raise self.error(exc.message, line) from exc
 
-    def _effective_env(self, env_name: str, default: str,
+    async def _effective_env(self, env_name: str, default: str,
                        line: int) -> tuple[str, dict[str, Any] | None]:
         """初期値へ上書きを当てた実効値と上書き状態。
 
         上書きの値（env_set）があればそれが初期値を差し替え、
         空文字列への差し替えで初期値を無効化できる。
         """
-        state = self._env_override_state(env_name, line)
+        state = await self._env_override_state(env_name, line)
         if state is not None and state.get("has_set"):
             return str(state.get("set", "")), state
         value = env_value(self.program, env_name, self._environ())
         return (default if value is None else value), state
 
-    def _env_builtin(self, name: str, args: list[Any],
+    async def _env_builtin(self, name: str, args: list[Any],
                      line: int) -> Any:
         self._require_args(name, args, {1, 2}, line)
         env_name = self._env_name_arg(name, args, line)
@@ -3938,7 +3957,7 @@ class Runtime:
                     f"{name} の2番目（未設定時の値）は文字列に"
                     "してください。", line)
             default = args[1]
-        value, state = self._effective_env(env_name, default, line)
+        value, state = await self._effective_env(env_name, default, line)
         if name == "env":
             return value
         base = parse_env_list(value)
@@ -3946,7 +3965,7 @@ class Runtime:
             return base
         return effective_env_list(base, state)
 
-    def _env_override_builtin(self, name: str, args: list[Any],
+    async def _env_override_builtin(self, name: str, args: list[Any],
                               line: int) -> Any:
         """共有store側の上書きを書き換える組み込み。
 
@@ -4024,7 +4043,8 @@ class Runtime:
             return updated
 
         try:
-            state = backend.mutate_env_override(env_name, change)
+            state = await self._store_call(
+                backend, "mutate_env_override", env_name, change)
         except SabaError as exc:
             if exc.line is not None:
                 raise
@@ -4063,10 +4083,10 @@ class Runtime:
                 '（例: "panel:" + sent.id）。', line)
         return key
 
-    def _session_prune(self) -> None:
+    async def _session_prune(self) -> None:
         now = self._now_utc().timestamp()
         try:
-            entries = self.store.entries(
+            entries = await self._store_call(self.store, "entries",
                 self._SESSION_SCOPE, self._SESSION_FIELD)
         except Exception:
             return
@@ -4074,10 +4094,10 @@ class Runtime:
             if isinstance(record, dict):
                 expires = record.get("expires_at")
                 if expires is not None and float(expires) <= now:
-                    self.store.delete(
+                    await self._store_call(self.store, "delete",
                         self._SESSION_SCOPE, key, self._SESSION_FIELD)
 
-    def _session_builtin(self, name: str, args: list[Any],
+    async def _session_builtin(self, name: str, args: list[Any],
                          line: int) -> Any:
         if name == "session_set":
             self._require_args(name, args, {2, 3}, line)
@@ -4104,8 +4124,8 @@ class Runtime:
                 raise self.error(
                     "session_set の値は16384文字分以内に"
                     "してください。", line)
-            self._session_prune()
-            existing = self.store.entries(
+            await self._session_prune()
+            existing = await self._store_call(self.store, "entries",
                 self._SESSION_SCOPE, self._SESSION_FIELD)
             if (len(existing) >= self._SESSION_LIMIT
                     and all(k != key for k, _v in existing)):
@@ -4119,7 +4139,7 @@ class Runtime:
                                else now + int(ttl)),
                 "updated_at": now,
             }
-            self.store.set(self._SESSION_SCOPE, key,
+            await self._store_call(self.store, "set", self._SESSION_SCOPE, key,
                            self._SESSION_FIELD, record)
             self.result.actions.append(Action(
                 kind="session_set", text=key,
@@ -4131,12 +4151,12 @@ class Runtime:
                 name, args, {1, 2} if name == "session_get" else {1},
                 line)
             key = self._session_key(name, args[0], line)
-            self._session_prune()
-            record = self.store.get(
+            await self._session_prune()
+            record = await self._store_call(self.store, "get",
                 self._SESSION_SCOPE, key, self._SESSION_FIELD)
             if name == "session_delete":
                 existed = record is not None
-                self.store.delete(
+                await self._store_call(self.store, "delete",
                     self._SESSION_SCOPE, key, self._SESSION_FIELD)
                 self.result.actions.append(Action(
                     kind="session_delete", text=key,
@@ -4151,8 +4171,9 @@ class Runtime:
         if name == "session_keys":
             self._require_args(name, args, {0, 1}, line)
             prefix = to_text(args[0]) if args else ""
-            self._session_prune()
-            keys = [key for key, _v in self.store.entries(
+            await self._session_prune()
+            keys = [key for key, _v in await self._store_call(
+                self.store, "entries",
                 self._SESSION_SCOPE, self._SESSION_FIELD)
                 if key.startswith(prefix)]
             return sorted(keys)[:1000]
@@ -4193,7 +4214,8 @@ class Runtime:
         if name == "invite_snapshot":
             self._require_args(name, args, {0}, line)
             snapshot = await self._invite_snapshot(guild, line)
-            self.store.set(self._INVITE_SCOPE, guild_id,
+            await self._store_call(
+                self.store, "set", self._INVITE_SCOPE, guild_id,
                            "snapshot", snapshot)
             return {"guild_id": guild_id,
                     "invite_count": len(snapshot)}
@@ -4205,10 +4227,11 @@ class Runtime:
             if not member_id:
                 raise self.error(
                     "invite_join の対象メンバーがありません。", line)
-            before = self.store.get(
+            before = await self._store_call(self.store, "get",
                 self._INVITE_SCOPE, guild_id, "snapshot") or {}
             after = await self._invite_snapshot(guild, line)
-            self.store.set(self._INVITE_SCOPE, guild_id,
+            await self._store_call(
+                self.store, "set", self._INVITE_SCOPE, guild_id,
                            "snapshot", after)
             # 💡 使用回数が増えた招待を参加経路とみなす。
             # 複数増えた・消えた場合は特定できないため known=false
@@ -4230,7 +4253,7 @@ class Runtime:
                 "left_at": "",
                 "present": True,
             }
-            self.store.set(self._INVITE_SCOPE,
+            await self._store_call(self.store, "set", self._INVITE_SCOPE,
                            f"{guild_id}:{member_id}",
                            "member", record)
             self.result.actions.append(Action(
@@ -4247,7 +4270,7 @@ class Runtime:
             if not member_id:
                 raise self.error(
                     "invite_leave の対象メンバーがありません。", line)
-            record = self.store.get(
+            record = await self._store_call(self.store, "get",
                 self._INVITE_SCOPE, f"{guild_id}:{member_id}",
                 "member")
             if not isinstance(record, dict):
@@ -4260,7 +4283,7 @@ class Runtime:
             record = dict(record)
             record["left_at"] = self._now_utc().isoformat()
             record["present"] = False
-            self.store.set(self._INVITE_SCOPE,
+            await self._store_call(self.store, "set", self._INVITE_SCOPE,
                            f"{guild_id}:{member_id}",
                            "member", record)
             self.result.actions.append(Action(
@@ -4278,7 +4301,8 @@ class Runtime:
                 raise self.error(
                     f"{name} はサーバー内だけで使えます。", line)
             stats: dict[str, dict[str, Any]] = {}
-            for scope_id, record in self.store.entries(
+            for scope_id, record in await self._store_call(
+                self.store, "entries",
                     self._INVITE_SCOPE, "member"):
                 if not scope_id.startswith(f"{guild_id}:"):
                     continue
@@ -4389,7 +4413,7 @@ class Runtime:
         # 💡 セッション状態・招待追跡・話者・外部コマンド
         if name in {"session_set", "session_get", "session_exists",
                     "session_delete", "session_keys"}:
-            return self._session_builtin(name, args, line)
+            return await self._session_builtin(name, args, line)
         if name in {"invite_join", "invite_leave", "invite_snapshot",
                     "invite_stats", "invite_stats_for"}:
             return await self._invite_builtin(name, args, line)
@@ -4399,10 +4423,10 @@ class Runtime:
             return await self._external_builtin(args, line)
         # 💡 環境変数（許可リスト制）
         if name in {"env", "env_list"}:
-            return self._env_builtin(name, args, line)
+            return await self._env_builtin(name, args, line)
         if name in {"env_set", "env_clear", "env_list_add",
                     "env_list_remove", "env_list_reset"}:
-            return self._env_override_builtin(name, args, line)
+            return await self._env_override_builtin(name, args, line)
         # 💡 文字列操作
         if name in {
                 "trim", "strip", "lower", "upper", "title_case",
@@ -4562,7 +4586,8 @@ class Runtime:
                 raise self.error(
                     f"履歴レコードは{RECORD_TEXT_LIMIT}文字以内に"
                     "してください。", line)
-            record = self._history_backend(decl, line).append_history(
+            record = await self._store_call(
+                self._history_backend(decl, line), "append_history",
                 decl.name, self._guild_id(), member_id, data,
                 decl.limit)
             self.result.actions.append(Action(
@@ -4594,9 +4619,9 @@ class Runtime:
                         f"{name} の対象メンバーがありません。", line)
             backend = self._history_backend(decl, line)
             if name == "count_records":
-                return backend.count_history(
+                return await self._store_call(backend, "count_history",
                     decl.name, self._guild_id(), member_id)
-            return backend.list_history(
+            return await self._store_call(backend, "list_history",
                 decl.name, self._guild_id(), member_id, limit)
         if name in {"fetch_message", "fetch_messages",
                     "search_messages", "purge_messages"}:
@@ -5110,10 +5135,11 @@ class Runtime:
                     f"共有store {scope_name}.{field_name} の保存先が"
                     "指定されていません。--shared-store か環境変数 "
                     f"{SHARED_STORE_ENV} で指定してください。", line)
-            entries = self.shared_store.entries(
+            entries = await self._store_call(self.shared_store, "entries",
                 scope_name, str(field_name))
         else:
-            entries = self.store.entries(scope_name, str(field_name))
+            entries = await self._store_call(
+                self.store, "entries", scope_name, str(field_name))
         guild_id = self._guild_id()
         rows: list[dict[str, Any]] = []
         for scope_id, value in entries:
@@ -6294,9 +6320,10 @@ class Runtime:
                 break
         return result
 
-    def _get_property(self, target: Any, name: str, line: int) -> Any:
+    async def _get_property(self, target: Any, name: str, line: int) -> Any:
         if isinstance(target, StoreScopeView):
-            return target.get_field(name, line, self.program.filename)
+            return await target.get_field_async(
+                name, line, self.program.filename)
         if target is None:
             raise self.error(
                 f"値が無いためプロパティ {name} を読めません。", line

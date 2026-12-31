@@ -4664,10 +4664,13 @@ def run_bot(program: ast.Program, token: str,
         while True:
             try:
                 now = datetime.now(timezone.utc).timestamp()
-                claimed = store_backend.claim_due_reminders(now)
+                # 💡 SQLiteの競合待ちでループを止めない
+                claimed = await store_backend.run_async(
+                    store_backend.claim_due_reminders, now)
                 for record in claimed:
                     await run_reminder_once(record)
-                pending = store_backend.list_reminders(limit=1)
+                pending = await store_backend.run_async(
+                    store_backend.list_reminders, limit=1)
                 if pending:
                     delay = max(
                         float(pending[0]["due_at"]) - now, 0.1)
