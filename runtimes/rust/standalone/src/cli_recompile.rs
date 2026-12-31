@@ -477,13 +477,15 @@ fn recompile_gen_python(
          PROGRAM_IR_JSON = {ir_json}\n\n\n\
          def main() -> int:\n    \
          if \"--dry-run\" in sys.argv[1:]:\n        \
-         from sabalang.ir_vm import IrVm\n\n        \
+         from sabalang.ir_vm import IrVm\n        \
+         from sabalang.numfmt import canonical_json_dumps\n\n        \
          vm = IrVm(json.loads(PROGRAM_IR_JSON),\n                  \
          os.environ.get(\"SABA_IR_STORE_PATH\") or None)\n        \
          actions = vm.run_dry_run()\n        \
          # 💡 Windowsの改行変換を避けてUTF-8のまま出す\n        \
+         # 💡 数値は正準表記（1.0は1）で他実行系とそろえる\n        \
          sys.stdout.buffer.write(\n            \
-         (json.dumps(actions, ensure_ascii=False,\n                        \
+         (canonical_json_dumps(actions,\n                                  \
          separators=(\",\", \":\")) + \"\\n\")\n            \
          .encode(\"utf-8\"))\n        \
          return 0\n    \

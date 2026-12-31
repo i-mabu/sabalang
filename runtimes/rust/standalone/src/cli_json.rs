@@ -205,21 +205,35 @@ impl JVal {
     // 💡 1行JSON（GoのmarshalJSONValueと同じ詰めた形）
     fn to_compact(&self) -> String {
         let mut out = String::new();
-        self.write_json(&mut out, None, 0);
+        self.write_json(&mut out, None, 0, false);
+        out
+    }
+
+    // 💡 数値を正準表記にした1行JSON（store保存用）
+    fn to_canonical_compact(&self) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out, None, 0, true);
         out
     }
 
     // 💡 Python json.dumps(indent=2) と同じ形
     fn to_indent(&self) -> String {
         let mut out = String::new();
-        self.write_json(&mut out, Some(2), 0);
+        self.write_json(&mut out, Some(2), 0, false);
         out
     }
 
     // 💡 Python json.dumps既定（区切り ", " と ": "）
     fn to_py_text(&self) -> String {
         let mut out = String::new();
-        self.write_py_json(&mut out);
+        self.write_py_json(&mut out, false);
+        out
+    }
+
+    // 💡 区切りはPython既定のまま数値だけ正準表記（保存値用）
+    fn to_canonical_py_text(&self) -> String {
+        let mut out = String::new();
+        self.write_py_json(&mut out, true);
         out
     }
 
@@ -229,12 +243,19 @@ impl JVal {
         out: &mut String,
         indent: Option<usize>,
         depth: usize,
+        canonical: bool,
     ) {
         match self {
             JVal::Null => out.push_str("null"),
             JVal::Bool(true) => out.push_str("true"),
             JVal::Bool(false) => out.push_str("false"),
-            JVal::Num(text) => out.push_str(text),
+            JVal::Num(text) => {
+                if canonical {
+                    out.push_str(&jval_canonical_number_text(text));
+                } else {
+                    out.push_str(text);
+                }
+            }
             JVal::Str(text) => write_json_string(text, out),
             JVal::List(items) => {
                 if items.is_empty() {
@@ -252,7 +273,7 @@ impl JVal {
                             &" ".repeat(width * (depth + 1)),
                         );
                     }
-                    item.write_json(out, indent, depth + 1);
+                    item.write_json(out, indent, depth + 1, canonical);
                 }
                 if let Some(width) = indent {
                     out.push('\n');
@@ -281,7 +302,7 @@ impl JVal {
                     if indent.is_some() {
                         out.push(' ');
                     }
-                    item.write_json(out, indent, depth + 1);
+                    item.write_json(out, indent, depth + 1, canonical);
                 }
                 if let Some(width) = indent {
                     out.push('\n');
@@ -293,7 +314,7 @@ impl JVal {
     }
 
     // 💡 Python既定の区切りで書き足す
-    fn write_py_json(&self, out: &mut String) {
+    fn write_py_json(&self, out: &mut String, canonical: bool) {
         match self {
             JVal::List(items) => {
                 out.push('[');
@@ -301,7 +322,7 @@ impl JVal {
                     if index > 0 {
                         out.push_str(", ");
                     }
-                    item.write_py_json(out);
+                    item.write_py_json(out, canonical);
                 }
                 out.push(']');
             }
@@ -313,12 +334,28 @@ impl JVal {
                     }
                     write_json_string(key, out);
                     out.push_str(": ");
-                    item.write_py_json(out);
+                    item.write_py_json(out, canonical);
                 }
                 out.push('}');
             }
-            other => other.write_json(out, None, 0),
+            other => other.write_json(out, None, 0, canonical),
         }
+    }
+}
+
+// 💡 数値原文を正準表記へ（整数原文は精度を保ち、-0は0）
+fn jval_canonical_number_text(text: &str) -> String {
+    if !text.contains(['.', 'e', 'E']) {
+        return if text == "-0" {
+            "0".to_string()
+        } else {
+            text.to_string()
+        };
+    }
+    match text.parse::<f64>() {
+        Ok(value) if value.is_finite() => format_number(value),
+        // 💡 有限でない数値はJSONではnull（JSと同じ）
+        _ => "null".to_string(),
     }
 }
 

@@ -14,6 +14,7 @@ from typing import Any, Callable
 from . import ast_nodes as ast
 from .env_config import normalize_env_override
 from .errors import SabaError
+from .numfmt import canonical_json_dumps, canonical_number_text
 
 # 📌 上限
 MAX_STRING_LENGTH = 4000
@@ -114,9 +115,11 @@ def needs_private_store(program: ast.Program) -> bool:
 
 def _default_text(value: Any) -> str:
     if isinstance(value, (str, dict, list)):
-        return json.dumps(value, ensure_ascii=False)
+        return canonical_json_dumps(value)
     if isinstance(value, bool):
         return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return canonical_number_text(value)
     return str(value)
 
 
@@ -213,7 +216,7 @@ def validate_store_value(field_decl: ast.StoreField, value: Any,
                 f"{MAX_DICT_DEPTH}段まで、文字列は"
                 f"{MAX_STRING_LENGTH}文字まで）。",
                 line, filename)
-        if len(json.dumps(value, ensure_ascii=False)) > \
+        if len(canonical_json_dumps(value)) > \
                 MAX_DICT_TEXT_LENGTH:
             raise SabaError(
                 f"store の項目 {field_decl.name}（辞書）が"
@@ -703,7 +706,7 @@ class SqliteStore:
                         "(scope, field, type_name, default_value) "
                         "VALUES (?, ?, ?, ?)",
                         ("history", history.name, "history",
-                         json.dumps(history.limit)))
+                         canonical_json_dumps(history.limit)))
                     continue
                 try:
                     registered_limit = json.loads(row[1])
@@ -732,8 +735,7 @@ class SqliteStore:
                             "VALUES (?, ?, ?, ?)",
                             (decl.scope, field_decl.name,
                              field_decl.type_name,
-                             json.dumps(field_decl.default,
-                                        ensure_ascii=False)))
+                             canonical_json_dumps(field_decl.default)))
                         continue
                     try:
                         registered_default = json.loads(row[1])
@@ -786,7 +788,7 @@ class SqliteStore:
                 "DO UPDATE SET value=excluded.value, "
                 "updated_at=CURRENT_TIMESTAMP",
                 (scope, scope_id, field_decl.name,
-                 json.dumps(value, ensure_ascii=False)))
+                 canonical_json_dumps(value)))
             return value
         return self._write(work)
 
@@ -820,7 +822,7 @@ class SqliteStore:
             "DO UPDATE SET value=excluded.value, "
             "updated_at=CURRENT_TIMESTAMP",
             (scope, scope_id, field_name,
-             json.dumps(value, ensure_ascii=False))))
+             canonical_json_dumps(value))))
 
     def delete(self, scope: str, scope_id: str, field_name: str) -> None:
         self._write(lambda conn: conn.execute(
@@ -900,7 +902,7 @@ class SqliteStore:
                 "DO UPDATE SET value=excluded.value, "
                 "updated_at=CURRENT_TIMESTAMP",
                 ("env_override", name, "state",
-                 json.dumps(updated, ensure_ascii=False)))
+                 canonical_json_dumps(updated)))
             return updated
         return self._write(work)
 
@@ -915,7 +917,7 @@ class SqliteStore:
                 "(name, guild_id, member_id, data, created_at) "
                 "VALUES (?, ?, ?, ?, ?)",
                 (name, guild_id, member_id,
-                 json.dumps(data, ensure_ascii=False), created_at))
+                 canonical_json_dumps(data), created_at))
             record_id = int(cursor.lastrowid or 0)
             # 💡 保持上限を超えた古い分を落とす
             conn.execute(
@@ -1005,7 +1007,7 @@ class SqliteStore:
             "'pending', ?)",
             (name, float(due_at), guild_id, channel_id,
              member_id, guild_name, channel_name, member_name,
-             json.dumps(payload, ensure_ascii=False),
+             canonical_json_dumps(payload),
              created_at)).lastrowid or 0))
         return {
             "id": str(reminder_id), "name": name,

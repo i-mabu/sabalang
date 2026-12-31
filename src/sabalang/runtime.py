@@ -3,7 +3,6 @@
 
 import fnmatch
 import inspect
-import json
 import math
 import os
 import random
@@ -48,6 +47,7 @@ from .env_config import (
     resolve_owner_ids,
 )
 from .errors import SabaError
+from .numfmt import canonical_json_dumps, canonical_number_text
 from .media import (
     MAX_ATTACHMENT_SIZE,
     SEND_EXTENSIONS,
@@ -101,8 +101,8 @@ def to_text(value: Any) -> str:
         return "true" if value else "false"
     if value is None:
         return ""
-    if isinstance(value, float) and value.is_integer():
-        return str(int(value))
+    if isinstance(value, (int, float)):
+        return canonical_number_text(value)
     mention = getattr(value, "mention", None)
     if isinstance(mention, str) and mention:
         return mention
@@ -3703,7 +3703,7 @@ class Runtime:
                 "リマインダーの遅延は1秒〜365日にしてください。",
                 line)
         try:
-            encoded = json.dumps(payload, ensure_ascii=False)
+            encoded = canonical_json_dumps(payload)
         except (TypeError, ValueError):
             raise self.error(
                 "リマインダーの引数には文字列・数値・真偽値・"
@@ -4047,7 +4047,7 @@ class Runtime:
                     "（30日）の整数にしてください"
                     "（0は期限なし、既定は86400）。", line)
             try:
-                encoded = json.dumps(value, ensure_ascii=False)
+                encoded = canonical_json_dumps(value)
             except (TypeError, ValueError):
                 raise self.error(
                     "session_set の値には文字列・数値・真偽値・"
@@ -4506,7 +4506,7 @@ class Runtime:
                     "履歴レコードに id、guild_id、member_id、"
                     "created_at は書けません。自動で付きます。", line)
             try:
-                encoded = json.dumps(data, ensure_ascii=False)
+                encoded = canonical_json_dumps(data)
             except (TypeError, ValueError):
                 raise self.error(
                     "履歴レコードには文字列・数値・真偽値・リスト・"

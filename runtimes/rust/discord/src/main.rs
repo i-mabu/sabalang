@@ -27,10 +27,12 @@ fn to_serde(value: &Value) -> serde_json::Value {
         Value::Null => serde_json::Value::Null,
         Value::Bool(flag) => serde_json::Value::Bool(*flag),
         Value::Num(number) => {
-            if number.fract() == 0.0 && number.abs() < 9.0e15 {
-                serde_json::json!(*number as i64)
+            // 💡 数値は正準表記で渡す（1.0は1、有限でなければnull）
+            if number.is_finite() {
+                serde_json::from_str(&format_number(*number))
+                    .unwrap_or(serde_json::Value::Null)
             } else {
-                serde_json::json!(*number)
+                serde_json::Value::Null
             }
         }
         Value::Str(text) => serde_json::Value::String(text.clone()),

@@ -93,14 +93,172 @@ func (o *ordered) get(key string) interface{} {
 }
 
 // 💡 HTML符号化をせずNode.jsのJSON.stringifyへそろえて書き出す
+// 💡 数値は正準表記（1.0は1、-0は0、有限でなければnull）
 func marshalJSONValue(v interface{}) ([]byte, error) {
 	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
+	if err := writeJSONValue(&buf, v); err != nil {
 		return nil, err
 	}
-	return bytes.TrimRight(buf.Bytes(), "\n"), nil
+	return buf.Bytes(), nil
+}
+
+// 💡 値をJSONとして書き足す（キー順はorderedの挿入順、
+// 💡 mapはencoding/jsonと同じくキー順）
+func writeJSONValue(buf *bytes.Buffer, v interface{}) error {
+	switch typed := v.(type) {
+	case nil:
+		buf.WriteString("null")
+	case bool:
+		if typed {
+			buf.WriteString("true")
+		} else {
+			buf.WriteString("false")
+		}
+	case float64:
+		if math.IsNaN(typed) || math.IsInf(typed, 0) {
+			buf.WriteString("null")
+		} else {
+			buf.WriteString(jsNumberText(typed))
+		}
+	case float32:
+		return writeJSONValue(buf, float64(typed))
+	case int:
+		fmt.Fprintf(buf, "%d", typed)
+	case int64:
+		fmt.Fprintf(buf, "%d", typed)
+	case int32:
+		fmt.Fprintf(buf, "%d", typed)
+	case uint64:
+		fmt.Fprintf(buf, "%d", typed)
+	case json.Number:
+		if strings.ContainsAny(string(typed), ".eE") {
+			number, err := typed.Float64()
+			if err != nil || math.IsNaN(number) ||
+				math.IsInf(number, 0) {
+				buf.WriteString("null")
+			} else {
+				buf.WriteString(jsNumberText(number))
+			}
+		} else if string(typed) == "-0" {
+			buf.WriteString("0")
+		} else {
+			buf.WriteString(string(typed))
+		}
+	case string:
+		return writeJSONString(buf, typed)
+	case *ordered:
+		if typed == nil {
+			buf.WriteString("null")
+			return nil
+		}
+		buf.WriteByte('{')
+		for i, key := range typed.keys {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			if err := writeJSONString(buf, key); err != nil {
+				return err
+			}
+			buf.WriteByte(':')
+			if err := writeJSONValue(buf,
+				typed.vals[key]); err != nil {
+				return err
+			}
+		}
+		buf.WriteByte('}')
+	case *storeBucket:
+		if typed == nil || typed.ordered == nil {
+			buf.WriteString("null")
+			return nil
+		}
+		return writeJSONValue(buf, typed.ordered)
+	case *listValue:
+		if typed == nil || typed.items == nil {
+			buf.WriteString("[]")
+			return nil
+		}
+		return writeJSONArray(buf, typed.items)
+	case []interface{}:
+		if typed == nil {
+			buf.WriteString("null")
+			return nil
+		}
+		return writeJSONArray(buf, typed)
+	case []*ordered:
+		items := make([]interface{}, len(typed))
+		for i, item := range typed {
+			items[i] = item
+		}
+		return writeJSONArray(buf, items)
+	case []string:
+		items := make([]interface{}, len(typed))
+		for i, item := range typed {
+			items[i] = item
+		}
+		return writeJSONArray(buf, items)
+	case map[string]interface{}:
+		if typed == nil {
+			buf.WriteString("null")
+			return nil
+		}
+		keys := make([]string, 0, len(typed))
+		for key := range typed {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		buf.WriteByte('{')
+		for i, key := range keys {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			if err := writeJSONString(buf, key); err != nil {
+				return err
+			}
+			buf.WriteByte(':')
+			if err := writeJSONValue(buf, typed[key]); err != nil {
+				return err
+			}
+		}
+		buf.WriteByte('}')
+	default:
+		// 💡 構造体等は従来どおりencoding/jsonへ任せる
+		var inner bytes.Buffer
+		enc := json.NewEncoder(&inner)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(v); err != nil {
+			return err
+		}
+		buf.Write(bytes.TrimRight(inner.Bytes(), "\n"))
+	}
+	return nil
+}
+
+// 💡 配列をJSONとして書き足す
+func writeJSONArray(buf *bytes.Buffer,
+	items []interface{}) error {
+	buf.WriteByte('[')
+	for i, item := range items {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		if err := writeJSONValue(buf, item); err != nil {
+			return err
+		}
+	}
+	buf.WriteByte(']')
+	return nil
+}
+
+// 💡 文字列をHTML符号化なしでJSON文字列として書き足す
+func writeJSONString(buf *bytes.Buffer, text string) error {
+	var inner bytes.Buffer
+	enc := json.NewEncoder(&inner)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(text); err != nil {
+		return err
+	}
+	buf.Write(bytes.TrimRight(inner.Bytes(), "\n"))
+	return nil
 }
 
 // 💡 挿入順のままJSONへ変換する
@@ -244,7 +402,9 @@ func toText(v interface{}) string {
 	}
 }
 
-// 💡 数値の文字列化（整数は小数点を付けない）
+// 💡 数値の正準表記（JSのString(number)と同じ形）
+// 💡 整数値は小数点なし（1.0は1）、-0は0、指数表記は
+// 💡 絶対値が1e21以上か1e-6未満（0を除く）のときだけ使う
 func jsNumberText(t float64) string {
 	if math.IsNaN(t) {
 		return "NaN"
@@ -255,10 +415,46 @@ func jsNumberText(t float64) string {
 	if math.IsInf(t, -1) {
 		return "-Infinity"
 	}
-	if t == math.Trunc(t) && math.Abs(t) < 1e21 {
-		return fmt.Sprintf("%.0f", t)
+	if t == 0 {
+		return "0"
 	}
-	return fmt.Sprintf("%v", t)
+	sign := ""
+	if t < 0 {
+		sign = "-"
+	}
+	// 💡 指数表記から最短数字列と10進指数を取り出す
+	sci := strconv.FormatFloat(math.Abs(t), 'e', -1, 64)
+	mantissa, expText, _ := strings.Cut(sci, "e")
+	exponent, _ := strconv.Atoi(expText)
+	digits := strings.TrimRight(
+		strings.Replace(mantissa, ".", "", 1), "0")
+	if digits == "" {
+		digits = "0"
+	}
+	// 💡 小数点の位置（値 = 0.<digits> × 10^point）
+	point := exponent + 1
+	count := len(digits)
+	switch {
+	case count <= point && point <= 21:
+		return sign + digits + strings.Repeat("0", point-count)
+	case 0 < point && point <= 21:
+		return sign + digits[:point] + "." + digits[point:]
+	case -6 < point && point <= 0:
+		return sign + "0." + strings.Repeat("0", -point) + digits
+	default:
+		if count > 1 {
+			mantissa = digits[:1] + "." + digits[1:]
+		} else {
+			mantissa = digits
+		}
+		expSign := "+"
+		if exponent < 0 {
+			expSign = "-"
+			exponent = -exponent
+		}
+		return fmt.Sprintf("%s%se%s%d",
+			sign, mantissa, expSign, exponent)
+	}
 }
 
 // 📌 参照型のリスト（append・添字代入が元の変数へ効くようにする）

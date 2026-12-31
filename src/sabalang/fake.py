@@ -46,6 +46,7 @@ from .media import (
 )
 from .loader import ProgramReloader, load_program
 from .logbook import redact
+from .numfmt import canonical_json_dumps
 from .stt import Recording, Transcript
 from .parser import parse_source
 from .runtime import (
@@ -1198,8 +1199,7 @@ class _RecordingAdapter:
             str(k).lower(): str(v)
             for k, v in (stub.get("headers") or {}).items()}
         if stub.get("json") is not None:
-            response_text = _json.dumps(
-                stub["json"], ensure_ascii=False)
+            response_text = canonical_json_dumps(stub["json"])
             response_headers.setdefault(
                 "content-type", "application/json")
             parsed = stub["json"]

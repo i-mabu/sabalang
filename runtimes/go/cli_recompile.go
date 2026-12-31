@@ -433,14 +433,16 @@ PROGRAM_IR_JSON = ` + pyReprString(irJSON) + `
 def main() -> int:
     if "--dry-run" in sys.argv[1:]:
         from sabalang.ir_vm import IrVm
+        from sabalang.numfmt import canonical_json_dumps
 
         vm = IrVm(json.loads(PROGRAM_IR_JSON),
                   os.environ.get("SABA_IR_STORE_PATH") or None)
         actions = vm.run_dry_run()
         # 💡 Windowsの改行変換を避けてUTF-8のまま出す
+        # 💡 数値は正準表記（1.0は1）で他実行系とそろえる
         sys.stdout.buffer.write(
-            (json.dumps(actions, ensure_ascii=False,
-                        separators=(",", ":")) + "\n")
+            (canonical_json_dumps(actions,
+                                  separators=(",", ":")) + "\n")
             .encode("utf-8"))
         return 0
     # 🔐 トークンは環境変数からだけ読む。コードへは書かない

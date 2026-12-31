@@ -23,6 +23,7 @@ from .env_config import (effective_env_list, empty_env_override,
                          parse_env_list)
 from .http_client import perform_request, validate_url
 from .ir import IR_FORMAT, IR_VERSION, SUPPORTED_IR_VERSIONS
+from .numfmt import canonical_json_dumps, canonical_number_text
 from .voice_spec import (
     VOICE_ACTIONS,
     VOICE_BUILTINS,
@@ -66,9 +67,9 @@ def to_text(value: Any) -> str:
         return "true"
     if value is False:
         return "false"
-    # 💡 整数値の浮動小数は他実行系と同じく整数表記にする
-    if isinstance(value, float) and value.is_integer():
-        return str(int(value))
+    # 💡 数値は正準表記にする（1.0は1、指数はJSと同じ形）
+    if isinstance(value, (int, float)):
+        return canonical_number_text(value)
     # 💡 リスト・レコードは他実行系（JSのString()）と同じ表記にする
     if isinstance(value, list):
         return ",".join(
@@ -407,8 +408,8 @@ class IrVm:
                 path = Path(self.shared_store_path)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 tmp = path.with_suffix(path.suffix + ".tmp")
-                tmp.write_text(json.dumps(
-                    self.shared_data, ensure_ascii=False),
+                tmp.write_text(canonical_json_dumps(
+                    self.shared_data),
                     encoding="utf-8")
                 tmp.replace(path)
         if not self.store_path:
@@ -420,8 +421,8 @@ class IrVm:
         path = Path(self.store_path)
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text(json.dumps(
-            self.store_data, ensure_ascii=False),
+        tmp.write_text(canonical_json_dumps(
+            self.store_data),
             encoding="utf-8")
         tmp.replace(path)
 

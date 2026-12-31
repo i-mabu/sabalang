@@ -156,7 +156,7 @@ func importJSONNumber(text string) interface{} {
 	return importBigInt(text)
 }
 
-// 💡 値をPythonの json.dumps と同じ形で書く（保存値用）
+// 💡 値を保存値の形で書く（区切りはPython既定、数値は正準表記）
 func importJSONText(value interface{}) string {
 	var out strings.Builder
 	writeImportJSON(&out, value)
@@ -179,7 +179,11 @@ func writeImportJSON(out *strings.Builder, value interface{}) {
 	case importBigInt:
 		out.WriteString(string(typed))
 	case float64:
-		out.WriteString(pyFloatStr(typed))
+		if math.IsNaN(typed) || math.IsInf(typed, 0) {
+			out.WriteString("null")
+		} else {
+			out.WriteString(jsNumberText(typed))
+		}
 	case string:
 		out.WriteString(pyJSONString(typed))
 	case *pyList:

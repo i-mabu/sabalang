@@ -229,7 +229,9 @@ impl Value {
     }
 }
 
-// 💡 数値の文字列化（整数は整数として出す）
+// 💡 数値の正準表記（JSのString(number)と同じ形）
+// 💡 整数値は小数点なし（1.0は1）、-0は0、指数表記は
+// 💡 絶対値が1e21以上か1e-6未満（0を除く）のときだけ使う
 fn format_number(value: f64) -> String {
     if value.is_nan() {
         return "NaN".to_string();
@@ -240,10 +242,56 @@ fn format_number(value: f64) -> String {
         }
         return "-Infinity".to_string();
     }
-    if value == value.trunc() && value.abs() < 1e15 {
-        return format!("{}", value as i64);
+    if value == 0.0 {
+        return "0".to_string();
     }
-    format!("{}", value)
+    let sign = if value < 0.0 { "-" } else { "" };
+    // 💡 指数表記から最短数字列と10進指数を取り出す
+    let sci = format!("{:e}", value.abs());
+    let (mantissa, exp_text) = sci.split_once('e').unwrap();
+    let exponent: i32 = exp_text.parse().unwrap_or(0);
+    let digits: String = mantissa
+        .chars()
+        .filter(|ch| *ch != '.')
+        .collect::<String>()
+        .trim_end_matches('0')
+        .to_string();
+    let digits = if digits.is_empty() { "0" } else { &digits };
+    // 💡 小数点の位置（値 = 0.<digits> × 10^point）
+    let point = exponent + 1;
+    let count = digits.len() as i32;
+    if count <= point && point <= 21 {
+        return format!(
+            "{}{}{}",
+            sign,
+            digits,
+            "0".repeat((point - count) as usize)
+        );
+    }
+    if 0 < point && point <= 21 {
+        let split = point as usize;
+        return format!(
+            "{}{}.{}",
+            sign,
+            &digits[..split],
+            &digits[split..]
+        );
+    }
+    if -6 < point && point <= 0 {
+        return format!(
+            "{}0.{}{}",
+            sign,
+            "0".repeat((-point) as usize),
+            digits
+        );
+    }
+    let mantissa = if count > 1 {
+        format!("{}.{}", &digits[..1], &digits[1..])
+    } else {
+        digits.to_string()
+    };
+    let exp_sign = if exponent >= 0 { "+" } else { "-" };
+    format!("{}{}e{}{}", sign, mantissa, exp_sign, exponent.abs())
 }
 
 // 💡 値の文字列化（他実行系とそろえる）
@@ -14402,5 +14450,65 @@ mod builtin_parity_tests {
         let options = dry_run_options(&command, &dry_run_context());
         assert_eq!(field(&options, "a").as_num(), Some(1.0));
         assert_eq!(str_field(&options, "fruit"), "apple");
+    }
+}
+
+// 🧪 数値の正準表記（実行系間一致）の回帰テスト
+#[cfg(test)]
+mod numjson_tests {
+    use super::*;
+
+    // 🧪 正準表記のベクタ（Python/Goのテストと同じ値）
+    #[test]
+    fn canonical_number_text() {
+        let vectors: &[(f64, &str)] = &[
+            (1.0, "1"),
+            (-0.0, "0"),
+            (0.5, "0.5"),
+            (0.0001, "0.0001"),
+            (0.00001, "0.00001"),
+            (0.000001, "0.000001"),
+            (1e-7, "1e-7"),
+            (1.5e-7, "1.5e-7"),
+            (-1.5e-7, "-1.5e-7"),
+            (123456789.123, "123456789.123"),
+            (1e15, "1000000000000000"),
+            (1e16, "10000000000000000"),
+            (1e20, "100000000000000000000"),
+            (1e21, "1e+21"),
+            (1.23e21, "1.23e+21"),
+            (5e-324, "5e-324"),
+            (0.1 + 0.2, "0.30000000000000004"),
+            (f64::NAN, "NaN"),
+            (f64::INFINITY, "Infinity"),
+            (f64::NEG_INFINITY, "-Infinity"),
+        ];
+        for (value, expected) in vectors {
+            assert_eq!(format_number(*value), *expected);
+            assert_eq!(to_text(&Value::Num(*value)), *expected);
+        }
+    }
+
+    // 🧪 JSON書き出しは数値だけ正準表記で有限でなければnull
+    #[test]
+    fn canonical_json_value() {
+        let value = Value::object(vec![
+            ("rate".to_string(), Value::Num(1.0)),
+            ("volume".to_string(), Value::Num(-0.0)),
+            (
+                "items".to_string(),
+                Value::list(vec![
+                    Value::Num(2.0),
+                    Value::Num(1e-7),
+                    Value::Num(f64::NAN),
+                    Value::Num(f64::INFINITY),
+                ]),
+            ),
+        ]);
+        assert_eq!(
+            to_json(&value).unwrap(),
+            "{\"rate\":1,\"volume\":0,\
+             \"items\":[2,1e-7,null,null]}"
+        );
     }
 }
