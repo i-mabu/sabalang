@@ -19,6 +19,26 @@ mod compiler {
     include!("compiler_gen_06_checker.rs");
     include!("compiler_gen_07_ir.rs");
 
+    // 💡 reference / lsp 用に生成コードの定数を取り出す
+    pub fn catalog_builtin_names() -> PyValue {
+        G_CHECKER_BUILTIN_NAMES.with(|c| c.borrow().clone())
+    }
+    pub fn catalog_event_intents() -> PyValue {
+        G_CHECKER_EVENT_INTENTS.with(|c| c.borrow().clone())
+    }
+    pub fn catalog_known_intents() -> PyValue {
+        G_CHECKER_KNOWN_INTENTS.with(|c| c.borrow().clone())
+    }
+    pub fn catalog_option_types() -> PyValue {
+        G_CHECKER_OPTION_TYPES.with(|c| c.borrow().clone())
+    }
+    pub fn catalog_permissions() -> PyValue {
+        G_CHECKER_PERMISSIONS.with(|c| c.borrow().clone())
+    }
+    pub fn catalog_reserved() -> PyValue {
+        G_PARSER_RESERVED.with(|c| c.borrow().clone())
+    }
+
     // 💡 全モジュールの初期化（クラス登録と定数）を依存順に行う
     pub fn py_init_all() {
         py_init_errors();

@@ -20,13 +20,13 @@ DISCORD_TOKEN=<redacted>
 ```
 
 対応コマンドは `check` / `compile` / `run`（dry-run＋実接続）/
-`new` / `format` / `test` / `doctor` です。生成IRはPython版・
-Go単体版とバイト一致します。
-
-`sync` / `lsp` / `recompile` / `voice-sidecar` /
-`migrate-store` / `reference` / `import-store` / `--watch` は
-未対応で、明示エラーになります（Go単体版かPython版を使って
-ください）。`test` はGo版・Python版と同じ偽Discordの
+`new` / `format` / `test` / `doctor` / `sync` / `lsp` /
+`recompile` / `voice-sidecar` / `migrate-store` / `reference` /
+`import-store` / `--watch` です。生成IRはPython版・
+Go単体版とバイト一致します。音声サイドカーは転送層・話者一覧・
+文字起こし・録音削除・状態確認までで、VC参加はDAVE未対応の
+明示エラーでPython版サイドカーを案内します。`test` はGo版・
+Python版と同じ偽Discordの
 ケース単位テスト（check・ready・message・各コマンド等）で、
 `.test.json` の期待文字列もケースごとに確認します
 （examples全208件成功）。実接続ではメディア実ファイル
@@ -43,7 +43,9 @@ Go単体版とバイト一致します。
 - `src/compiler_gen_*.rs`: Python版コンパイラ
   （errors・lexer・env_config・commands・parser・checker・ir）の
   生成変換。手で直さず `gen/compiler_gen.py` で再生成する
-- `src/cli.rs`: loader（import解決）とサブコマンド
+- `src/cli.rs`: loader（import解決）とサブコマンド入口
+- `src/cli_*.rs`: sync・watch、reference・LSP、SQLite移行・
+  import、recompile、音声サイドカー等の追加CLI
 - 依存は実接続側と同じ最小構成（tungstenite・ureq・serde_json・
   rustls ring）で、`Cargo.lock` で固定する
 

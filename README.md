@@ -132,16 +132,17 @@ platforms (`saba-rust-linux-amd64`, `saba-rust-linux-arm64`,
 `saba-rust-windows-amd64.exe`, and `saba-rust-darwin-arm64`).
 It combines the compiler and the Rust runtime
 (dry-run plus real Discord connection) in one binary and covers
-`check` / `compile` / `run` / `new` / `format` / `test` /
-`doctor`. The generated IR is byte-identical to the Python and
-Go builds. `sync` / `lsp` / `recompile` / `voice-sidecar` /
-`migrate-store` / `reference` / `import-store` / `--watch` are
-not supported yet and fail with an explicit error (use the Go
-standalone binary or the Python package for those). On a real
-connection it also generates/processes media files (PNG/BMP/GIF
-read/write; JPEG/WebP are size-only via `image_info`, with no
-pixel decode or JPEG/WebP output), runs allowlisted
-`run_external` commands without a shell, and sends
+the same CLI commands, including `sync` / `lsp` / `recompile` /
+`voice-sidecar` / `migrate-store` / `reference` /
+`import-store` / `--watch`. The generated IR is byte-identical
+to the Python and Go builds. The Rust voice sidecar provides
+the transfer layer, speaker list, transcription, recording
+deletion, and status checks; joining a voice channel returns
+an explicit DAVE error and directs you to the Python sidecar.
+On a real connection it also generates/processes media files
+(PNG/BMP/GIF read/write; JPEG/WebP are size-only via
+`image_info`, with no pixel decode or JPEG/WebP output), runs
+allowlisted `run_external` commands without a shell, and sends
 Components V2 layouts.
 
 ### Python package

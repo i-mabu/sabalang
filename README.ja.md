@@ -103,13 +103,13 @@ Rust単体バイナリも同じ4プラットフォーム分
 （`saba-rust-linux-amd64`、`saba-rust-linux-arm64`、
 `saba-rust-windows-amd64.exe`、`saba-rust-darwin-arm64`）あります。
 コンパイラとRust実行系（dry-run＋Discord実接続）を1バイナリに
-まとめたもので、`check` / `compile` / `run` / `new` / `format` /
-`test` / `doctor` に対応します。生成IRはPython版・Go版と
-バイト一致します。`sync` / `lsp` / `recompile` /
+まとめたもので、`sync` / `lsp` / `recompile` /
 `voice-sidecar` / `migrate-store` / `reference` /
-`import-store` / `--watch` は未対応で、明示エラーになります
-（Go単体版かPython版を使ってください）。実接続では
-メディア実ファイル生成・加工（PNG・BMP・GIFの読み書き。
+`import-store` / `--watch` を含むCLIに対応します。生成IRは
+Python版・Go版とバイト一致します。Rust版音声サイドカーは
+転送層・話者一覧・文字起こし・録音削除・状態確認に対応し、
+VC参加はDAVE未対応の明示エラーでPython版サイドカーを案内します。
+実接続ではメディア実ファイル生成・加工（PNG・BMP・GIFの読み書き。
 JPEG・WebPはimage_infoの寸法取得のみで画素加工・出力は
 明示エラー）、許可リスト制run_externalのシェルなし実行、
 Components V2送信にも対応します。

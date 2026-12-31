@@ -19,12 +19,13 @@
   Rust実行系（dry-run＋Discord実接続）と同一バイナリ
   （`runtimes/rust/standalone/`）に統合したため、Pythonなしで
   `saba check` / `saba compile` / `saba run` ができる。
-  `new`・`format`・`test`・`doctor` も単体化した。
+  `new`・`format`・`test`・`doctor`・`sync`・`lsp`・
+  `recompile`・`voice-sidecar`・`migrate-store`・
+  `reference`・`import-store`・`--watch` も単体化した。
   examples全25件とnightcalm 5体で生成IRがPython版と
-  バイト一致する。`sync`・`lsp`・`recompile`・
-  `voice-sidecar`・`migrate-store`・`reference`・
-  `import-store`・`--watch` は未対応で明示エラーになる
-  （Go単体版かPython版を使う）。リリース時はGo版と同じ
+  バイト一致する。音声サイドカーは転送層・話者一覧・
+  文字起こし・録音削除・状態確認までで、VC参加はDAVE未対応の
+  明示エラーでPython版サイドカーを案内する。リリース時はGo版と同じ
   4プラットフォーム（linux/amd64・linux/arm64・
   windows/amd64・darwin/arm64）分の
   `saba-rust-<os>-<arch>` を各OSランナーでビルドして
