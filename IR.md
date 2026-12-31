@@ -101,15 +101,32 @@ READMEとリリース文に明記します。
   共有先へ振り分け、未指定の実接続では黙って分断せず止める
 - 音声操作（join_voice・leave_voice・play・speak・
   pause_playback・resume_playback・stop_playback・
-  start_recording・stop_recording）は action としてIRへ保持し、
+  start_recording・stop_recording・start_video・
+  stop_video の11操作）は action としてIRへ保持し、
   speech・voice_recording等の宣言も保持する。dry-runでは
   正規アクションを記録し、実接続では各実行系が共通の
   音声サイドカー（localhost限定・bearerトークン必須のHTTP JSON）へ
   委譲する。音声系組み込み tts_speakers・transcribe_file・
   delete_recording もホスト境界で扱う。正規形・エラー文・
   委譲手順の正本は VOICE_SIDECAR.md
-- Components V2レイアウト、外部コマンド実行はIR未対応で、
-  変換時に原因と次の一手を含む日本語エラーになる
+- Components V2レイアウトは payload の `layout` としてIRへ
+  保持し、外部コマンド宣言は `bot.external_commands`
+  （許可リストと上限のみ）へ保持する。メディア組み込み
+  （make_image・process_image・overlay_image・frame_image・
+  image_info）と run_external はホスト境界で扱う。
+  Python版IR VM、Go/Rust単体バイナリ、Node/TypeScript/
+  C#/Java実行系は対応済み。Components V2は実送信・編集で
+  IS_COMPONENTS_V2（32768）を付け、content/embedsと併用
+  しない。メディアはdry-run記述子を全実行系でそろえ、
+  実処理はNode/TypeScript/C#がPNG中心（他形式は明示
+  エラー、image_infoは主要形式のヘッダ判定）、Javaが
+  ImageIO対応形式（WebP出力は明示エラー）で簡易描画する。
+  run_externalは宣言済みコマンドだけをシェルなし・最小
+  環境・入出力上限・timeout付きで実行し、dry-run/テスト
+  では実行せず明示エラーにする。型付きdry-runダミー、
+  selected_count/items/ids、モーダル型別値も全実行系で
+  そろえる。
+  Rust版メディアの算術符号・階層型JPEGは明示エラー
 
 ## IR仕様
 
@@ -312,14 +329,18 @@ Python本体と全ランタイムで使えます。どの言語でもトーク�
 
 ## 音声サイドカー
 
-音声は各言語のネイティブライブラリでは実装せず、共通の
-Python製サイドカーへ委譲します。性能・低負担・安全機構・
-DAVE対応を1実装に集約するためです。比較と結論、正規形、
+音声は各言語のネイティブライブラリでは実装せず、共通仕様の
+音声サイドカーへ委譲します。性能・低負担・安全機構を
+サイドカー側へ集約するためです。比較と結論、正規形、
 HTTPプロトコル、環境変数、制限は VOICE_SIDECAR.md にまとめています。
-サイドカーは `saba voice-sidecar` で起動し、localhost限定・
-bearerトークン必須で、操作名ホワイトリストと
-サーバー・チャンネル検証を行います。DAVEは discord.py と
-davey が処理します。
+サイドカー実装はPython版（`saba voice-sidecar`、DAVEは
+discord.py と davey）・Go単体版（DAVE・映像は未実装で
+明示エラー503）・Rust単体版（`saba-rust voice-sidecar`、
+DAVEコア＋音声トランスポート配線済み、通常VC映像も対応。
+実Discordとの相互運用・表示は未確認）の3つで、いずれも
+localhost限定・bearerトークン必須、操作名ホワイトリストと
+サーバー・チャンネル検証を行います。Go／Rust単体バイナリと
+そのサイドカーはUnreleasedで、v0.37.1には含まれません。
 
 ## 安全機構と初心者向けの方針
 

@@ -57,10 +57,16 @@ type discordClient struct {
 	voiceStates    map[string]map[string]interface{}
 	presenceSender func(map[string]interface{}) error
 
-	readyDone      bool
-	voiceUsed      *bool
-	voicePolling   bool
-	schedulesOn    bool
+	readyDone    bool
+	voiceUsed    *bool
+	voicePolling bool
+	schedulesOn  bool
+	scheduleStop chan struct{}
+	// 💡 登録済みのサーバー限定コマンド先（watchで消えた分を掃除する）
+	registeredGuilds map[string]bool
+	// 💡 ホットリロード（--watch）の設定。nilなら監視しない
+	watch          *watchConfig
+	watchStarted   bool
 	reminderTimers map[string]*time.Timer
 	ownerOnly      map[string]string
 	pageStates     map[string]*pageState
@@ -98,17 +104,18 @@ func newDiscordClient(ir *IR, vm *VM, token string) *discordClient {
 		token: token, base: discordAPIBase,
 		httpClient: &http.Client{Timeout: 30 * time.Second},
 		ir:         ir, vm: vm, started: time.Now(),
-		done:           make(chan struct{}),
-		guildNames:     map[string]string{},
-		knownGuilds:    map[string]bool{},
-		channels:       map[string]map[string]interface{}{},
-		guildRoles:     map[string]map[string]uint64{},
-		botRoles:       map[string][]string{},
-		guildCache:     map[string]map[string]interface{}{},
-		voiceStates:    map[string]map[string]interface{}{},
-		reminderTimers: map[string]*time.Timer{},
-		ownerOnly:      map[string]string{},
-		pageStates:     map[string]*pageState{},
+		done:             make(chan struct{}),
+		guildNames:       map[string]string{},
+		knownGuilds:      map[string]bool{},
+		channels:         map[string]map[string]interface{}{},
+		guildRoles:       map[string]map[string]uint64{},
+		botRoles:         map[string][]string{},
+		guildCache:       map[string]map[string]interface{}{},
+		voiceStates:      map[string]map[string]interface{}{},
+		reminderTimers:   map[string]*time.Timer{},
+		registeredGuilds: map[string]bool{},
+		ownerOnly:        map[string]string{},
+		pageStates:       map[string]*pageState{},
 		logf: func(format string, args ...interface{}) {
 			fmt.Fprintf(os.Stderr, format+"\n", args...)
 		},
@@ -121,6 +128,12 @@ func newDiscordClient(ir *IR, vm *VM, token string) *discordClient {
 
 // 📌 実接続の入口（トークンが無い・不正なら日本語エラーで止まる）
 func runDiscord(ir *IR, vm *VM, token string) error {
+	return runDiscordWatch(ir, vm, token, nil)
+}
+
+// 💡 ホットリロード付きの実接続（watch が nil なら通常接続）
+func runDiscordWatch(ir *IR, vm *VM, token string,
+	watch *watchConfig) error {
 	if strings.TrimSpace(token) == "" {
 		return fmt.Errorf(
 			"DISCORD_TOKENが設定されていません。" +
@@ -132,6 +145,7 @@ func runDiscord(ir *IR, vm *VM, token string) error {
 		return err
 	}
 	client := newDiscordClient(ir, vm, strings.TrimSpace(token))
+	client.watch = watch
 	defer close(client.done)
 	// 💡 まずRESTでトークンを確かめ、不正なら接続前に止める
 	if err := client.verifyToken(); err != nil {
@@ -815,6 +829,7 @@ func (c *discordClient) onReady(data map[string]interface{}) {
 	c.startVoiceEventPolling()
 	c.startSchedules()
 	c.armPersistedReminders()
+	c.startWatch()
 	c.runSimpleHandler("ready", c.baseContext(nil), &execContext{})
 }
 
@@ -1452,12 +1467,32 @@ func (c *discordClient) registrationPlan() registrationPlan {
 
 // 💡 コマンドを一括登録する（失敗してもBot自体は止めない）
 func (c *discordClient) registerCommands() {
+	if c.registeredGuilds == nil {
+		c.registeredGuilds = map[string]bool{}
+	}
 	plan := c.registrationPlan()
 	path := "/applications/" + url.PathEscape(c.appID) + "/commands"
 	if _, _, err := c.rest("PUT", path, plan.global); err != nil {
 		c.logf("コマンド登録に失敗しました: %v", err)
 	} else {
 		c.logf("コマンドを %d 件登録しました。", len(plan.global))
+	}
+	// 💡 前回登録したサーバーのうち今回は対象でない分は消す
+	// 💡 （watchでguild_idsが外れた場合に古いコマンドを残さない）
+	for guildID := range c.registeredGuilds {
+		if _, exists := plan.guilds[guildID]; exists {
+			continue
+		}
+		guildPath := "/applications/" +
+			url.PathEscape(c.appID) + "/guilds/" +
+			url.PathEscape(guildID) + "/commands"
+		if _, _, err := c.rest("PUT", guildPath,
+			[]interface{}{}); err != nil {
+			c.logf("サーバー %s のコマンド削除に"+
+				"失敗しました: %v", guildID, err)
+			continue
+		}
+		delete(c.registeredGuilds, guildID)
 	}
 	// 💡 サーバー限定コマンドは指定サーバーへだけ登録する
 	for guildID, commands := range plan.guilds {
@@ -1472,6 +1507,7 @@ func (c *discordClient) registerCommands() {
 		}
 		c.logf("サーバー %s へコマンドを %d 件"+
 			"登録しました。", guildID, len(commands))
+		c.registeredGuilds[guildID] = true
 	}
 }
 
@@ -1737,6 +1773,169 @@ func addMessageFlag(data map[string]interface{}, flag int) {
 	data["flags"] = current | flag
 }
 
+// 💡 Components V2レイアウトをDiscordのcomponents JSONにする
+// 💡 種別番号: section 9 / text 10 / thumbnail 11 / gallery 12 /
+// 💡 separator 14 / container 17（discord.py LayoutView と同じ）
+func layoutComponents(layout map[string]interface{}) (
+	[]interface{}, error) {
+	buttonComponent := func(button interface{}) (
+		interface{}, error) {
+		rows, err := discordComponents(newOrdered(
+			"buttons", []interface{}{button},
+			"selects", []interface{}{}))
+		if err != nil || len(rows) == 0 {
+			return nil, err
+		}
+		row := obj(rows[0])
+		components := listOf(row["components"])
+		if len(components) == 0 {
+			return nil, fmt.Errorf("ボタンが作れませんでした。")
+		}
+		return components[0], nil
+	}
+	selectComponent := func(sel map[string]interface{}) (
+		interface{}, error) {
+		adapted := newOrdered(
+			"id", sel["id"], "kind", sel["select_kind"],
+			"placeholder", sel["placeholder"],
+			"options", sel["options"],
+			"min_values", sel["min_values"],
+			"max_values", sel["max_values"],
+			"disabled", sel["disabled"],
+			"channel_types", sel["channel_types"],
+			"default", sel["default_values"])
+		rows, err := discordComponents(newOrdered(
+			"buttons", []interface{}{},
+			"selects", []interface{}{adapted}))
+		if err != nil || len(rows) == 0 {
+			return nil, err
+		}
+		row := obj(rows[0])
+		components := listOf(row["components"])
+		if len(components) == 0 {
+			return nil, fmt.Errorf(
+				"選択メニューが作れませんでした。")
+		}
+		return components[0], nil
+	}
+	var walk func(item map[string]interface{}) (
+		interface{}, error)
+	walk = func(item map[string]interface{}) (
+		interface{}, error) {
+		switch str(item, "kind") {
+		case "container":
+			children := []interface{}{}
+			for _, child := range listOf(item["children"]) {
+				converted, err := walk(obj(child))
+				if err != nil {
+					return nil, err
+				}
+				children = append(children, converted)
+			}
+			out := map[string]interface{}{
+				"type": 17, "components": children,
+				"spoiler": item["spoiler"] == true}
+			if item["color"] != nil {
+				out["accent_color"] = int(asFloat(item["color"]))
+			}
+			return out, nil
+		case "text":
+			return map[string]interface{}{
+				"type":    10,
+				"content": toText(item["content"])}, nil
+		case "separator":
+			spacing := 1
+			if toText(item["spacing"]) == "large" {
+				spacing = 2
+			}
+			return map[string]interface{}{
+				"type":    14,
+				"divider": item["visible"] != false,
+				"spacing": spacing}, nil
+		case "section":
+			children := []interface{}{}
+			for _, child := range listOf(item["children"]) {
+				converted, err := walk(obj(child))
+				if err != nil {
+					return nil, err
+				}
+				children = append(children, converted)
+			}
+			accessory := obj(item["accessory"])
+			var accessoryData interface{}
+			var err error
+			if accessory != nil &&
+				str(accessory, "kind") == "button" {
+				accessoryData, err = buttonComponent(
+					item["accessory"])
+			} else {
+				accessoryData, err = walk(accessory)
+			}
+			if err != nil {
+				return nil, err
+			}
+			return map[string]interface{}{
+				"type": 9, "components": children,
+				"accessory": accessoryData}, nil
+		case "thumbnail":
+			media := map[string]interface{}{
+				"url": toText(item["url"])}
+			out := map[string]interface{}{
+				"type": 11, "media": media,
+				"spoiler": item["spoiler"] == true}
+			if item["description"] != nil {
+				out["description"] = toText(item["description"])
+			}
+			return out, nil
+		case "gallery":
+			items := []interface{}{}
+			for _, child := range listOf(item["children"]) {
+				image := obj(child)
+				entry := map[string]interface{}{
+					"media": map[string]interface{}{
+						"url": toText(image["url"])},
+					"spoiler": image["spoiler"] == true}
+				if image["description"] != nil {
+					entry["description"] = toText(
+						image["description"])
+				}
+				items = append(items, entry)
+			}
+			return map[string]interface{}{
+				"type": 12, "items": items}, nil
+		case "action_row":
+			children := []interface{}{}
+			for _, button := range listOf(item["buttons"]) {
+				converted, err := buttonComponent(button)
+				if err != nil {
+					return nil, err
+				}
+				children = append(children, converted)
+			}
+			for _, sel := range listOf(item["selects"]) {
+				converted, err := selectComponent(obj(sel))
+				if err != nil {
+					return nil, err
+				}
+				children = append(children, converted)
+			}
+			return map[string]interface{}{
+				"type": 1, "components": children}, nil
+		}
+		return nil, fmt.Errorf(
+			"知らない layout 部品 %s です。", str(item, "kind"))
+	}
+	components := []interface{}{}
+	for _, item := range listOf(layout["items"]) {
+		converted, err := walk(obj(item))
+		if err != nil {
+			return nil, err
+		}
+		components = append(components, converted)
+	}
+	return components, nil
+}
+
 // 📌 評価済みpayloadをDiscordのメッセージJSONにする
 // 🔐 メンションは許可宣言が無い限りallowed_mentionsで無効化する
 func discordMessagePayload(action *ordered,
@@ -1763,24 +1962,42 @@ func discordMessagePayload(action *ordered,
 		}
 	}
 	out := map[string]interface{}{}
-	if content != "" || forEdit {
+	// 💡 Components V2 は content / embeds と併用できない
+	var layout map[string]interface{}
+	if payload != nil {
+		layout = obj(payload["layout"])
+	}
+	if layout == nil && (content != "" || forEdit) {
 		out["content"] = content
 	}
+	if layout != nil && forEdit {
+		out["content"] = nil
+	}
 	embeds := []interface{}{}
-	if len(pages) > 0 {
-		for _, ev := range pageEmbeds {
-			embeds = append(embeds, discordEmbed(obj(ev)))
-		}
-	} else {
-		for _, ev := range listOf(action.get("embeds")) {
-			embeds = append(embeds, discordEmbed(obj(ev)))
+	if layout == nil {
+		if len(pages) > 0 {
+			for _, ev := range pageEmbeds {
+				embeds = append(embeds, discordEmbed(obj(ev)))
+			}
+		} else {
+			for _, ev := range listOf(action.get("embeds")) {
+				embeds = append(embeds, discordEmbed(obj(ev)))
+			}
 		}
 	}
 	if len(embeds) > 0 || forEdit {
 		out["embeds"] = embeds
 	}
 	var components []interface{}
-	if len(pages) > 0 {
+	if layout != nil {
+		var err error
+		components, err = layoutComponents(layout)
+		if err != nil {
+			return nil, err
+		}
+		// 💡 IS_COMPONENTS_V2
+		addMessageFlag(out, 32768)
+	} else if len(pages) > 0 {
 		// 💡 ページ付きではページ送りボタンだけを表示する
 		components = []interface{}{pageButtons(0, len(pages))}
 	} else {
@@ -3631,15 +3848,28 @@ func (c *discordClient) startSchedules() {
 		return
 	}
 	c.schedulesOn = true
+	c.scheduleStop = make(chan struct{})
 	for _, sc := range c.ir.Schedules {
 		schedule := sc
-		go c.runScheduleLoop(schedule)
+		go c.runScheduleLoop(schedule, c.scheduleStop)
+	}
+}
+
+// 💡 scheduleを止めて張り直す（ホットリロード用）
+func (c *discordClient) restartSchedules() {
+	if c.scheduleStop != nil {
+		close(c.scheduleStop)
+		c.scheduleStop = nil
+	}
+	c.schedulesOn = false
+	if c.readyDone {
+		c.startSchedules()
 	}
 }
 
 // 💡 schedule1件の待ち合わせ（intervalは周期、dailyは毎日その時刻）
 func (c *discordClient) runScheduleLoop(
-	schedule map[string]interface{}) {
+	schedule map[string]interface{}, stop chan struct{}) {
 	kind := str(schedule, "kind")
 	for {
 		var wait time.Duration
@@ -3671,7 +3901,15 @@ func (c *discordClient) runScheduleLoop(
 		select {
 		case <-c.done:
 			return
+		case <-stop:
+			return
 		case <-time.After(wait):
+		}
+		// 💡 張り直しと競合した場合は旧scheduleを実行しない
+		select {
+		case <-stop:
+			return
+		default:
 		}
 		c.fireSchedule(schedule)
 	}

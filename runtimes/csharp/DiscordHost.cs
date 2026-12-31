@@ -937,7 +937,7 @@ internal sealed partial class DiscordBot
             return null;
         }
         using JsonDocument document = JsonDocument.Parse(
-            node.ToJsonString());
+            Util.CanonicalJsonText(node));
         return document.RootElement.Clone();
     }
 
@@ -953,7 +953,7 @@ internal sealed partial class DiscordBot
             return null;
         }
         using JsonDocument document = JsonDocument.Parse(
-            node.ToJsonString());
+            Util.CanonicalJsonText(node));
         return document.RootElement.Clone();
     }
 
@@ -1467,7 +1467,7 @@ internal sealed partial class DiscordBot
             return null;
         }
         using JsonDocument document = JsonDocument.Parse(
-            node.ToJsonString());
+            Util.CanonicalJsonText(node));
         return document.RootElement.Clone();
     }
 
@@ -5084,7 +5084,7 @@ internal sealed partial class DiscordBot
                             entry.Value?.DeepClone();
                     }
                     using JsonDocument document = JsonDocument
-                        .Parse(mergedObject.ToJsonString());
+                        .Parse(Util.CanonicalJsonText(mergedObject));
                     merged = document.RootElement.Clone();
                 }
                 CacheMessageData(merged);

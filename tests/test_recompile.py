@@ -57,11 +57,11 @@ class RecompileTest(unittest.TestCase):
             # 💡 元のファイルは消えていない
             self.assertTrue((out / "keep.txt").is_file())
 
-    def test_unsupported_syntax_stops_with_japanese_error(self):
-        # 💡 IR未対応の構文は黙って落とさず日本語エラーで止める
+    def test_external_commands_recompile_to_go(self):
+        # 💡 外部コマンド宣言とrun_externalはIR対応済みで、
+        # 💡 Go再コンパイルでも黙って落とさず保持する
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "bot.saba"
-            # 💡 音声操作はIR対応済みのため、未対応の外部コマンドで確かめる
             source.write_text(
                 'bot "x" {\n  intents guilds\n'
                 '  external_commands {\n'
@@ -72,12 +72,15 @@ class RecompileTest(unittest.TestCase):
                 '  reply "{result.exit_code}"\n}\n',
                 encoding="utf-8")
             program = load_program(str(source))
-            with self.assertRaises(SabaError) as ctx:
-                recompile(program, "bot.saba", "go",
-                          str(Path(tmp) / "out"))
-            message = str(ctx.exception)
-            self.assertIn("対応していません", message)
-            self.assertIn("IR.md", message)
+            out = Path(tmp) / "out"
+            recompile(program, "bot.saba", "go", str(out))
+            ir_text = (out / "program.go").read_text(
+                encoding="utf-8")
+            self.assertIn("external_commands", ir_text)
+            self.assertIn("frame", ir_text)
+            self.assertTrue((out / "external.go").is_file())
+            self.assertTrue((out / "layout.go").is_file())
+            self.assertTrue((out / "media.go").is_file())
 
     def test_python_and_node_dry_run_match(self):
         # 💡 生成物のdry-runが元の意味論と一致する

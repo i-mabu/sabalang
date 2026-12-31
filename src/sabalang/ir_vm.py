@@ -23,6 +23,9 @@ from .env_config import (effective_env_list, empty_env_override,
                          parse_env_list)
 from .http_client import perform_request, validate_url
 from .ir import IR_FORMAT, IR_VERSION, SUPPORTED_IR_VERSIONS
+from .numfmt import (
+    canonical_json_dumps, canonical_json_loads,
+    canonical_number_text, normalize_number)
 from .voice_spec import (
     VOICE_ACTIONS,
     VOICE_BUILTINS,
@@ -66,9 +69,15 @@ def to_text(value: Any) -> str:
         return "true"
     if value is False:
         return "false"
-    # 💡 整数値の浮動小数は他実行系と同じく整数表記にする
-    if isinstance(value, float) and value.is_integer():
-        return str(int(value))
+    # 💡 数値は正準表記にする（1.0は1、指数はJSと同じ形）
+    if isinstance(value, (int, float)):
+        return canonical_number_text(normalize_number(value))
+    # 💡 リスト・レコードは他実行系（JSのString()）と同じ表記にする
+    if isinstance(value, list):
+        return ",".join(
+            "" if item is None else to_text(item) for item in value)
+    if isinstance(value, dict):
+        return "[object Object]"
     return str(value)
 
 
@@ -113,6 +122,10 @@ HOST_BUILTINS = frozenset({
     "store_count", "top_members",
     # 💡 音声系組み込み。実接続は音声サイドカーへ委譲する
     "tts_speakers", "transcribe_file", "delete_recording",
+    # 💡 メディア生成・加工と外部コマンド。実接続はホスト境界が担い、
+    # 💡 dry-runでは決定的な記述子・未実行エラーになる
+    "make_image", "process_image", "overlay_image", "frame_image",
+    "image_info", "run_external",
 })
 
 
@@ -196,7 +209,7 @@ class IrVm:
             self.store_data = self._load_sqlite(store_path)
         elif store_path and Path(store_path).exists():
             try:
-                loaded = json.loads(
+                loaded = canonical_json_loads(
                     Path(store_path).read_text(encoding="utf-8"))
             except (OSError, ValueError) as exc:
                 raise SabaError(
@@ -215,8 +228,9 @@ class IrVm:
                 shared_store_path):
             self.shared_data = self._load_sqlite(shared_store_path)
         elif shared_store_path and Path(shared_store_path).exists():
-            loaded = json.loads(Path(shared_store_path).read_text(
-                encoding="utf-8"))
+            loaded = canonical_json_loads(
+                Path(shared_store_path).read_text(
+                    encoding="utf-8"))
             if isinstance(loaded, dict):
                 self.shared_data = loaded
 
@@ -397,8 +411,8 @@ class IrVm:
                 path = Path(self.shared_store_path)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 tmp = path.with_suffix(path.suffix + ".tmp")
-                tmp.write_text(json.dumps(
-                    self.shared_data, ensure_ascii=False),
+                tmp.write_text(canonical_json_dumps(
+                    self.shared_data),
                     encoding="utf-8")
                 tmp.replace(path)
         if not self.store_path:
@@ -410,8 +424,8 @@ class IrVm:
         path = Path(self.store_path)
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text(json.dumps(
-            self.store_data, ensure_ascii=False),
+        tmp.write_text(canonical_json_dumps(
+            self.store_data),
             encoding="utf-8")
         tmp.replace(path)
 
@@ -530,6 +544,124 @@ class IrVm:
             f"reminderがありません: {name}。"
             + suggestion_suffix(name, names), 1)
 
+    # 💡 dry-runの添付ダミー（他実行系と同じ形）
+    @staticmethod
+    def _dry_run_attachment(extensions: list, size: Any = 1024) -> dict:
+        ext = next((str(e) for e in extensions if str(e)), "png")
+        filename = f"test.{ext}"
+        return {"id": "dry-run-attachment", "name": filename,
+                "filename": filename, "url": "", "size": size,
+                "spoiler": False}
+
+    # 💡 dry-runのmentionableダミー（文脈のメンバーを指す）
+    @staticmethod
+    def _dry_run_mentionable(member: dict) -> dict:
+        return {"id": member.get("id"), "name": member.get("name"),
+                "mention": member.get("mention"), "kind": "member",
+                "target": member}
+
+    # 💡 必須オプションへdry-run用の値を入れる
+    # 💡 宣言した型どおりのダミー値にする（偽Discordの
+    # 💡 _dummy_optionsと同じ。数値へ文字列を渡して落ちないように）
+    def _dry_run_options(self, command: dict,
+                         ctx: dict[str, Any]) -> dict[str, Any]:
+        options: dict[str, Any] = {}
+        member = ctx["member"]
+        for option in command.get("options", []):
+            if not option.get("required"):
+                continue
+            choices = option.get("choices") or []
+            if choices:
+                options[option["name"]] = choices[0].get("value")
+                continue
+            type_name = option.get("type")
+            if type_name == "string":
+                value = "テスト"
+                minimum = option.get("min_length")
+                if minimum is not None:
+                    while len(value) < minimum:
+                        value += "あ"
+                maximum = option.get("max_length")
+                if maximum is not None:
+                    value = value[:max(int(maximum), 0)]
+                options[option["name"]] = value
+            elif type_name in {"number", "integer"}:
+                value = option.get("minimum")
+                if value is None:
+                    value = 1
+                maximum = option.get("maximum")
+                if maximum is not None and value > maximum:
+                    value = maximum
+                if type_name == "integer":
+                    value = int(value)
+                options[option["name"]] = value
+            elif type_name == "boolean":
+                options[option["name"]] = False
+            elif type_name in {"channel", "text_channel"}:
+                options[option["name"]] = ctx["channel"]
+            elif type_name == "voice_channel":
+                options[option["name"]] = member["voice_channel"]
+            elif type_name == "role":
+                roles = ctx["guild"].get("roles") or []
+                options[option["name"]] = roles[0] if roles else None
+            elif type_name == "mentionable":
+                options[option["name"]] = self._dry_run_mentionable(
+                    member)
+            elif type_name == "attachment":
+                size = 1024
+                maximum = option.get("max_size")
+                if maximum is not None and size > maximum:
+                    size = maximum
+                options[option["name"]] = self._dry_run_attachment(
+                    option.get("extensions") or [], size)
+            else:  # 💡 member / user は文脈のメンバーを渡す
+                options[option["name"]] = member
+        return options
+
+    # 💡 モーダル送信のdry-run値を項目の種類どおりに作る
+    # 💡 選択・ファイル系は偽Discordと同じく
+    # 💡 <名前>_values の一覧と単体値の両方を渡す
+    def _dry_run_modal_values(self, modal: dict,
+                              ctx: dict[str, Any]) -> dict[str, Any]:
+        values: dict[str, Any] = {}
+        member = ctx["member"]
+        for field_decl in modal.get("fields", []):
+            name = field_decl["name"]
+            kind = field_decl.get("kind") or ""
+            if kind in {"", "text"}:
+                values[name] = (
+                    "1" if name.endswith(
+                        ("capacity", "count", "number", "amount"))
+                    else "テスト")
+                continue
+            if kind == "select":
+                item: Any = "テスト"
+                options = field_decl.get("options") or []
+                if options:
+                    raw = (options[0].get("value") or {}).get("value")
+                    if raw is not None:
+                        item = raw
+            elif kind == "user_select":
+                item = member
+            elif kind == "role_select":
+                roles = ctx["guild"].get("roles") or []
+                item = roles[0] if roles else None
+            elif kind == "channel_select":
+                item = ctx["channel"]
+            elif kind == "mentionable_select":
+                item = self._dry_run_mentionable(member)
+            elif kind == "file_upload":
+                item = self._dry_run_attachment(
+                    field_decl.get("extensions") or [])
+            else:
+                item = "テスト"
+            values[f"{name}_values"] = [item]
+            max_values = field_decl.get("max_values")
+            if max_values is None:
+                max_values = 1
+            values[name] = item if max_values == 1 else [item]
+        return values
+
     # 💡 dry-run: 他実行系と同じ順序・文脈で一通り実行する
     def run_dry_run(self) -> list[dict]:
         self._dry_run = True
@@ -625,41 +757,31 @@ class IrVm:
                     **voice_state, "channel": voice_channel}
             self.run_handler(event, event_ctx)
         for cmd in self.ir.get("commands", []):
-            options = {o["name"]: (
-                           voice_channel
-                           if o.get("type") == "voice_channel"
-                           else "テスト")
-                       for o in cmd.get("options", [])
-                       if o.get("required")}
             self.run_command(
                 " ".join(cmd.get("path") or [cmd["name"]]),
-                options, ctx)
+                self._dry_run_options(cmd, ctx), ctx)
         for cmd in self.ir.get("context_menus", []):
             self.run_context_menu(cmd["name"], ctx, cmd.get("kind"))
         for cmd in self.ir.get("prefix_commands", []):
-            options = {o["name"]: (
-                           voice_channel
-                           if o.get("type") == "voice_channel"
-                           else "テスト")
-                       for o in cmd.get("options", [])
-                       if o.get("required")}
-            self.run_prefix_command(cmd["name"], options, ctx)
+            self.run_prefix_command(
+                cmd["name"], self._dry_run_options(cmd, ctx), ctx)
         for handler in self.ir.get("handlers", []):
             if handler["event"] in {"button", "select"}:
                 component_ctx = dict(ctx)
                 component_ctx["selected"] = "テスト"
+                # 💡 選択件数・一覧・IDも偽Discordと同じ形で渡す
+                component_ctx["selected_count"] = 1
+                component_ctx["selected_items"] = ["テスト"]
+                component_ctx["selected_ids"] = ["テスト"]
                 component_ctx["values"] = ["テスト"]
                 component_ctx["component"] = {
                     "id": handler.get("target_id")}
                 self.run_handler(handler["event"], component_ctx,
                                  target_id=handler.get("target_id"))
         for modal in self.ir.get("modals", []):
-            values = {f["name"]: (
-                "1" if f["name"].endswith(
-                    ("capacity", "count", "number", "amount"))
-                else "テスト")
-                for f in modal.get("fields", [])}
-            self.run_modal(modal["id"], values, ctx)
+            self.run_modal(
+                modal["id"], self._dry_run_modal_values(modal, ctx),
+                ctx)
         for sc in self.ir.get("schedules", []):
             self.run_schedule(sc["name"], ctx)
         for decl in self.ir.get("reminders", []):
@@ -667,6 +789,173 @@ class IrVm:
                 decl["name"],
                 ["テスト"] * len(decl.get("params", [])), ctx)
         return self.actions
+
+    # 💡 layout内のボタンをruntime._buttonと同じ形にする
+    def _layout_button(self, button: dict, scope: dict[str, Any],
+                       allow: list) -> dict:
+        return {
+            "kind": "button", "id": button["id"],
+            "label": neutralize_mentions(to_text(
+                self._expr(button["label"], scope)), allow),
+            "style": button.get("style", "primary"),
+            "url": self._expr(button["url"], scope)
+            if button.get("url") is not None else None,
+            "emoji": self._expr(button["emoji"], scope)
+            if button.get("emoji") is not None else None,
+            "disabled": bool(button.get("disabled")),
+            "persistent": bool(button.get("persistent")),
+        }
+
+    # 💡 layout内の選択メニューをruntime._selectと同じ形にする
+    def _layout_select(self, sel: dict, scope: dict[str, Any],
+                       allow: list) -> dict:
+        options = [{
+            "value": to_text(self._expr(o["value"], scope)),
+            "label": neutralize_mentions(to_text(
+                self._expr(o["label"], scope)), allow),
+            "description": neutralize_mentions(to_text(
+                self._expr(o["description"], scope)), allow)
+            if o.get("description") is not None else None,
+            "emoji": self._expr(o["emoji"], scope)
+            if o.get("emoji") is not None else None,
+            "default": bool(o.get("default")),
+        } for o in sel.get("options", [])]
+        default_values: list[Any] = []
+        if sel.get("default") is not None:
+            raw = self._expr(sel["default"], scope)
+            default_values = raw if isinstance(raw, list) else [raw]
+            if sel.get("kind", "string") == "string":
+                default_values = [to_text(v)
+                                  for v in default_values]
+                for option in options:
+                    option["default"] = (
+                        option["value"] in default_values)
+        return {
+            "kind": "select",
+            "select_kind": sel.get("kind", "string"),
+            "id": sel["id"],
+            "placeholder": neutralize_mentions(to_text(
+                self._expr(sel["placeholder"], scope)), allow)
+            if sel.get("placeholder") is not None else None,
+            "options": options,
+            "channel_types": list(sel.get("channel_types", [])),
+            "default_values": default_values,
+            "min_values": sel.get("min_values", 1),
+            "max_values": sel.get("max_values", 1),
+            "disabled": bool(sel.get("disabled")),
+            "persistent": bool(sel.get("persistent")),
+        }
+
+    # 💡 Components V2レイアウトをruntime._layoutと同じ形で評価する
+    def _layout(self, layout: dict | None, scope: dict[str, Any],
+                allow: list) -> dict | None:
+        if not layout:
+            return None
+        state = {"count": 0, "text_total": 0}
+
+        def option(item: dict, key: str) -> Any:
+            raw = (item.get("options") or {}).get(key)
+            return self._expr(raw, scope) if raw is not None else None
+
+        def check_url(url: str, line: int, what: str) -> None:
+            if not (url.startswith(
+                    ("https://", "http://", "attachment://"))
+                    and len(url) <= 2048):
+                raise SabaError(
+                    f"{what} は https:// か http:// で始まるURLに"
+                    "してください。", line)
+
+        def walk(item: dict) -> dict:
+            state["count"] += 1
+            kind = item.get("kind")
+            line = item.get("line", 1)
+            if kind == "container":
+                color = None
+                if option(item, "color") is not None:
+                    text = to_text(option(item, "color"))
+                    if not re.fullmatch(r"#[0-9A-Fa-f]{6}", text):
+                        raise SabaError(
+                            "color は #RRGGBB の形で書いてください。",
+                            line)
+                    color = int(text[1:], 16)
+                return {"kind": "container", "color": color,
+                        "spoiler": bool(option(item, "spoiler")),
+                        "children": [walk(child) for child in
+                                     item.get("children", [])]}
+            if kind == "text":
+                text = neutralize_mentions(to_text(
+                    self._expr(item["value"], scope)), allow)
+                state["text_total"] += len(text)
+                if not text:
+                    raise SabaError("layout の text が空です。", line)
+                return {"kind": "text", "content": text}
+            if kind == "separator":
+                visible = option(item, "visible")
+                return {"kind": "separator",
+                        "visible": True if visible is None
+                        else bool(visible),
+                        "spacing": option(item, "spacing")
+                        or "small"}
+            if kind == "section":
+                children = [walk(child) for child in
+                            item.get("children", [])]
+                accessory = item.get("accessory") or {}
+                if "button" in accessory:
+                    state["count"] += 1
+                    accessory_data = self._layout_button(
+                        accessory["button"], scope, allow)
+                elif "item" in accessory:
+                    accessory_data = walk(accessory["item"])
+                else:
+                    raise SabaError(
+                        "section のアクセサリがありません。", line)
+                return {"kind": "section", "children": children,
+                        "accessory": accessory_data}
+            if kind in ("thumbnail", "image"):
+                what = ("thumbnail" if kind == "thumbnail"
+                        else "gallery の image")
+                url = to_text(self._expr(item["value"], scope))
+                check_url(url, line, what)
+                description = None
+                if option(item, "description") is not None:
+                    description = neutralize_mentions(
+                        to_text(option(item, "description")), allow)
+                    if len(description) > 1024:
+                        raise SabaError(
+                            f"{kind} の description は1024文字以内に"
+                            "してください。", line)
+                return {"kind": kind, "url": url,
+                        "description": description,
+                        "spoiler": bool(option(item, "spoiler"))}
+            if kind == "gallery":
+                return {"kind": "gallery",
+                        "children": [walk(child) for child in
+                                     item.get("children", [])]}
+            if kind == "action_row":
+                buttons = []
+                for button in item.get("buttons", []):
+                    state["count"] += 1
+                    buttons.append(self._layout_button(
+                        button, scope, allow))
+                selects = []
+                for sel in item.get("selects", []):
+                    state["count"] += 1
+                    selects.append(self._layout_select(
+                        sel, scope, allow))
+                return {"kind": "action_row", "buttons": buttons,
+                        "selects": selects}
+            raise SabaError("知らない layout 部品です。", line)
+
+        items = [walk(item) for item in layout.get("items", [])]
+        if state["count"] > 40:
+            raise SabaError(
+                "layout の部品は合計40件までです。",
+                layout.get("line", 1))
+        if state["text_total"] > 4000:
+            raise SabaError(
+                "layout の text は合計4000文字以内にしてください。",
+                layout.get("line", 1))
+        return {"kind": "layout", "items": items}
 
     # 💡 payloadを評価してアクションへ載せる形にする
     def _payload(self, payload: dict | None,
@@ -772,6 +1061,11 @@ class IrVm:
                     {"embeds": page.get("embeds", []),
                      "allow_mentions": allow}, scope)["embeds"],
             } for page in payload.get("pages", [])],
+            # 💡 layoutが無いときはキー自体を出さない
+            # 💡 （他実行系のdry-run出力とそろえる）
+            **({"layout": self._layout(
+                payload.get("layout"), scope, allow)}
+               if payload.get("layout") else {}),
             "timeout": payload.get("timeout"),
             "owner_only": bool(payload.get("owner_only")),
             # 💡 silent は通知なし送信の明示だけを保持する
@@ -807,6 +1101,8 @@ class IrVm:
             action["selects"] = payload["selects"]
             action["poll"] = payload["poll"]
             action["pages"] = payload["pages"]
+            if payload.get("layout") is not None:
+                action["layout"] = payload["layout"]
         return action
 
     def _run_body(self, body: list[dict],
@@ -816,6 +1112,33 @@ class IrVm:
                 self._stmt(stmt, scope)
         except _Stop:
             pass
+
+    # 💡 ブロックスコープ（runtime._exec_block と同じ）。
+    # 💡 ブロック内でletし直した既存の名前は外側の値へ戻し、
+    # 💡 初めてletした名前は外でも使える。代入はそのまま残る
+    def _exec_block(self, body: list[dict],
+                    scope: dict[str, Any]) -> None:
+        names: set[str] = set()
+        stack = list(body)
+        while stack:
+            stmt = stack.pop()
+            if not isinstance(stmt, dict):
+                continue
+            if stmt.get("op") == "let":
+                names.add(stmt["name"])
+            for attr in ("then", "else", "body", "catch_body",
+                         "finally_body"):
+                child = stmt.get(attr)
+                if isinstance(child, list):
+                    stack.extend(child)
+        shadowed = {name: scope[name] for name in names
+                    if name in scope}
+        try:
+            for stmt in body:
+                self._stmt(stmt, scope)
+        finally:
+            for name, value in shadowed.items():
+                scope[name] = value
 
     def _stmt(self, stmt: dict, scope: dict[str, Any]) -> None:
         self.steps += 1
@@ -840,8 +1163,7 @@ class IrVm:
             branch = (stmt["then"]
                       if self._expr(stmt["condition"], scope)
                       else stmt["else"])
-            for s in branch:
-                self._stmt(s, scope)
+            self._exec_block(branch, scope)
         elif op in ("let", "assign"):
             value = self._expr(stmt["value"], scope)
             if op == "assign":
@@ -930,8 +1252,7 @@ class IrVm:
                          stmt.get("line", 1))
         elif op == "try":
             try:
-                for st in stmt["body"]:
-                    self._stmt(st, scope)
+                self._exec_block(stmt["body"], scope)
             except (_Stop, _Return, _Break, _Continue):
                 raise
             except Exception as exc:  # 💡 catchで受ける
@@ -957,11 +1278,10 @@ class IrVm:
                     scope[stmt["catch_name"]] = {
                         "message": message, "line": line,
                         "filename": ""}
-                for st in stmt["catch_body"]:
-                    self._stmt(st, scope)
+                self._exec_block(stmt["catch_body"], scope)
             finally:
-                for st in stmt.get("finally_body", []):
-                    self._stmt(st, scope)
+                self._exec_block(
+                    stmt.get("finally_body", []), scope)
         elif op == "stop":
             raise _Stop()
         elif op == "return":
@@ -972,25 +1292,39 @@ class IrVm:
             iterable = self._expr(stmt["iterable"], scope)
             items = (iterable.items()
                      if isinstance(iterable, dict) else iterable)
-            for item in items:
-                if isinstance(iterable, dict):
-                    scope[stmt["name"]] = item[0]
-                    if stmt.get("value_name"):
-                        scope[stmt["value_name"]] = item[1]
+            missing = object()
+            previous = scope.get(stmt["name"], missing)
+            previous_value = (
+                scope.get(stmt["value_name"], missing)
+                if stmt.get("value_name") else missing)
+            try:
+                for item in items:
+                    if isinstance(iterable, dict):
+                        scope[stmt["name"]] = item[0]
+                        if stmt.get("value_name"):
+                            scope[stmt["value_name"]] = item[1]
+                    else:
+                        scope[stmt["name"]] = item
+                    try:
+                        self._exec_block(stmt["body"], scope)
+                    except _Break:
+                        break
+                    except _Continue:
+                        continue
+            finally:
+                if previous is missing:
+                    scope.pop(stmt["name"], None)
                 else:
-                    scope[stmt["name"]] = item
-                try:
-                    for s in stmt["body"]:
-                        self._stmt(s, scope)
-                except _Break:
-                    break
-                except _Continue:
-                    continue
+                    scope[stmt["name"]] = previous
+                if stmt.get("value_name"):
+                    if previous_value is missing:
+                        scope.pop(stmt["value_name"], None)
+                    else:
+                        scope[stmt["value_name"]] = previous_value
         elif op == "while":
             while self._expr(stmt["condition"], scope):
                 try:
-                    for s in stmt["body"]:
-                        self._stmt(s, scope)
+                    self._exec_block(stmt["body"], scope)
                 except _Break:
                     break
                 except _Continue:
@@ -1047,16 +1381,21 @@ class IrVm:
             return value
         base = 0 if current is None else current
         if assign_op == "+=":
-            return base + value
+            return normalize_number(base + value)
         if assign_op == "-=":
-            return base - value
+            return normalize_number(base - value)
         if assign_op == "*=":
-            return base * value
+            return normalize_number(base * value)
         if assign_op == "/=":
-            return base / value
+            return normalize_number(base / value)
         raise SabaError(f"代入演算子に対応していません: {assign_op}", 1)
 
+    # 💡 実行値は倍精度へそろえる（大きな整数は丸める）
     def _expr(self, expr: dict, scope: dict[str, Any]) -> Any:
+        return normalize_number(self._expr_inner(expr, scope))
+
+    def _expr_inner(self, expr: dict,
+                    scope: dict[str, Any]) -> Any:
         kind = expr["kind"]
         if kind == "message_effect":
             self._stmt(expr["stmt"], scope)
@@ -1302,7 +1641,7 @@ class IrVm:
                  "append_record", "recent_records", "count_records",
                  "reminder_count", "schedule_reminder",
                  "cancel_reminder", "list_reminders",
-                 "trim", "strip", "lower", "upper", "title_case", "capitalize", "reverse_text", "lines", "words", "is_blank", "starts_with", "ends_with", "index_of", "find_text", "last_index_of", "remove_prefix", "remove_suffix", "count_text", "replace", "split", "substring", "slice_text", "repeat_text", "pad_left", "pad_right", "truncate_text", "parse_number", "to_number", "to_text", "to_string", "format_number", "round_number", "floor_number", "ceil_number", "abs_number", "percent", "format_percent", "clamp_number", "min_number", "max_number", "keys", "values", "dict_values", "entries", "dict_entries", "dict_get", "get_value", "dict_set", "set_value", "dict_remove", "remove_key", "delete_key", "dict_has", "has_key", "dict_merge", "merge_records", "merge", "dict_from_entries", "range", "enumerate", "sort_list", "sorted_list", "reverse_list", "reversed_list", "unique_list", "unique", "join", "first", "last", "sum",
+                 "trim", "strip", "lower", "upper", "title_case", "capitalize", "reverse_text", "lines", "words", "is_blank", "starts_with", "ends_with", "index_of", "find_text", "last_index_of", "remove_prefix", "remove_suffix", "count_text", "replace", "split", "substring", "slice_text", "repeat_text", "pad_left", "pad_right", "truncate_text", "parse_number", "to_number", "to_text", "to_string", "format_number", "replace_dict", "apply_dictionary", "round_number", "floor_number", "ceil_number", "abs_number", "percent", "format_percent", "clamp_number", "min_number", "max_number", "keys", "values", "dict_values", "entries", "dict_entries", "dict_get", "get_value", "dict_set", "set_value", "dict_remove", "remove_key", "delete_key", "dict_has", "has_key", "dict_merge", "merge_records", "merge", "dict_from_entries", "range", "enumerate", "sort_list", "sorted_list", "reverse_list", "reversed_list", "unique_list", "unique", "join", "first", "last", "sum",
                  "random_int", "random_number", "chance", "choice",
                  "random_choice", "shuffle",
                  *self.functions]
@@ -1575,10 +1914,173 @@ class IrVm:
                 if isinstance(member, dict) else None})
         return result
 
+    # 💡 メディア組み込みの決定的な記述子（偽Discordの寸法計算と同じ）
+    def _media_builtin(self, name: str, args: list[Any],
+                       line: int) -> Any:
+        def options_at(index: int) -> dict:
+            if len(args) > index and isinstance(args[index], dict):
+                return args[index]
+            return {}
+
+        def source_dims(source: Any) -> tuple[int, int]:
+            if isinstance(source, dict):
+                width = int(source.get("width") or 0)
+                height = int(source.get("height") or 0)
+                if width and height:
+                    return width, height
+                label = to_text(source.get("filename")
+                                or source.get("path") or "")
+            else:
+                label = to_text(source)
+            # 💡 偽Discordの合成PNGは64x64
+            if label.lower().endswith(".png"):
+                return 64, 64
+            return 0, 0
+
+        def descriptor(path: str, width: int, height: int,
+                       options: dict) -> dict:
+            filename = path.replace("\\", "/").rstrip(
+                "/").split("/")[-1] or "file"
+            spoiler = bool(options.get("spoiler"))
+            if spoiler and not filename.startswith("SPOILER_"):
+                filename = "SPOILER_" + filename
+            extension = (filename.rsplit(".", 1)[-1].lower()
+                         if "." in filename else "")
+            content_types = {
+                "png": "image/png", "jpg": "image/jpeg",
+                "jpeg": "image/jpeg", "gif": "image/gif",
+                "webp": "image/webp", "bmp": "image/bmp"}
+            return {
+                "id": "dry-run-attachment", "name": filename,
+                "filename": filename, "url": path, "size": 0,
+                "spoiler": spoiler, "path": path,
+                "width": width, "height": height,
+                "content_type": content_types.get(
+                    extension, "application/octet-stream")}
+
+        if name == "make_image":
+            options = options_at(1)
+            width = int(options.get("width", 800) or 800)
+            height = int(options.get("height", 450) or 450)
+            if not 16 <= width <= 4000 or not 16 <= height <= 4000:
+                raise SabaError(
+                    "画像の幅と高さは16〜4000にしてください。", line)
+            return descriptor(to_text(args[0]), width, height,
+                              options)
+        if name == "image_info":
+            source = args[0] if args else ""
+            width, height = source_dims(source)
+            label = (to_text(source.get("filename")
+                             or source.get("path") or "")
+                     if isinstance(source, dict)
+                     else to_text(source))
+            filename = label.replace("\\", "/").rstrip(
+                "/").split("/")[-1] or "file"
+            extension = (filename.rsplit(".", 1)[-1].lower()
+                         if "." in filename else "")
+            record = descriptor(label, width, height, {})
+            return {
+                "filename": filename, "extension": extension,
+                "format": extension, "size": 0,
+                "width": width, "height": height,
+                "content_type": record["content_type"]}
+        if name == "process_image":
+            options = options_at(2)
+            width, height = source_dims(args[0])
+            crop_w = int(options.get("crop_width", 0) or 0)
+            crop_h = int(options.get("crop_height", 0) or 0)
+            if crop_w or crop_h:
+                width = crop_w or width - int(
+                    options.get("crop_x", 0) or 0)
+                height = crop_h or height - int(
+                    options.get("crop_y", 0) or 0)
+            rotate = int(options.get("rotate", 0) or 0) % 360
+            if rotate in (90, 270):
+                width, height = height, width
+            target_w = int(options.get("width", 0) or 0)
+            target_h = int(options.get("height", 0) or 0)
+            if target_w or target_h:
+                if not target_w:
+                    target_w = max(1, round(
+                        width * target_h / height)) if height else 1
+                if not target_h:
+                    target_h = max(1, round(
+                        height * target_w / width)) if width else 1
+                width, height = target_w, target_h
+            return descriptor(to_text(args[1]), width, height,
+                              options)
+        if name == "overlay_image":
+            options = options_at(3)
+            width, height = source_dims(args[0])
+            return descriptor(to_text(args[2]), width, height,
+                              options)
+        # 💡 frame_image（media.frame_image_bytes の寸法計算と同じ）
+        options = options_at(2)
+        style = to_text(options.get("style") or "gold").lower()
+        if style not in {"gold", "wood", "black", "white",
+                         "silver", "金", "木", "黒", "白", "銀"}:
+            raise SabaError(
+                "frame_image の style は gold（金）、wood（木）、"
+                "black（黒）、white（白）、silver（銀）の"
+                "どれかです。", line)
+        inner_w, inner_h = source_dims(args[0])
+        target_w = int(options.get("width", 0) or 0)
+        if target_w and inner_w and target_w != inner_w:
+            inner_h = max(1, round(inner_h * target_w / inner_w))
+            inner_w = target_w
+        frame_w = int(options.get("frame_width", 0) or 0)
+        if not frame_w:
+            frame_w = max(20, min(76, round(inner_w * 0.062)))
+        mat = max(10, round(frame_w * 0.55))
+        scale = max(0.5, inner_w / 800)
+        plate_lines = [v for v in (options.get("title"),
+                                   options.get("author")) if v]
+        bottom_w = frame_w
+        if plate_lines:
+            bottom_w = max(frame_w, round(
+                (64 if len(plate_lines) > 1 else 52) * scale))
+        shadow = options.get("shadow", True)
+        pad = round(frame_w * 0.95) if shadow else 0
+        total_w = pad * 2 + frame_w * 2 + mat * 2 + inner_w
+        total_h = pad * 2 + frame_w + bottom_w + mat * 2 + inner_h
+        return descriptor(to_text(args[1]), total_w, total_h,
+                          options)
+
     def _host_builtin(self, name: str, args: list[Any],
                       scope: dict[str, Any], line: int) -> Any:
         bot = self.ir.get("bot", {})
         ctx = scope.get("__context__", {})
+        if name == "emoji_mention":
+            if not args:
+                return ""
+            if isinstance(args[0], dict):
+                if args[0].get("mention"):
+                    return to_text(args[0]["mention"])
+                animated = "a" if args[0].get("animated") else ""
+                return (f"<{animated}:{to_text(args[0].get('name'))}"
+                        f":{to_text(args[0].get('id'))}>")
+            return to_text(args[0])
+        if name in {"make_image", "process_image", "overlay_image",
+                    "frame_image", "image_info"}:
+            if self.host is not None:
+                return self.host(name, args, {}, line)
+            return self._media_builtin(name, args, line)
+        if name == "run_external":
+            decl_name = to_text(args[0]) if args else ""
+            declared = {decl.get("name") for decl in
+                        bot.get("external_commands", [])}
+            if decl_name not in declared:
+                raise SabaError(
+                    f"外部コマンド {decl_name} は bot 宣言の "
+                    "external_commands で許可されていません。"
+                    "明示opt-inが必要です。", line)
+            if self.host is not None:
+                return self.host(name, args, {}, line)
+            # 💡 偽Discordと同じくdry-run / テストでは実実行しない
+            raise SabaError(
+                f"外部コマンド {decl_name} は dry-run / テストでは"
+                "実行しません。偽Discordの external_stubs へ"
+                "結果を用意してください。", line)
         if name in {"env", "env_list"}:
             env_name = self._env_name(name, args, line)
             default = to_text(args[1]) if len(args) > 1 else ""
@@ -2001,6 +2503,31 @@ class IrVm:
             if name == "format_number" and len(args) in (1, 2):
                 decimals = int(num(args[1])) if len(args) > 1 else 0
                 return f"{num(args[0]):,.{decimals}f}"
+            if name in ("replace_dict", "apply_dictionary") \
+                    and len(args) == 2:
+                # 💡 最長一致で置換し、置換結果は再置換しない
+                # 💡 （extras.replace_dict と同じ）
+                source = text(args[0])
+                mapping = args[1] if isinstance(
+                    args[1], dict) else {}
+                entries = [(key, to_text(value))
+                           for key, value in mapping.items() if key]
+                if len(entries) > 1000:
+                    raise SabaError(
+                        "replace_dict の辞書は1000件までです。", line)
+                entries.sort(key=lambda item: -len(item[0]))
+                result = []
+                index = 0
+                while index < len(source):
+                    for key, value in entries:
+                        if source.startswith(key, index):
+                            result.append(value)
+                            index += len(key)
+                            break
+                    else:
+                        result.append(source[index])
+                        index += 1
+                return "".join(result)
             if name == "abs_number" and len(args) == 1:
                 return abs(num(args[0]))
             if name == "floor_number" and len(args) == 1:
@@ -2096,7 +2623,14 @@ class IrVm:
                 return result
             if name == "join" and len(args) in (1, 2):
                 separator = text(args[1]) if len(args) > 1 else "、"
-                return separator.join(to_text(v) for v in args[0])
+                # 💡 欠けた一覧プロパティ（None）は空として扱う
+                # 💡 （他実行系のdry-run出力とそろえる）
+                items = args[0] if isinstance(args[0], list) else []
+                if args[0] is not None and not isinstance(
+                        args[0], list):
+                    raise SabaError(
+                        "join の引数が正しくありません。", line)
+                return separator.join(to_text(v) for v in items)
             if name in ("first", "last") and len(args) == 1:
                 if not args[0]:
                     return None

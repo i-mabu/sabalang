@@ -14,7 +14,10 @@ SabaLangは、安全機構の上でDiscordbotを書くための初心者向け�
 
 ## 1. Pythonを確認する
 
-SabaLangにはPython 3.11以上が必要です。まず版を確認します。
+この手順はPython版（最新リリースv0.37.1）の導入で、
+Python 3.11以上が必要です。READMEにあるGo／Rust単体
+バイナリはUnreleasedで、v0.37.1のリリース資産には
+含まれません（次回リリースで配布予定です）。まず版を確認します。
 
 Windows（PowerShell／コマンドプロンプト）:
 

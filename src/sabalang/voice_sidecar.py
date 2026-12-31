@@ -30,6 +30,7 @@ from typing import Any, Mapping
 
 from .errors import SabaError
 from .media import AUDIO_FILE_EXTENSIONS, validate_relative_path
+from .numfmt import canonical_json_dumps
 from .stt import SpeechToText
 from .tts import TextToSpeech
 from .voice_spec import (
@@ -190,8 +191,8 @@ def make_server(host: str, port: int,
 
         def _send(self, status: int,
                   payload: dict[str, Any]) -> None:
-            body = json.dumps(
-                payload, ensure_ascii=False).encode("utf-8")
+            # 💡 数値は正準表記（1.0は1、指数はJSと同じ形）
+            body = canonical_json_dumps(payload).encode("utf-8")
             self.send_response(status)
             self.send_header(
                 "Content-Type", "application/json; charset=utf-8")
@@ -598,6 +599,11 @@ class DiscordVoiceBackend:
             await self.manager.resume_playback(guild, options)
         elif name == "stop_playback":
             await self.manager.stop_playback(guild, options)
+        elif name == "start_video":
+            await self.manager.start_video(
+                guild, request["args"][0], options)
+        elif name == "stop_video":
+            await self.manager.stop_video(guild, options)
         elif name == "start_recording":
             # 💡 告知送信は実行系側。ここでは告知先の実在だけ確かめる
             await self._channel(
@@ -654,8 +660,7 @@ class VoiceSidecarClient:
         headers = {"Authorization": f"Bearer {self._token}",
                    "Accept": "application/json"}
         if payload is not None:
-            data = json.dumps(
-                payload, ensure_ascii=False).encode("utf-8")
+            data = canonical_json_dumps(payload).encode("utf-8")
             headers["Content-Type"] = "application/json"
         request = urllib.request.Request(
             self.base_url + path, data=data, headers=headers,

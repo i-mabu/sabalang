@@ -222,6 +222,10 @@ func TestSessionAndStoreEntries(t *testing.T) {
 
 // 🧪 SQLite storeはPython版と同じ表へ保存し再読込できる
 func TestSQLiteStoreRoundTrip(t *testing.T) {
+	if !sqliteWritable {
+		t.Skip("SQLite書き込みはLinux/macOS・cgo・libsqlite3ありの" +
+			"ビルドだけ（読み取りと移行は別テストで確認）")
+	}
 	dir := t.TempDir()
 	main := filepath.Join(dir, "store.db")
 	shared := filepath.Join(dir, "shared.db")

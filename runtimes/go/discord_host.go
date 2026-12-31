@@ -3,7 +3,6 @@ package main
 
 import (
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -671,8 +670,7 @@ func imageDataURI(arg interface{}) (string, error) {
 
 // 💡 JSON値をそのまま返す補助
 func jsonValue(raw []byte) interface{} {
-	var value interface{}
-	if json.Unmarshal(raw, &value) == nil {
+	if value, err := decodeOrderedJSON(raw); err == nil {
 		return wrapLists(value)
 	}
 	return nil
@@ -738,6 +736,10 @@ func (c *discordClient) hostCall(name string, args []interface{},
 		return value, true, err
 	case "download_attachment":
 		value, err := downloadAttachmentRecord(args)
+		return value, true, err
+	case "make_image", "process_image", "overlay_image",
+		"frame_image", "image_info":
+		value, err := mediaLive(name, args)
 		return value, true, err
 	case "find_channel", "list_channels", "search_channels",
 		"list_categories":

@@ -3,7 +3,6 @@
 
 import fnmatch
 import inspect
-import json
 import math
 import os
 import random
@@ -48,6 +47,8 @@ from .env_config import (
     resolve_owner_ids,
 )
 from .errors import SabaError
+from .numfmt import (
+    canonical_json_dumps, canonical_number_text, normalize_number)
 from .media import (
     MAX_ATTACHMENT_SIZE,
     SEND_EXTENSIONS,
@@ -101,8 +102,8 @@ def to_text(value: Any) -> str:
         return "true" if value else "false"
     if value is None:
         return ""
-    if isinstance(value, float) and value.is_integer():
-        return str(int(value))
+    if isinstance(value, (int, float)):
+        return canonical_number_text(normalize_number(value))
     mention = getattr(value, "mention", None)
     if isinstance(mention, str) and mention:
         return mention
@@ -423,6 +424,14 @@ class VoiceView:
     @property
     def listening(self) -> bool:
         return bool(self._status().get("listening"))
+
+    @property
+    def streaming(self) -> bool:
+        return bool(self._status().get("streaming"))
+
+    @property
+    def stream(self) -> str:
+        return str(self._status().get("stream", "") or "")
 
 
 class _StopSignal(Exception):
@@ -1867,11 +1876,11 @@ class Runtime:
             if isinstance(current, str):
                 return current + to_text(value)
             if self._is_number(current) and self._is_number(value):
-                return current + value
+                return normalize_number(current + value)
             raise self.error(
                 "+= の両側は数値か文字列にしてください。", line)
         if self._is_number(current) and self._is_number(value):
-            return current - value
+            return normalize_number(current - value)
         raise self.error("-= の両側は数値にしてください。", line)
 
     async def _purge_options(self, option_exprs: dict[str, Any],
@@ -2810,7 +2819,22 @@ class Runtime:
             await self._call_adapter(
                 stmt.kind, guild, text, options, line=stmt.line)
             return
-        # 💡 leave_voice / pause_playback / resume_playback / stop_playback
+        if stmt.kind == "start_video":
+            if not view.connected:
+                raise self.error(
+                    "まだVCに参加していません。"
+                    "先に join_voice で参加してください。", stmt.line)
+            text = to_text(args[0]).strip()
+            self._check_video_path(text, stmt.line)
+            options["loop"] = bool(options.get("loop", False))
+            self.result.actions.append(Action(
+                kind=stmt.kind, text=text, target=target,
+                details={**options, "guild": guild}))
+            await self._call_adapter(
+                stmt.kind, guild, text, options, line=stmt.line)
+            return
+        # 💡 leave_voice / pause_playback / resume_playback /
+        # 💡 stop_playback / stop_video
         self.result.actions.append(Action(
             kind=stmt.kind, text=text, target=target,
             details={**options, "guild": guild}))
@@ -2885,7 +2909,12 @@ class Runtime:
         return outcome
 
     # 📌 式の評価
+    # 💡 実行値は倍精度へそろえる（大きな整数は丸める）
     async def eval_expr(self, expr: Any) -> Any:
+        return normalize_number(
+            await self._eval_expr_inner(expr))
+
+    async def _eval_expr_inner(self, expr: Any) -> Any:
         if type(expr) is ast.Literal:
             return expr.value
         filename = getattr(expr, "filename", None)
@@ -3017,6 +3046,24 @@ class Runtime:
             self.env = saved_env
 
     # 📌 組み込みの補助
+
+    def _check_video_path(self, text: str, line: int) -> None:
+        # 💡 安全側として、Botフォルダ内の相対パスだけを許可する
+        if "://" in text or text.startswith(("http:", "https:")):
+            raise self.error(
+                "start_video ではURLを配信できません。Botフォルダへ"
+                "置いた動画ファイルの相対パスを指定してください。", line)
+        if (not text or text.startswith(("/", "~"))
+                or ".." in text.replace("\\", "/").split("/")):
+            raise self.error(
+                "start_video のパスはBotフォルダ内の相対パスに"
+                "してください（例: video/clip.mp4）。", line)
+        suffix = "." + text.rsplit(".", 1)[-1].lower() \
+            if "." in text else ""
+        if suffix not in {".mp4", ".mov", ".webm", ".mkv"}:
+            raise self.error(
+                "start_video できるのは mp4、mov、webm、mkv "
+                "ファイルです。", line)
     def _require_args(self, name: str, args: list[Any],
                       counts: set[int], line: int) -> None:
         if len(args) not in counts:
@@ -3703,7 +3750,7 @@ class Runtime:
                 "リマインダーの遅延は1秒〜365日にしてください。",
                 line)
         try:
-            encoded = json.dumps(payload, ensure_ascii=False)
+            encoded = canonical_json_dumps(payload)
         except (TypeError, ValueError):
             raise self.error(
                 "リマインダーの引数には文字列・数値・真偽値・"
@@ -4047,7 +4094,7 @@ class Runtime:
                     "（30日）の整数にしてください"
                     "（0は期限なし、既定は86400）。", line)
             try:
-                encoded = json.dumps(value, ensure_ascii=False)
+                encoded = canonical_json_dumps(value)
             except (TypeError, ValueError):
                 raise self.error(
                     "session_set の値には文字列・数値・真偽値・"
@@ -4506,7 +4553,7 @@ class Runtime:
                     "履歴レコードに id、guild_id、member_id、"
                     "created_at は書けません。自動で付きます。", line)
             try:
-                encoded = json.dumps(data, ensure_ascii=False)
+                encoded = canonical_json_dumps(data)
             except (TypeError, ValueError):
                 raise self.error(
                     "履歴レコードには文字列・数値・真偽値・リスト・"

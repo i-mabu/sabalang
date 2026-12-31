@@ -424,6 +424,8 @@ PROPERTIES: dict[str, dict[str, str]] = {
         "recording": "boolean",
         "transcribing": "boolean",
         "listening": "boolean",
+        "streaming": "boolean",
+        "stream": "string",
     },
     "track": {
         "title": "string",
@@ -843,6 +845,8 @@ ACTION_PERMISSIONS = {
     "leave_voice": "connect",
     "play": "speak",
     "speak": "speak",
+    "start_video": "stream",
+    "stop_video": "stream",
 }
 # 📌 イベントごとの必須intent
 EVENT_INTENTS = {
@@ -914,9 +918,11 @@ VOICE_ACTIONS = {
     "join_voice", "leave_voice", "play", "speak",
     "pause_playback", "resume_playback", "stop_playback",
     "start_recording", "stop_recording",
+    "start_video", "stop_video",
 }
 AUDIO_EXTENSIONS = {".mp3", ".wav", ".ogg", ".opus", ".m4a", ".flac",
                     ".webm"}
+VIDEO_EXTENSIONS = {".mp4", ".mov", ".webm", ".mkv"}
 
 _COMMAND_NAME = re.compile(r"^[a-z0-9_-]{1,32}$")
 _TOKEN_LIKE = re.compile(
@@ -3375,6 +3381,7 @@ class Checker:
             "unlock_channel": ["channel"],
             "send_sticker": ["channel", "sticker"],
             "start_recording": [], "stop_recording": [],
+            "start_video": ["string"], "stop_video": [],
         }[stmt.kind]
         for expr, expected in zip(stmt.args, arg_types):
             actual = self._check_expr(expr, scope, context, permissions,
@@ -3542,6 +3549,8 @@ class Checker:
                 "consent_notice", "notice_channel", "max_seconds",
                 "language", "transcribe", "keep_recording"},
             "stop_recording": {"transcribe", "keep_recording"},
+            "start_video": {"loop"},
+            "stop_video": set(),
         }.get(stmt.kind, set())
         if stmt.kind in {
                 "edit_role", "edit_channel", "edit_webhook",
@@ -3838,6 +3847,11 @@ class Checker:
                 raise self.error(
                     "ニックネームは32文字以内にしてください"
                     "（空文字で元に戻ります）。", stmt.line)
+        if stmt.kind == "start_video" and stmt.args:
+            expr = stmt.args[0]
+            if isinstance(expr, ast.Literal) and isinstance(
+                    expr.value, str):
+                self._check_video_path(expr.value, stmt.line)
         if stmt.kind in {"play", "speak"} and stmt.args:
             expr = stmt.args[0]
             if isinstance(expr, ast.Literal) and isinstance(
@@ -3963,6 +3977,22 @@ class Checker:
             raise self.error(
                 "play できるのは mp3、wav、ogg、opus、m4a、flac、"
                 "webm ファイルです。", line)
+
+    def _check_video_path(self, text: str, line: int) -> None:
+        # 💡 playと同じく、Botフォルダ内の相対パスだけを許可する
+        if "://" in text or text.startswith(("http:", "https:")):
+            raise self.error(
+                "start_video ではURLを配信できません。Botフォルダへ"
+                "置いた動画ファイルの相対パスを指定してください。", line)
+        if text.startswith(("/", "~")) or ".." in text.split("/"):
+            raise self.error(
+                "start_video のパスはBotフォルダ内の相対パスに"
+                "してください（例: video/clip.mp4）。", line)
+        suffix = "." + text.rsplit(".", 1)[-1].lower() if "." in text else ""
+        if suffix not in VIDEO_EXTENSIONS:
+            raise self.error(
+                "start_video できるのは mp4、mov、webm、mkv "
+                "ファイルです。", line)
 
     # 📌 メディア送信の検査
     def _require_declared(self, permission: str,

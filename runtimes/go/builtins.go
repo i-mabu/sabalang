@@ -23,7 +23,8 @@ var pureBuiltinNames = []string{
 	"count_text", "replace", "split", "substring", "slice_text",
 	"repeat_text", "pad_left", "pad_right", "truncate_text",
 	"parse_number", "to_number", "to_text", "to_string",
-	"format_number", "round_number", "floor_number",
+	"format_number", "replace_dict", "apply_dictionary",
+	"round_number", "floor_number",
 	"ceil_number", "abs_number", "percent", "format_percent",
 	"clamp_number", "min_number", "max_number", "keys",
 	"values", "dict_values", "entries", "dict_entries",
@@ -406,6 +407,54 @@ func (vm *VM) pureBuiltin(name string,
 			}
 			return formatNumber(n(args[0]), digits), true, nil
 		}
+	case "replace_dict", "apply_dictionary":
+		if argc == 2 {
+			// 💡 最長一致で置換し、置換結果は再置換しない
+			// 💡 （extras.replace_dict と同じ）
+			keys, ok := objectKeys(args[1])
+			if !ok {
+				return nil, true, builtinArgError(name)
+			}
+			type entry struct{ key, value string }
+			var entries []entry
+			for _, key := range keys {
+				if key == "" {
+					continue
+				}
+				value, _ := objectGet(args[1], key)
+				entries = append(entries,
+					entry{key, toText(value)})
+			}
+			if len(entries) > 1000 {
+				return nil, true, fmt.Errorf(
+					"replace_dict の辞書は1000件までです。")
+			}
+			sort.SliceStable(entries, func(i, j int) bool {
+				return len([]rune(entries[i].key)) >
+					len([]rune(entries[j].key))
+			})
+			source := []rune(t(args[0]))
+			var out strings.Builder
+			for i := 0; i < len(source); {
+				matched := false
+				for _, e := range entries {
+					keyRunes := []rune(e.key)
+					if i+len(keyRunes) <= len(source) &&
+						string(source[i:i+len(keyRunes)]) ==
+							e.key {
+						out.WriteString(e.value)
+						i += len(keyRunes)
+						matched = true
+						break
+					}
+				}
+				if !matched {
+					out.WriteRune(source[i])
+					i++
+				}
+			}
+			return out.String(), true, nil
+		}
 	case "abs_number":
 		if argc == 1 {
 			return math.Abs(n(args[0])), true, nil
@@ -646,8 +695,10 @@ func (vm *VM) pureBuiltin(name string,
 		}
 	case "join":
 		if argc >= 1 && argc <= 2 {
+			// 💡 欠けた一覧プロパティ（nil）は空として扱う
+			// 💡 （他実行系のdry-run出力とそろえる）
 			items, ok := listItems(args[0])
-			if !ok {
+			if !ok && args[0] != nil {
 				return nil, true, builtinArgError(name)
 			}
 			parts := make([]string, len(items))

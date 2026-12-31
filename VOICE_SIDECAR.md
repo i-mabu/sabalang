@@ -1,6 +1,6 @@
 # 📌 音声操作と音声サイドカー仕様
 
-SabaLangの音声操作（VC参加・再生・読み上げ・録音・文字起こし）を、
+SabaLangの音声操作（VC参加・再生・読み上げ・録音・文字起こし・映像配信）を、
 全言語の実行系で同じ意味論・同じ安全機構で動かすための仕様です。
 正規形の正本はこの文書と Python参照実装
 `src/sabalang/voice_spec.py` です。他言語の実行系は、
@@ -8,24 +8,33 @@ SabaLangの音声操作（VC参加・再生・読み上げ・録音・文字起�
 
 ## 方式の決定と比較
 
-採用方式は、**共通の音声サイドカーへの委譲**です。各実行系は
+採用方式は、**共通仕様の音声サイドカーへの委譲**です。各実行系は
 音声操作を正規形へそろえ、localhost限定・bearerトークン必須の
-HTTP JSONで、Python製サイドカー（`saba voice-sidecar`）へ送ります。
-サイドカーは既存の `discord_adapter` の音声部品
-（`voice_manager.VoiceManager`）、VOICEVOX互換の読み上げ
-（`tts.py`）、whisper互換の文字起こし（`stt.py`）を再利用します。
-DAVE（Discordの音声暗号化）は discord.py と davey が処理し、
-受信時の復号補助もサイドカー側に集約します。
+HTTP JSONでサイドカーへ送ります。サイドカー実装は3つあります。
+Python版（`saba voice-sidecar`）は既存の `discord_adapter` の
+音声部品（`voice_manager.VoiceManager`）、VOICEVOX互換の読み上げ
+（`tts.py`）、whisper互換の文字起こし（`stt.py`）を再利用し、
+DAVE（Discordの音声暗号化）は discord.py と davey が処理します。
+Go単体版サイドカーは音声トランスポート（音声Gateway v8・
+UDP/RTP・転送暗号化・resume）を自前実装しますが、DAVEと映像は
+未実装で明示エラー（503、Rust単体版かPython版への案内付き）です。
+Rust単体版サイドカー（`saba-rust voice-sidecar`）はDAVEコア
+（MLS・フレーム暗号化・セッション状態機械）と音声トランスポートを
+配線済みでDAVE必須の通話へも参加でき、通常VC映像
+（`start_video` / `stop_video`）も送れます。検証はRFCテスト
+ベクタとモックGateway/UDPまでで、実Discordとの相互運用・表示は
+未確認です。Go／Rust単体バイナリとそのサイドカーはUnreleasedで、
+v0.37.1には含まれません（次回リリースで配布予定）。
 
 | 観点 | 各言語のネイティブ音声ライブラリ | 共通サイドカー（採用） |
 |---|---|---|
-| 実装量 | 7言語それぞれに送受信・Opus・暗号化・録音の実装が要る | 音声はPython1実装。実行系はHTTP委譲だけ |
-| DAVE対応 | 言語ごとに成熟度がばらつき、未対応・実験的のものがある | discord.py + davey の実証済み経路に集約 |
+| 実装量 | 7言語それぞれに送受信・Opus・暗号化・録音の実装が要る | 音声はサイドカー実装（Python／Go／Rust）へ集約。実行系はHTTP委譲だけ |
+| DAVE対応 | 言語ごとに成熟度がばらつき、未対応・実験的のものがある | Python版はdiscord.py + davey、Rust単体版は自前コア（実Discord未確認）、Go版は未実装で明示エラー |
 | 安全機構 | speech上限・録音opt-in・告知・パス制限を7回再実装し、ずれやすい | 正規化は実行系、最終検証はサイドカーの二重検査 |
 | VOICEVOX / whisper | 接続コードが言語ごとに重複する | `tts.py` / `stt.py` をそのまま再利用 |
-| 依存と監査 | 音声依存が7言語分増え、固定と脆弱性監査も7倍 | 追加依存はPython側だけ。実行系は標準HTTPで足りる |
+| 依存と監査 | 音声依存が7言語分増え、固定と脆弱性監査も7倍 | 追加依存はサイドカー側だけ。実行系は標準HTTPで足りる |
 | 性能・低負担 | 言語によっては重い音声依存を引き込む | localhost HTTPの往復は音声処理に対して無視できる。実行系本体は軽いまま |
-| 欠点 | 言語単体で完結する | Pythonプロセスが1つ増える。同一BotのGateway接続が実行系とサイドカーで2本になる。音声ファイル置き場の共有が要る |
+| 欠点 | 言語単体で完結する | サイドカープロセスが1つ増える。同一BotのGateway接続が実行系とサイドカーで2本になる。音声ファイル置き場の共有が要る |
 
 欠点への対処は次のとおりです。音声参加はサイドカーだけが行い、
 実行系本体はVCへ参加しません（参加状態はサイドカーへ問い合わせます）。
@@ -40,7 +49,8 @@ DAVE（Discordの音声暗号化）は discord.py と davey が処理し、
 "options": {...}, "payload": null, "line": <行>}` としてIRへ保持します。
 `join_voice` / `leave_voice` / `play` / `speak` /
 `pause_playback` / `resume_playback` / `stop_playback` /
-`start_recording` / `stop_recording` の9操作が対象です。
+`start_recording` / `stop_recording` / `start_video` /
+`stop_video` の11操作が対象です。
 
 安全機構の宣言は黙って落としません。`bot.voice_recording`、
 `bot.speech_max_chars`、`bot.speech_on_exceed`、`bot.intents` は
@@ -67,7 +77,7 @@ dry-runでは実接続せず、正規アクションを記録だけします。
 | フィールド | 内容 |
 |---|---|
 | `kind` | 常に `"action"` |
-| `name` | 操作名（上記9操作） |
+| `name` | 操作名（上記11操作） |
 | `guild_id` | 実行文脈のサーバーID（文字列） |
 | `channel_id` | `join_voice` の参加先ID。それ以外は `null` |
 | `args` | 正規化済み引数の配列（操作ごとの表を参照） |
@@ -90,6 +100,8 @@ dry-runで記録するものと同じ正規形を送ってください。
 | `stop_playback` | `[]` | `{}` |
 | `start_recording` | `[]` | `{"consent_notice": "...", "notice_channel_id": "...", "max_seconds": 60, "language": "", "transcribe": false, "keep_recording": false}` |
 | `stop_recording` | `[]` | `{"transcribe": false, "keep_recording": false}` |
+| `start_video` | `[Botフォルダ内の動画相対パス]` | `{"loop": false}` |
+| `stop_video` | `[]` | `{}` |
 
 - 数値はJSONの数値です。`1` と `1.0` は同じ値として扱います。
 - `speak` の `speaker` 省略時は `null` で、サイドカー側の
@@ -140,7 +152,8 @@ dry-runで記録するものと同じ正規形を送ってください。
 ```json
 {"connected": false, "playing": false, "paused": false,
  "channel": null, "queue_count": 0, "current": "",
- "recording": false, "transcribing": false, "listening": false}
+ "recording": false, "transcribing": false, "listening": false,
+ "streaming": false, "stream": ""}
 ```
 
 dry-runと実接続の状態表示は、次の決定的な遷移でそろえます。
@@ -169,6 +182,11 @@ dry-runと実接続の状態表示は、次の決定的な遷移でそろえま�
 - `stop_playback`: `current` とキューを空にし `paused=false`。
 - `start_recording`: `recording=true`。
 - `stop_recording`: `recording=false`、`transcribing=false`。
+- `start_video`: `streaming=true`、`stream`=動画相対パス。
+  通常VCのカメラ映像として送る操作で、Go Live専用の
+  別ストリーム接続（画面共有）ではありません。
+- `stop_video`: `streaming=false`、`stream=""`。
+  `leave_voice` でも映像状態は初期値へ戻ります。
 
 dry-runでは接続状態の前提（参加中かどうか、録音中かどうか）は
 検査しません。未参加のまま `play` / `speak` /
@@ -234,6 +252,10 @@ context_menu、prefix、button/select、modal、schedule、reminder）は
 | `play` にURL | `play ではURLを再生できません。Botフォルダへ置いた音声ファイルの相対パスを指定してください。` |
 | `play` のパス不正 | `play のパスはBotフォルダ内の相対パスにしてください（例: audio/chime.mp3）。` |
 | `play` の拡張子不正 | `play できるのは mp3、wav、ogg、opus、m4a、flac、webm ファイルです。` |
+| `start_video` にURL | `start_video ではURLを配信できません。Botフォルダへ置いた動画ファイルの相対パスを指定してください。` |
+| `start_video` のパス不正 | `start_video のパスはBotフォルダ内の相対パスにしてください（例: video/clip.mp4）。` |
+| `start_video` の拡張子不正 | `start_video できるのは mp4、mov、webm、mkv ファイルです。` |
+| 映像未対応サイドカー | `映像配信はこの音声サイドカーでは使えません。Rust単体版の saba-rust voice-sidecar を起動してください。`（503） |
 | 許可外オプション | `{操作名} に {キー} は書けません。使えるのは {許可キー} です。` |
 | `delete_recording` で宣言なし | `delete_recording には bot 宣言の voice_recording enabled が必要です。` |
 | 削除対象が `recordings/` 配下でない | `delete_recording できるのは recordings/ 配下の録音だけです。` |
@@ -301,16 +323,16 @@ dry-runでは実環境を読まないため、環境変数の上書きはあり�
 ### POST /v1/voice
 
 要求は正規形 `{name, guild_id, channel_id, args, options}` です。
-操作名のホワイトリストは音声9操作に
+操作名のホワイトリストは音声11操作に
 `tts_speakers`、`transcribe_file`、`delete_recording`、
-`voice_status` を加えた13件です。未知の操作・未知のフィールドは
+`voice_status` を加えた15件です。未知の操作・未知のフィールドは
 黙って落とさず拒否します。
 
 成功応答は操作ごとに次の形です（`ok` の後にこの順）。
 
 | 操作 | 応答 |
 |---|---|
-| 音声9操作 | `{"name", "guild_id", "channel_id", "status"}`。`stop_recording` は末尾に `"recording"` を追加 |
+| 音声11操作 | `{"name", "guild_id", "channel_id", "status"}`。`stop_recording` は末尾に `"recording"` を追加 |
 | `voice_status` | `{"name", "guild_id", "status"}` |
 | `tts_speakers` | `{"name", "speakers": [{"name", "id", "style", "speaker_uuid"}]}` |
 | `transcribe_file` | `{"name", "guild_id", "transcript"}` |
@@ -412,12 +434,31 @@ saba voice-sidecar
 | `SABA_STT_URL` / `SABA_STT_COMMAND` 等 | 文字起こしエンジン（既存仕様） |
 | `SABA_TTS_MAX_CHARS` | 読み上げ上限の上書き（実行系側で検査） |
 
-ffmpeg、discord.py の音声依存（PyNaCl、davey）、録音する場合は
-discord-ext-voice-recv が必要です。不足時は日本語エラーで案内します。
+再生・映像変換にはffmpegが必要です。Python版サイドカーでは
+加えてdiscord.py の音声依存（PyNaCl、davey）、録音する場合は
+discord-ext-voice-recv が必要です（Go／Rust単体版サイドカーは
+discord.py等を要りません）。不足時は日本語エラーで案内します。
 
 ## 制限と未確認事項
 
 - 実Discord接続での目視確認は、この仕様の実装時点では未実施です。
+- 映像送信（`start_video` / `stop_video`）はRust単体版
+  サイドカーだけが実装します。音声Gateway Identifyで映像と
+  stream layerを申告し、Readyの映像SSRC/RTX SSRC、Select
+  ProtocolのH264 codec申告、op 12、本体Gateway op 4の
+  `self_video`、ffmpegで変換したH264 Annex BのRTP送信
+  （単一NAL/FU-A、DAVE必須時はフレーム暗号化）までを
+  モックGateway/UDPで検証しています。Python版・Go版
+  サイドカーでは明示エラー（503）です。Discord側でBotの
+  映像が制限される可能性があり、実Discordでの表示確認は
+  未実施です。Go Live専用の別ストリーム接続は未対応です。
+- Rust版・Go版サイドカーの本体Gatewayは、READYの
+  `session_id` / `resume_gateway_url` と連番を保持して
+  切断時にop 6 Resumeを試みます。op 7はresume前提で
+  閉じ、op 9のresumableが偽の場合とclose 4007/4009では
+  セッションを捨ててIdentifyし直します。heartbeat ACKが
+  無い接続は閉じて再接続し、バックオフにはjitterを付けます。
+  Go版は音声Gatewayのresume（op 7）も試みます。
   試験サーバーで参加・読み上げ・録音・文字起こしを一度ずつ
   確認してください。
 - 同じBotで実行系とサイドカーが同時にGateway接続します。
@@ -434,7 +475,7 @@ discord-ext-voice-recv が必要です。不足時は日本語エラーで案内
 
 ## 他実行系の実装チェックリスト
 
-- [ ] 音声9操作を正規形へそろえ、dry-runで記録する
+- [ ] 音声11操作（映像2操作含む）を正規形へそろえ、dry-runで記録する
 - [ ] `speak` の整形・上限・分割と、告知送信の前置き
 - [ ] `voice.*` 状態の写しと遷移、dry-run固定文脈と実行順
 - [ ] 音声系組み込み3件の host_call と決定的な戻り値

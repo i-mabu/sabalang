@@ -27,6 +27,7 @@ var voiceActions = []string{
 	"join_voice", "leave_voice", "play", "speak",
 	"pause_playback", "resume_playback", "stop_playback",
 	"start_recording", "stop_recording",
+	"start_video", "stop_video",
 }
 
 // 💡 音声系の組み込み（式として使う）
@@ -47,10 +48,19 @@ var voiceOptionOrder = map[string][]string{
 		"consent_notice", "notice_channel_id", "max_seconds",
 		"language", "transcribe", "keep_recording"},
 	"stop_recording": {"transcribe", "keep_recording"},
+	"start_video":    {"loop"},
+	"stop_video":     {},
 }
 
 var audioExtensions = []string{
 	".mp3", ".wav", ".ogg", ".opus", ".m4a", ".flac", ".webm"}
+var videoExtensions = []string{".mp4", ".mov", ".webm", ".mkv"}
+
+// 💡 映像送信を持たないサイドカーの明示エラー（全実行系共通）
+const videoUnsupportedError = "映像配信はこの音声サイドカーでは" +
+	"使えません。Rust単体版の saba-rust voice-sidecar を" +
+	"起動してください。"
+
 var blockedExtensions = []string{
 	".exe", ".dll", ".bat", ".cmd", ".sh", ".ps1", ".msi",
 	".com", ".scr", ".jar", ".app", ".dmg", ".vbs", ".js",
@@ -149,7 +159,8 @@ func initialVoiceStatus() *ordered {
 		"connected", false, "playing", false, "paused", false,
 		"channel", nil, "queue_count", float64(0),
 		"current", "", "recording", false,
-		"transcribing", false, "listening", false)
+		"transcribing", false, "listening", false,
+		"streaming", false, "stream", "")
 }
 
 // 💡 正規アクション1件を音声状態の写しへ反映する
@@ -217,6 +228,17 @@ func applyVoiceAction(status *ordered, queue *[]string,
 	case "stop_recording":
 		status.set("recording", false)
 		status.set("transcribing", false)
+	case "start_video":
+		args := listOf(action.get("args"))
+		stream := ""
+		if len(args) > 0 {
+			stream = toText(args[0])
+		}
+		status.set("streaming", true)
+		status.set("stream", stream)
+	case "stop_video":
+		status.set("streaming", false)
+		status.set("stream", "")
 	}
 	status.set("queue_count", float64(len(*queue)))
 	status.set("playing",
@@ -368,6 +390,43 @@ func checkAudioPath(text string) error {
 	return fmt.Errorf(
 		"play できるのは mp3、wav、ogg、opus、m4a、flac、" +
 			"webm ファイルです。")
+}
+
+// 💡 start_video のパス検査（playと同じ安全側の決め）
+func checkVideoPath(text string) error {
+	if strings.Contains(text, "://") ||
+		strings.HasPrefix(text, "http:") ||
+		strings.HasPrefix(text, "https:") {
+		return fmt.Errorf(
+			"start_video ではURLを配信できません。Botフォルダへ" +
+				"置いた動画ファイルの相対パスを指定してください。")
+	}
+	hasParent := false
+	for _, segment := range strings.Split(
+		strings.ReplaceAll(text, "\\", "/"), "/") {
+		if segment == ".." {
+			hasParent = true
+		}
+	}
+	if text == "" || strings.HasPrefix(text, "/") ||
+		strings.HasPrefix(text, "~") || hasParent {
+		return fmt.Errorf(
+			"start_video のパスはBotフォルダ内の相対パスに" +
+				"してください（例: video/clip.mp4）。")
+	}
+	suffix := ""
+	if strings.Contains(text, ".") {
+		parts := strings.Split(text, ".")
+		suffix = "." + strings.ToLower(parts[len(parts)-1])
+	}
+	for _, extension := range videoExtensions {
+		if extension == suffix {
+			return nil
+		}
+	}
+	return fmt.Errorf(
+		"start_video できるのは mp4、mov、webm、mkv " +
+			"ファイルです。")
 }
 
 // 💡 speak の上限（bot宣言 speech と SABA_TTS_MAX_CHARS）
@@ -525,9 +584,20 @@ func normalizeVoiceAction(name, guildID string,
 		result.channel = channel
 		return []voiceActionResult{result}, nil
 	case "leave_voice", "pause_playback", "resume_playback",
-		"stop_playback":
+		"stop_playback", "stop_video":
 		return []voiceActionResult{
 			action(nil, []interface{}{}, newOrdered())}, nil
+	case "start_video":
+		text := ""
+		if len(args) > 0 {
+			text = strings.TrimSpace(toText(args[0]))
+		}
+		if err := checkVideoPath(text); err != nil {
+			return nil, err
+		}
+		return []voiceActionResult{action(nil,
+			[]interface{}{text},
+			newOrdered("loop", options["loop"] == true))}, nil
 	case "play", "speak":
 		if queueCount >= voiceQueueLimit {
 			return nil, fmt.Errorf(

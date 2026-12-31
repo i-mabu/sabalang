@@ -372,3 +372,65 @@ func TestIndexAndCatch(t *testing.T) {
 		}
 	}
 }
+
+// 🧪 dry-runの型付きdummy options・モーダル値・join欠落
+func TestDryRunTypedDummyValues(t *testing.T) {
+	ctx := dryRunContext()
+	command := map[string]interface{}{"options": []interface{}{
+		map[string]interface{}{"name": "amount", "type": "number",
+			"required": true},
+		map[string]interface{}{"name": "fruit", "type": "string",
+			"required": true, "choices": []interface{}{
+				map[string]interface{}{"value": "apple"}}},
+		map[string]interface{}{"name": "target", "type": "member",
+			"required": true},
+		map[string]interface{}{"name": "file",
+			"type": "attachment", "required": true},
+		map[string]interface{}{"name": "skip", "type": "number",
+			"required": false},
+	}}
+	options := dryRunOptions(command, ctx)
+	if options["amount"] != float64(1) ||
+		options["fruit"] != "apple" {
+		t.Errorf("型付きdummyが違います: %v", options)
+	}
+	if obj(options["target"])["mention"] != "@テスト" {
+		t.Errorf("member dummyが違います: %v", options["target"])
+	}
+	if obj(options["file"])["filename"] != "test.png" {
+		t.Errorf("attachment dummyが違います: %v", options["file"])
+	}
+	if _, exists := options["skip"]; exists {
+		t.Errorf("任意オプションへdummyを入れています: %v", options)
+	}
+	modal := map[string]interface{}{"fields": []interface{}{
+		map[string]interface{}{"name": "category",
+			"kind": "select", "max_values": float64(1),
+			"options": []interface{}{map[string]interface{}{
+				"value": map[string]interface{}{
+					"value": "bug"}}}},
+		map[string]interface{}{"name": "assignee",
+			"kind": "user_select", "max_values": float64(1)},
+	}}
+	values := dryRunModalValues(modal, ctx)
+	if values["category"] != "bug" {
+		t.Errorf("モーダル選択値が違います: %v", values)
+	}
+	items, ok := listItems(values["category_values"])
+	if !ok || len(items) != 1 || items[0] != "bug" {
+		t.Errorf("モーダル一覧値が違います: %v", values)
+	}
+	if obj(values["assignee"])["mention"] != "@テスト" {
+		t.Errorf("モーダル担当値が違います: %v", values)
+	}
+	// 💡 欠けた一覧プロパティのjoinは空、レコード文字列化はJS形
+	vm := testVM(t, `[]`)
+	joined, handled, err := vm.pureBuiltin(
+		"join", []interface{}{nil, ","})
+	if !handled || err != nil || joined != "" {
+		t.Errorf("join(nil)が違います: %v %v", joined, err)
+	}
+	if toText(newOrdered("a", float64(1))) != "[object Object]" {
+		t.Errorf("レコード文字列化が違います")
+	}
+}

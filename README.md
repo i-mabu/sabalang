@@ -12,11 +12,17 @@ Discordbot専用言語。拡張子は `.saba`、コマンドは `saba` です。
 まとめた英語ガイドです。細部で食い違う場合は
 この日本語版と [ARCHITECTURE.md](ARCHITECTURE.md) を優先してください。
 
+> 下記の単体バイナリとRust版のDAVE・映像・メディア対応は
+> **Unreleased** です。v0.37.1のリリース資産とPyPIの0.37.1には
+> 含まれず、次回リリースで配布予定です
+> （[CHANGELOG.md](CHANGELOG.md) のUnreleased節参照）。
+> それまでは下記のPython版を導入してください。
+
 | 項目 | 内容 |
 |---|---|
-| バージョン | v0.37.1 |
+| バージョン | v0.37.1（最新リリース） |
 | 状態 | ベータ版 |
-| 実装 | Python 3.11+ |
+| 実装 | Python 3.11+、Go／Rust単体バイナリ（Unreleased） |
 | ライセンス | MIT |
 
 ## 概要
@@ -32,7 +38,7 @@ intent・権限・オプション型・イベント名・宣言名などの
 候補も出します。大文字小文字やハイフン／アンダースコアの
 違い（`Guilds`、`guild-messages`）、単数形／複数形の違い、
 途中まで書いた名前も拾い、近い候補が複数あれば最大3件まで
-並べます。遠い名前では候補を出しません。サンプルは全24件で、
+並べます。遠い名前では候補を出しません。サンプルは全25件で、
 [examples/README.md](examples/README.md) の目的別コース
 （まず動かす／コミュニティ運営／保存と定時実行／画面部品／
 運用と安全）と用途別索引から探せます。
@@ -72,7 +78,101 @@ intent・権限・オプション型・イベント名・宣言名などの
 
 ## インストール
 
-Python 3.11以上が必要です。まず版を確認します。
+### 単体バイナリ（おすすめ）
+
+次回リリースからは、[GitHub Releases](https://github.com/sabalang/sabalang/releases)
+から使っている環境向けの単体バイナリ
+（`saba-linux-amd64`、`saba-linux-arm64`、
+`saba-windows-amd64.exe`、`saba-darwin-arm64`）をダウンロードし、
+`saba`（Windowsでは `saba.exe`）へ名前を変えてください。
+Pythonなどの実行環境は要りません。同じバイナリ1つで
+`.saba` の検査・コンパイル・実行ができます。
+
+```bash
+saba --version
+saba check bot.saba
+saba compile bot.saba --out bot.ir.json
+saba run bot.saba --dry-run
+DISCORD_TOKEN=... saba run bot.saba
+```
+
+単体バイナリは `check` / `compile` / `run`
+（dry-runとDiscord実接続）、プロジェクト作成（`new`）、
+偽Discordでのテスト（`test`）、`doctor`、`sync`、`format`、
+`lsp`、`recompile`、`reference`、`import-store`、
+`--watch` ホットリロード、音声サイドカー（`voice-sidecar`、
+localhost限定・bearer必須。Rust版はDAVEコア（MLS・フレーム
+暗号化・セッション状態機械）と音声トランスポートを配線済みで、
+DAVE必須の通話へも参加できます。実Discord未検証です）を
+担います。
+SQLite storeは単体バイナリでも読み取りと
+`saba migrate-store` でのJSON store移行ができます。
+書き込みは実行時にシステムのlibsqlite3を読み込みます
+（Rust単体バイナリはLinux/macOSでlibsqlite3、Windowsで
+winsqlite3.dll）。配布するGo単体バイナリはcgo無効ビルドのため、
+SQLiteの読み取りと移行はできますが書き込みは明示エラーに
+なります（JSON storeは使えます）。Go版でSQLiteへ書く場合は
+Linux/macOS・cgo有効・libsqlite3ありで自前ビルドするか、
+Rust単体バイナリかPython版を使ってください。
+既存DBは書き込む前に整合性検査（integrity_check）を行い、
+壊れていれば上書きせず止めます。表・列・索引を足すなど
+形を変える場合だけ先に退避コピー
+（`<DB>.bak-YYYYMMDD-HHMMSS`）を取り、表の用意と保存は
+取引で行います。純Go/RustのSQLiteファイル形式writerは、
+B-tree・freelist・WAL/journal・libsqlite3互換ロックまで
+再現しないと共有storeを他プロセスと同時に書くときに
+既存DBを壊す恐れがあるため、意図的に実装していません。
+
+Rust単体バイナリも同じ4プラットフォーム分
+（`saba-rust-linux-amd64`、`saba-rust-linux-arm64`、
+`saba-rust-windows-amd64.exe`、`saba-rust-darwin-arm64`）あります。
+コンパイラとRust実行系（dry-run＋Discord実接続）を1バイナリに
+まとめたもので、`sync` / `lsp` / `recompile` /
+`voice-sidecar` / `migrate-store` / `reference` /
+`import-store` / `--watch` を含むCLIに対応します。生成IRは
+Python版・Go版とバイト一致します。Rust版音声サイドカーは
+転送層・話者一覧・文字起こし・録音削除・状態確認に加え、
+VC参加・退出・移動、再生（キュー・一時停止・ループ・音量）、
+読み上げ、録音、ステージVCに対応します。DAVEコア（MLS
+ciphersuite 2・TreeKEM・Welcome/Commit処理・フレーム暗号化・
+音声ゲートウェイのセッション状態機械）と音声トランスポート
+（本体Gateway・音声ゲートウェイWebSocket v8・UDP/RTP・Opus・
+転送暗号化 `aead_aes256_gcm_rtpsize` 優先 /
+`aead_xchacha20_poly1305_rtpsize`・DAVE op 21〜31・切断時
+resume）は配線済みで、RFCテストベクタとモックGateway/UDPの
+統合テストで検証しています。実Discordとの相互運用は未確認です。
+通常VCの映像は `start_video "video/clip.mp4"` /
+`stop_video` でRust版サイドカーから送れます（音声Gateway
+Identifyの映像申告、Readyの映像SSRC/RTX SSRC、Select
+ProtocolのH264申告、op 12、本体Gateway op 4の
+`self_video`、ffmpeg変換したH264 Annex BのRTP送信まで。
+DAVE必須時はフレーム暗号化も通します）。検証はモック
+Gateway/UDPまでで、実Discordでの表示は未確認です。
+Discord側でBot映像が制限される可能性があります。
+Go Live専用の別ストリーム接続（画面共有）は対象外です。
+Python版・Go版サイドカーでは映像操作は明示エラーです。
+サイドカー本体Gatewayは切断時にresume（op 6）します。自前実装のP-256演算は定数時間では
+なく、通話ごとの使い捨て鍵前提です。
+実接続ではメディア実ファイル生成・加工（PNG・BMP・GIF・JPEG・
+WebPの読み書きを自前コーデックで対応。JPEGはベースライン・
+拡張逐次・プログレッシブ・ロスレス予測（ハフマン、スペクトル
+選択・逐次近似・リスタートマーカー・予測子1〜7・ポイント変換
+含む、精度2〜16bitで12bitも8bitへ換算して復号）、WebPは
+ロスレス（VP8L）とロッシー（VP8キーフレーム、ループフィルタ・
+ALPH付き含む）の復号と、ロスレス・ロッシー両符号化（小さい方を
+自動選択、alphaはALPHで保持）に対応し、算術符号・階層型JPEGは
+明示エラー。GIF・WebPのアニメーションはフレーム・遅延・ループを
+加工後も保持し、make_image・frame_imageの文字はASCII・JIS
+第二水準までの漢字・カラー絵文字・複合絵文字（ZWJ連結・国旗・
+肌色・キーキャップ等）を収めた埋め込みビットマップフォントで
+描画）、許可リスト制run_externalの
+シェルなし実行、
+Components V2送信にも対応します。
+
+### Python版
+
+全コマンドを使う場合はPython 3.11以上が必要です。
+まず版を確認します。
 
 Windows（PowerShell／コマンドプロンプト）:
 
@@ -1203,10 +1303,14 @@ speak text speaker 3 rate 1.1 volume 1
 pause_playback
 resume_playback
 stop_playback
+start_video "video/clip.mp4"
+start_video "video/loop.mp4" loop
+stop_video
 ```
 
 - `join_voice` / `leave_voice` には `permission connect`、
-  `play` / `speak` には `permission speak` の宣言が必要です。
+  `play` / `speak` には `permission speak`、
+  `start_video` には `permission stream` の宣言が必要です。
   どれもサーバー内だけの操作なので `guild_only` も必要です
   （サーバー内イベントでは不要です）。bot 宣言の intents には
   `guild_voice_states` が必要です。
@@ -1222,7 +1326,14 @@ stop_playback
 - `volume` は0〜2（既定1）。`loop` を付けた `play` は
   繰り返し再生します（`stop_playback` / `leave_voice` で止まります）。
 - 状態は `voice.connected`、`voice.playing`、`voice.paused`、
-  `voice.channel`、`voice.queue_count`、`voice.current` で読めます。
+  `voice.channel`、`voice.queue_count`、`voice.current`、
+  `voice.streaming`、`voice.stream` で読めます。
+- `start_video` はBotフォルダ内の動画ファイル
+  （mp4、mov、webm、mkv）だけを通常VCのカメラ映像として
+  送ります。URL・絶対パス・`..` はエラーです。映像送信は
+  Rust単体版サイドカー（`saba-rust voice-sidecar`）だけが
+  実装し、Python版・Go版では明示エラーになります。
+  Go Live専用の画面共有ストリームは対象外です。
 - 1件の再生が終わると `on playback_end` が呼ばれ、
   `track.title` と `track.kind`（`play` / `speak`）が使えます。
   `stop_playback` / `leave_voice` で止めた分では呼ばれません。
@@ -1297,6 +1408,11 @@ C#・Java・Rust）で同じ意味論です。dry-runでは正規アクション
 （フィールド順・既定値・エラー文を `VOICE_SIDECAR.md` で固定）を
 記録し、voice状態の遷移もそろいます。実接続では、Python実行系は
 ネイティブに処理し、他言語実行系は共通の音声サイドカーへ委譲します。
+サイドカー実装はPython版（DAVEはdiscord.py＋davey）・
+Go単体版（DAVE・映像は未実装で明示エラー503。Rust単体版か
+Python版への案内付き）・Rust単体版（DAVEコア＋音声
+トランスポート配線済み、通常VC映像も対応。実Discordとの
+相互運用・表示は未確認）の3つで、同じHTTP JSON仕様です。
 
 ```bash
 # 💡 サイドカーはBot1体につき1プロセス。トークンは環境変数だけから読む
@@ -2321,8 +2437,8 @@ on transcription {
   セッションで話者ごとに復号してから処理します。
   構文・告知・イベントの流れは偽Discord
   （`saba test` / dry-run）で検証できます。
-  URL再生と Go Live（画面共有）は
-  対象外のままです。
+  URL再生と Go Live専用の画面共有ストリームは
+  対象外のままです（通常VC映像は `start_video` で対応）。
 
 ### チャンネル権限上書きと権限チェック
 
@@ -3323,7 +3439,27 @@ reminder・history、Embed／ボタン／選択メニュー／投票／
 ページ送りpayload、edit_message・typing、添字代入、
 純粋な文字列・数値・レコード・リスト・日時組み込みまで
 対応しています。対応範囲と安全機構は[IR.md](IR.md)を
-参照してください。
+参照してください。数値の表記は全実行系で正準表記
+（JavaScriptの `String(number)` /
+`JSON.stringify(number)` と同じ形）にそろえます。整数値は
+小数点を付けず（`1.0` は `1`）、`-0` は `0`、指数表記は
+絶対値が `1e21` 以上か `1e-6` 未満のときだけ使います
+（例: `1e+21`、`1.5e-7`。`0.00001` は固定表記）。
+対象は `to_text`、dry-runアクションのJSON（辞書のキー順も
+含む）、store・履歴・セッション・reminderの保存値、HTTPの
+`json` 本文と数値のヘッダー・クエリ値、Discordへのpayload、
+音声サイドカーHTTP、LSP、JSONログで、Python・Node.js・
+TypeScript・Go・C#・Java・Rustの全実行系に適用します。
+Sabaの数値は全実行系でIEEE 754倍精度です。
+`9007199254740991`（`2^53 - 1`）を超える整数は、実行値に
+なるときに最も近い倍精度へ丸めます（例:
+`9007199254740993` は `9007199254740992`）。DiscordのID等の
+大きな整数は文字列で持ってください。IRファイル自体は
+従来表記（`1.0` は `1.0` のまま）を保ち、生成IRの
+バイト一致を壊しません。import-store／migrate-storeは
+ファイル移行の間だけ保存済み整数の表記を保ちます（Sabaの
+数値として読むと上記のとおり丸めます）。LSPのリクエストIDも
+正確な値を保ちます。
 
 ```bash
 saba compile examples/ir-bot.saba --out ir-bot.ir.json
@@ -3523,6 +3659,15 @@ python -m unittest discover -s tests -v
 実接続、永続部品の再起動後動作、Components V2と
 モーダル内ファイルアップロードの実接続です。これらは
 偽Discord・dry-run・単体テストまでの検証です。
+UnreleasedのRust単体バイナリ側も実Discord未確認で、
+DAVE必須の通話・通常VC映像・メディア実ファイル生成／加工・
+run_external・Components V2送信は、RFCテストベクタと
+モックGateway/UDP/HTTP・生成ファイル確認までの検証です。
+明示エラーで未対応なのは、Go版サイドカーのDAVEと映像
+（Rust単体版かPython版サイドカーを使ってください）、
+Python版サイドカーの映像、Rust版メディアの算術符号・
+階層型JPEG、純Go/RustのSQLiteファイル形式writer
+（意図的に未実装。単体バイナリ節参照）です。
 
 ## 未実装範囲
 
@@ -3542,7 +3687,9 @@ sendの戻り値・招待追跡・話者一覧・辞書置換・読み上げ上�
 133件が対応済みです。
 任意ファイル読み書き、非同期の直接記述、クラスは
 意図的に対象外です。
-URL再生と Go Live（画面共有）は意図的に対象外です。
+URL再生と Go Live専用の画面共有ストリームは意図的に
+対象外です。通常VCの映像は `start_video` / `stop_video`
+（Rust版サイドカー、モック検証まで）で対応します。
 実接続の音声受信は任意依存 `sabalang[voice-recv]` が
 ある場合に開始でき、discord.py 本体だけでは参加前に
 日本語エラーで案内します。
@@ -3561,8 +3708,13 @@ saba test examples
 ```
 
 - テストは偽Discord環境で回り、実Discordへは接続しません
-- CI（`.github/workflows/ci.yml`）は Python 3.11〜3.14（Ubuntu）と
-  Windows（3.12）でテストと examples 全件の検査を回します
+- CI（`.github/workflows/ci.yml`）は Python 3.11〜3.14（Ubuntu）、
+  Windows（3.12）、macOS（3.12）でテストと examples 全件の検査を
+  回し、auditとGo／TypeScript／C#／Java／Rust各実行系の検査も
+  行います。`runtimes/rust/` 配下かビルド定義が変わったときは、
+  Releaseと共通のreusable workflowでRust単体バイナリの
+  4プラットフォーム（linux/amd64・linux/arm64・windows/amd64・
+  darwin/arm64）ビルドと実機smokeも確認します
 - 変更の進め方（イシュー・PR・コミット規約・バージョン管理）は
   [CONTRIBUTING.md](CONTRIBUTING.md) を参照してください
 - 更新履歴は [CHANGELOG.md](CHANGELOG.md) です

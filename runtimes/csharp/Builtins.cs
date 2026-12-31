@@ -379,6 +379,73 @@ internal static class PureBuiltins
                         "N" + fractionDigits.ToString(
                             CultureInfo.InvariantCulture),
                         CultureInfo.GetCultureInfo("en-US")));
+            case "replace_dict":
+            case "apply_dictionary":
+                if (args.Count != 2)
+                {
+                    return null;
+                }
+                // 💡 最長一致で置換し、置換結果は再置換しない
+                string dictSource = T(args[0]);
+                List<KeyValuePair<string, string>> dictEntries =
+                    new List<KeyValuePair<string, string>>();
+                if (args[1].Kind == ValueKind.Record)
+                {
+                    foreach (KeyValuePair<string, Value> field in
+                        args[1].Fields)
+                    {
+                        if (field.Key.Length > 0)
+                        {
+                            dictEntries.Add(
+                                new KeyValuePair<string, string>(
+                                    field.Key, T(field.Value)));
+                        }
+                    }
+                }
+                if (dictEntries.Count > 1000)
+                {
+                    throw new SabaException(
+                        "replace_dict の辞書は1000件までです。");
+                }
+                dictEntries = dictEntries
+                    .OrderByDescending(entry =>
+                        Util.RuneCount(entry.Key))
+                    .ToList();
+                StringBuilder dictReplaced = new StringBuilder();
+                int index = 0;
+                while (index < dictSource.Length)
+                {
+                    KeyValuePair<string, string>? hit = null;
+                    foreach (KeyValuePair<string, string> entry in
+                        dictEntries)
+                    {
+                        if (dictSource.Substring(index).StartsWith(
+                                entry.Key,
+                                StringComparison.Ordinal))
+                        {
+                            hit = entry;
+                            break;
+                        }
+                    }
+                    if (hit != null)
+                    {
+                        dictReplaced.Append(hit.Value.Value);
+                        index += hit.Value.Key.Length;
+                    }
+                    else
+                    {
+                        int length = char.IsHighSurrogate(
+                                dictSource[index]) &&
+                            index + 1 < dictSource.Length &&
+                            char.IsLowSurrogate(dictSource[index + 1])
+                            ? 2
+                            : 1;
+                        dictReplaced.Append(dictSource.Substring(index,
+                            length));
+                        index += length;
+                    }
+                }
+                return Str(dictReplaced.ToString());
             case "abs_number":
                 return args.Count == 1
                     ? Num(Math.Abs(N(args[0])))
@@ -640,11 +707,22 @@ internal static class PureBuiltins
                 }
                 return unique;
             case "join":
-                return args.Count >= 1 && args.Count <= 2
-                    ? Str(string.Join(
-                        args.Count > 1 ? T(args[1]) : "、",
-                        RequireList(args[0], name).Select(T)))
-                    : null;
+                if (args.Count < 1 || args.Count > 2)
+                {
+                    return null;
+                }
+                // 💡 欠けた一覧プロパティ（null）は空として扱う
+                if (args[0].Kind != ValueKind.Null &&
+                    args[0].Kind != ValueKind.List)
+                {
+                    throw new SabaException(
+                        "join の引数が正しくありません。");
+                }
+                return Str(string.Join(
+                    args.Count > 1 ? T(args[1]) : "、",
+                    args[0].Kind == ValueKind.List
+                        ? args[0].Items.Select(T)
+                        : new List<string>()));
             case "first":
             case "last":
                 if (args.Count != 1)

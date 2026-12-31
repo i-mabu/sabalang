@@ -356,3 +356,49 @@ func TestVoiceSidecarFailures(t *testing.T) {
 		t.Errorf("未設定を明示できていません: %v", err)
 	}
 }
+
+// 🧪 映像操作の正規化・パス検査・Goサイドカー明示エラー
+func TestVideoVoiceActions(t *testing.T) {
+	body := `[` + strings.Join([]string{
+		voiceStmtJSON("start_video", litJSON("video/clip.mp4"),
+			`"loop":{"kind":"literal","value":true}`),
+		voiceStmtJSON("stop_video", "", ""),
+	}, ",") + `]`
+	vm := hostVM(t, voiceBotJSON, body, `[]`)
+	if err := runDryRun(vm); err != nil {
+		t.Fatal(err)
+	}
+	out, err := marshalJSONValue(vm.actions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `[{"kind":"action","name":"start_video",` +
+		`"guild_id":"dry-run-guild","channel_id":null,` +
+		`"args":["video/clip.mp4"],"options":{"loop":true}},` +
+		`{"kind":"action","name":"stop_video",` +
+		`"guild_id":"dry-run-guild","channel_id":null,` +
+		`"args":[],"options":{}}]`
+	if string(out) != want {
+		t.Fatalf("映像dry-runが正規形ではありません:\n%s\n%s", out, want)
+	}
+	for _, bad := range []string{
+		"https://example.com/a.mp4", "/tmp/a.mp4",
+		"../a.mp4", "video/a.txt",
+	} {
+		if err := checkVideoPath(bad); err == nil {
+			t.Errorf("不正な動画パスを通しました: %s", bad)
+		}
+	}
+	if sidecarErrorStatus(videoUnsupportedError) != 503 {
+		t.Errorf("映像未対応は503にしてください")
+	}
+	if !strings.Contains(sidecarDaveRequiredError().Error(),
+		"saba-rust voice-sidecar") {
+		t.Errorf("DAVE案内にRust単体版がありません")
+	}
+	status := sidecarInitialStatus()
+	if status.get("streaming") != false ||
+		status.get("stream") != "" {
+		t.Errorf("初期状態に映像項目がありません: %v", status)
+	}
+}

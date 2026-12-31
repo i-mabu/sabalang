@@ -9,7 +9,7 @@
 // 🔐 命令数上限10000はイベント単位でVM側が維持する
 // 🔐 コマンド制限（サーバー・チャンネル・権限・Botオーナー・
 // 🔐 クールダウン・文脈）は実行前に判定し、案内文で拒否する
-#![allow(dead_code)]
+// 💡 dead_code許可は各crateの入口側で付ける
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
 use std::sync::Arc;
@@ -21,30 +21,12 @@ mod program;
 include!("../../main.rs");
 
 // 📌 JSON変換（VMのValueとserde_jsonの間）
-// 💡 VMの値をserde_jsonへ
-fn to_serde(value: &Value) -> serde_json::Value {
-    match value {
-        Value::Null => serde_json::Value::Null,
-        Value::Bool(flag) => serde_json::Value::Bool(*flag),
-        Value::Num(number) => {
-            if number.fract() == 0.0 && number.abs() < 9.0e15 {
-                serde_json::json!(*number as i64)
-            } else {
-                serde_json::json!(*number)
-            }
-        }
-        Value::Str(text) => serde_json::Value::String(text.clone()),
-        Value::List(_) => serde_json::Value::Array(
-            value.items().iter().map(to_serde).collect(),
-        ),
-        Value::Object(_) => {
-            let mut map = serde_json::Map::new();
-            for (key, item) in value.entries() {
-                map.insert(key, to_serde(&item));
-            }
-            serde_json::Value::Object(map)
-        }
-    }
+// 💡 VMの値を正準表記のJSON文字列へ（1.0は1、-0は0、
+// 💡 指数表記はJSと同じ形、有限でなければnull）
+// 💡 serde_jsonの数値表示は1e-6や1e+20で正準表記とずれるため、
+// 💡 VM自前の書き出し（to_json）を使う
+fn canonical_json_text(value: &Value) -> String {
+    to_json(value).unwrap_or_else(|_| "null".to_string())
 }
 
 // 💡 serde_jsonの値をVMの値へ（数値はf64、IDは文字列のまま）
@@ -77,10 +59,6 @@ fn obj(pairs: Vec<(&str, Value)>) -> Value {
     )
 }
 
-// 💡 文字列の値
-fn text(value: &str) -> Value {
-    Value::Str(value.to_string())
-}
 
 // 💡 項目を文字列で読む（なければ空文字）
 fn field_text(value: &Value, key: &str) -> String {
@@ -592,7 +570,7 @@ impl Rest {
         body: Option<&Value>,
     ) -> Result<Value, String> {
         let url = format!("{}{}", self.base, path);
-        let payload = body.map(|value| to_serde(value).to_string());
+        let payload = body.map(|value| canonical_json_text(value));
         for attempt in 0..3 {
             // 💡 ureqはボディ有無で型が分かれるため分岐する
             macro_rules! send_request {
@@ -937,220 +915,426 @@ fn embed_json(embed: &Value) -> Value {
     out
 }
 
+// 💡 ボタン1件をDiscord形式へ
+fn button_json(button: &Value) -> Value {
+    let style = match field_text(button, "style").as_str() {
+        "secondary" => 2,
+        "success" => 3,
+        "danger" => 4,
+        "link" => 5,
+        _ => 1,
+    };
+    let item = obj(vec![
+        ("type", Value::Num(2.0)),
+        ("style", Value::Num(style as f64)),
+        ("label", text_value(&field_text(button, "label"))),
+        (
+            "disabled",
+            Value::Bool(bool_field(button, "disabled")),
+        ),
+    ]);
+    let url = field_text(button, "url");
+    if style == 5 && !url.is_empty() {
+        item.set("url", text_value(&url));
+    } else {
+        item.set(
+            "custom_id",
+            text_value(&field_text(button, "id")),
+        );
+    }
+    if let Some(emoji) = emoji_json(&field(button, "emoji")) {
+        item.set("emoji", emoji);
+    }
+    item
+}
+
+// 💡 選択メニュー1件をDiscord形式へ
+// 💡 kindはstring / user / role / mentionable / channel
+fn select_json(select: &Value, kind: &str) -> Value {
+    let type_code = match kind {
+        "user" => 5,
+        "role" => 6,
+        "mentionable" => 7,
+        "channel" => 8,
+        _ => 3,
+    };
+    let min_values = field(select, "min_values");
+    let max_values = field(select, "max_values");
+    let item = obj(vec![
+        ("type", Value::Num(type_code as f64)),
+        (
+            "custom_id",
+            text_value(&field_text(select, "id")),
+        ),
+        (
+            "min_values",
+            if matches!(min_values, Value::Null) {
+                Value::Num(1.0)
+            } else {
+                min_values
+            },
+        ),
+        (
+            "max_values",
+            if matches!(max_values, Value::Null) {
+                Value::Num(1.0)
+            } else {
+                max_values
+            },
+        ),
+        (
+            "disabled",
+            Value::Bool(bool_field(select, "disabled")),
+        ),
+    ]);
+    let placeholder = field_text(select, "placeholder");
+    if !placeholder.is_empty() {
+        item.set("placeholder", text_value(&placeholder));
+    }
+    if kind == "string" || kind.is_empty() {
+        let options: Vec<Value> = list_field(select, "options")
+            .iter()
+            .map(|option| {
+                let entry = obj(vec![
+                    (
+                        "label",
+                        text_value(&field_text(option, "label")),
+                    ),
+                    (
+                        "value",
+                        text_value(&to_text(&field(option, "value"))),
+                    ),
+                    (
+                        "default",
+                        Value::Bool(bool_field(option, "default")),
+                    ),
+                ]);
+                let description =
+                    field_text(option, "description");
+                if !description.is_empty() {
+                    entry.set(
+                        "description",
+                        text_value(&description),
+                    );
+                }
+                if let Some(emoji) =
+                    emoji_json(&field(option, "emoji"))
+                {
+                    entry.set("emoji", emoji);
+                }
+                entry
+            })
+            .collect();
+        if !options.is_empty() {
+            item.set("options", Value::list(options));
+        }
+    }
+    if kind == "channel" {
+        let channel_types: HashMap<&str, i64> = [
+            ("text", 0),
+            ("dm", 1),
+            ("voice", 2),
+            ("group_dm", 3),
+            ("category", 4),
+            ("news", 5),
+            ("announcement", 5),
+            ("thread", 11),
+            ("public_thread", 11),
+            ("private_thread", 12),
+            ("stage", 13),
+            ("directory", 14),
+            ("forum", 15),
+            ("media", 16),
+        ]
+        .into_iter()
+        .collect();
+        let types: Vec<Value> =
+            list_field(select, "channel_types")
+                .iter()
+                .filter_map(|name| {
+                    channel_types
+                        .get(to_text(name).as_str())
+                        .map(|code| Value::Num(*code as f64))
+                })
+                .collect();
+        if !types.is_empty() {
+            item.set("channel_types", Value::list(types));
+        }
+    }
+    // 💡 既定値はuser/role/channel系だけdefault_valuesへ
+    // 💡 layout側はdefault_values、通常側はdefaultに入る
+    let default = match select.get("default_values") {
+        Some(values) if values.is_list() && !values.items().is_empty() => {
+            values
+        }
+        _ => field(select, "default"),
+    };
+    if kind != "string"
+        && !kind.is_empty()
+        && !matches!(default, Value::Null)
+    {
+        let values = if default.is_list() {
+            default.items()
+        } else {
+            vec![default]
+        };
+        let entries: Vec<Value> = values
+            .iter()
+            .map(|value| {
+                let id = if value.is_object() {
+                    field_text(value, "id")
+                } else {
+                    to_text(value)
+                };
+                // 💡 mentionableは対象の種類が分かればそれを使う
+                let declared = if value.is_object() {
+                    let kind_text = field_text(value, "type");
+                    if kind_text.is_empty() {
+                        field_text(value, "kind")
+                    } else {
+                        kind_text
+                    }
+                } else {
+                    String::new()
+                };
+                let default_type = match declared.as_str() {
+                    "user" | "role" | "channel" => declared.as_str(),
+                    _ => match kind {
+                        "role" => "role",
+                        "channel" => "channel",
+                        _ => "user",
+                    },
+                };
+                obj(vec![
+                    ("id", text_value(&id)),
+                    ("type", text_value(default_type)),
+                ])
+            })
+            .filter(|entry| is_id(&field_text(entry, "id")))
+            .collect();
+        if !entries.is_empty() {
+            item.set("default_values", Value::list(entries));
+        }
+    }
+    item
+}
+
 // 💡 ボタン・選択メニューをコンポーネント行へ
 fn components_json(action: &Value) -> Vec<Value> {
     let mut rows: Vec<Value> = Vec::new();
-    let styles: HashMap<&str, i64> = [
-        ("primary", 1),
-        ("secondary", 2),
-        ("success", 3),
-        ("danger", 4),
-        ("link", 5),
-    ]
-    .into_iter()
-    .collect();
     let buttons = list_field(action, "buttons");
     for chunk in buttons.chunks(5) {
-        let mut row: Vec<Value> = Vec::new();
-        for button in chunk {
-            let style_name = field_text(button, "style");
-            let style = styles
-                .get(style_name.as_str())
-                .cloned()
-                .unwrap_or(1);
-            let item = obj(vec![
-                ("type", Value::Num(2.0)),
-                ("style", Value::Num(style as f64)),
-                (
-                    "label",
-                    text_value(&field_text(button, "label")),
-                ),
-                (
-                    "disabled",
-                    Value::Bool(bool_field(button, "disabled")),
-                ),
-            ]);
-            let url = field_text(button, "url");
-            if style == 5 && !url.is_empty() {
-                item.set("url", text_value(&url));
-            } else {
-                item.set(
-                    "custom_id",
-                    text_value(&field_text(button, "id")),
-                );
-            }
-            if let Some(emoji) =
-                emoji_json(&field(button, "emoji"))
-            {
-                item.set("emoji", emoji);
-            }
-            row.push(item);
-        }
+        let row: Vec<Value> =
+            chunk.iter().map(button_json).collect();
         rows.push(obj(vec![
             ("type", Value::Num(1.0)),
             ("components", Value::list(row)),
         ]));
     }
-    let select_types: HashMap<&str, i64> = [
-        ("string", 3),
-        ("user", 5),
-        ("role", 6),
-        ("mentionable", 7),
-        ("channel", 8),
-    ]
-    .into_iter()
-    .collect();
-    let channel_types: HashMap<&str, i64> = [
-        ("text", 0),
-        ("voice", 2),
-        ("category", 4),
-        ("news", 5),
-        ("announcement", 5),
-        ("thread", 11),
-        ("forum", 15),
-        ("stage", 13),
-    ]
-    .into_iter()
-    .collect();
-    let selects = list_field(action, "selects");
-    for select in &selects {
+    for select in &list_field(action, "selects") {
         let kind = field_text(select, "kind");
-        let item = obj(vec![
-            (
-                "type",
-                Value::Num(
-                    select_types
-                        .get(kind.as_str())
-                        .cloned()
-                        .unwrap_or(3) as f64,
-                ),
-            ),
-            (
-                "custom_id",
-                text_value(&field_text(select, "id")),
-            ),
-            (
-                "min_values",
-                field(select, "min_values"),
-            ),
-            (
-                "max_values",
-                field(select, "max_values"),
-            ),
-            (
-                "disabled",
-                Value::Bool(bool_field(select, "disabled")),
-            ),
-        ]);
-        let placeholder = field_text(select, "placeholder");
-        if !placeholder.is_empty() {
-            item.set("placeholder", text_value(&placeholder));
-        }
-        if kind == "string" || kind.is_empty() {
-            let options: Vec<Value> =
-                list_field(select, "options")
-                    .iter()
-                    .map(|option| {
-                        let entry = obj(vec![
-                            (
-                                "label",
-                                text_value(&field_text(
-                                    option, "label",
-                                )),
-                            ),
-                            (
-                                "value",
-                                text_value(&to_text(&field(
-                                    option, "value",
-                                ))),
-                            ),
-                            (
-                                "default",
-                                Value::Bool(bool_field(
-                                    option, "default",
-                                )),
-                            ),
-                        ]);
-                        let description =
-                            field_text(option, "description");
-                        if !description.is_empty() {
-                            entry.set(
-                                "description",
-                                text_value(&description),
-                            );
-                        }
-                        if let Some(emoji) =
-                            emoji_json(&field(option, "emoji"))
-                        {
-                            entry.set("emoji", emoji);
-                        }
-                        entry
-                    })
-                    .collect();
-            if !options.is_empty() {
-                item.set("options", Value::list(options));
-            }
-        }
-        if kind == "channel" {
-            let types: Vec<Value> =
-                list_field(select, "channel_types")
-                    .iter()
-                    .filter_map(|name| {
-                        channel_types
-                            .get(to_text(name).as_str())
-                            .map(|code| Value::Num(*code as f64))
-                    })
-                    .collect();
-            if !types.is_empty() {
-                item.set("channel_types", Value::list(types));
-            }
-        }
-        // 💡 既定値はuser/role/channel系だけdefault_valuesへ
-        let default = field(select, "default");
-        if kind != "string" && !matches!(default, Value::Null) {
-            let values = if default.is_list() {
-                default.items()
-            } else {
-                vec![default]
-            };
-            let default_type = match kind.as_str() {
-                "user" => "user",
-                "role" => "role",
-                _ => "channel",
-            };
-            let entries: Vec<Value> = values
-                .iter()
-                .map(|value| {
-                    let id = if value.is_object() {
-                        field_text(value, "id")
-                    } else {
-                        to_text(value)
-                    };
-                    obj(vec![
-                        ("id", text_value(&id)),
-                        ("type", text_value(default_type)),
-                    ])
-                })
-                .filter(|entry| {
-                    is_id(&field_text(entry, "id"))
-                })
-                .collect();
-            if !entries.is_empty() {
-                item.set("default_values", Value::list(entries));
-            }
-        }
         rows.push(obj(vec![
             ("type", Value::Num(1.0)),
-            ("components", Value::list(vec![item])),
+            (
+                "components",
+                Value::list(vec![select_json(select, &kind)]),
+            ),
         ]));
     }
     rows
 }
 
+// 📌 Components V2レイアウトをDiscordのcomponents JSONへ
+// 💡 種別番号: section 9 / text 10 / thumbnail 11 / gallery 12 /
+// 💡 separator 14 / container 17（Go版layoutComponentsと同じ）
+fn layout_components(layout: &Value) -> Result<Vec<Value>, String> {
+    fn walk(item: &Value) -> Result<Value, String> {
+        let kind = field_text(item, "kind");
+        match kind.as_str() {
+            "container" => {
+                let mut children: Vec<Value> = Vec::new();
+                for child in list_field(item, "children") {
+                    children.push(walk(&child)?);
+                }
+                let out = obj(vec![
+                    ("type", Value::Num(17.0)),
+                    ("components", Value::list(children)),
+                    (
+                        "spoiler",
+                        Value::Bool(bool_field(item, "spoiler")),
+                    ),
+                ]);
+                if let Some(color) = field(item, "color").as_num() {
+                    out.set(
+                        "accent_color",
+                        Value::Num(color as i64 as f64),
+                    );
+                }
+                Ok(out)
+            }
+            "text" => Ok(obj(vec![
+                ("type", Value::Num(10.0)),
+                (
+                    "content",
+                    text_value(&field_text(item, "content")),
+                ),
+            ])),
+            "separator" => Ok(obj(vec![
+                ("type", Value::Num(14.0)),
+                (
+                    "divider",
+                    Value::Bool(
+                        !matches!(
+                            field(item, "visible"),
+                            Value::Bool(false)
+                        ),
+                    ),
+                ),
+                (
+                    "spacing",
+                    Value::Num(
+                        if field_text(item, "spacing") == "large" {
+                            2.0
+                        } else {
+                            1.0
+                        },
+                    ),
+                ),
+            ])),
+            "section" => {
+                let mut children: Vec<Value> = Vec::new();
+                for child in list_field(item, "children") {
+                    children.push(walk(&child)?);
+                }
+                let accessory = field(item, "accessory");
+                let accessory_data =
+                    if field_text(&accessory, "kind") == "button" {
+                        button_json(&accessory)
+                    } else {
+                        walk(&accessory)?
+                    };
+                Ok(obj(vec![
+                    ("type", Value::Num(9.0)),
+                    ("components", Value::list(children)),
+                    ("accessory", accessory_data),
+                ]))
+            }
+            "thumbnail" => {
+                let out = obj(vec![
+                    ("type", Value::Num(11.0)),
+                    (
+                        "media",
+                        obj(vec![(
+                            "url",
+                            text_value(&field_text(item, "url")),
+                        )]),
+                    ),
+                    (
+                        "spoiler",
+                        Value::Bool(bool_field(item, "spoiler")),
+                    ),
+                ]);
+                let description = field(item, "description");
+                if !matches!(description, Value::Null) {
+                    out.set(
+                        "description",
+                        text_value(&to_text(&description)),
+                    );
+                }
+                Ok(out)
+            }
+            "gallery" => {
+                let mut items: Vec<Value> = Vec::new();
+                for child in list_field(item, "children") {
+                    let entry = obj(vec![
+                        (
+                            "media",
+                            obj(vec![(
+                                "url",
+                                text_value(&field_text(
+                                    &child, "url",
+                                )),
+                            )]),
+                        ),
+                        (
+                            "spoiler",
+                            Value::Bool(bool_field(
+                                &child, "spoiler",
+                            )),
+                        ),
+                    ]);
+                    let description = field(&child, "description");
+                    if !matches!(description, Value::Null) {
+                        entry.set(
+                            "description",
+                            text_value(&to_text(&description)),
+                        );
+                    }
+                    items.push(entry);
+                }
+                Ok(obj(vec![
+                    ("type", Value::Num(12.0)),
+                    ("items", Value::list(items)),
+                ]))
+            }
+            "action_row" => {
+                let mut children: Vec<Value> = Vec::new();
+                for button in list_field(item, "buttons") {
+                    children.push(button_json(&button));
+                }
+                for select in list_field(item, "selects") {
+                    let kind = field_text(&select, "select_kind");
+                    let kind = if kind.is_empty() {
+                        "string".to_string()
+                    } else {
+                        kind
+                    };
+                    children.push(select_json(&select, &kind));
+                }
+                Ok(obj(vec![
+                    ("type", Value::Num(1.0)),
+                    ("components", Value::list(children)),
+                ]))
+            }
+            _ => Err(format!(
+                "知らない layout 部品 {} です。",
+                kind
+            )),
+        }
+    }
+    let mut components: Vec<Value> = Vec::new();
+    for item in list_field(layout, "items") {
+        components.push(walk(&item)?);
+    }
+    Ok(components)
+}
+
+// 💡 アクションのlayoutを取り出す（payload優先、直下も見る）
+fn action_layout(action: &Value) -> Option<Value> {
+    let payload = field(action, "payload");
+    for candidate in [
+        payload.get("layout"),
+        action.get("layout"),
+    ] {
+        if let Some(layout) = candidate {
+            if layout.is_object() {
+                return Some(layout);
+            }
+        }
+    }
+    None
+}
+
 // 💡 メッセージ系アクションを送信ボディへ
-fn message_body(action: &Value) -> Value {
+// 💡 layout（Components V2）はcontent / embeds / poll /
+// 💡 stickerと併用できないため、layout側だけを送る
+fn message_body(
+    action: &Value,
+    for_edit: bool,
+) -> Result<Value, String> {
     let payload = field(action, "payload");
     let body = Value::empty_object();
+    let layout = action_layout(action);
     // 💡 pagesは最初のページ表示まで（落ちない形）
     let pages = list_field(action, "pages");
     let (page_content, page_embeds) = match pages.first() {
@@ -1172,33 +1356,47 @@ fn message_body(action: &Value) -> Value {
         })
         .filter(|url| !url.is_empty())
         .collect();
-    if !media.is_empty() {
+    if layout.is_none() && !media.is_empty() {
         content = [content, media.join("\n")]
             .into_iter()
             .filter(|part| !part.is_empty())
             .collect::<Vec<String>>()
             .join("\n");
     }
-    if !content.is_empty() {
-        body.set("content", text_value(&content));
+    if layout.is_none() {
+        if !content.is_empty() || for_edit {
+            body.set("content", text_value(&content));
+        }
+    } else if for_edit {
+        // 💡 編集でComponents V2へ替える場合は旧本文・Embedを消す
+        body.set("content", Value::Null);
     }
-    let embeds = if page_embeds.is_empty() {
+    let embeds = if layout.is_some() {
+        Vec::new()
+    } else if page_embeds.is_empty() {
         list_field(action, "embeds")
     } else {
         page_embeds
     };
-    if !embeds.is_empty() {
+    if !embeds.is_empty() || (for_edit && layout.is_some()) {
         body.set(
             "embeds",
             Value::list(embeds.iter().map(embed_json).collect()),
         );
     }
-    let components = components_json(action);
-    if !components.is_empty() {
+    let components = match &layout {
+        Some(layout) => layout_components(layout)?,
+        None => components_json(action),
+    };
+    if !components.is_empty() || for_edit {
         body.set("components", Value::list(components));
     }
+    if layout.is_some() {
+        // 💡 IS_COMPONENTS_V2
+        add_flags(&body, 32768);
+    }
     let poll = field(action, "poll");
-    if poll.is_object() {
+    if layout.is_none() && !for_edit && poll.is_object() {
         let answers: Vec<Value> = list_field(&poll, "answers")
             .iter()
             .map(|answer| {
@@ -1261,7 +1459,7 @@ fn message_body(action: &Value) -> Value {
         .filter(|id| is_id(id))
         .map(|id| text_value(&id))
         .collect();
-    if !stickers.is_empty() {
+    if layout.is_none() && !stickers.is_empty() {
         body.set("sticker_ids", Value::list(stickers));
     }
     // 🔐 メンションは許可宣言がない限り無効化する
@@ -1310,7 +1508,7 @@ fn message_body(action: &Value) -> Value {
     if bool_field(&payload, "silent") {
         add_flags(&body, 4096);
     }
-    body
+    Ok(body)
 }
 
 // 💡 flagsへビットを足す（ephemeral等と合成する）
@@ -2012,6 +2210,8 @@ struct Bot {
     voice_used: Option<bool>,
     // 💡 コマンド全体登録が済んだか（プロセスに1回だけ）
     commands_registered: bool,
+    // 💡 サーバー限定コマンドを登録済みのサーバー（watchで外れた分を消す）
+    registered_guilds: Vec<String>,
     // 💡 定時実行の初期化が済んだか（プロセスに1回だけ）
     schedules_initialized: bool,
     // 💡 一時障害で利用できないギルド（guild_leaveは走らせない）
@@ -2721,7 +2921,7 @@ impl Bot {
                     }
                     "remind" => Ok(()),
                     "reply" | "followup" | "update" => {
-                        let body = message_body(&action);
+                        let body = message_body(&action, kind == "update")?;
                         let ephemeral =
                             bool_field(&action, "ephemeral");
                         if let Some(interaction) =
@@ -2818,7 +3018,7 @@ impl Bot {
                                         "/channels/{}/messages",
                                         channel
                                     ),
-                                    &message_body(&action),
+                                    &message_body(&action, false)?,
                                     &action,
                                 )?;
                                 Ok(())
@@ -2848,7 +3048,7 @@ impl Bot {
                                 message_id
                             ));
                         }
-                        let body = message_body(&action);
+                        let body = message_body(&action, true)?;
                         // 🔕 編集では通知抑制フラグは付けない
                         remove_flags(&body, 4096);
                         send_message_files_method(
@@ -3520,6 +3720,10 @@ impl Bot {
                     )
                 }
             }
+            self.registered_guilds = guild_commands
+                .iter()
+                .map(|(guild_id, _)| guild_id.clone())
+                .collect();
             // 💡 サーバー限定コマンドは指定サーバーへだけ登録する
             for (guild_id, commands) in guild_commands {
                 match self.state.borrow().rest.request(
@@ -3558,6 +3762,8 @@ impl Bot {
         let context = self.base_context(Vec::new());
         let target = Target::none(context);
         self.arm_reminders(&target);
+        // 💡 --watch の監視開始（単体バイナリ側が実装する）
+        watch_ready(self);
     }
 
     // 💡 チャンネル名を覚える（sendの名前解決用）
@@ -3711,7 +3917,7 @@ impl Bot {
             ),
         ]);
         if sender
-            .send(to_serde(&payload).to_string())
+            .send(canonical_json_text(&payload))
             .is_ok()
         {
             self.chunk_requested.insert(guild_id);
@@ -5478,6 +5684,7 @@ fn gateway_once(
         bot.fire_schedules();
         bot.fire_reminders();
         bot.drain_voice_events();
+        watch_tick(bot);
         let inbound = match inbound_rx
             .recv_timeout(Duration::from_millis(200))
         {
@@ -5535,7 +5742,7 @@ fn gateway_once(
             10 => {
                 let payload = identify_payload(bot, token, session);
                 if outbound_tx
-                    .send(to_serde(&payload).to_string())
+                    .send(canonical_json_text(&payload))
                     .is_err()
                 {
                     break Ok(true);
@@ -5707,6 +5914,8 @@ fn gateway_once(
 }
 
 // 📌 入口
+// 💡 単体バイナリ（standalone）側が入口を持つ場合は止める
+#[cfg(not(feature = "standalone"))]
 fn main() {
     let mut args = env::args_os();
     let _program = args.next();
@@ -5758,6 +5967,19 @@ fn main() {
              saba compile で作り直してください。",
         ),
     };
+    run_ir_text(&ir_text, dry_run);
+}
+
+// 💡 --watch の受け口（単体バイナリ以外では何もしない）
+#[cfg(not(feature = "standalone"))]
+fn watch_tick(_bot: &mut Bot) {}
+
+#[cfg(not(feature = "standalone"))]
+fn watch_ready(_bot: &mut Bot) {}
+
+// 📌 IR文字列の実行（dry-run／実接続）
+// 💡 単体バイナリが .saba をコンパイルした結果もここへ渡す
+fn run_ir_text(ir_text: &str, dry_run: bool) {
     let ir = match JsonParser::parse(
         ir_text.trim_start_matches('\u{feff}'),
     ) {
@@ -5842,6 +6064,7 @@ fn main() {
         voice_rx: None,
         voice_used: None,
         commands_registered: false,
+        registered_guilds: Vec::new(),
         schedules_initialized: false,
         unavailable_guilds: std::collections::HashSet::new(),
         chunk_requested: std::collections::HashSet::new(),
@@ -5875,6 +6098,7 @@ fn main() {
                     bot.fire_schedules();
                     bot.fire_reminders();
                     bot.drain_voice_events();
+                    watch_tick(&mut bot);
                     let remaining =
                         deadline.saturating_duration_since(
                             Instant::now(),
@@ -5915,9 +6139,27 @@ mod tests {
         ])
     }
 
+    // 🧪 Discord payloadの数値は正準表記
+    // 💡 serde_json経由だと1e-6や1e+20へずれるため自前で書く
+    #[test]
+    fn canonical_json_text_numbers() {
+        let value = obj(vec![
+            ("tiny", Value::Num(0.000001)),
+            ("big", Value::Num(1e20)),
+            ("huge", Value::Num(1e21)),
+            ("rate", Value::Num(1.0)),
+            ("bad", Value::Num(f64::NAN)),
+        ]);
+        assert_eq!(
+            canonical_json_text(&value),
+            "{\"tiny\":0.000001,\"big\":100000000000000000000,\
+             \"huge\":1e+21,\"rate\":1,\"bad\":null}"
+        );
+    }
+
     #[test]
     fn silent_true_sets_suppress_notifications() {
-        let body = message_body(&action(Some(true)));
+        let body = message_body(&action(Some(true)), false).expect("body");
         assert_eq!(field(&body, "flags").as_num(), Some(4096.0));
     }
 
@@ -5938,7 +6180,7 @@ mod tests {
     #[test]
     fn silent_default_has_no_flags() {
         for silent in [None, Some(false)] {
-            let body = message_body(&action(silent));
+            let body = message_body(&action(silent), false).expect("body");
             assert!(body.get("flags").is_none());
         }
     }
@@ -6308,7 +6550,7 @@ mod tests {
 
     #[test]
     fn ephemeral_and_silent_flags_combine() {
-        let body = message_body(&action(Some(true)));
+        let body = message_body(&action(Some(true)), false).expect("body");
         add_flags(&body, 64);
         assert_eq!(field(&body, "flags").as_num(), Some(4160.0));
         // 💡 編集時は通知抑制だけ外れてephemeralが残る
@@ -6618,7 +6860,7 @@ mod tests {
             "{\"id\":\"555\",\"name\":\"vc\",\"type\":\"voice\"}",
         );
         let body = format!(
-            "[{},{},{},{},{},{},{},{},{}]",
+            "[{},{},{},{},{},{},{},{},{},{},{}]",
             action(
                 "join_voice",
                 &channel,
@@ -6646,6 +6888,12 @@ mod tests {
                 ),
             ),
             action("stop_recording", "", ""),
+            action(
+                "start_video",
+                &lit("\"video/clip.mp4\""),
+                &format!("\"loop\":{}", lit("true")),
+            ),
+            action("stop_video", "", ""),
             action("leave_voice", "", ""),
         );
         let bot = "\"intents\":[\"guilds\",\"guild_voice_states\"],\
@@ -7428,6 +7676,1410 @@ mod tests {
         assert!(!deferred.claim_first_response());
         assert!(deferred.deferred);
         assert!(deferred.auto_deferred);
+    }
+
+    // 🧪 Components V2レイアウト変換（全種別・送信/編集）
+    #[test]
+    fn layout_components_v2_body() {
+        let layout = obj(vec![
+            ("kind", text_value("layout")),
+            (
+                "items",
+                Value::list(vec![obj(vec![
+                    ("kind", text_value("container")),
+                    ("color", Value::Num(0x5865f2 as f64)),
+                    ("spoiler", Value::Bool(true)),
+                    (
+                        "children",
+                        Value::list(vec![
+                            obj(vec![
+                                ("kind", text_value("text")),
+                                ("content", text_value("# 見出し")),
+                            ]),
+                            obj(vec![
+                                ("kind", text_value("separator")),
+                                ("visible", Value::Bool(false)),
+                                ("spacing", text_value("large")),
+                            ]),
+                            obj(vec![
+                                ("kind", text_value("section")),
+                                (
+                                    "children",
+                                    Value::list(vec![obj(vec![
+                                        ("kind", text_value("text")),
+                                        (
+                                            "content",
+                                            text_value("説明"),
+                                        ),
+                                    ])]),
+                                ),
+                                (
+                                    "accessory",
+                                    obj(vec![
+                                        (
+                                            "kind",
+                                            text_value("thumbnail"),
+                                        ),
+                                        (
+                                            "url",
+                                            text_value(
+                                                "attachment://card.png",
+                                            ),
+                                        ),
+                                        (
+                                            "description",
+                                            text_value("カード"),
+                                        ),
+                                        (
+                                            "spoiler",
+                                            Value::Bool(false),
+                                        ),
+                                    ]),
+                                ),
+                            ]),
+                            obj(vec![
+                                ("kind", text_value("gallery")),
+                                (
+                                    "children",
+                                    Value::list(vec![obj(vec![
+                                        ("kind", text_value("image")),
+                                        (
+                                            "url",
+                                            text_value(
+                                                "https://example.com/a.png",
+                                            ),
+                                        ),
+                                        ("description", Value::Null),
+                                        (
+                                            "spoiler",
+                                            Value::Bool(true),
+                                        ),
+                                    ])]),
+                                ),
+                            ]),
+                            obj(vec![
+                                ("kind", text_value("action_row")),
+                                (
+                                    "buttons",
+                                    Value::list(vec![
+                                        obj(vec![
+                                            (
+                                                "kind",
+                                                text_value("button"),
+                                            ),
+                                            ("id", text_value("ok")),
+                                            (
+                                                "label",
+                                                text_value("OK"),
+                                            ),
+                                            (
+                                                "style",
+                                                text_value("primary"),
+                                            ),
+                                            ("url", Value::Null),
+                                            ("emoji", Value::Null),
+                                            (
+                                                "disabled",
+                                                Value::Bool(false),
+                                            ),
+                                        ]),
+                                        obj(vec![
+                                            (
+                                                "kind",
+                                                text_value("button"),
+                                            ),
+                                            ("id", Value::Null),
+                                            (
+                                                "label",
+                                                text_value("開く"),
+                                            ),
+                                            (
+                                                "style",
+                                                text_value("link"),
+                                            ),
+                                            (
+                                                "url",
+                                                text_value(
+                                                    "https://example.com",
+                                                ),
+                                            ),
+                                            ("emoji", Value::Null),
+                                            (
+                                                "disabled",
+                                                Value::Bool(false),
+                                            ),
+                                        ]),
+                                    ]),
+                                ),
+                                (
+                                    "selects",
+                                    Value::list(vec![obj(vec![
+                                        ("kind", text_value("select")),
+                                        (
+                                            "select_kind",
+                                            text_value("user"),
+                                        ),
+                                        ("id", text_value("pick")),
+                                        (
+                                            "placeholder",
+                                            text_value("選ぶ"),
+                                        ),
+                                        (
+                                            "options",
+                                            Value::list(Vec::new()),
+                                        ),
+                                        (
+                                            "channel_types",
+                                            Value::list(Vec::new()),
+                                        ),
+                                        (
+                                            "default_values",
+                                            Value::list(vec![
+                                                text_value(
+                                                    "123456789012345678",
+                                                ),
+                                            ]),
+                                        ),
+                                        (
+                                            "min_values",
+                                            Value::Num(1.0),
+                                        ),
+                                        (
+                                            "max_values",
+                                            Value::Num(1.0),
+                                        ),
+                                        (
+                                            "disabled",
+                                            Value::Bool(false),
+                                        ),
+                                    ])]),
+                                ),
+                            ]),
+                        ]),
+                    ),
+                ])]),
+            ),
+        ]);
+        let action = obj(vec![
+            ("kind", text_value("send")),
+            ("text", text_value("本文は送られない")),
+            (
+                "payload",
+                obj(vec![
+                    ("layout", layout.clone()),
+                    ("silent", Value::Bool(true)),
+                    (
+                        "allow_mentions",
+                        Value::list(Vec::new()),
+                    ),
+                ]),
+            ),
+            ("layout", layout),
+        ]);
+        let body = message_body(&action, false).expect("body");
+        // 💡 IS_COMPONENTS_V2 | SUPPRESS_NOTIFICATIONS
+        assert_eq!(
+            field(&body, "flags").as_num(),
+            Some((32768 + 4096) as f64)
+        );
+        assert!(body.get("content").is_none());
+        assert!(body.get("embeds").is_none());
+        let json = canonical_json_text(&body);
+        for needle in [
+            "\"type\":17",
+            "\"type\":10",
+            "\"type\":14",
+            "\"divider\":false",
+            "\"spacing\":2",
+            "\"type\":9",
+            "\"type\":11",
+            "\"type\":12",
+            "\"type\":1",
+            "\"type\":2",
+            "\"type\":5",
+            "\"accent_color\":5793266",
+            "\"custom_id\":\"ok\"",
+            "\"url\":\"https://example.com\"",
+            "\"default_values\":[{\"id\":\"123456789012345678\",\"type\":\"user\"}]",
+            "\"allowed_mentions\":{\"parse\":[]}",
+        ] {
+            assert!(json.contains(needle), "{} in {}", needle, json);
+        }
+        // 💡 編集時は旧content / embedsを消す形にする
+        let edit = message_body(&action, true).expect("edit body");
+        assert!(matches!(field(&edit, "content"), Value::Null));
+        assert_eq!(list_field(&edit, "embeds").len(), 0);
+        assert_eq!(
+            field(&edit, "flags").as_num(),
+            Some((32768 + 4096) as f64)
+        );
+        // 💡 知らない部品は明示エラー
+        let bad = obj(vec![
+            ("kind", text_value("layout")),
+            (
+                "items",
+                Value::list(vec![obj(vec![(
+                    "kind",
+                    text_value("mystery"),
+                )])]),
+            ),
+        ]);
+        assert!(layout_components(&bad).is_err());
+    }
+
+    // 🧪 外部生成ファイルの相互運用確認用（手動実行のみ）
+    // 💡 SABA_MEDIA_FIXTUREの画像を復号し、隣へPPMを書く
+    #[test]
+    #[ignore = "手動実行のみ: SABA_MEDIA_FIXTURE=<画像> cargo test -- --ignored media_fixture_dump"]
+    fn media_fixture_dump() {
+        let path = env::var("SABA_MEDIA_FIXTURE")
+            .expect("SABA_MEDIA_FIXTURE");
+        let data = fs::read(&path).expect("fixture read");
+        let image = media_decode(&data).expect("fixture decode");
+        let mut ppm = format!(
+            "P6\n{} {}\n255\n",
+            image.width, image.height
+        )
+        .into_bytes();
+        for pixel in &image.pixels {
+            ppm.extend_from_slice(&pixel[..3]);
+        }
+        fs::write(format!("{}.ppm", path), ppm).expect("ppm");
+        println!("decoded {}x{}", image.width, image.height);
+    }
+
+
+    // 🧪 VP8符号化の相互運用確認用（手動実行のみ）
+    // 💡 SABA_VP8_DUMPのパスへ写真的な絵のロッシーWebPを書く
+    #[test]
+    #[ignore = "手動実行のみ: SABA_VP8_DUMP=<出力.webp> cargo test -- --ignored media_vp8_dump"]
+    fn media_vp8_dump() {
+        let path =
+            env::var("SABA_VP8_DUMP").expect("SABA_VP8_DUMP");
+        let mut photo =
+            RgbaImage::filled(128, 96, [0, 0, 0, 255]);
+        for y in 0..96 {
+            for x in 0..128 {
+                let wave = ((x as f64 / 9.0).sin()
+                    * (y as f64 / 7.0).cos()
+                    * 40.0) as i32;
+                photo.set(x as i64, y as i64, [
+                    (x * 2 + wave).clamp(0, 255) as u8,
+                    (y * 2 + 60 - wave).clamp(0, 255) as u8,
+                    ((x + y) + 80).min(255) as u8,
+                    if x < 32 { 128 } else { 255 },
+                ]);
+            }
+        }
+        fs::write(&path, webp_encode_lossy(&photo)).expect("dump");
+        println!("wrote {}", path);
+    }
+
+    // 🧪 画像コーデック往復（PNG・BMP・GIF・JPEG・WebP）
+    #[test]
+    fn media_codecs_roundtrip() {
+        // 💡 256色超・半透明を含む画像
+        let mut image = RgbaImage::filled(64, 48, [0, 0, 0, 255]);
+        for y in 0..48 {
+            for x in 0..64 {
+                image.set(
+                    x as i64,
+                    y as i64,
+                    [
+                        (x * 4) as u8,
+                        (y * 5) as u8,
+                        ((x + y) * 2) as u8,
+                        if x < 4 { 0 } else { 255 },
+                    ],
+                );
+            }
+        }
+        let png = png_encode(&image);
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let decoded = png_decode(&png).expect("png decode");
+        assert_eq!((decoded.width, decoded.height), (64, 48));
+        assert_eq!(decoded.get(10, 10), image.get(10, 10));
+        assert_eq!(decoded.get(0, 0)[3], 0);
+        let bmp = bmp_encode(&image);
+        let decoded = bmp_decode(&bmp).expect("bmp decode");
+        assert_eq!((decoded.width, decoded.height), (64, 48));
+        assert_eq!(decoded.get(10, 10)[..3], image.get(10, 10)[..3]);
+        let gif = gif_encode(&image);
+        assert!(gif.starts_with(b"GIF89a"));
+        let decoded = gif_decode(&gif).expect("gif decode");
+        assert_eq!((decoded.width, decoded.height), (64, 48));
+        assert_eq!(decoded.get(0, 0)[3], 0);
+        // 💡 zlib往復（圧縮が効く列と効かない列）
+        let mut state: u64 = 0x1234_5678;
+        let mut random = Vec::new();
+        for _ in 0..200_000 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1);
+            random.push((state >> 33) as u8);
+        }
+        for data in [vec![b'a'; 100_000], random] {
+            let packed = zlib_deflate(&data);
+            let unpacked =
+                zlib_inflate(&packed, data.len()).expect("inflate");
+            assert_eq!(unpacked, data);
+        }
+        // 💡 JPEG / WebPの寸法取得と壊れた入力の明示エラー
+        let jpeg: Vec<u8> = vec![
+            0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x01, 0xe0,
+            0x02, 0x80, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01,
+            0x03, 0x11, 0x01, 0xff, 0xd9,
+        ];
+        assert_eq!(jpeg_size(&jpeg), Some((640, 480)));
+        assert!(media_decode(&jpeg).is_err());
+        let mut webp = b"RIFF\x16\x00\x00\x00WEBPVP8X".to_vec();
+        webp.extend_from_slice(&[10, 0, 0, 0, 0, 0, 0, 0]);
+        webp.extend_from_slice(&[0xff, 0x01, 0x00, 0x63, 0x00, 0x00]);
+        assert_eq!(webp_size(&webp), Some((512, 100)));
+        assert!(media_decode(&webp).is_err());
+        // 💡 JPEG往復（品質90・4:2:0、平均誤差が小さい）
+        let encoded = media_encode(&image, "jpg").expect("jpeg");
+        assert!(encoded.starts_with(&[0xff, 0xd8]));
+        let decoded = media_decode(&encoded).expect("jpeg decode");
+        assert_eq!((decoded.width, decoded.height), (64, 48));
+        let mut total = 0f64;
+        for (a, b) in decoded.pixels.iter().zip(image.pixels.iter())
+        {
+            for channel in 0..3 {
+                total +=
+                    (a[channel] as f64 - b[channel] as f64).abs();
+            }
+        }
+        assert!(total / (64.0 * 48.0 * 3.0) < 8.0);
+        // 💡 プログレッシブJPEG（Pillow生成・10スキャン）も読める
+        let progressive: Vec<u8> = vec![
+            255,216,255,224,0,16,74,70,73,70,0,1,1,0,0,1,
+            0,1,0,0,255,219,0,67,0,4,3,3,3,3,2,4,
+            3,3,3,4,4,4,5,6,10,6,6,5,5,6,12,8,
+            9,7,10,14,12,15,14,14,12,13,13,15,17,22,19,15,
+            16,21,17,13,13,19,26,19,21,23,24,25,25,25,15,18,
+            27,29,27,24,29,22,24,25,24,255,219,0,67,1,4,4,
+            4,6,5,6,11,6,6,11,24,16,13,16,24,24,24,24,
+            24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,
+            24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,
+            24,24,24,24,24,24,24,24,24,24,24,24,24,24,255,194,
+            0,17,8,0,23,0,37,3,1,34,0,2,17,1,3,17,
+            1,255,196,0,24,0,1,1,1,1,1,0,0,0,0,0,
+            0,0,0,0,0,0,0,5,6,2,7,255,196,0,25,1,
+            1,0,2,3,0,0,0,0,0,0,0,0,0,0,0,0,
+            6,4,5,1,7,8,255,218,0,12,3,1,0,2,16,3,
+            16,0,0,1,242,26,186,58,185,129,156,173,163,171,106,203,
+            52,220,44,18,67,172,11,230,122,180,201,108,248,26,121,199,
+            255,196,0,26,16,0,3,1,1,1,1,0,0,0,0,0,
+            0,0,0,0,0,0,3,4,2,1,33,18,255,218,0,8,
+            1,1,0,1,5,2,92,162,229,23,40,185,76,203,226,229,
+            23,40,185,69,202,102,95,23,40,185,69,202,102,126,103,61,
+            79,217,255,196,0,30,17,0,1,4,2,3,1,0,0,0,
+            0,0,0,0,0,0,0,0,1,2,4,5,3,17,33,49,
+            97,81,255,218,0,8,1,3,1,1,63,1,131,111,233,6,
+            223,209,182,252,118,65,144,255,0,165,126,119,170,162,108,102,
+            119,163,116,135,255,196,0,27,17,0,2,3,0,3,0,0,
+            0,0,0,0,0,0,0,0,0,1,3,0,2,4,17,49,
+            145,255,218,0,8,1,2,1,1,63,1,75,98,91,3,98,
+            108,102,141,22,70,102,54,189,214,164,248,35,116,49,247,44,
+            97,228,153,255,196,0,24,16,1,1,1,1,1,0,0,0,
+            0,0,0,0,0,0,0,0,0,49,1,17,32,255,218,0,
+            8,1,1,0,6,63,2,136,136,136,136,137,227,186,238,191,
+            255,196,0,26,16,1,0,2,3,1,0,0,0,0,0,0,
+            0,0,0,0,0,1,0,81,17,33,65,48,255,218,0,8,
+            1,1,0,1,63,33,242,73,46,73,38,10,32,81,2,137,
+            194,68,87,163,28,42,127,255,218,0,12,3,1,0,2,0,
+            3,0,0,0,16,30,35,97,4,15,255,196,0,23,17,0,
+            3,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            1,33,49,255,218,0,8,1,3,1,1,63,16,192,96,37,
+            16,135,27,77,10,12,135,255,196,0,28,17,1,0,2,3,
+            0,3,0,0,0,0,0,0,0,0,0,0,1,17,49,0,
+            16,33,65,97,240,255,218,0,8,1,2,1,1,63,16,208,
+            112,208,170,49,77,74,36,250,147,30,58,165,95,47,212,80,
+            112,230,127,255,196,0,28,16,0,2,3,1,1,1,1,0,
+            0,0,0,0,0,0,0,0,0,1,33,49,193,17,241,65,
+            240,255,218,0,8,1,1,0,1,63,16,167,37,56,41,193,
+            78,15,16,167,5,57,41,201,78,15,48,130,16,66,8,51,
+            173,112,158,75,56,1,18,18,225,63,125,63,255,217,
+        ];
+        let decoded =
+            media_decode(&progressive).expect("progressive jpeg");
+        assert_eq!((decoded.width, decoded.height), (37, 23));
+        let near = |pixel: [u8; 4], want: [i32; 3]| {
+            (0..3).all(|c| {
+                (pixel[c] as i32 - want[c]).abs() <= 3
+            })
+        };
+        assert!(near(decoded.get(5, 5), [34, 55, 50]));
+        // 💡 色差の拡大補間がPillowと違うため青だけ幅を持たせる
+        let pixel = decoded.get(30, 18);
+        assert!((pixel[0] as i32 - 215).abs() <= 8);
+        assert!((pixel[1] as i32 - 195).abs() <= 8);
+        assert!((pixel[2] as i32 - 244).abs() <= 25);
+        // 💡 リスタートマーカー付きプログレッシブも同じ絵になる
+        let progressive_rst: Vec<u8> = vec![
+            255,216,255,224,0,16,74,70,73,70,0,1,1,0,0,1,
+            0,1,0,0,255,219,0,67,0,4,3,3,3,3,2,4,
+            3,3,3,4,4,4,5,6,10,6,6,5,5,6,12,8,
+            9,7,10,14,12,15,14,14,12,13,13,15,17,22,19,15,
+            16,21,17,13,13,19,26,19,21,23,24,25,25,25,15,18,
+            27,29,27,24,29,22,24,25,24,255,219,0,67,1,4,4,
+            4,6,5,6,11,6,6,11,24,16,13,16,24,24,24,24,
+            24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,
+            24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,
+            24,24,24,24,24,24,24,24,24,24,24,24,24,24,255,194,
+            0,17,8,0,23,0,37,3,1,34,0,2,17,1,3,17,
+            1,255,196,0,25,0,1,1,1,0,3,0,0,0,0,0,
+            0,0,0,0,0,0,0,5,6,2,4,7,255,196,0,26,
+            1,0,1,5,1,0,0,0,0,0,0,0,0,0,0,0,
+            0,6,1,2,4,5,7,8,255,221,0,4,0,2,255,218,
+            0,12,3,1,0,2,16,3,16,0,0,1,242,26,186,58,
+            171,3,57,91,71,86,212,203,255,208,234,55,2,109,30,29,
+            96,47,153,255,0,255,209,222,83,25,67,192,99,199,31,255,
+            196,0,26,16,0,3,1,1,1,1,0,0,0,0,0,0,
+            0,0,0,0,0,3,4,2,1,33,18,255,218,0,8,1,
+            1,0,1,5,2,92,162,229,63,255,208,92,162,229,63,255,
+            209,204,190,46,83,255,210,92,162,229,63,255,211,92,166,101,
+            243,255,212,92,162,229,63,255,213,92,166,103,230,115,255,214,
+            234,126,207,255,196,0,30,17,0,1,4,2,3,1,0,0,
+            0,0,0,0,0,0,0,0,0,1,2,4,5,3,17,33,
+            49,97,81,255,218,0,8,1,3,1,1,63,1,131,111,233,
+            6,223,211,255,208,109,191,29,144,100,63,233,255,209,175,206,
+            245,84,77,140,206,244,110,144,255,196,0,27,17,0,2,3,
+            0,3,0,0,0,0,0,0,0,0,0,0,0,1,3,0,
+            2,4,17,49,145,255,218,0,8,1,2,1,1,63,1,75,
+            98,91,63,255,208,13,137,177,159,255,209,209,162,200,204,198,
+            215,186,212,159,4,110,134,62,229,140,60,147,63,255,196,0,
+            24,16,1,1,1,1,1,0,0,0,0,0,0,0,0,0,
+            0,0,0,49,1,17,16,255,218,0,8,1,1,0,6,63,
+            2,136,255,208,136,255,209,136,255,210,136,255,211,136,255,212,
+            243,255,213,119,95,255,214,238,191,255,196,0,26,16,1,0,
+            3,1,1,1,0,0,0,0,0,0,0,0,0,0,1,0,
+            16,81,65,17,33,255,218,0,8,1,1,0,1,63,33,164,
+            191,255,208,164,191,255,209,174,95,255,210,164,191,255,211,164,
+            223,255,212,12,32,97,63,255,213,12,39,9,19,255,214,87,
+            240,243,134,79,255,218,0,12,3,1,0,2,0,3,0,0,
+            0,16,30,47,255,208,54,31,255,209,4,15,255,196,0,23,
+            17,0,3,1,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,1,33,49,255,218,0,8,1,3,1,1,63,16,192,
+            96,63,255,208,148,66,63,255,209,113,180,208,160,200,127,255,
+            196,0,28,17,1,0,2,3,0,3,0,0,0,0,0,0,
+            0,0,0,0,1,17,49,0,16,33,65,97,240,255,218,0,
+            8,1,2,1,1,63,16,208,127,255,208,225,161,255,209,170,
+            49,77,74,36,250,147,30,58,165,95,47,212,80,112,230,127,
+            255,196,0,28,16,0,2,3,1,1,1,1,0,0,0,0,
+            0,0,0,0,0,0,1,33,49,193,17,241,65,240,255,218,
+            0,8,1,1,0,1,63,16,167,37,56,63,255,208,167,5,
+            56,63,255,209,241,10,112,127,255,210,167,37,57,63,255,211,
+            167,7,152,127,255,212,130,16,67,255,213,130,12,235,92,39,
+            146,207,255,214,224,4,72,75,132,253,244,255,217,
+        ];
+        let decoded_rst = media_decode(&progressive_rst)
+            .expect("progressive jpeg restart");
+        assert_eq!(decoded_rst.pixels, decoded.pixels);
+        // 💡 WebP（VP8L）往復はalpha含め完全一致
+        let encoded = media_encode(&image, "webp").expect("webp");
+        assert!(encoded.starts_with(b"RIFF"));
+        let decoded = media_decode(&encoded).expect("webp decode");
+        assert_eq!(decoded.pixels, image.pixels);
+        // 💡 ロッシーWebP（VP8、Pillow生成61x43品質75）も読める
+        let lossy: Vec<u8> = vec![
+            82,73,70,70,96,1,0,0,87,69,66,80,86,80,56,32,
+            84,1,0,0,240,8,0,157,1,42,61,0,43,0,62,145,
+            70,158,75,37,163,162,165,37,120,8,208,176,18,9,104,0,
+            192,31,161,132,248,0,2,0,122,0,126,160,122,90,251,16,
+            131,249,50,149,189,150,193,15,114,6,137,38,170,136,6,69,
+            131,146,49,111,253,114,239,130,232,70,157,255,4,151,170,170,
+            115,80,77,64,0,254,254,191,31,211,65,20,29,23,164,113,
+            198,45,145,110,190,104,243,80,73,73,116,169,36,255,79,143,
+            114,224,116,18,251,112,70,115,83,50,185,73,84,86,34,124,
+            123,22,163,76,63,248,11,219,251,144,201,186,230,221,62,212,
+            82,53,172,202,229,41,28,57,214,71,32,146,88,113,45,122,
+            180,211,223,14,102,233,37,165,150,227,203,43,202,136,142,184,
+            74,72,215,202,96,43,36,236,64,25,28,107,148,121,250,161,
+            201,253,126,183,177,167,66,47,254,217,233,179,156,168,239,195,
+            49,249,208,134,148,248,253,173,250,92,231,254,101,193,122,63,
+            234,24,66,234,45,120,3,119,51,136,237,47,118,251,183,195,
+            168,228,64,239,158,119,40,254,223,250,225,173,39,198,137,209,
+            11,8,172,59,226,159,8,191,110,245,144,77,199,252,120,7,
+            255,203,63,199,183,237,168,45,55,132,29,15,156,245,212,100,
+            117,31,185,62,237,56,148,178,234,60,160,113,54,52,6,95,
+            173,255,34,13,31,45,109,11,171,194,147,229,92,194,146,63,
+            179,149,105,78,41,220,25,49,92,15,90,174,83,119,161,127,
+            207,251,242,35,135,216,0,0,
+        ];
+        let decoded = media_decode(&lossy).expect("lossy webp");
+        assert_eq!((decoded.width, decoded.height), (61, 43));
+        assert!(near(decoded.get(10, 10), [47, 62, 57]));
+        assert!(near(decoded.get(50, 35), [233, 236, 165]));
+        // 💡 ALPH付きロッシーWebPはalphaも復元される
+        let lossy_alpha: Vec<u8> = vec![
+            82,73,70,70,184,1,0,0,87,69,66,80,86,80,56,88,
+            10,0,0,0,16,0,0,0,60,0,0,42,0,0,65,76,
+            80,72,23,0,0,0,1,153,10,68,244,63,160,166,109,3,
+            38,29,252,137,247,175,34,38,32,89,83,28,64,0,86,80,
+            56,32,122,1,0,0,80,11,0,157,1,42,61,0,43,0,
+            62,109,52,151,72,164,34,162,34,37,120,8,208,128,13,137,
+            104,0,192,31,209,0,159,198,113,196,197,204,26,191,108,214,
+            224,27,232,28,0,31,169,62,152,30,196,255,181,95,176,30,
+            208,1,20,185,105,50,32,73,134,10,185,141,142,205,96,223,
+            49,220,112,191,204,173,0,43,181,246,209,232,61,7,77,165,
+            56,173,250,149,217,55,122,181,0,0,254,255,30,244,52,108,
+            179,29,115,177,70,43,177,197,201,111,223,194,142,103,142,235,
+            210,90,210,123,6,125,46,197,240,208,227,16,147,145,129,180,
+            241,200,85,220,237,110,249,183,105,228,103,49,66,210,139,73,
+            30,233,175,72,234,207,99,163,120,230,44,146,166,15,16,87,
+            230,251,38,136,251,61,27,227,179,0,108,144,54,186,130,239,
+            127,156,60,221,216,42,211,227,33,165,175,243,102,67,90,165,
+            83,120,227,41,164,118,41,65,245,54,208,138,127,228,199,12,
+            60,184,251,234,249,19,81,235,90,123,161,69,26,161,254,11,
+            248,99,180,150,145,142,118,60,103,24,215,40,60,173,24,112,
+            214,8,29,12,123,209,23,96,215,224,147,220,54,188,124,0,
+            224,56,249,174,56,99,140,17,143,254,199,191,230,247,119,18,
+            128,164,246,91,67,69,252,127,156,76,178,139,231,218,8,220,
+            171,137,92,64,237,241,22,200,190,38,98,144,247,10,171,132,
+            158,120,220,251,37,198,159,93,46,232,252,226,94,133,207,148,
+            118,255,173,255,162,192,195,15,92,118,209,110,168,119,173,160,
+            240,219,152,171,218,91,255,166,208,27,151,133,102,253,83,67,
+            151,189,31,19,192,144,31,202,15,234,137,210,35,160,0,0,
+        ];
+        let decoded =
+            media_decode(&lossy_alpha).expect("lossy webp alpha");
+        assert_eq!((decoded.width, decoded.height), (61, 43));
+        assert_eq!(decoded.get(10, 10)[3], 40);
+        assert_eq!(decoded.get(50, 35)[3], 200);
+        assert!(near(decoded.get(50, 35), [244, 233, 171]));
+        // 💡 壊れたVP8は明示エラー
+        let mut broken = b"RIFF\x16\x00\x00\x00WEBPVP8 ".to_vec();
+        broken.extend_from_slice(&[10, 0, 0, 0]);
+        broken.extend_from_slice(&[0; 10]);
+        assert!(media_decode(&broken).is_err());
+        // 💡 既知サンプル（Pillow生成のJPEG・WebP）も読める
+        let sample_jpeg: Vec<u8> = vec![
+            255,216,255,224,0,16,74,70,73,70,0,1,1,0,0,1,
+            0,1,0,0,255,219,0,67,0,5,3,4,4,4,3,5,
+            4,4,4,5,5,5,6,7,12,8,7,7,7,7,15,11,
+            11,9,12,17,15,18,18,17,15,17,17,19,22,28,23,19,
+            20,26,21,17,17,24,33,24,26,29,29,31,31,31,19,23,
+            34,36,34,30,36,28,30,31,30,255,219,0,67,1,5,5,
+            5,7,6,7,14,8,8,14,30,20,17,20,30,30,30,30,
+            30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,
+            30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,
+            30,30,30,30,30,30,30,30,30,30,30,30,30,30,255,192,
+            0,17,8,0,16,0,16,3,1,34,0,2,17,1,3,17,
+            1,255,196,0,21,0,1,1,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,6,5,255,196,0,34,16,0,2,1,
+            3,4,2,3,0,0,0,0,0,0,0,0,0,1,2,3,
+            4,5,17,0,6,7,65,18,81,33,34,113,255,196,0,21,
+            1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,5,6,255,196,0,31,17,0,1,3,4,3,1,0,0,
+            0,0,0,0,0,0,0,0,3,1,2,17,0,4,5,6,
+            19,33,34,145,255,218,0,12,3,1,0,2,17,3,17,0,
+            63,0,63,195,28,65,183,183,14,217,154,227,118,154,225,21,
+            68,117,109,10,173,60,136,170,84,34,16,72,100,39,57,99,
+            223,173,90,220,188,119,109,177,94,225,163,181,154,137,97,104,
+            22,66,103,101,102,242,44,195,160,62,48,6,154,108,84,185,
+            89,173,230,134,146,24,12,79,41,148,151,82,78,72,3,162,
+            61,13,46,138,205,81,116,170,74,154,168,147,204,40,79,170,
+            144,49,146,123,253,212,237,198,107,42,204,177,12,83,72,22,
+            97,179,243,170,67,77,220,109,22,220,60,78,247,9,53,255,
+            217,
+        ];
+        let decoded =
+            media_decode(&sample_jpeg).expect("sample jpeg");
+        assert_eq!((decoded.width, decoded.height), (16, 16));
+        let center = decoded.get(6, 6);
+        assert!(center[0] > 200 && center[1] > 150);
+        let sample_webp: Vec<u8> = vec![
+
+            82,73,70,70,96,0,0,0,87,69,66,80,86,80,56,76,
+            84,0,0,0,47,23,64,4,0,137,47,48,68,244,63,32,
+            44,0,130,240,255,237,33,162,255,105,40,138,36,53,26,5,
+            104,69,10,74,49,113,229,206,219,76,219,54,190,195,164,176,
+            7,109,76,140,180,141,52,86,121,103,226,253,211,167,49,1,
+            136,204,22,174,98,255,168,171,119,45,212,22,190,204,55,210,
+            237,69,84,146,109,198,231,1,
+        ];
+        let decoded =
+            media_decode(&sample_webp).expect("sample webp");
+        assert_eq!((decoded.width, decoded.height), (24, 18));
+        assert_eq!(decoded.get(10, 8), [255, 200, 40, 255]);
+        assert_eq!(decoded.get(23, 17), [230, 238, 24, 255]);
+    }
+
+
+    // 🧪 ロスレス・12bit JPEGとVP8ロッシー符号化
+    #[test]
+    fn media_lossless_jpeg_and_vp8_encode() {
+        // 💡 ロスレス予測子4・7（合成フィクスチャ、ffmpegで
+        // 💡 復号一致を確認したもの）
+        let pred4: Vec<u8> = vec![
+            255,216,255,196,0,31,0,0,1,5,1,1,1,1,1,1,
+            0,0,0,0,0,0,0,0,1,2,3,4,5,6,7,8,
+            9,10,11,255,195,0,11,8,0,7,0,9,1,1,17,0,
+            255,218,0,8,1,1,0,4,0,0,249,255,0,123,123,123,
+            123,123,123,123,123,68,0,15,207,253,16,0,13,16,0,252,
+            255,0,253,0,209,0,0,209,0,63,63,255,0,64,13,16,
+            0,15,255,217,
+        ];
+        let pred7: Vec<u8> = vec![
+            255,216,255,196,0,31,0,0,1,5,1,1,1,1,1,1,
+            0,0,0,0,0,0,0,0,1,2,3,4,5,6,7,8,
+            9,10,11,255,195,0,11,8,0,7,0,9,1,1,17,0,
+            255,218,0,8,1,1,0,7,0,0,249,255,0,123,123,123,
+            123,123,123,123,123,71,99,99,99,99,99,99,99,225,125,29,
+            141,141,141,141,141,141,143,23,209,216,216,216,216,216,216,248,
+            95,99,71,99,99,99,99,99,99,197,246,52,118,54,54,54,
+            54,62,23,216,216,209,216,216,216,216,216,241,125,141,143,255,
+            217,
+        ];
+        let rst5: Vec<u8> = vec![
+            255,216,255,196,0,31,0,0,1,5,1,1,1,1,1,1,
+            0,0,0,0,0,0,0,0,1,2,3,4,5,6,7,8,
+            9,10,11,255,221,0,4,0,5,255,195,0,11,8,0,5,
+            0,13,1,1,17,0,255,218,0,8,1,1,0,4,0,0,
+            249,255,0,79,79,79,79,255,208,231,180,244,244,244,255,0,
+            255,209,239,180,244,252,91,83,255,210,243,237,77,77,77,79,
+            255,211,232,245,53,53,53,63,255,212,240,111,45,213,213,213,
+            255,213,118,174,174,174,175,255,214,246,191,133,53,117,120,79,
+            255,215,230,181,181,181,181,191,255,208,244,157,109,111,133,117,
+            191,255,209,243,109,110,111,95,95,255,210,232,117,245,245,245,
+            255,0,255,211,241,61,125,125,125,127,255,217,
+        ];
+        let al2: Vec<u8> = vec![
+            255,216,255,196,0,31,0,0,1,5,1,1,1,1,1,1,
+            0,0,0,0,0,0,0,0,1,2,3,4,5,6,7,8,
+            9,10,11,255,195,0,11,8,0,5,0,9,1,1,17,0,
+            255,218,0,8,1,1,0,1,0,2,231,231,158,121,231,158,
+            121,238,207,60,243,207,60,252,53,217,231,158,121,248,105,231,
+            187,60,243,240,211,207,60,247,103,225,167,158,121,231,159,255,
+            217,
+        ];
+        let p12: Vec<u8> = vec![
+            255,216,255,196,0,31,0,0,1,5,1,1,1,1,1,1,
+            0,0,0,0,0,0,0,0,1,2,3,4,5,6,7,8,
+            9,10,11,255,195,0,11,12,0,5,0,9,1,1,17,0,
+            255,218,0,8,1,1,0,4,0,0,58,94,151,165,233,122,
+            94,151,165,233,109,128,0,91,0,0,182,0,1,108,0,3,
+            255,217,
+        ];
+        let s420: Vec<u8> = vec![
+            255,216,255,196,0,31,0,0,1,5,1,1,1,1,1,1,
+            0,0,0,0,0,0,0,0,1,2,3,4,5,6,7,8,
+            9,10,11,255,195,0,17,8,0,16,0,16,3,1,34,0,
+            2,17,0,3,17,0,255,218,0,12,3,1,0,2,0,3,
+            0,4,0,0,249,254,204,225,233,22,108,132,133,155,33,33,
+            102,200,72,89,178,18,22,108,132,133,155,33,33,102,200,72,
+            78,78,16,128,0,0,0,0,0,0,0,0,0,4,228,225,
+            8,0,0,0,0,0,0,0,0,0,0,78,78,16,128,0,
+            0,0,0,0,0,0,0,0,4,228,225,8,0,0,0,0,
+            0,0,0,0,0,0,78,78,16,128,0,0,0,0,0,0,
+            0,0,0,4,228,225,8,0,0,0,0,0,0,0,0,0,
+            0,78,78,16,128,0,0,0,0,0,0,0,0,0,7,255,
+            217,
+        ];
+        let dct12: Vec<u8> = vec![
+            255,216,255,219,0,131,16,0,8,0,8,0,8,0,8,0,
+            8,0,8,0,8,0,8,0,8,0,8,0,8,0,8,0,
+            8,0,8,0,8,0,8,0,8,0,8,0,8,0,8,0,
+            8,0,8,0,8,0,8,0,8,0,8,0,8,0,8,0,
+            8,0,8,0,8,0,8,0,8,0,8,0,8,0,8,0,
+            8,0,8,0,8,0,8,0,8,0,8,0,8,0,8,0,
+            8,0,8,0,8,0,8,0,8,0,8,0,8,0,8,0,
+            8,0,8,0,8,0,8,0,8,0,8,0,8,0,8,0,
+            8,0,8,0,8,0,8,255,196,0,49,0,0,1,5,1,
+            1,1,1,1,1,0,0,0,0,0,0,0,0,1,2,3,
+            4,5,6,7,8,9,10,11,16,1,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,255,193,0,11,12,0,
+            16,0,16,1,1,17,0,255,218,0,8,1,1,0,0,63,
+            0,255,0,64,7,243,254,255,0,31,247,250,0,63,255,217,
+        ];
+        let prog12: Vec<u8> = vec![
+            255,216,255,219,0,131,16,0,8,0,8,0,8,0,8,0,
+            8,0,8,0,8,0,8,0,8,0,8,0,8,0,8,0,
+            8,0,8,0,8,0,8,0,8,0,8,0,8,0,8,0,
+            8,0,8,0,8,0,8,0,8,0,8,0,8,0,8,0,
+            8,0,8,0,8,0,8,0,8,0,8,0,8,0,8,0,
+            8,0,8,0,8,0,8,0,8,0,8,0,8,0,8,0,
+            8,0,8,0,8,0,8,0,8,0,8,0,8,0,8,0,
+            8,0,8,0,8,0,8,0,8,0,8,0,8,0,8,0,
+            8,0,8,0,8,0,8,255,196,0,49,0,0,1,5,1,
+            1,1,1,1,1,0,0,0,0,0,0,0,0,1,2,3,
+            4,5,6,7,8,9,10,11,16,1,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,64,255,194,0,11,12,0,
+            16,0,16,1,1,17,0,255,218,0,8,1,1,0,0,0,
+            0,255,0,64,15,231,255,0,252,127,255,0,208,3,255,218,
+            0,8,1,1,0,1,63,0,7,255,217,
+        ];
+
+        let decoded = media_decode(&pred4).expect("pred4");
+        assert_eq!((decoded.width, decoded.height), (9, 7));
+        assert_eq!(decoded.get(5, 5), [235, 235, 235, 255]);
+        assert_eq!(decoded.get(8, 6), [86, 86, 86, 255]);
+        let decoded = media_decode(&pred7).expect("pred7");
+        assert_eq!(decoded.get(5, 5), [235, 235, 235, 255]);
+        // 💡 リスタート間隔5（区間外近傍は初期値へ戻る）
+        let decoded = media_decode(&rst5).expect("rst5");
+        assert_eq!(decoded.get(0, 4)[0], 92);
+        assert_eq!(decoded.get(12, 4)[0], 112);
+        // 💡 ポイント変換Al=2
+        let decoded = media_decode(&al2).expect("al2");
+        assert_eq!(decoded.get(8, 0)[0], 224);
+        assert_eq!(decoded.get(0, 4)[0], 208);
+        // 💡 12bitロスレス（8bitへ換算）
+        let decoded = media_decode(&p12).expect("p12");
+        assert_eq!(decoded.get(0, 0)[0], 128);
+        assert_eq!(decoded.get(8, 0)[0], 146);
+        // 💡 4:2:0標本化のロスレス
+        let decoded = media_decode(&s420).expect("s420");
+        assert_eq!((decoded.width, decoded.height), (16, 16));
+        assert!((decoded.get(0, 0)[0] as i32 - 101).abs() <= 2);
+        // 💡 12bit DCT（逐次・プログレッシブとも同じ絵）
+        for fixture in [&dct12, &prog12] {
+            let decoded = media_decode(fixture).expect("dct12");
+            assert_eq!(decoded.get(0, 0)[0], 191);
+            assert_eq!(decoded.get(8, 0)[0], 159);
+            assert_eq!(decoded.get(0, 8)[0], 64);
+            assert_eq!(decoded.get(8, 8)[0], 128);
+        }
+        // 💡 算術符号・階層型は理由付きの明示エラー
+        let arith: Vec<u8> = vec![
+            255, 216, 255, 201, 0, 11, 8, 0, 16, 0, 16, 1, 1,
+            17, 0,
+        ];
+        assert!(matches!(
+            media_decode(&arith),
+            Err(message) if message.contains("算術符号")
+        ));
+        let hier: Vec<u8> = vec![
+            255, 216, 255, 222, 0, 11, 8, 0, 16, 0, 16, 1, 1,
+            17, 0,
+        ];
+        assert!(matches!(
+            media_decode(&hier),
+            Err(message) if message.contains("階層型")
+        ));
+        // 💡 ブール符号器は復号器と対になる
+        let mut state: u64 = 0x9e37_79b9;
+        let mut writer = Vp8BoolWriter::new();
+        let mut sequence = Vec::new();
+        for _ in 0..5000 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1);
+            let prob = ((state >> 33) % 255 + 1) as u8;
+            let bit = ((state >> 40) & 1) as u32;
+            writer.put(prob, bit);
+            sequence.push((prob, bit));
+        }
+        let packed = writer.finish();
+        let mut reader = Vp8Bool::new(&packed);
+        for (prob, bit) in sequence {
+            assert_eq!(reader.get(prob), bit);
+        }
+        // 💡 写真的な絵はVP8ロッシーが選ばれ、alphaは完全一致
+        let mut photo =
+            RgbaImage::filled(128, 96, [0, 0, 0, 255]);
+        for y in 0..96 {
+            for x in 0..128 {
+                let wave = ((x as f64 / 9.0).sin()
+                    * (y as f64 / 7.0).cos()
+                    * 40.0) as i32;
+                photo.set(x as i64, y as i64, [
+                    (x * 2 + wave).clamp(0, 255) as u8,
+                    (y * 2 + 60 - wave).clamp(0, 255) as u8,
+                    ((x + y) + 80).min(255) as u8,
+                    if x < 32 { 128 } else { 255 },
+                ]);
+            }
+        }
+        let lossy = webp_encode_lossy(&photo);
+        let decoded = media_decode(&lossy).expect("vp8 decode");
+        assert_eq!((decoded.width, decoded.height), (128, 96));
+        let mut total = 0f64;
+        for (a, b) in decoded.pixels.iter().zip(photo.pixels.iter())
+        {
+            assert_eq!(a[3], b[3]);
+            for channel in 0..3 {
+                total +=
+                    (a[channel] as f64 - b[channel] as f64).abs();
+            }
+        }
+        assert!(
+            total / (128.0 * 96.0 * 3.0) < 10.0,
+            "mean {}",
+            total / (128.0 * 96.0 * 3.0)
+        );
+        let chosen = media_encode(&photo, "webp").expect("webp");
+        assert!(chosen
+            .windows(4)
+            .any(|window| window == b"VP8 "));
+        // 💡 平坦な絵はロスレスのまま完全一致する
+        let flat = RgbaImage::filled(64, 64, [200, 30, 90, 255]);
+        let chosen = media_encode(&flat, "webp").expect("webp");
+        assert!(chosen
+            .windows(4)
+            .any(|window| window == b"VP8L"));
+        let decoded = media_decode(&chosen).expect("flat decode");
+        assert_eq!(decoded.pixels, flat.pixels);
+    }
+
+    // 🧪 アニメーション保持と文字描画
+    #[test]
+    fn media_animation_and_text() {
+        // 💡 3フレーム・遅延・ループ付きアニメーションを作る
+        let mut frames = Vec::new();
+        for (index, color) in [
+            [255, 0, 0, 255],
+            [0, 200, 0, 255],
+            [0, 0, 255, 255],
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut frame =
+                RgbaImage::filled(40, 30, [0, 0, 0, 0]);
+            for y in 5..20 {
+                for x in 5 + index * 10..20 + index * 10 {
+                    frame.set(x as i64, y as i64, *color);
+                }
+            }
+            frames.push(MediaFrame {
+                image: frame,
+                delay_ms: [100, 250, 40][index],
+            });
+        }
+        let animation = AnimatedImage {
+            width: 40,
+            height: 30,
+            frames,
+            loop_count: Some(0),
+        };
+        // 💡 GIF往復でフレーム・遅延・ループ・透明を保つ
+        let encoded = gif_encode_animated(&animation);
+        let decoded = gif_decode_all(&encoded).expect("gif anim");
+        assert_eq!(decoded.frames.len(), 3);
+        assert_eq!(decoded.loop_count, Some(0));
+        for (a, b) in
+            animation.frames.iter().zip(decoded.frames.iter())
+        {
+            assert_eq!(a.delay_ms, b.delay_ms);
+            assert_eq!(a.image.pixels, b.image.pixels);
+        }
+        // 💡 WebP往復でも同じ
+        let encoded = webp_encode_animated(&animation);
+        let decoded =
+            webp_decode_all(&encoded).expect("webp anim");
+        assert_eq!(decoded.frames.len(), 3);
+        assert_eq!(decoded.loop_count, Some(0));
+        for (a, b) in
+            animation.frames.iter().zip(decoded.frames.iter())
+        {
+            assert_eq!(a.delay_ms, b.delay_ms);
+            assert_eq!(a.image.pixels, b.image.pixels);
+        }
+        // 💡 加工してもフレームと遅延を保つ
+        let options = obj(vec![("grayscale", Value::Bool(true))]);
+        let mut processed = animation.clone();
+        for frame in processed.frames.iter_mut() {
+            frame.image =
+                media_process(frame.image.clone(), &options)
+                    .expect("process");
+        }
+        assert_eq!(processed.frames.len(), 3);
+        assert_eq!(processed.frames[1].delay_ms, 250);
+        assert_eq!(
+            processed.frames[0].image.get(10, 10)[0],
+            processed.frames[0].image.get(10, 10)[1]
+        );
+        // 💡 文字描画（日本語・ASCII・未収録は豆腐）
+        assert!(media_glyph('夜').is_some());
+        assert!(media_glyph('あ').is_some());
+        assert!(media_glyph('A').is_some());
+        // 💡 JIS第二水準（熙・凛）とカラー絵文字も収録する
+        assert!(media_glyph('熙').is_some());
+        assert!(media_glyph('凛').is_some());
+        assert_eq!(
+            media_glyph('\u{1f600}').map(|(kind, _)| kind),
+            Some(3)
+        );
+        // 💡 絵文字は色付きで描かれ、異体字セレクタは幅0
+        let mut emoji_canvas =
+            RgbaImage::filled(64, 32, [255, 255, 255, 255]);
+        let emoji_width = media_draw_text(
+            &mut emoji_canvas,
+            0,
+            0,
+            "\u{1f600}\u{2764}\u{fe0f}",
+            2,
+            [0, 0, 0],
+        );
+        assert_eq!(emoji_width, 64);
+        let colored = emoji_canvas
+            .pixels
+            .iter()
+            .filter(|pixel| {
+                pixel[0] > 200 && pixel[1] > 150 && pixel[2] < 120
+            })
+            .count();
+        assert!(colored > 20, "colored {}", colored);
+        let mut canvas =
+            RgbaImage::filled(240, 40, [255, 255, 255, 255]);
+        let width = media_draw_text(
+            &mut canvas,
+            4,
+            4,
+            "夜凪テストABC123",
+            2,
+            [0, 0, 0],
+        );
+        assert_eq!(width, (16 * 5 + 8 * 6) * 2);
+        let dark = canvas
+            .pixels
+            .iter()
+            .filter(|pixel| pixel[0] < 128)
+            .count();
+        assert!(dark > 200, "dark {}", dark);
+        let (fitted, scale) = media_fit_text("夜凪テスト", 4, 64);
+        assert!(media_text_width(&fitted) * scale <= 64);
+        // 💡 複合絵文字（ZWJ・国旗・キーキャップ・肌色・
+        // 💡 虹旗・タグ国旗）はそれぞれ1セルで描く
+        let composites = [
+            "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+            "\u{1f1ef}\u{1f1f5}",
+            "1\u{fe0f}\u{20e3}",
+            "\u{1f44d}\u{1f3fd}",
+            "\u{1f3f3}\u{fe0f}\u{200d}\u{1f308}",
+            "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\
+             \u{e006e}\u{e0067}\u{e007f}",
+        ];
+        for composite in composites {
+            assert_eq!(
+                media_text_width(composite),
+                16,
+                "{:?}",
+                composite
+            );
+            let mut canvas =
+                RgbaImage::filled(32, 32, [255, 255, 255, 255]);
+            let drawn = media_draw_text(
+                &mut canvas,
+                0,
+                0,
+                composite,
+                2,
+                [0, 0, 0],
+            );
+            assert_eq!(drawn, 32);
+            let colored = canvas
+                .pixels
+                .iter()
+                .filter(|pixel| {
+                    pixel[0] < 240
+                        || pixel[1] < 240
+                        || pixel[2] < 240
+                })
+                .count();
+            assert!(colored > 20, "{:?} {}", composite, colored);
+        }
+        assert_eq!(
+            media_text_width(&composites.join("")),
+            16 * composites.len()
+        );
+        // 💡 切り詰めでも複合絵文字を割らない
+        let (fitted, _) = media_fit_text(
+            &format!("{}夜凪", composites[0]),
+            1,
+            40,
+        );
+        assert!(fitted.starts_with(composites[0]));
+    }
+
+    // 🧪 メディア実ファイル・run_external・モックREST送信
+    // 💡 環境変数を使うため1テストにまとめて競合を避ける
+    #[test]
+    fn live_host_media_external_and_mock_send() {
+        let dir = std::env::temp_dir().join(format!(
+            "saba-host-test-{}",
+            process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let previous = env::var_os("SABA_AUDIO_DIR");
+        env::set_var("SABA_AUDIO_DIR", &dir);
+        let result = std::panic::catch_unwind(|| {
+            // 💡 make_imageで実ファイル生成
+            let made = media_live(
+                "make_image",
+                &[
+                    text_value("card.png"),
+                    obj(vec![
+                        ("width", Value::Num(120.0)),
+                        ("height", Value::Num(80.0)),
+                        ("color", text_value("#123456")),
+                        ("text", text_value("テスト")),
+                    ]),
+                ],
+            )
+            .expect("make_image");
+            assert_eq!(field_text(&made, "path"), "card.png");
+            assert!(field(&made, "size").as_num().unwrap_or(0.0) > 0.0);
+            let bytes = fs::read(dir.join("card.png")).expect("file");
+            assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+            assert_eq!(png_size(&bytes), Some((120, 80)));
+            // 💡 上書き禁止・process・overlay・frame・info
+            assert!(media_live(
+                "make_image",
+                &[text_value("card.png")],
+            )
+            .is_err());
+            let processed = media_live(
+                "process_image",
+                &[
+                    text_value("card.png"),
+                    text_value("small.gif"),
+                    obj(vec![
+                        ("width", Value::Num(60.0)),
+                        ("height", Value::Num(40.0)),
+                        ("grayscale", Value::Bool(true)),
+                    ]),
+                ],
+            )
+            .expect("process_image");
+            assert_eq!(field(&processed, "width").as_num(), Some(60.0));
+            let overlaid = media_live(
+                "overlay_image",
+                &[
+                    text_value("card.png"),
+                    text_value("small.gif"),
+                    text_value("over.bmp"),
+                    obj(vec![
+                        ("x", Value::Num(5.0)),
+                        ("y", Value::Num(5.0)),
+                    ]),
+                ],
+            )
+            .expect("overlay_image");
+            assert_eq!(
+                field_text(&overlaid, "content_type"),
+                "image/bmp"
+            );
+            let framed = media_live(
+                "frame_image",
+                &[
+                    text_value("card.png"),
+                    text_value("framed.png"),
+                    obj(vec![
+                        ("style", text_value("金")),
+                        ("title", text_value("題")),
+                    ]),
+                ],
+            )
+            .expect("frame_image");
+            assert!(
+                field(&framed, "width").as_num().unwrap_or(0.0) > 120.0
+            );
+            let info = media_live(
+                "image_info",
+                &[text_value("framed.png")],
+            )
+            .expect("image_info");
+            assert_eq!(field_text(&info, "format"), "png");
+            assert_eq!(
+                field(&info, "width").as_num(),
+                field(&framed, "width").as_num()
+            );
+            // 💡 フォルダ外は明示エラー、JPEG出力はできる
+            assert!(media_live(
+                "make_image",
+                &[text_value("../escape.png")],
+            )
+            .is_err());
+            let jpeg_out = media_live(
+                "process_image",
+                &[
+                    text_value("card.png"),
+                    text_value("out.jpg"),
+                ],
+            )
+            .expect("jpeg out");
+            assert_eq!(
+                field_text(&jpeg_out, "content_type"),
+                "image/jpeg"
+            );
+            // 💡 アニメーションGIFを加工してもフレームを保つ
+            let mut anim_frames = Vec::new();
+            for (index, color) in
+                [[255, 0, 0, 255], [0, 0, 255, 255]]
+                    .iter()
+                    .enumerate()
+            {
+                let mut frame =
+                    RgbaImage::filled(20, 20, [0, 0, 0, 0]);
+                for y in 2..18 {
+                    for x in 2 + index * 8..12 + index * 8 {
+                        frame.set(x as i64, y as i64, *color);
+                    }
+                }
+                anim_frames.push(MediaFrame {
+                    image: frame,
+                    delay_ms: 120,
+                });
+            }
+            fs::write(
+                dir.join("anim.gif"),
+                gif_encode_animated(&AnimatedImage {
+                    width: 20,
+                    height: 20,
+                    frames: anim_frames,
+                    loop_count: Some(0),
+                }),
+            )
+            .expect("anim gif");
+            media_live(
+                "process_image",
+                &[
+                    text_value("anim.gif"),
+                    text_value("anim.webp"),
+                    obj(vec![("width", Value::Num(10.0))]),
+                ],
+            )
+            .expect("anim process");
+            let anim_bytes =
+                fs::read(dir.join("anim.webp")).expect("anim webp");
+            let anim_decoded =
+                webp_decode_all(&anim_bytes).expect("anim decode");
+            assert_eq!(anim_decoded.frames.len(), 2);
+            assert_eq!(anim_decoded.frames[0].delay_ms, 120);
+            assert_eq!(anim_decoded.width, 10);
+
+            // 💡 /bin/cat・/bin/sh前提のためUnix以外では省く
+            if cfg!(unix) {
+                // 💡 run_external: 許可リスト・入出力・上限・環境
+                env::set_var("SABA_TEST_SECRET", "漏れてはいけない");
+                let bot = obj(vec![(
+                    "external_commands",
+                    Value::list(vec![
+                        obj(vec![
+                            ("name", text_value("cat")),
+                            ("command", text_value("/bin/cat")),
+                            ("timeout_seconds", Value::Num(5.0)),
+                            ("max_output_bytes", Value::Num(8.0)),
+                            ("max_input_bytes", Value::Num(1024.0)),
+                        ]),
+                        obj(vec![
+                            ("name", text_value("sh")),
+                            ("command", text_value("/bin/sh")),
+                            ("timeout_seconds", Value::Num(5.0)),
+                            ("max_output_bytes", Value::Num(65536.0)),
+                            ("max_input_bytes", Value::Num(1024.0)),
+                        ]),
+                        obj(vec![
+                            ("name", text_value("missing")),
+                            (
+                                "command",
+                                text_value("/no/such/saba-command"),
+                            ),
+                            ("timeout_seconds", Value::Num(5.0)),
+                            ("max_output_bytes", Value::Num(65536.0)),
+                            ("max_input_bytes", Value::Num(1024.0)),
+                        ]),
+                    ]),
+                )]);
+                let echoed = run_external_live(
+                    &bot,
+                    &[
+                        text_value("cat"),
+                        Value::list(Vec::new()),
+                        obj(vec![("input", text_value("123456789"))]),
+                    ],
+                )
+                .expect("cat");
+                assert_eq!(field(&echoed, "exit_code").as_num(), Some(0.0));
+                assert!(bool_field(&echoed, "truncated"));
+                assert_eq!(field_text(&echoed, "stdout"), "12345678");
+                let env_check = run_external_live(
+                    &bot,
+                    &[
+                        text_value("sh"),
+                        Value::list(vec![
+                            text_value("-c"),
+                            text_value(
+                                "printf '%s|%s' \"$SABA_TEST_SECRET\" \"$PATH\"; exit 3",
+                            ),
+                        ]),
+                    ],
+                )
+                .expect("sh");
+                assert_eq!(
+                    field(&env_check, "exit_code").as_num(),
+                    Some(3.0)
+                );
+                let stdout = field_text(&env_check, "stdout");
+                assert!(stdout.starts_with('|'), "{}", stdout);
+                assert!(!stdout.contains("漏れてはいけない"));
+                assert!(run_external_live(
+                    &bot,
+                    &[text_value("rm"), Value::list(Vec::new())],
+                )
+                .expect_err("未許可")
+                .contains("許可されていません"));
+                assert!(run_external_live(
+                    &bot,
+                    &[text_value("missing"), Value::list(Vec::new())],
+                )
+                .expect_err("不在")
+                .contains("見つかりません"));
+                assert!(run_external_live(
+                    &bot,
+                    &[
+                        text_value("sh"),
+                        Value::list(vec![
+                            text_value("-c"),
+                            text_value("sleep 2"),
+                        ]),
+                        obj(vec![("timeout_seconds", Value::Num(0.2))]),
+                    ],
+                )
+                .expect_err("timeout")
+                .contains("時間内"));
+                env::remove_var("SABA_TEST_SECRET");
+            }
+
+            // 💡 モックHTTPへComponents V2＋添付を実送信する
+            use std::io::{Read as _, Write as _};
+            let listener =
+                std::net::TcpListener::bind("127.0.0.1:0")
+                    .expect("mock");
+            let port = listener.local_addr().expect("addr").port();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) =
+                    listener.accept().expect("accept");
+                let mut raw: Vec<u8> = Vec::new();
+                let mut buffer = [0u8; 8192];
+                loop {
+                    let count =
+                        stream.read(&mut buffer).expect("read");
+                    if count == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buffer[..count]);
+                    let head = String::from_utf8_lossy(&raw)
+                        .to_string();
+                    if let Some(pos) = head.find("\r\n\r\n") {
+                        let length: usize = head[..pos]
+                            .lines()
+                            .find_map(|line| {
+                                line.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .and_then(|value| {
+                                        value.trim().parse().ok()
+                                    })
+                            })
+                            .unwrap_or(0);
+                        if raw.len() - (pos + 4) >= length {
+                            break;
+                        }
+                    }
+                }
+                let reply = "{\"id\":\"999999999999999999\",\
+                             \"channel_id\":\"123456789012345678\"}";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: \
+                     application/json\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{}",
+                    reply.len(),
+                    reply
+                );
+                stream
+                    .write_all(response.as_bytes())
+                    .expect("reply");
+                raw
+            });
+            let mut rest = Rest::new("dummy-token".to_string());
+            rest.base = format!("http://127.0.0.1:{}", port);
+            let state = Rc::new(RefCell::new(LiveState::new(rest)));
+            let mut target = Target::none(Value::empty_object());
+            target.channel_id =
+                Some("123456789012345678".to_string());
+            let layout = obj(vec![
+                ("kind", text_value("layout")),
+                (
+                    "items",
+                    Value::list(vec![obj(vec![
+                        ("kind", text_value("gallery")),
+                        (
+                            "children",
+                            Value::list(vec![obj(vec![
+                                ("kind", text_value("image")),
+                                (
+                                    "url",
+                                    text_value(
+                                        "attachment://card.png",
+                                    ),
+                                ),
+                                ("description", Value::Null),
+                                ("spoiler", Value::Bool(false)),
+                            ])]),
+                        ),
+                    ])]),
+                ),
+            ]);
+            let action = obj(vec![
+                ("kind", text_value("send")),
+                ("channel", text_value("123456789012345678")),
+                (
+                    "payload",
+                    obj(vec![
+                        ("layout", layout),
+                        (
+                            "attachments",
+                            Value::list(vec![made.clone()]),
+                        ),
+                        (
+                            "allow_mentions",
+                            Value::list(Vec::new()),
+                        ),
+                    ]),
+                ),
+            ]);
+            let (channel, message) =
+                execute_action_free(&state, &mut target, &action)
+                    .expect("mock send");
+            assert_eq!(channel, "123456789012345678");
+            assert_eq!(message, "999999999999999999");
+            let raw = server.join().expect("server");
+            let text = String::from_utf8_lossy(&raw).to_string();
+            assert!(
+                text.starts_with(
+                    "POST /channels/123456789012345678/messages"
+                ),
+                "{}",
+                &text[..text.len().min(200)]
+            );
+            assert!(text.contains("payload_json"), "{}", text);
+            assert!(text.contains("\"flags\":32768"), "{}", text);
+            assert!(text.contains("\"type\":12"), "{}", text);
+            assert!(
+                text.contains("attachment://card.png"),
+                "{}",
+                text
+            );
+            assert!(text.contains("card.png"), "{}", text);
+            // 💡 添付の実バイト列（PNG署名）が入っている
+            assert!(
+                raw.windows(8)
+                    .any(|window| window == b"\x89PNG\r\n\x1a\n")
+            );
+        });
+        match previous {
+            Some(value) => env::set_var("SABA_AUDIO_DIR", value),
+            None => env::remove_var("SABA_AUDIO_DIR"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
     }
 
 }

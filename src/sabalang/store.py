@@ -1,7 +1,6 @@
 # 📌 保存領域
 """store の保存先（メモリ / SQLite）と範囲ビュー。"""
 
-import json
 import math
 from datetime import datetime, timezone
 import os
@@ -14,6 +13,9 @@ from typing import Any, Callable
 from . import ast_nodes as ast
 from .env_config import normalize_env_override
 from .errors import SabaError
+from .numfmt import (
+    canonical_json_dumps, canonical_json_loads,
+    canonical_number_text, normalize_number, normalize_value)
 
 # 📌 上限
 MAX_STRING_LENGTH = 4000
@@ -114,9 +116,11 @@ def needs_private_store(program: ast.Program) -> bool:
 
 def _default_text(value: Any) -> str:
     if isinstance(value, (str, dict, list)):
-        return json.dumps(value, ensure_ascii=False)
+        return canonical_json_dumps(value)
     if isinstance(value, bool):
         return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return canonical_number_text(value)
     return str(value)
 
 
@@ -213,7 +217,7 @@ def validate_store_value(field_decl: ast.StoreField, value: Any,
                 f"{MAX_DICT_DEPTH}段まで、文字列は"
                 f"{MAX_STRING_LENGTH}文字まで）。",
                 line, filename)
-        if len(json.dumps(value, ensure_ascii=False)) > \
+        if len(canonical_json_dumps(value)) > \
                 MAX_DICT_TEXT_LENGTH:
             raise SabaError(
                 f"store の項目 {field_decl.name}（辞書）が"
@@ -303,7 +307,8 @@ class MemoryStore:
             current = validate_store_value(
                 field_decl, current, line, filename)
             value = validate_store_value(
-                field_decl, current + delta, line, filename)
+                field_decl, normalize_number(current + delta),
+                line, filename)
             self._data[key] = value
             return value
 
@@ -703,10 +708,10 @@ class SqliteStore:
                         "(scope, field, type_name, default_value) "
                         "VALUES (?, ?, ?, ?)",
                         ("history", history.name, "history",
-                         json.dumps(history.limit)))
+                         canonical_json_dumps(history.limit)))
                     continue
                 try:
-                    registered_limit = json.loads(row[1])
+                    registered_limit = canonical_json_loads(row[1])
                 except (ValueError, TypeError) as exc:
                     raise SabaError(
                         "共有履歴の登録済み定義が壊れています。"
@@ -732,11 +737,10 @@ class SqliteStore:
                             "VALUES (?, ?, ?, ?)",
                             (decl.scope, field_decl.name,
                              field_decl.type_name,
-                             json.dumps(field_decl.default,
-                                        ensure_ascii=False)))
+                             canonical_json_dumps(field_decl.default)))
                         continue
                     try:
-                        registered_default = json.loads(row[1])
+                        registered_default = canonical_json_loads(row[1])
                     except (ValueError, TypeError) as exc:
                         raise SabaError(
                             "共有storeの登録済み定義が壊れています。"
@@ -744,7 +748,8 @@ class SqliteStore:
                             field_decl.line, filename) from exc
                     if (row[0] != field_decl.type_name
                             or registered_default
-                            != field_decl.default):
+                            != normalize_value(
+                                field_decl.default)):
                         raise _schema_mismatch(
                             decl.scope, field_decl, row[0],
                             registered_default, filename)
@@ -769,7 +774,7 @@ class SqliteStore:
                 current = field_decl.default
             else:
                 try:
-                    current = json.loads(row[0])
+                    current = canonical_json_loads(row[0])
                 except (ValueError, TypeError) as exc:
                     raise SabaError(
                         "store の保存内容が壊れています。"
@@ -778,7 +783,8 @@ class SqliteStore:
             current = validate_store_value(
                 field_decl, current, line, filename)
             value = validate_store_value(
-                field_decl, current + delta, line, filename)
+                field_decl, normalize_number(current + delta),
+                line, filename)
             conn.execute(
                 "INSERT INTO sabalang_store "
                 "(scope, scope_id, field, value) VALUES (?, ?, ?, ?) "
@@ -786,7 +792,7 @@ class SqliteStore:
                 "DO UPDATE SET value=excluded.value, "
                 "updated_at=CURRENT_TIMESTAMP",
                 (scope, scope_id, field_decl.name,
-                 json.dumps(value, ensure_ascii=False)))
+                 canonical_json_dumps(value)))
             return value
         return self._write(work)
 
@@ -798,7 +804,7 @@ class SqliteStore:
         if row is None:
             return None
         try:
-            return json.loads(row[0])
+            return canonical_json_loads(row[0])
         except (ValueError, TypeError) as exc:
             raise SabaError(
                 "store の保存内容が壊れています。"
@@ -820,7 +826,7 @@ class SqliteStore:
             "DO UPDATE SET value=excluded.value, "
             "updated_at=CURRENT_TIMESTAMP",
             (scope, scope_id, field_name,
-             json.dumps(value, ensure_ascii=False))))
+             canonical_json_dumps(value))))
 
     def delete(self, scope: str, scope_id: str, field_name: str) -> None:
         self._write(lambda conn: conn.execute(
@@ -838,7 +844,7 @@ class SqliteStore:
         result: list[tuple[str, Any]] = []
         for scope_id, raw in rows:
             try:
-                result.append((scope_id, json.loads(raw)))
+                result.append((scope_id, canonical_json_loads(raw)))
             except (ValueError, TypeError) as exc:
                 raise SabaError(
                     "store の保存内容が壊れています。"
@@ -857,7 +863,7 @@ class SqliteStore:
             assert state is not None
             return state
         try:
-            raw = json.loads(row[0])
+            raw = canonical_json_loads(row[0])
         except (ValueError, TypeError) as exc:
             raise _env_override_corrupt(name) from exc
         state = normalize_env_override(raw)
@@ -885,7 +891,7 @@ class SqliteStore:
             else:
                 try:
                     state = normalize_env_override(
-                        json.loads(row[0]))
+                        canonical_json_loads(row[0]))
                 except (ValueError, TypeError) as exc:
                     raise _env_override_corrupt(name) from exc
             if state is None:
@@ -900,7 +906,7 @@ class SqliteStore:
                 "DO UPDATE SET value=excluded.value, "
                 "updated_at=CURRENT_TIMESTAMP",
                 ("env_override", name, "state",
-                 json.dumps(updated, ensure_ascii=False)))
+                 canonical_json_dumps(updated)))
             return updated
         return self._write(work)
 
@@ -915,7 +921,7 @@ class SqliteStore:
                 "(name, guild_id, member_id, data, created_at) "
                 "VALUES (?, ?, ?, ?, ?)",
                 (name, guild_id, member_id,
-                 json.dumps(data, ensure_ascii=False), created_at))
+                 canonical_json_dumps(data), created_at))
             record_id = int(cursor.lastrowid or 0)
             # 💡 保持上限を超えた古い分を落とす
             conn.execute(
@@ -946,7 +952,7 @@ class SqliteStore:
         result: list[dict[str, Any]] = []
         for record_id, saved_guild, saved_member, raw, created_at in rows:
             try:
-                data = json.loads(raw)
+                data = canonical_json_loads(raw)
             except (ValueError, TypeError) as exc:
                 raise SabaError(
                     f"履歴 {name} の保存内容が壊れています。") from exc
@@ -976,7 +982,7 @@ class SqliteStore:
     @staticmethod
     def _reminder_record(row: Any) -> dict[str, Any]:
         try:
-            payload = json.loads(row[9])
+            payload = canonical_json_loads(row[9])
         except (ValueError, TypeError) as exc:
             raise SabaError(
                 "リマインダーの保存内容が壊れています。") from exc
@@ -1005,7 +1011,7 @@ class SqliteStore:
             "'pending', ?)",
             (name, float(due_at), guild_id, channel_id,
              member_id, guild_name, channel_name, member_name,
-             json.dumps(payload, ensure_ascii=False),
+             canonical_json_dumps(payload),
              created_at)).lastrowid or 0))
         return {
             "id": str(reminder_id), "name": name,
@@ -1170,8 +1176,10 @@ class StoreScopeView:
         if backend.has(self._decl.scope, self._scope_id, name):
             value = backend.get(
                 self._decl.scope, self._scope_id, name)
-            return validate_store_value(field_decl, value, line, filename)
-        return copy_store_value(field_decl.default)
+            return normalize_value(validate_store_value(
+                field_decl, value, line, filename))
+        return normalize_value(
+            copy_store_value(field_decl.default))
 
     def set_field(self, name: str, value: Any, line: int | None = None,
                   filename: str | None = None) -> Any:
@@ -1194,7 +1202,8 @@ class StoreScopeView:
         field_decl = self._require_field(name, line, filename)
         backend = self._backend_for(field_decl, line, filename)
         backend.delete(self._decl.scope, self._scope_id, name)
-        return copy_store_value(field_decl.default)
+        return normalize_value(
+            copy_store_value(field_decl.default))
 
     def __getattr__(self, name: str) -> Any:
         # 💡 宣言された項目だけを属性として読める

@@ -72,7 +72,7 @@ from a change.
   PyNaCl 1.5.0 PYSEC-2026-1448 / PYSEC-2026-3002, whose fix
   1.6.2 cannot resolve against discord.py[voice]'s PyNaCl<1.6
   cap pulled in via discord-ext-voice-recv, rechecked
-  2026-12-28; Dependabot also ignores pynacl >=1.6).
+  2026-12-31; Dependabot also ignores pynacl >=1.6).
   Remove the ignore and bump as soon as a
   usable fix is released.
 - To roll back, revert the update commit so the declaration and the

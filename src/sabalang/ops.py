@@ -925,7 +925,8 @@ def run_doctor(path_text: str = "bot.saba",
         voice_kinds = _program_action_kinds(program)
         if voice_kinds & {"join_voice", "leave_voice", "play", "speak",
                           "pause_playback", "resume_playback",
-                          "stop_playback"}:
+                          "stop_playback", "start_video",
+                          "stop_video"}:
             if shutil.which("ffmpeg"):
                 checks.append(DoctorCheck(
                     "ffmpeg", "ok", "入っています（音声再生に必要です）"))

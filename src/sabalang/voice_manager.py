@@ -19,7 +19,7 @@ from typing import Any
 
 from .errors import SabaError
 from .stt import Recording, SpeechToText, Transcript
-from .voice_spec import VOICE_QUEUE_LIMIT
+from .voice_spec import VIDEO_UNSUPPORTED_ERROR, VOICE_QUEUE_LIMIT
 
 
 class VoiceManager:
@@ -87,7 +87,8 @@ class VoiceManager:
                     "paused": False, "channel": None,
                     "queue_count": 0, "current": "",
                     "recording": False, "transcribing": False,
-                    "listening": False}
+                    "listening": False, "streaming": False,
+                    "stream": ""}
         state = self._state(guild_id)
         voice_client = self._voice_client(guild_id)
         connected = bool(
@@ -105,6 +106,8 @@ class VoiceManager:
             "recording": state.get("recording") is not None,
             "transcribing": bool(state.get("transcribing")),
             "listening": bool(state.get("listening") and connected),
+            "streaming": False,
+            "stream": "",
         }
 
     async def join_voice(self, channel: Any, guild: Any,
@@ -378,6 +381,15 @@ class VoiceManager:
     def _cleanup(track: dict[str, Any] | None) -> None:
         if track and track.get("cleanup"):
             Path(track["path"]).unlink(missing_ok=True)
+
+    # 💡 discord.pyには映像送信の入口がないため明示エラーにする
+    async def start_video(self, guild: Any, source: str,
+                          options: dict[str, Any]) -> None:
+        raise SabaError(VIDEO_UNSUPPORTED_ERROR)
+
+    async def stop_video(self, guild: Any,
+                         options: dict[str, Any]) -> None:
+        raise SabaError(VIDEO_UNSUPPORTED_ERROR)
 
     async def start_recording(self, guild: Any,
                               options: dict[str, Any]) -> None:

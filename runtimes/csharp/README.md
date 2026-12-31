@@ -128,8 +128,12 @@ store項目とenv overrideは `SABA_SHARED_STORE_PATH` の共有先へ
   reason必須）、presence表示、429レート制限の再試行。
 - 音声操作（join_voice / leave_voice / play / speak /
   pause_playback / resume_playback / stop_playback /
-  start_recording / stop_recording）は、dry-runでは実接続せず
+  start_recording / stop_recording / start_video /
+  stop_video の11操作）は、dry-runでは実接続せず
   action記録に残し、実接続では共通音声サイドカーへ委譲します。
+  映像送信はRust単体版サイドカーだけが実装し、Python／Go版では
+  明示エラー（503）です。DAVEはPython版とRust単体版だけが
+  処理し、Go版では明示エラー（503）です。
   接続先は環境変数 `SABA_VOICE_SIDECAR_URL`（localhostの
   http URLだけ）と `SABA_VOICE_SIDECAR_TOKEN`（bearerトークン）
   で指定し、未設定・localhost以外は明示エラーです。speakは
@@ -167,6 +171,19 @@ C#実行系でもこの前提は変わりません。
   数え直します）とユーザー関数の再帰の深さ上限256で、
   無限ループや深すぎる再帰を日本語エラーで止めます。
   純粋組み込みの結果の大きさにも上限があります。
+
+- Components V2 `layout` の評価と実送信・編集
+  （IS_COMPONENTS_V2、content/embeds併用なし）、
+  メディア組み込み（`make_image` / `process_image` /
+  `overlay_image` / `frame_image` / `image_info`）、
+  宣言済み外部コマンド `run_external` に対応します。
+  メディア実処理はPNG中心で、他形式の加工・出力は明示エラーです（`image_info` は主要形式のヘッダを判定します）。
+  `run_external` は宣言済みコマンドだけをシェルなし・
+  最小環境・入出力上限・timeout付きで実行し、
+  dry-run/テストでは実行せず明示エラーにします。
+  型付きdry-runダミー、`selected_count` / `selected_items` /
+  `selected_ids`、モーダル型別値もPython参照実装に
+  そろえています。
 - コマンド実行制限（guild_ids・contexts・guild_only・
   installs・channel_ids/channel_env・permissions・
   bot_permissions・bot_owner_only・クールダウン）は

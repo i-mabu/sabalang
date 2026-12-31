@@ -13,7 +13,7 @@ updates:
           - patch
     # 💡 PyNaClは1.5.0へ意図的に固定している。修正版1.6.2は
     # 💡 discord-ext-voice-recv経由のdiscord.py[voice]が要求する
-    # 💡 PyNaCl<1.6と衝突し解決できない（2026-12-28実測）。
+    # 💡 PyNaCl<1.6と衝突し解決できない（2026-12-31再確認）。
     # 💡 discord.py側の上限が外れるまで更新提案自体を止める
     ignore:
       - dependency-name: "pynacl"
@@ -41,6 +41,17 @@ updates:
   # 💡 Rust実行系のCargo依存も同じ形で提案させる
   - package-ecosystem: cargo
     directory: /runtimes/rust/discord
+    schedule:
+      interval: weekly
+    groups:
+      minor-and-patch:
+        update-types:
+          - minor
+          - patch
+  # 💡 Rust単体バイナリのCargo.lockも同じ形で提案させる
+  # 💡 （実接続側とロックが分かれているため両方を対象にする）
+  - package-ecosystem: cargo
+    directory: /runtimes/rust/standalone
     schedule:
       interval: weekly
     groups:

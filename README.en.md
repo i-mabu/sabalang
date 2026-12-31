@@ -11,9 +11,9 @@ the `.saba` extension and the command is `saba`.
 
 | Item | Detail |
 |---|---|
-| Version | v0.37.1 |
+| Version | v0.37.1 (latest release) |
 | Status | Beta |
-| Implementation | Python 3.11+ |
+| Implementation | Python 3.11+; Go/Rust standalone binaries (Unreleased) |
 | License | MIT |
 
 The Japanese README ([README.md](README.md)) is the full
@@ -23,6 +23,13 @@ sample index, target languages, and editor support. Where the two
 differ in detail, the Japanese manual and
 [ARCHITECTURE.md](ARCHITECTURE.md) take precedence. Error messages
 from `saba` itself are in Japanese, with line numbers.
+
+> The standalone binaries and the Rust DAVE/video/media work
+> described below are **Unreleased**: they are not included in
+> the v0.37.1 release assets or the PyPI 0.37.1 package, and are
+> planned for the next release. See the Unreleased section of
+> [CHANGELOG.md](CHANGELOG.md). Until then, install the Python
+> package below.
 
 ## Overview
 
@@ -80,7 +87,9 @@ added unless there is a strong reason.
 Of the 140 items in the coverage table, 133 are supported; the
 remaining 7 are intentionally out of scope (for example arbitrary
 file read/write, direct async syntax, classes, URL playback, and
-Go Live screen sharing). See
+the dedicated Go Live screen-sharing stream connection; normal
+voice-channel video via `start_video` / `stop_video` is supported
+in the Rust sidecar). See
 [Out of scope and unverified areas](#out-of-scope-and-unverified-areas).
 
 ## Start here
@@ -91,7 +100,7 @@ New users should read in this order:
    run `saba new`, `saba check`, `saba test`, and `saba doctor`
 2. Prepare Discord and confirm `/ping` in a test server
 3. Read samples in the order shown in the
-   [sample index](examples/README.en.md) (24 samples, grouped into
+   [sample index](examples/README.en.md) (25 samples, grouped into
    purpose-based courses: first steps, community, storage and
    scheduling, UI parts, and operations and safety)
 4. Use the syntax outline and worked examples below, then read only
@@ -101,7 +110,107 @@ New users should read in this order:
 
 ## Usage
 
-SabaLang requires Python 3.11 or later. Check it first:
+### Standalone binary (recommended)
+
+From the next release, download the single binary for your platform
+(`saba-linux-amd64`, `saba-linux-arm64`, `saba-windows-amd64.exe`,
+or `saba-darwin-arm64`) from the
+[GitHub Releases](https://github.com/sabalang/sabalang/releases)
+and rename it to `saba` (`saba.exe` on Windows). No Python or other
+runtime is needed: the same binary checks, compiles, and runs
+`.saba` files.
+
+```bash
+saba --version
+saba check bot.saba
+saba compile bot.saba --out bot.ir.json
+saba run bot.saba --dry-run
+DISCORD_TOKEN=... saba run bot.saba
+```
+
+The standalone binary covers `check` / `compile` / `run`
+(dry-run and real Discord connection), project scaffolding (`new`),
+fake-Discord tests (`test`), `doctor`, `sync`, `format`, `lsp`,
+`recompile`, `reference`, `import-store`, `--watch` hot reload,
+and the voice sidecar (`voice-sidecar`, localhost-only with bearer
+authentication required; the Rust build wires its DAVE core (MLS,
+frame encryption, and the session state machine) to a voice
+transport, so it can join DAVE-required calls, but it is not yet
+verified against real Discord). The SQLite store can be read and
+migrated to the JSON store with `saba migrate-store` in the
+standalone binary;
+writing to SQLite uses the system libsqlite3 loaded at
+runtime: the Rust binary loads it on Linux/macOS and
+winsqlite3.dll on Windows. The distributed Go binary is built
+with cgo disabled, so it can read and migrate SQLite but
+writing returns an explicit error (the JSON store works);
+SQLite writing with Go needs a self-built Linux/macOS cgo
+build with libsqlite3, or use the Rust binary or Python.
+Existing databases are integrity-checked before any write, a backup copy
+(`<db>.bak-YYYYMMDD-HHMMSS`) is taken before any schema
+change, and schema setup and saves run in transactions.
+A pure Go/Rust SQLite file-format writer is deliberately
+not implemented: without reimplementing B-tree/freelist
+maintenance, WAL/journal handling, and libsqlite3-
+compatible locking, it could corrupt a shared store
+written concurrently by other processes.
+
+A Rust standalone binary is also available for the same four
+platforms (`saba-rust-linux-amd64`, `saba-rust-linux-arm64`,
+`saba-rust-windows-amd64.exe`, and `saba-rust-darwin-arm64`).
+It combines the compiler and the Rust runtime
+(dry-run plus real Discord connection) in one binary and covers
+the same CLI commands, including `sync` / `lsp` / `recompile` /
+`voice-sidecar` / `migrate-store` / `reference` /
+`import-store` / `--watch`. The generated IR is byte-identical
+to the Python and Go builds. The Rust voice sidecar provides
+the transfer layer, speaker list, transcription, recording
+deletion, and status checks, plus voice-channel join/leave/move,
+playback (queue, pause, loop, and volume), text-to-speech,
+recording, and stage voice channels. Its DAVE core (MLS
+ciphersuite 2, TreeKEM, Welcome/commit handling, frame
+encryption, and the voice-gateway session state machine) and
+voice transport (main Gateway, voice gateway WebSocket v8,
+UDP/RTP, Opus, transport encryption preferring
+`aead_aes256_gcm_rtpsize` with `aead_xchacha20_poly1305_rtpsize`
+also supported, DAVE op 21-31, and resume on disconnect) are
+wired up and covered by RFC test vectors and mock Gateway/UDP
+integration tests; real-Discord interoperability is unverified.
+Normal voice-channel video is available through
+`start_video "video/clip.mp4"` / `stop_video` in the Rust
+sidecar: it declares video in the voice-gateway Identify, uses
+the Ready video/RTX SSRCs, declares H264 in Select Protocol,
+sends op 12 and main-gateway op 4 `self_video`, and streams
+ffmpeg-converted H264 Annex B over RTP (single-NAL/FU-A, with
+DAVE frame encryption when required), verified against mock
+Gateway/UDP only. The dedicated Go Live screen-sharing stream
+connection remains out of scope, Discord may restrict bot
+video, and real-Discord display is unverified. Python/Go
+sidecars return an explicit error for video operations. The
+sidecar main Gateway also resumes (op 6) after disconnects. The hand-written P-256 arithmetic is
+not constant-time and is meant for per-call ephemeral keys only.
+On a real connection it also generates/processes media files
+(PNG/BMP/GIF/JPEG/WebP read/write with in-tree codecs;
+baseline, extended sequential, progressive, and lossless
+predictive JPEG (Huffman, including spectral selection,
+successive approximation, restart markers, predictors 1-7,
+and point transform; 2-16 bit precision including 12-bit,
+converted to 8-bit) and both lossless (VP8L) and lossy (VP8
+keyframe, including loop filtering and ALPH) WebP decoding
+and encoding (the smaller of lossless/lossy is chosen, alpha
+is kept in ALPH) are supported, while arithmetic-coded and
+hierarchical JPEG return explicit errors. GIF/WebP animation
+frames, delays, and loop counts are kept through processing,
+and `make_image` / `frame_image` draw text with an embedded
+bitmap font covering ASCII, kanji up to JIS level 2, color
+emoji, and composite emoji (ZWJ sequences, flags, skin tones,
+keycaps, and more)), runs
+allowlisted `run_external` commands without a shell, and sends
+Components V2 layouts.
+
+### Python package
+
+The full CLI requires Python 3.11 or later. Check it first:
 
 Windows (PowerShell or Command Prompt):
 
@@ -1025,7 +1134,28 @@ and similar Discord operations) stops recompilation with a
 Japanese error explaining the cause and the next step; it is never
 silently dropped, and the Python version runs that code as-is. The
 generated project's own `README.md` explains how to run it. See
-[IR.md](IR.md) for the format and coverage.
+[IR.md](IR.md) for the format and coverage. Numbers use one
+canonical notation in every runtime (the same shape as
+JavaScript's `String(number)` / `JSON.stringify(number)`):
+integral values have no decimal point (`1.0` is written `1`),
+`-0` is `0`, and exponent notation is used only for magnitudes
+of `1e21` or more, or below `1e-6` (for example `1e+21` and
+`1.5e-7`, while `0.00001` stays in fixed notation). This applies
+to `to_text`, dry-run action JSON (including dictionary key
+order), store/history/session/reminder saved values, HTTP `json`
+bodies and numeric header/query values, Discord payloads, the
+voice sidecar HTTP protocol, LSP messages, and JSON logs, in
+every runtime (Python, Node.js, TypeScript, Go, C#, Java, and
+Rust). Saba numbers are IEEE 754 binary64 in every runtime:
+integers beyond `9007199254740991` (`2^53 - 1`) round to the
+nearest binary64 value when they become execution values (for
+example `9007199254740993` becomes `9007199254740992`), so keep
+Discord IDs and similar large integers as strings. The IR file
+itself keeps its existing notation (`1.0` stays `1.0`) so
+generated IR remains byte-identical across compilers, and
+import-store/migrate-store keep the saved integer text while
+transferring files (reading such a value as a Saba number rounds
+it as above). LSP request IDs are also kept exact.
 
 ```bash
 saba compile examples/ir-bot.saba --out ir-bot.ir.json
@@ -1136,7 +1266,10 @@ saba doctor bot.saba
 ## Out of scope and unverified areas
 
 Intentionally out of scope: arbitrary file read/write, direct
-async syntax, classes, URL playback, and Go Live screen sharing,
+async syntax, classes, URL playback, and the dedicated Go Live
+screen-sharing stream connection (normal voice-channel video via
+`start_video` / `stop_video` in the Rust sidecar is supported,
+mock-verified only),
 along with raw Gateway events and hybrid commands. These are the
 7 unsupported items of the 140-item coverage table; the other 133
 are supported.
@@ -1155,7 +1288,17 @@ issues found there. Not yet verified on a real connection: another
 prototype's connection, voice playback / text-to-speech /
 recording, persistent components after a restart, Components V2,
 and modal file uploads. Those are verified up to the fake Discord
-environment, dry-run, and unit tests.
+environment, dry-run, and unit tests. The Unreleased Rust
+standalone work is likewise unverified against real Discord:
+DAVE-required calls, normal voice-channel video, media file
+generation/processing, `run_external`, and Components V2
+sending are covered by RFC test vectors, mock Gateway/UDP/HTTP
+tests, and generated-file checks only. Unsupported with
+explicit errors: DAVE and video in the Go sidecar (use the
+Rust or Python sidecar), video in the Python sidecar,
+arithmetic-coded and hierarchical JPEG in the Rust media
+codecs, and a pure Go/Rust SQLite file-format writer
+(deliberately not implemented; see the standalone section).
 
 Plans are in [ROADMAP.md](ROADMAP.md) and the design in
 [ARCHITECTURE.md](ARCHITECTURE.md).
@@ -1188,7 +1331,12 @@ Windows, use `py scripts/dev.py check` instead of `python3`.
   is an optional dependency for real connections only.
 - CI (`.github/workflows/ci.yml`) runs the tests and checks every
   example on Python 3.11–3.14 (Ubuntu), Windows (3.12), and macOS
-  (3.12), plus the VS Code extension and VSIX build.
+  (3.12), plus the audit and the Go / TypeScript / C# / Java /
+  Rust runtime checks. When `runtimes/rust/` or the build
+  definitions change, it also builds and smoke-tests the Rust
+  standalone binary on four platforms (linux/amd64, linux/arm64,
+  windows/amd64, darwin/arm64) through the reusable workflow
+  shared with releases.
 - The fake-Discord test API (`FakeDiscord`) can dispatch messages,
   commands, component presses, and events, advance time, and
   inspect replies, store writes, and moderation actions without a

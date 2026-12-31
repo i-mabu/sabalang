@@ -2,8 +2,302 @@
 
 ## [Unreleased]
 
+- 🧪 Rust単体バイナリのCI（4プラットフォーム）で、ffmpegが無い
+  ランナーでは録音テストが、Windowsでは`/bin/cat`・`/bin/sh`前提の
+  `run_external`テストが落ちていた問題を直した。ffmpegが無い環境では
+  録音区間だけを省略し（再生・映像と同じ扱い）、`run_external`区間は
+  Unix以外で省略する。CIとReleaseの共通定義ではテスト前にffmpegを
+  用意し、録音区間も実際に検証する。あわせて、Windowsでも
+  SQLite書き込みに対応したのに `import-store` だけUnix限定の
+  まま残っていたため、Windowsでもコンパイル・書き込みできる
+  ようにした
+
 - docs・CONTRIBUTING・SECURITY等へ説明画像と流れ図を追加しました。
 - READMEへ生成バナー画像を追加しました。
+
+- 🧩 Node/TypeScript/C#/Java実行系の新IR残差をそろえた。
+  Components V2 `layout` の評価と実送信・編集、メディア
+  組み込み5件、`run_external`、`replace_dict` /
+  `apply_dictionary`、型付きdry-runダミーと選択・モーダル
+  文脈、`join(null)`、リスト・レコードの文字化、
+  ブロックスコープ、`emoji_mention`、HTTP payload短縮形、
+  C#の正準JSON非BMP絵文字をPython参照実装へ合わせた。
+  メディア実処理はNode/TypeScript/C#がPNG中心（他形式は
+  明示エラー）、JavaがImageIO対応形式（WebP出力は明示
+  エラー）で、実Discord目視は未実施
+
+- 🔐 依存関係の監査を広げた。Rust依存を互換範囲で更新し
+  （ureq 3.6.1、serde_json 1.0.158等、実接続・単体バイナリ
+  両ロック）、単体バイナリ側の `Cargo.lock` をDependabotと
+  CIの `cargo audit` の対象へ加え、TypeScript実行系の
+  `npm audit` もCIでmoderate以上を失敗させるようにした。
+  既知のmoderate 2件（Pillow 13.0.0のCVE-2026-137940と
+  PyNaCl 1.5.0のCVE-2025-69277）は2026-12-31に再確認し、
+  前者は修正版13.1.0が未公開、後者はdiscord.py[voice]の
+  PyNaCl<1.6上限と両立しないため固定を継続する。対象API
+  （ImageMath、ed25519点検証）を使い始めたらテストで
+  止まるようにした
+
+- 🖼️ Rust単体バイナリのメディア対応を広げた。JPEGは
+  ロスレス予測（SOF3、予測子1〜7・ポイント変換・
+  リスタート時の予測リセット・任意の標本化率、ffmpeg等の
+  精度9・可逆色変換RGB形式含む）と精度2〜16bit
+  （12bitの逐次・プログレッシブDCTとロスレスを8bitへ
+  換算）の復号に対応した。算術符号（SOF9〜11）と階層型
+  （SOF5〜7・13〜15）は、統計モデルと差分フレームの
+  検証用符号化器が手元になく誤復号を避けるため、理由を
+  示す明示エラーのままにした。WebPはロッシー符号化
+  （VP8キーフレーム、ブール算術符号・順DCT/WHT・
+  16x16/8x8予測モード選択、alphaはALPHでロスレス保持）
+  に対応し、出力時はロスレスVP8LとロッシーVP8の小さい方を
+  自動で選ぶ（アニメーションはフレームごと）。平坦な絵は
+  ロスレスのまま完全一致し、写真的な絵はロッシーで
+  小さくなる。make_image・frame_imageの文字は複合絵文字
+  （ZWJ連結・国旗・肌色・キーキャップ・タグ国旗等、
+  Noto Color EmojiのGSUB合字表から約4,000シーケンスを
+  埋め込みフォントへ追加）を最長一致で1セルに合成して
+  描画するようになった。検証はffmpeg・Pillow（libwebp）
+  との相互運用と単体テストで行い、実Discord目視は未実施
+
+- 💾 SQLite storeの書き込みを安全化し、対応OSを広げた。
+  Rust単体バイナリはWindowsでも `winsqlite3.dll` を動的に
+  読み込んでSQLiteへ書けるようになり（Linux/macOSは従来どおり
+  システムのlibsqlite3）、Go版のcgoビルドはmacOS
+  （libsqlite3.dylib）でも書き込めるようになった。既存DBは
+  書き込む前に `PRAGMA integrity_check` で整合性を確かめ、
+  壊れていれば上書きせず明示エラーで止める。表・列・索引を
+  足すなど既存DBの形を変える場合だけ、先に `VACUUM INTO` で
+  `<DB>.bak-YYYYMMDD-HHMMSS` へ退避コピーを取り、表の用意と
+  保存・履歴追記・リマインダー完了は取引で行う。純Go/Rustの
+  SQLiteファイル形式writerは、B-tree・freelist・
+  WAL/journal・libsqlite3互換ロックまで再現しないと共有
+  storeを他プロセスと同時に書くときに既存DBを壊す恐れが
+  あるため、意図的に実装せず、書き込みは本物のlibsqlite3に
+  任せる（読み取りとJSON storeへの移行は純Go/Rustのまま）
+
+- 🔊 Rust単体バイナリの音声サイドカーへ音声トランスポートを
+  配線し、DAVE必須の通話へも参加できるようにした。本体
+  Gateway（op4・VOICE_STATE/SERVER_UPDATE・再接続）、音声
+  Gateway v8（Identifyで `max_dave_protocol_version=1` 申告・
+  Ready・Select Protocol・Session Description・Heartbeat・
+  Speaking・DAVE op 21〜31・切断時resume）、UDP IP
+  discovery、RTP＋転送暗号化（`aead_aes256_gcm_rtpsize`
+  優先、`aead_xchacha20_poly1305_rtpsize` は自前実装で公式
+  テストベクタ検証）、DAVEフレーム暗号化との配線（送信・
+  受信とも。無音パケット素通し、平文フレームは録音へ混ぜ
+  ない）までを担う。VC参加・退出・移動・受信有無切替、
+  再生キュー・一時停止・再開・停止・ループ・音量、読み上げ
+  （TTS）、録音（WAV）・文字起こし・録音削除、ステージVC
+  （発言者への昇格を試み、権限不足は明示エラー）、状態確認
+  （参加者一覧付き）と playback_end / recording_end /
+  transcription イベントもPython版・Go版と同じ形で使える。
+  DAVEフレームはOpus/VP8/VP9に加えH264/H265（Annex Bの
+  NAL単位）・AV1（OBU列）の非暗号化範囲にも対応する。
+  検証はモックGateway/UDPの統合テスト（平文・DAVE・
+  ステージ・resume）と公式暗号テストベクタで行い、
+  実Discord確認は未実施
+- 📹 映像操作 `start_video` / `stop_video` を追加した。
+  Botフォルダ内の動画ファイル（mp4・mov・webm・mkv、
+  URL・絶対パス・`..` 不可、`loop` オプション、`permission
+  stream` 必須）を通常VCのカメラ映像として送る。voice状態に
+  `streaming` / `stream` を追加し、全実行系の正規化・
+  dry-run・偽Discordで同じ遷移にした。Rust単体版
+  サイドカーは音声Gateway Identifyの映像申告、Readyの
+  映像SSRC/RTX SSRC、Select ProtocolのH264申告、op 12、
+  本体Gateway op 4の `self_video`、ffmpeg変換したH264
+  Annex BのRTP送信（単一NAL/FU-A、DAVE必須時はフレーム
+  暗号化）まで実装し、モックGateway/UDPで検証した。
+  Python版・Go版サイドカーでは明示エラー（503）にする。
+  Go Live専用の別ストリーム接続は対象外で、Discord側の
+  Bot映像制限と実Discord表示は未確認
+- 🔁 Rust版・Go版サイドカーの本体Gatewayへresumeを実装した。
+  READYの `session_id` / `resume_gateway_url` と連番を保持し、
+  切断時はop 6 Resume、op 7はresume前提で閉じ、op 9の
+  resumable偽とclose 4007/4009ではセッションを捨てて
+  Identifyし直す。heartbeat ACKなしの接続は閉じて
+  再接続し、バックオフへjitterを付けた。Go版は音声Gateway
+  resume（op 7）も実装し、DAVE必須通話の503案内に
+  Rust単体版 `saba-rust voice-sidecar` を追加した
+  （Go版DAVE本体は未実装のまま）
+- 🧪 Rust単体バイナリの4プラットフォーム
+  （linux/amd64・linux/arm64・windows/amd64・darwin/arm64）
+  確認を、タグpush時だけでなくCI（push/PR）でも回すようにした。
+  Releaseと共通のreusable workflow
+  （`.github/workflows/rust-binaries.yml`）で各OSランナーの
+  ネイティブテスト・releaseビルド・実機smoke
+  （`--version`・`check`・dry-run）を行い、CIでは
+  `runtimes/rust/` 配下かビルド定義が変わったときだけ実行して
+  成果物は残さない。依存クレートの取得はキャッシュするが、
+  `target` はキャッシュせずリリース成果物へ古い生成物を
+  混ぜない。手動実行（workflow_dispatch）でも確認できる
+- 🔢 数値のJSON表記・文字列化を実行系間でそろえた。正準表記は
+  JavaScriptの `String(number)` /
+  `JSON.stringify(number)` と同じ形で、整数値は小数点なし
+  （`1.0` は `1`）、`-0` は `0`、指数表記は絶対値が
+  `1e21` 以上か `1e-6` 未満のときだけ使う（`1e+21` /
+  `1.5e-7`、`0.00001` は固定表記）。Python版が
+  dry-runアクション・store保存値等へ `1.0` / `180.0` /
+  `1e-05` と書いていた差と、Go/Rust版の `to_text` の
+  指数表記の差（`1e-05` / `0.0000001`）を解消し、
+  `to_text`・dry-runアクションJSON・store／履歴／
+  セッション／reminder保存値・HTTP `json` 本文・
+  Discord payload・import-store／migrate-store保存値を
+  Python／Go／Rustで同じ表記にした。有限でない数値は
+  JSONでは `null`。IRファイル自体は従来表記を保ち生成IRの
+  バイト一致は変わらない。`scripts/dry_run_parity.py` は
+  数値表記を吸収せず生JSONテキストで厳密比較する
+- 🔢 数値表記の残差も統一した。内部プロトコル
+  （音声サイドカーHTTP・VOICEVOX `audio_query` 再送・
+  TTSコマンドの `{rate}`・LSP・JSONログ）とHTTP数値
+  ヘッダー・クエリ値、Java／C#実行系の `to_text`・JSON
+  書き出し、Rust版Discord payload
+  （serde_json経由で `1e-6` / `1e+20` へずれていた分）も
+  正準表記にした。Go版dry-runはIR・store・HTTP応答JSONの
+  辞書キー順を保つようになり、Python／Rustとキー順まで
+  一致する（parity確認も生テキスト厳密比較へ変更）。
+  Sabaの数値は全実行系でIEEE 754倍精度とし、
+  `9007199254740991`（`2^53 - 1`）を超える整数は実行値に
+  なるときに最も近い倍精度へ丸める（Python版の任意精度整数
+  保持を解消。大きなIDは文字列で持つ）。IRファイル自体は
+  バイト一致優先で従来表記を保ち、import-store／
+  migrate-storeのファイル移行中とLSPリクエストIDは
+  整数表記を正確に保つ（実行値として読むと丸める）
+- 🔐 Rust単体バイナリへDAVE（Discord音声E2EE）のコアを実装した。
+  MLS 1.0 ciphersuite 2（P-256 ECDH/ECDSA・AES-128-GCM・
+  SHA-256、HPKE、TreeKEM、external_senders・Add/Remove提案・
+  PublicMessage・Welcome/Commit処理）、フレーム暗号化
+  （切り詰めタグ・ULEB128 nonce・非暗号化範囲・supplemental
+  data、Opus/VP8/VP9、無音パケット素通し、nonce再使用拒否、
+  epoch authenticator表示）、音声ゲートウェイop 21〜31の
+  セッション状態機械（pending commit・transition・旧epoch鍵の
+  10秒保持・不正Commit/Welcome時のop 31とリセット）までを
+  純Rustで担う。依存は増やさず、rustls経由で既にあるringを
+  直接依存化してSHA-256/HMAC/AES-GCM/乱数に使う。P-256演算は
+  自前実装で定数時間ではなく、通話ごとの使い捨て鍵前提。
+  検証はRFC 9180/9420系テストベクタとモックゲートウェイの
+  単体テストで行い、実Discord確認は未実施。音声トランスポート
+  への配線は上記のとおり別途実施した。
+  KeyRatchet導出式・送信nonce開始値・GroupInfo暗号化のAAD・
+  full nonceのバイト順・ProposalRef revoke形式は実相互運用で
+  要確認
+
+- 🔧 Python版・Go単体版のIR dry-runをRust単体版へそろえた。
+  必須オプションは宣言した型どおりのダミー値（choices・
+  数値・真偽・チャンネル・ロール・メンバー・添付等）になり、
+  ボタン／選択ハンドラへ `selected_count`・`selected_items`・
+  `selected_ids` も渡る。モーダル送信値は項目の種類どおり
+  （選択・ユーザー／ロール／チャンネル／mentionable選択・
+  ファイル、`_values` 一覧付き）になる。欠けた一覧
+  プロパティの `join` は空文字、レコードの文字列化は
+  他実行系と同じ `[object Object]` にした。examples全25件で
+  Python／Go／Rustのdry-runアクション列が一致することを
+  `scripts/dry_run_parity.py` で確認できる
+
+- 📦 Rust単体バイナリを追加した。コンパイラ
+  （lexer・parser・checker・IR生成）をRustへ移植し、既存の
+  Rust実行系（dry-run＋Discord実接続）と同一バイナリ
+  （`runtimes/rust/standalone/`）に統合したため、Pythonなしで
+  `saba check` / `saba compile` / `saba run` ができる。
+  `new`・`format`・`test`・`doctor`・`sync`・`lsp`・
+  `recompile`・`voice-sidecar`・`migrate-store`・
+  `reference`・`import-store`・`--watch` も単体化した。
+  examples全25件とnightcalm 5体で生成IRがPython版と
+  バイト一致する。音声サイドカーは転送層・話者一覧・
+  文字起こし・録音削除・状態確認に加え、上記のとおり
+  音声トランスポート配線でVC参加・再生・録音も担う。リリース時はGo版と同じ
+  4プラットフォーム（linux/amd64・linux/arm64・
+  windows/amd64・darwin/arm64）分の
+  `saba-rust-<os>-<arch>` を各OSランナーでビルドして
+  GitHub Releaseへ添付し、SHA256SUMSへ含める。
+  生成コードのビルド警告も解消し、警告ゼロでビルドできる。
+  `test` は偽Discordのケース単位テストでexamples全208件が
+  成功し、コンパイラは割り当て削減でnightcalm 5体合計の
+  check・compileともGo単体版より速くなった。Rust実行系へ
+  メディア・外部実行・辞書置換等の組み込みとComponents V2
+  レイアウト評価も追加した。実接続ホスト側も実装し、
+  メディア実ファイル生成・加工（PNG・BMP・GIF・JPEG・WebPの
+  読み書きを自前コーデックで対応。JPEGはベースライン・
+  拡張逐次・プログレッシブDCT（スペクトル選択・逐次近似・
+  リスタートマーカー含む）の復号と符号化、WebPはロスレスVP8Lと
+  ロッシーVP8キーフレーム（セグメンテーション・ループ
+  フィルタ・ALPH含む）の復号に対応する（JPEGロスレス予測・
+  精度2〜16bitとWebPロッシー符号化は冒頭のとおり追加し、
+  算術符号・階層型JPEGだけ明示エラーのまま）。
+  GIF・WebPのアニメーションは全フレーム・遅延・ループを
+  加工・合成・額縁でも保持する。make_imageのtextと
+  frame_imageのtitle・authorはASCII・かな・JIS第二水準まで
+  の漢字・カラー絵文字を収めた埋め込みビットマップ
+  フォント（Noto Sans CJKとNoto Color Emoji由来、
+  SIL Open Font License 1.1）で描画する）、bot宣言
+  external_commandsの許可リストだけをシェルなし・
+  入出力上限・タイムアウト・最小環境変数で実行する
+  run_external、Components V2（container / text /
+  separator / section / thumbnail / gallery / action row）
+  のREST送信（編集・Webhook含む）に対応した。検証は
+  モックHTTPと生成ファイル確認で行い、実Discord目視は
+  未実施
+
+- ⚡ 単体バイナリのコンパイラ（`saba check` / `saba compile`）を
+  高速化した。字句解析がソース全文へ1文字ずつ触るたびに全文を
+  変換していた二乗の処理を文字位置表の使い回しへ変え、生成コードの
+  呼び出し規約とメソッド・組み込み呼び出しの直接実行、小さい
+  辞書・集合のmap確保回避、コンパイル中だけGC間隔を広げる調整で
+  割り当てを減らした。nightcalm 5体（約1.3万行）の合計で
+  check・compileともPython版より速くなり、生成IRは従来どおり
+  Python版とバイト一致する
+
+- 📦 単体バイナリへ完全移行した。`.saba` → IRのコンパイラ
+  （lexer・parser・checker・IR生成）をGoへ移植し、既存Go実行系と
+  同一バイナリに統合したため、Pythonなしで
+  `saba check` / `saba compile` / `saba run`
+  （dry-run＋Discord実接続）ができる。リリース時は単体バイナリ
+  （`saba-<os>-<arch>`、静的リンク、4プラットフォーム）を
+  GitHub Releaseへ添付し、SHA256SUMSへ含める。examples全件で
+  Python版とIRがバイト一致し、エラー文面も一致することをCIで
+  確認する。`new`・`test`・`doctor`・`sync`・`format`・`lsp`・
+  `recompile`・音声サイドカー（localhost限定・bearer必須。
+  Go版サイドカーのDAVE・映像は未実装で、DAVE必須の通話と
+  映像ではRust単体版かPython版サイドカーが必要）も
+  単体バイナリへ移植し、`run --dry-run` の表示もPython版へ
+  寄せた。`reference`・`import-store`・`--watch`
+  ホットリロードも単体バイナリへ移植した。SQLite storeは単体バイナリ（cgo無効）でも純Goの
+  読み取り専用パーサで読め、`saba migrate-store` で元DBを
+  変更せずJSON storeへ移行できる。書き込みはLinux/macOS・cgo・
+  libsqlite3ありの自前ビルドだけ（配布するGo単体バイナリは
+  cgo無効のため書き込みは明示エラー。純Go書き込みはWAL・索引・
+  共有ロックまで再現しないと既存DBを壊す恐れがあるため
+  入れていない）
+
+- 📦 IR対応範囲を拡大し、Components V2レイアウト・外部
+  コマンド宣言と実行・メディア組み込みをPython版IR VMと
+  Go単体バイナリで扱えるようにした。あわせてGo版
+  `saba test` の偽Discord状態（履歴・リアクション・権限
+  上書き・作成系レコード等）とHTTPスタブ応答をPython版へ
+  寄せ、examples全208ケースが両版で成功するようにした。
+  他言語実行系（Node/TypeScript/C#/Java/Rust）の新IR対応は
+  残件
+
+- 📦 単体バイナリ版音声サイドカーへDiscord音声接続を実装した。
+  本体GatewayのVoice State Update、音声Gateway v8
+  （Identify / Ready / Select Protocol / Session
+  Description / Heartbeat / Speaking）、UDP IP discovery、
+  RTP＋転送暗号化（`aead_aes256_gcm_rtpsize` 優先、
+  `aead_xchacha20_poly1305_rtpsize` 必須対応。XChaCha20-
+  Poly1305は標準ライブラリに無いため自前実装し公式
+  テストベクタで検証）、ffmpeg経由のOpus再生
+  （キュー・一時停止・ループ）と受信OpusのWAV録音までを
+  Go標準ライブラリだけで担う。ただしDAVE（MLSによる
+  E2EE）は未実装で、E2EE必須の通話では `join_voice` が
+  Python版サイドカー（discord.py＋davey）への案内付き
+  明示エラー（503）になる。検証はモックGateway/UDPの
+  単体テストで行い、実Discord確認は未実施
+
+- 📦 PUBLISHING.mdのVS Codeマーケットプレイス節を、PAT前提から
+  Trusted Publishing（OIDC）方式へ整合させた
+
+- 📦 PyPI公開（0.37.1）に伴い、README・GETTING_STARTED（英日）の
+  導入案内を `pipx install "sabalang[discord]"` 形式へ切り替えた
+  （git URL形式は開発版向けの注記として残した）
 
 ### 追加
 

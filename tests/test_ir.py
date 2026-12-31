@@ -102,7 +102,8 @@ class IrTest(unittest.TestCase):
         with self.assertRaises(SabaError):
             IrVm(ir)
 
-    def test_ir_unsupported_is_japanese_error(self):
+    def test_ir_layout_compiles_and_evaluates(self):
+        # 💡 Components V2 layoutはIRへ保持して評価できる
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "x.saba"
             src.write_text(
@@ -110,16 +111,19 @@ class IrTest(unittest.TestCase):
                 'command pick {\n'
                 '  description "選ぶ"\n'
                 '  reply {\n'
-                '    content "選んでください"\n'
                 '    layout {\n'
                 '      text "見出し"\n'
                 '    }\n'
                 '  }\n'
                 '}\n',
                 encoding="utf-8")
-            with self.assertRaises(SabaError) as exc:
-                compile_program(load_program(str(src)))
-            self.assertIn("中間表現", str(exc.exception))
+            ir = compile_program(load_program(str(src)))
+            vm = IrVm(ir)
+            vm.run_command("pick", {}, CTX)
+            layout = vm.actions[-1]["layout"]
+            self.assertEqual(layout["items"][0]["kind"], "text")
+            self.assertEqual(
+                layout["items"][0]["content"], "見出し")
 
     def test_ir_v4_select_poll_and_reference(self):
         ir = _ir("ir-bot.saba")

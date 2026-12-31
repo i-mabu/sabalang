@@ -1,35 +1,202 @@
-# 📌 SabaLang Go実行系
+# 📌 SabaLang単体バイナリ（Go）
 
-`.saba` をコンパイルした中間表現（IR、形式 `sabalang-ir`、対応版
-1・2・3・4・5）を読み、dry-run実行とDiscordへの実接続を行う
-Go実行系です。未知の版・形式は日本語エラーで拒否します。
+`.saba` の検査（check）・IRへのコンパイル（compile）・
+実行（run: dry-runとDiscord実接続）を1つのバイナリで担う
+Go実装です。Pythonなどの実行環境は要りません。リリースでは
+`saba-<os>-<arch>`（linux/amd64・linux/arm64・windows/amd64・
+darwin/arm64、静的リンク）として配布します。
+
+コンパイラ部品（lexer・parser・checker・IR生成）はPython版
+（`src/sabalang/`）から移植したもので、生成コード
+（`compiler_gen_*.go`）は `gen/compiler_gen.py` で再生成します。
+examples全件でPython版とIRがバイト一致すること、エラー文面が
+一致することをCIで確認しています。実行系は中間表現（IR、形式
+`sabalang-ir`、対応版1・2・3・4・5）を読み、未知の版・形式は
+日本語エラーで拒否します。
 
 Goモジュール依存は追加しません（`go.mod` に依存なし）。
 Discord Gateway（WebSocket over TLS、RFC6455クライアントを
 自前実装）とREST APIは標準ライブラリで完結します。
-SQLite storeだけは、Linux・cgo有効時にシステムの
-libsqlite3.so.0をcgoで使います（新規モジュール依存なし）。
-cgo無効・非Linux・libsqlite3不在ではSQLite指定時に明示
-エラーとなり、JSONへ黙って切り替えません。
+SQLite storeへの書き込みだけは、Linux/macOS・cgo有効時に
+システムのlibsqlite3（Linuxはlibsqlite3.so.0、macOSは
+libsqlite3.dylib）をcgo経由でdlopenして使います（新規
+モジュール依存なし）。単体バイナリ（cgo無効）・Windows等では、既存の
+SQLite storeは純Goの読み取り専用パーサ（ヘッダ・表B-tree・
+overflowページ・レコード解析）で読めますが、書き込みは
+明示エラーとなり、JSONへ黙って切り替えません。既存DBを
+単体バイナリで使い続ける場合は、下記の `migrate-store` で
+JSON storeへ移行してください。純Goの書き込み互換は実装して
+いません。WAL（-wal / -shm）・B-tree再配置・overflow・
+主キーと履歴／reminder用索引の維持、共有storeを複数Botで
+同時に書く場合のlibsqlite3互換ロックと取引まで再現しない
+と、同じファイルにある履歴・reminder・共有スキーマを壊す
+恐れがあるためです。SQLiteへ書き込み続けたい場合は、
+Linux/macOSでcgo有効・libsqlite3ありのビルド（下記）、
+Rust単体バイナリ（Windowsではwinsqlite3.dllを使う）か
+Python版を使ってください。書き込み経路では、既存DBを開く
+ときに `PRAGMA integrity_check` で整合性を確かめ、壊れて
+いれば上書きせず明示エラーで止めます。表・列・索引を足す
+など既存DBの形を変える場合だけ、先に `VACUUM INTO` で
+`<DB>.bak-YYYYMMDD-HHMMSS` へ退避コピーを取り、表の用意と
+保存は取引（BEGIN IMMEDIATE〜COMMIT）で行います。
 
 ## 💡 使い方
 
 ```bash
-# IRへコンパイルする
-PYTHONPATH=src python3 -m sabalang.cli compile examples/ir-bot.saba \
-  --out /tmp/ir-bot.ir.json
-
-# dry-run実行（標準出力はUTF-8のJSON1行、Python版と一致）
-cd runtimes/go
-go run . /tmp/ir-bot.ir.json --dry-run
+# 検査・コンパイル・dry-run（Python不要）
+saba check examples/ping.saba
+saba compile examples/ping.saba --out /tmp/ping.ir.json
+saba run examples/ping.saba --dry-run
 
 # 実接続（トークンは環境変数で渡す。終了はCtrl+C）
-DISCORD_TOKEN=... go run . /tmp/ir-bot.ir.json
+DISCORD_TOKEN=... saba run examples/ping.saba
 
-# 単体バイナリにする場合
-go build -o saba-vm-go .
-DISCORD_TOKEN=... ./saba-vm-go /tmp/ir-bot.ir.json
+# IRファイルの実行（従来形式も使える）
+saba run /tmp/ping.ir.json --dry-run
+saba /tmp/ping.ir.json --dry-run
+
+# 手元で単体バイナリにする場合
+cd runtimes/go
+CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o saba .
 ```
+
+`new`・`test`・`doctor`・`sync`・`format`・`lsp`・
+`reference`・`import-store` も単体バイナリで使えます
+（表示・終了コードはPython版にそろえています。
+`doctor` のPython/discord.py項目は単体バイナリ向けに
+読み替えています）。全サブコマンドが単体バイナリで
+完結します。
+
+`reference [名前] [--kind <分類>]` は組み込み・宣言・
+文・イベント・権限などの目録を検索します（引数なしでは
+分類の一覧）。`import-store <file.saba> --from <移行元>`
+は既存JSON / CSV / SQLiteからstoreへ取り込みます
+（`--store` / `--shared-store` / `--table` / `--scope` /
+`--field` / `--id-column` / `--value-column` /
+`--overwrite` / `--dry-run` 対応、移行元SQLiteは
+読み取り専用で開きます）。保存先はSQLiteのため、
+書き込みにはLinux/macOS・cgo有効・libsqlite3ありのビルドが
+必要です（`--dry-run` の検査と件数表示はJSON / CSV
+移行元ならどのビルドでも使えます）。
+
+実接続時の `saba run <file.saba> --watch` は
+ホットリロードです。入口とimport先の `.saba` を
+1秒ごとに確かめ、検査を通った版だけを採用して
+コマンド登録・schedule・reminderを張り直します
+（storeの状態は引き継ぎます）。壊れた版は採用せず
+前の版で動き続けます。intents・sharding・
+voice_recording・guild_leave の変更は採用せず、
+再起動を案内します。dry-runとIRファイルでは
+使えません。
+
+## 💡 SQLite storeの移行とcgoビルド
+
+既存のSQLite store（`.db` / `.sqlite` / `.sqlite3`）は、
+元DBを変更せずにJSON storeへ移行できます。
+
+```bash
+# Botを停止してから移行する（元DBは読み取り専用で開く）
+saba migrate-store store.db --out store.json
+# 共有storeも使っている場合は同じように移行する
+saba migrate-store shared.db --out shared.json
+# 保存先をJSONへ切り替えて起動する
+SABA_IR_STORE_PATH=store.json SABA_SHARED_STORE_PATH=shared.json \
+  saba run bot.saba
+```
+
+- 移行対象は `sabalang_store` 表の全行です。global /
+  guild / member / env_override をJSON storeの区分へ
+  変換し、値はJSONとして精度を落とさずに移します。
+  未知のscopeやJSONでない値は、黙って落とさず明示
+  エラーになります。
+- 同じファイルにある履歴（`sabalang_history`）・
+  reminder（`sabalang_reminders`）・共有スキーマ
+  （`sabalang_shared_schema`）は移行されません。件数が
+  ある場合は警告を出すので、必要な場合は元DBを残して
+  ください。
+- `-wal` / `-journal` に未反映分がある間は、古い内容で
+  移行・読み取りしないよう明示エラーになります。Botを
+  停止してcheckpoint（WALを本体へ反映）してから再実行
+  してください。
+- 移行先が既にある場合は `--force` なしでは上書き
+  しません。移行先は権限0600で原子的に書きます。
+- 読み取り専用パーサはUTF-8・rowid表だけに対応します。
+  UTF-16やWITHOUT ROWIDのDB、壊れたDBは明示エラーに
+  なります。
+
+SQLiteへ書き込み続ける場合は、Linux/macOSでcgo有効の
+ビルドを使います。libsqlite3はdlopenで読むため、開発
+パッケージ（libsqlite3-dev等）は不要で、実行環境に
+libsqlite3.so.0（macOSはlibsqlite3.dylib）があれば
+動きます。ビルドにはgcc（macOSはXcode Command Line
+Tools）が必要です。
+
+```bash
+cd runtimes/go
+make build          # cgo無効の単体バイナリ（saba）
+make build-sqlite   # cgo有効・SQLite書き込み可（saba-sqlite）
+make test           # cgo無効でvet相当＋テスト
+make test-sqlite    # cgo有効でテスト（SQLite往復含む）
+```
+
+CIへ足す場合は、既存のgo-runtimeジョブへ次のような
+ステップを追加してください（cgo有効テストとSQLite
+ビルドの確認。libsqlite3.so.0はubuntuランナーに標準で
+入っています）。
+
+```yaml
+      - name: go test with cgo (SQLite store)
+        working-directory: runtimes/go
+        run: |
+          CGO_ENABLED=1 go vet ./...
+          CGO_ENABLED=1 go test ./...
+          CGO_ENABLED=1 go build -trimpath -o /tmp/saba-sqlite .
+```
+
+再コンパイル（`saba recompile <file.saba> --to <言語>
+--out <フォルダ> [--force]`）は単体バイナリでも使えます。
+対象は python / node / typescript / go / csharp / java /
+rust（別名可）で、生成物はPython版と一致します。
+他言語実行系のテンプレートはバイナリへ埋め込み済み
+（`gen/recompile_templates.py` で再生成）で、Go対象は
+バイナリ自身のソースを写します。環境変数
+`SABA_RUNTIMES_DIR` が有効な場合は、そのフォルダの
+テンプレートを優先します。
+
+音声サイドカー（`saba voice-sidecar [--host <host>]
+[--port <port>]`）も単体バイナリで起動できます。
+localhost限定・bearerトークン必須のHTTP JSONで、
+仕様は `VOICE_SIDECAR.md` と同じです。話者一覧
+（VOICEVOX互換 `SABA_TTS_URL`）・文字起こし（whisper互換
+`SABA_STT_URL` / `SABA_STT_COMMAND`）・録音削除・状態取得に
+加え、Discordの音声接続そのもの（VC参加・再生・録音）も
+Go標準ライブラリだけで実装しています。本体Gatewayの
+Voice State Update、音声Gateway v8（Identify / Ready /
+Select Protocol / Session Description / Heartbeat /
+Speaking）、UDP IP discovery、RTP＋転送暗号化
+（`aead_aes256_gcm_rtpsize` 優先、
+`aead_xchacha20_poly1305_rtpsize` 必須対応。XChaCha20-
+Poly1305は標準ライブラリに無いためRFC 8439とXChaCha
+ドラフトの仕様どおりに自前実装し、公式テストベクタで
+検証しています）、ffmpegによるOpus変換再生
+（20msフレーム送信・キュー・一時停止・ループ）と
+受信OpusのWAV録音までが到達範囲です。
+
+ただしDAVE（MLSによる音声E2EE）は未実装です。Discordは
+2026-03-01以降E2EE必須で、DAVE未対応の接続は音声
+Gatewayに拒否されます。その場合は `join_voice` の時点で、
+Rust単体版 `saba-rust voice-sidecar`、またはPython版
+サイドカー（discord.py＋davey）への案内付き明示エラー
+（503）になります。話者一覧・文字起こし・録音削除・
+状態取得はその場合も使えます。E2EE必須の通話で音声を
+使う場合はRust単体版かPython版のサイドカーを
+起動してください。本体Gatewayと音声Gatewayは切断時に
+resumeを試みます。映像操作（`start_video` /
+`stop_video`）はGo版では明示エラーです。DAVEを単体バイナリへ入れるには、
+MLS（RFC 9420）グループ鍵合意・TreeKEM・HPKE・
+外部送信者提案・epoch遷移と送信者ラチェットまでを
+自前実装するか、libdave（C++）へのcgo依存を入れる
+必要があり、どちらも現時点では入れていません。
 
 dry-runはPython版run_dry_runと同じ順序（ready、message、
 イベント系、commands、context、prefix、button/select、
@@ -84,9 +251,11 @@ storeの保存先ファイルは、ホストが環境変数
   日時組み込み（now / date_parts / format_datetime /
   add_days / weekday / duration_text 等）。append / push は
   リスト自体を返し、元のリストも更新されます。
-- IRへ変換できない構文（Components V2レイアウト、添付
-  ファイル、Discord操作の文など）はコンパイル時に
-  日本語エラーになります。Python版ではそのまま実行できます。
+- Components V2レイアウト・外部コマンド実行・メディア
+  組み込みは対応済みです（実Discordでの表示・送信の目視確認は
+  残件）。IRへ変換できない構文（Discord操作の文など）は
+  コンパイル時に日本語エラーになります。Python版では
+  そのまま実行できます。
 
 ## 💡 IR v5ホスト境界
 
@@ -108,13 +277,16 @@ storeの保存先ファイルは、ホストが環境変数
   clear_attachmentsに対応します。
 - 音声操作（join_voice / leave_voice / play / speak /
   pause_playback / resume_playback / stop_playback /
-  start_recording / stop_recording）に対応します。
+  start_recording / stop_recording / start_video /
+  stop_video）に対応します（映像送信はRust版サイドカー
+  だけ。Go版サイドカーでは明示エラー）。
   dry-runでは実接続せず、既存action記録の正規形
   （kind / name / args / options）で記録します。speakはIRの
   speech_max_chars / speech_on_exceed宣言、録音と
   join_voice listenはvoice_recording宣言が必須で、無い場合は
-  日本語エラーで止まります。実接続では共通音声サイドカー
-  （VOICEVOX / whisper / DAVE担当）へ委譲します。環境変数
+  日本語エラーで止まります。実接続では共通仕様の音声
+  サイドカー（Python／Go／Rust実装。DAVEはPython版と
+  Rust単体版だけ、映像はRust単体版だけ）へ委譲します。環境変数
   SABA_VOICE_SIDECAR_URL（localhostのURLのみ）と
   SABA_VOICE_SIDECAR_TOKEN（bearerトークン）の両方が必須で、
   未設定・外部ホスト指定・サイドカーの拒否・接続失敗は
@@ -192,12 +364,27 @@ Go実行系でもこの前提は変わりません。
   Python版かNode.js実行系を使ってください。
 - モーダルのselect / file_upload項目はIR v5のoptions等を
   反映します。実Discord表示の目視確認は残件です。
-- Components V2レイアウトはIR未対応です。音声接続そのものは
+- Components V2レイアウト・外部コマンド実行・メディア
+  組み込みは対応済みです（実Discordでのレイアウト表示と
+  画像送信の目視確認は残件）。音声接続そのものは
   実行系では持たず、共通音声サイドカーが担当します。
   サイドカーが無い環境では音声操作はエラーになります
   （黙って成功にはなりません）。文脈のvoice.connected等の
   状態反映は未対応です。
-- SQLiteはLinux・cgo・システムlibsqlite3.so.0が必要です。
+- SQLiteへの書き込みはLinux/macOS・cgo・システムの
+  libsqlite3が必要です。読み取りとJSON storeへの移行は純Goで担います
+  （書き込み互換を入れない理由は冒頭の説明を見てください）。
+  履歴・reminder・共有スキーマの移行は未対応です。
+- 音声サイドカーのDAVE（MLSによるE2EE）は未実装です。
+  E2EE必須の通話では `join_voice` が明示エラー（503）に
+  なり、Rust単体版 `saba-rust voice-sidecar`、または
+  Python版サイドカー（discord.py＋davey）が必要です。
+  VC参加・再生・録音の転送層（音声Gateway v8・UDP・RTP・
+  転送暗号化、本体Gateway・音声Gatewayのresume含む）と
+  話者一覧・文字起こし・録音削除・状態取得は実装済みで、
+  モックGateway/UDPの単体テストで確認しています。
+  実Discordでの目視確認は未実施です。映像送信は未対応で
+  明示エラーにします。
 - prefixコマンドで実行者権限の判定材料が取れない場合は
   安全側に倒して拒否します。Bot側権限の判定材料が不明な
   場合はPython版と同じく通します。

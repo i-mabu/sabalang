@@ -4,7 +4,7 @@
 1・2・3・4・5）を読み、dry-run実行とDiscordへの実接続を行う
 Rust実行系です。未知の版は日本語エラーで拒否します。
 
-構成は2つに分かれています。
+構成は3つに分かれています。
 
 - `main.rs`: VM本体。外部クレートなしで `rustc` だけでビルド
   できるdry-run専用単体。JSONの読み書きも自前です。
@@ -15,6 +15,11 @@ Rust実行系です。未知の版は日本語エラーで拒否します。
   tungstenite（rustls）・ureq・serde_json・rustls（ring）の
   最小構成で、版は `discord/Cargo.lock` で固定します。
   serenityのような大きな依存は使いません。
+- `standalone/`: コンパイラ（.saba→IR）と実行系を1つに
+  まとめた単体バイナリ `saba`。check / compile / run を
+  はじめ全CLIに対応し、生成IRはPython版・Go版と
+  バイト一致します。詳細は `standalone/README.md` を
+  参照してください。
 
 ## 💡 使い方
 
@@ -49,9 +54,20 @@ storeの保存先ファイルは、ホストが環境変数
 `SABA_IR_STORE_PATH` で指定した場合だけ読み書きします。
 共有項目は `SABA_SHARED_STORE_PATH` へ分けます。
 プログラムからは場所が見えません。実接続でも同じです。
-SQLiteは新規クレートを増やさず、Unixでシステムの
-libsqlite3.so.0をdlopenして使います。無い環境・非Unixでは
-SQLite指定時に明示エラーとなり、JSONへ黙って切り替えません。
+SQLiteは新規クレートを増やさず、システムのlibsqlite3を
+動的に読み込んで使います（Linuxはlibsqlite3.so.0、macOSは
+libsqlite3.dylibをdlopen、Windowsはwinsqlite3.dllを
+LoadLibrary）。純Rustのファイル形式writerは、B-tree・
+freelist・WAL/journal・libsqlite3互換ロックまで再現しないと
+共有storeを他プロセスと同時に書くときに既存DBを壊す恐れが
+あるため実装していません。既存DBは書き込む前に
+`PRAGMA integrity_check` で整合性を確かめ、壊れていれば
+上書きせず明示エラーで止めます。表・列・索引を足すなど
+形を変える場合だけ、先に `VACUUM INTO` で
+`<DB>.bak-YYYYMMDD-HHMMSS` へ退避コピーを取り、表の用意・
+履歴追記・リマインダー完了・共有スキーマ登録は取引で
+行います。ライブラリが無い環境ではSQLite指定時に明示
+エラーとなり、JSONへ黙って切り替えません。
 
 ## 💡 実接続の対応範囲
 
@@ -67,6 +83,24 @@ SQLite指定時に明示エラーとなり、JSONへ黙って切り替えませ�
 - Embed・ボタン・選択メニュー（string / user / role /
   channel / mentionable）・投票・返信参照・メディアURL・
   ステッカー。pagesは最初のページ表示までです。
+- Components V2レイアウト（container / text / separator /
+  section / thumbnail / gallery / action row）のREST送信。
+  `IS_COMPONENTS_V2` フラグを付け、content・Embed・投票・
+  ステッカーとは併用せず、編集時は旧content・Embedを
+  消します。Webhook送信は `with_components=true` を付け、
+  添付（`attachment://` 参照含む）はmultipartで送ります。
+- メディア実ファイル生成・加工（make_image /
+  process_image / overlay_image / frame_image /
+  image_info）。Botフォルダ配下の相対パスだけに書き、
+  既存ファイルは `overwrite: true` が必要です。依存を
+  増やさない自前コーデックでPNG・BMP・GIF・JPEG・WebPを
+  読み書きします（JPEGはDCT・ロスレス、WebPはロスレス・
+  ロッシー両対応。制限は残件参照）。
+- run_externalの実実行。bot宣言 `external_commands` の
+  許可リストだけをシェルなしで実行し、引数・入力・出力
+  上限、宣言以下のタイムアウト、最小環境変数
+  （PATH・LANG・LC_ALL・TZ等だけ）を効かせます。
+  非ゼロ終了は例外にせず exit_code で返します。
 - scheduleの周期実行（interval / daily、ゾーン指定）、
   reminderの遅延実行（再起動時に残っていた分も仕掛け直し）、
   prefixコマンド、store保存（`SABA_IR_STORE_PATH`）。
@@ -119,13 +153,30 @@ SQLite指定時に明示エラーとなり、JSONへ黙って切り替えませ�
   host:portだけ例外）。
 - 音声操作（join_voice / leave_voice / play / speak /
   pause_playback / resume_playback / stop_playback /
-  start_recording / stop_recording）は、dry-runでは実接続せず
+  start_recording / stop_recording / start_video /
+  stop_video）は、dry-runでは実接続せず
   action記録に残し、実接続では共通音声サイドカーへ委譲します。
   接続先は環境変数 `SABA_VOICE_SIDECAR_URL`（localhostの
   http URLだけ）と `SABA_VOICE_SIDECAR_TOKEN`（bearerトークン）
   で指定し、未設定・localhost以外は明示エラーです。speakは
   bot宣言の speech、録音と join_voice listen は
   voice_recording enabled がIRに無いとエラーです。
+- Rust単体バイナリ（`standalone/`）にはDAVE（Discord音声
+  E2EE）のコア（MLS・フレーム暗号化・セッション状態機械、
+  `standalone/src/dave/`）と音声トランスポート（本体Gateway・
+  音声ゲートウェイWebSocket v8・UDP/RTP・Opus・転送暗号化・
+  DAVE op 21〜31・切断時resume）を配線済みで、単体版
+  サイドカーの `join_voice` はDAVE必須の通話へも参加できます。
+  VC参加・退出・移動、再生キュー・一時停止・ループ・音量、
+  読み上げ、録音・文字起こし、ステージVCにも対応します。
+  RFCテストベクタとモックGateway/UDPの統合テストで検証して
+  いますが、実Discordとの相互運用は未確認です。通常VCの映像は
+  `start_video` / `stop_video` で送れます（H264 RTP送信、
+  DAVE必須時はフレーム暗号化、モック検証まで。実Discord
+  表示は未確認）。Go Live専用の画面共有ストリームは
+  対象外です。本体Gatewayは切断時にresumeします。
+  自前実装のP-256演算は定数時間ではなく通話ごとの使い捨て
+  鍵前提です。
 - action文（leave_guildはguild_leave必須、その他は実接続で
   RESTへ）、message_effect（send戻り値はdry-runでは
   dry-run-message-N）、payloadのattachments /
@@ -189,6 +240,44 @@ Rust実行系でもこの前提は変わりません。
   までは確認済みです。
 - pagesのページ送り操作（ボタンでの遷移）は未対応で、
   最初のページだけ表示します。
+- メディアの制限: JPEGはベースライン・拡張逐次・
+  プログレッシブDCT（ハフマン、スペクトル選択・逐次近似・
+  リスタートマーカー含む）とロスレス予測（予測子1〜7・
+  ポイント変換・リスタート時の予測リセット、ffmpeg等の
+  精度9・可逆色変換RGB形式含む）の復号に対応し、精度は
+  2〜16bit（12bit含む、8bitへ換算）です。符号化は品質90・
+  4:2:0です。算術符号・階層型は、統計モデルと差分
+  フレームの検証用符号化器が手元になく誤復号を避けるため
+  明示エラーです。WebPはロスレス（VP8L、変換
+  4種・メタハフマン・LZ77・アニメーション含む）と
+  ロッシー（VP8キーフレーム、セグメンテーション・
+  ループフィルタ・ALPH・アニメーション含む）の復号と、
+  ロスレス符号化（予測＋緑差分変換）・ロッシー符号化
+  （VP8キーフレーム、16x16/8x8予測のモード選択、alphaは
+  ALPHでロスレス保持、ループフィルタなし）に対応し、
+  出力時は小さい方を自動で選びます（アニメーションは
+  フレームごと）。色差の拡大は双線形
+  補間のため、libwebpと画素が数値で少し違う場合が
+  あります。GIF・WebPのアニメーションは全
+  フレーム・遅延・ループ回数を読み、加工・合成・額縁の
+  後もGIF・WebP出力で保持します（他形式は先頭フレーム）。
+  GIF書き出しはフレームごとに256色・二値透明へ減色
+  します。BMPは無圧縮（1 / 4 / 8 / 24 / 32bit）だけ
+  読み、書き出しは24bitで透明度を落とします。
+  make_imageのtextとframe_imageのtitle・authorは
+  ASCII・半角カナ・JIS第二水準までの漢字・カラー絵文字
+  （単一コードポイント約8,500字と、複合絵文字シーケンス
+  約4,000件）等を収めた埋め込みビットマップフォント
+  （16x16・4階調、Noto Sans CJKとNoto Color Emoji由来、
+  SIL Open Font License 1.1、生成は
+  scripts/generate_media_font.py）で描画し、収録外の
+  文字は豆腐（□）になります。ZWJ結合・国旗（地域表示子
+  ペア・タグ国旗）・肌色・キーキャップ等の複合絵文字は
+  フォントのGSUB合字表にあるシーケンスを最長一致で
+  1セルに合成して描画し、収録外の複合列は要素ごとに
+  描画します。異体字セレクタ・結合文字等は幅ゼロです。
+- run_externalのタイムアウト時は直接の子プロセスだけ
+  止めるため、孫プロセスが残る場合があります。
 - オートコンプリートは関数を評価して候補を返します。
   実Discord表示の目視確認は残件です。
 - reminderの再起動時挙動は、残っていた分を起動時点から
@@ -211,4 +300,18 @@ diff /tmp/node.json /tmp/rust.json
 cd runtimes/rust/discord
 cargo build --locked
 cargo audit
+cd ../standalone
+RUSTFLAGS="-D warnings" cargo test --locked --release
 ```
+
+数値のJSON表記・文字列化はJavaScriptの `String(number)` /
+`JSON.stringify(number)` と同じ正準表記にそろえてあります
+（整数値は小数点なし、`-0` は `0`、指数表記は絶対値が
+`1e21` 以上か `1e-6` 未満のときだけ）。
+
+GitHub Actionsでは、`runtimes/rust/` 配下かビルド定義が
+変わったpush/PRと手動実行（workflow_dispatch）で、
+Releaseと共通のreusable workflow
+（`.github/workflows/rust-binaries.yml`）が4プラットフォーム
+（linux/amd64・linux/arm64・windows/amd64・darwin/arm64）の
+ネイティブテスト・releaseビルド・実機smokeを行います。

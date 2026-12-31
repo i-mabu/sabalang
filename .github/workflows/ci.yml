@@ -157,6 +157,9 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
       # 💡 監査対象が読めていることを件数で確かめてから監査する
       - name: Check dependency lock
         run: python scripts/check_dependencies.py
@@ -165,9 +168,11 @@ jobs:
         run: python scripts/check_markdown_links.py
       - name: Install pip-audit
         run: python -m pip install "pip-audit==2.10.1"
-      # 💡 Pillow 13.0.0のCVE-2026-137940は修正版が無いため除外する
+      # 💡 Pillow 13.0.0のCVE-2026-137940は修正版13.1.0が
+      # 💡 未公開のため除外する（2026-12-31再確認。ImageMathは
+      # 💡 使っておらず、使い始めたらテストで止まる）
       # 💡 PyNaCl 1.5.0の2件は、discord.py[voice]がPyNaCl<1.6を
-      # 💡 要求し修正版1.6.2と両立しないため除外する（2026-12-27確認。
+      # 💡 要求し修正版1.6.2と両立しないため除外する（2026-12-31再確認。
       # 💡 対象はed25519点検証の特殊用途で、音声のsecretboxでは使わない）
       - name: Audit dependencies
         run: >-
@@ -175,6 +180,10 @@ jobs:
           --ignore-vuln CVE-2026-137940
           --ignore-vuln PYSEC-2026-1448
           --ignore-vuln PYSEC-2026-3002
+      # 💡 TypeScript実行系のnpm依存もmoderate以上で失敗させる
+      - name: Audit npm dependencies
+        working-directory: runtimes/typescript
+        run: npm audit --audit-level=moderate
 
   # 📌 Go実行系を実実行してIRの意味論がそろうことを確かめる
   go-runtime:
@@ -202,6 +211,32 @@ jobs:
       - name: Vet Go runtime
         working-directory: runtimes/go
         run: go vet ./...
+      # 💡 実行系とコンパイラ移植の単体テスト
+      - name: Test Go runtime and compiler
+        working-directory: runtimes/go
+        run: go test ./...
+      # 💡 単体バイナリのcheck/compileがPython版と一致すること
+      # 💡 （examples全件のIRバイト一致、IR未対応2件はエラー一致）
+      - name: Check standalone compiler parity
+        run: |
+          (cd runtimes/go && CGO_ENABLED=0 go build -trimpath -o /tmp/saba .)
+          for f in examples/*.saba; do
+            n=$(basename "$f" .saba)
+            /tmp/saba check "$f" > /tmp/go-check.txt 2>&1
+            PYTHONPATH=src python -m sabalang.cli check "$f" > /tmp/py-check.txt 2>&1
+            diff /tmp/py-check.txt /tmp/go-check.txt
+            if PYTHONPATH=src python -m sabalang.cli compile "$f" --out /tmp/py.ir.json 2>/tmp/py.err; then
+              /tmp/saba compile "$f" --out /tmp/go.ir.json
+              diff /tmp/py.ir.json /tmp/go.ir.json
+            else
+              if /tmp/saba compile "$f" --out /tmp/go.ir.json 2>/tmp/go.err; then
+                echo "$n: Python版は失敗するのにGo版が成功しました"
+                exit 1
+              fi
+              diff /tmp/py.err /tmp/go.err
+            fi
+            echo "parity ok: $n"
+          done
       # 💡 dry-run出力がNode.js実行系と一致すること
       - name: Run Go runtime dry-run
         run: |
@@ -433,6 +468,22 @@ jobs:
       - name: Build Rust Discord runtime
         working-directory: runtimes/rust/discord
         run: cargo build --locked
+      # 💡 Rust単体バイナリはcheck/compile/runが1つで完結し、
+      # 💡 生成コード含め警告ゼロでビルドできること
+      - name: Build Rust standalone binary
+        working-directory: runtimes/rust/standalone
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo build --locked --release
+      - name: Check Rust standalone compiler output
+        run: |
+          saba=runtimes/rust/standalone/target/release/saba
+          $saba --version
+          $saba check examples/ir-bot.saba
+          $saba compile examples/ir-bot.saba --out /tmp/ir-bot-rust.ir.json
+          diff /tmp/ir-bot.ir.json /tmp/ir-bot-rust.ir.json
+          $saba run examples/ir-bot.saba --dry-run > /tmp/rust-standalone.json
+          diff /tmp/node.json /tmp/rust-standalone.json
       # 💡 再コンパイル生成物のdry-runが一致すること
       - name: Run recompiled Rust project
         run: |
@@ -443,11 +494,14 @@ jobs:
         with:
           tool: cargo-audit
       # 💡 依存の脆弱性監査（Cargo.lock固定のまま確認する）
+      # 💡 単体バイナリ側のロックも分けて監査し、片方だけ
+      # 💡 古い依存が残る形を防ぐ
       - name: Audit Rust dependencies
         working-directory: runtimes/rust/discord
         run: |
           cargo tree --locked --depth 1
           cargo audit
+          cargo audit --file ../standalone/Cargo.lock
       # 💡 トークンなしの実接続は日本語エラーで止まること
       - name: Check missing token error
         run: |
@@ -459,3 +513,69 @@ jobs:
           test "$status" -ne 0
           echo "$output" | grep -q "DISCORD_TOKEN"
 
+  # 📌 Rust関連が変わったときだけ4プラットフォーム確認を回す
+  # 💡 毎回のpush/PRで4OS分のreleaseビルドを回すと重いため、
+  # 💡 変更パスで絞る。比較元が取れないときは安全側で実行する
+  changes:
+    name: changed paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      rust-binaries: ${{ steps.filter.outputs.rust-binaries }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # 💡 PRの分岐点やpush直前のコミットまで辿れるようにする
+          fetch-depth: 0
+      - id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          # 💡 比較元を決める（新規ブランチ・タグ・force push等で
+          # 💡 取れない場合は、漏らさないよう実行側へ倒す）
+          base=""
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            base="$PR_BASE_SHA"
+          elif [ -n "$PUSH_BEFORE_SHA" ] && \
+              [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+            base="$PUSH_BEFORE_SHA"
+          fi
+          if [ -z "$base" ] || \
+              ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            echo "比較元が取れないため4プラットフォーム確認を実行します"
+            echo "rust-binaries=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # 💡 PRはマージ先との分岐点から、pushは直前から比べる
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            range="$base...HEAD"
+          else
+            range="$base..HEAD"
+          fi
+          changed="$(git diff --name-only "$range")"
+          echo "changed files:"
+          printf '%s\n' "$changed"
+          # 💡 単体バイナリは runtimes/rust 配下を丸ごと取り込むため
+          # 💡 その配下と、ビルド定義自体の変更で実行する
+          if printf '%s\n' "$changed" | grep -Eq \
+              '^(runtimes/rust/|\.github/workflows/(ci|release|rust-binaries)\.yml$)'; then
+            echo "rust-binaries=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "rust-binaries=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # 📦 Rust単体バイナリをReleaseと同じ定義で4プラットフォーム確認する
+  # 💡 成果物は残さず、テスト・releaseビルド・実機smokeだけ回す。
+  # 💡 古い実行のキャンセルはワークフロー全体のconcurrencyで効く
+  rust-binaries:
+    needs: changes
+    if: needs.changes.outputs.rust-binaries == 'true'
+    uses: ./.github/workflows/rust-binaries.yml
+    with:
+      upload-artifact: false
+      run-tests: true
+    permissions:
+      contents: read

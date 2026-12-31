@@ -64,6 +64,86 @@ func (o *ordered) set(key string, value interface{}) {
 	o.vals[key] = value
 }
 
+// 💡 指定キーの直後へ挿入する（既存なら位置を保って差し替え）
+func (o *ordered) setAfter(after, key string,
+	value interface{}) {
+	if _, exists := o.vals[key]; exists {
+		o.vals[key] = value
+		return
+	}
+	index := len(o.keys)
+	for i, existing := range o.keys {
+		if existing == after {
+			index = i + 1
+			break
+		}
+	}
+	o.keys = append(o.keys, "")
+	copy(o.keys[index+1:], o.keys[index:])
+	o.keys[index] = key
+	o.vals[key] = value
+}
+
+// 💡 JSONをキー順付きで読む（数値は倍精度、他実行系と同じ）
+func decodeOrderedJSON(data []byte) (interface{}, error) {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	value, err := readOrderedValue(decoder)
+	if err != nil {
+		return nil, err
+	}
+	if decoder.More() {
+		return nil, fmt.Errorf("JSONの後ろに余分な内容があります")
+	}
+	return value, nil
+}
+
+// 💡 JSON値をキー順付きで1件読む
+func readOrderedValue(
+	decoder *json.Decoder) (interface{}, error) {
+	token, err := decoder.Token()
+	if err != nil {
+		return nil, err
+	}
+	delim, isDelim := token.(json.Delim)
+	if !isDelim {
+		return token, nil
+	}
+	switch delim {
+	case '{':
+		record := newOrdered()
+		for decoder.More() {
+			keyToken, err := decoder.Token()
+			if err != nil {
+				return nil, err
+			}
+			key, _ := keyToken.(string)
+			value, err := readOrderedValue(decoder)
+			if err != nil {
+				return nil, err
+			}
+			record.set(key, value)
+		}
+		if _, err := decoder.Token(); err != nil {
+			return nil, err
+		}
+		return record, nil
+	case '[':
+		items := []interface{}{}
+		for decoder.More() {
+			value, err := readOrderedValue(decoder)
+			if err != nil {
+				return nil, err
+			}
+			items = append(items, value)
+		}
+		if _, err := decoder.Token(); err != nil {
+			return nil, err
+		}
+		return items, nil
+	}
+	return nil, fmt.Errorf("JSONの形が正しくありません")
+}
+
 // 💡 無いキーはnilを返す
 func (o *ordered) get(key string) interface{} {
 	if o == nil {
@@ -73,14 +153,172 @@ func (o *ordered) get(key string) interface{} {
 }
 
 // 💡 HTML符号化をせずNode.jsのJSON.stringifyへそろえて書き出す
+// 💡 数値は正準表記（1.0は1、-0は0、有限でなければnull）
 func marshalJSONValue(v interface{}) ([]byte, error) {
 	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
+	if err := writeJSONValue(&buf, v); err != nil {
 		return nil, err
 	}
-	return bytes.TrimRight(buf.Bytes(), "\n"), nil
+	return buf.Bytes(), nil
+}
+
+// 💡 値をJSONとして書き足す（キー順はorderedの挿入順、
+// 💡 mapはencoding/jsonと同じくキー順）
+func writeJSONValue(buf *bytes.Buffer, v interface{}) error {
+	switch typed := v.(type) {
+	case nil:
+		buf.WriteString("null")
+	case bool:
+		if typed {
+			buf.WriteString("true")
+		} else {
+			buf.WriteString("false")
+		}
+	case float64:
+		if math.IsNaN(typed) || math.IsInf(typed, 0) {
+			buf.WriteString("null")
+		} else {
+			buf.WriteString(jsNumberText(typed))
+		}
+	case float32:
+		return writeJSONValue(buf, float64(typed))
+	case int:
+		fmt.Fprintf(buf, "%d", typed)
+	case int64:
+		fmt.Fprintf(buf, "%d", typed)
+	case int32:
+		fmt.Fprintf(buf, "%d", typed)
+	case uint64:
+		fmt.Fprintf(buf, "%d", typed)
+	case json.Number:
+		if strings.ContainsAny(string(typed), ".eE") {
+			number, err := typed.Float64()
+			if err != nil || math.IsNaN(number) ||
+				math.IsInf(number, 0) {
+				buf.WriteString("null")
+			} else {
+				buf.WriteString(jsNumberText(number))
+			}
+		} else if string(typed) == "-0" {
+			buf.WriteString("0")
+		} else {
+			buf.WriteString(string(typed))
+		}
+	case string:
+		return writeJSONString(buf, typed)
+	case *ordered:
+		if typed == nil {
+			buf.WriteString("null")
+			return nil
+		}
+		buf.WriteByte('{')
+		for i, key := range typed.keys {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			if err := writeJSONString(buf, key); err != nil {
+				return err
+			}
+			buf.WriteByte(':')
+			if err := writeJSONValue(buf,
+				typed.vals[key]); err != nil {
+				return err
+			}
+		}
+		buf.WriteByte('}')
+	case *storeBucket:
+		if typed == nil || typed.ordered == nil {
+			buf.WriteString("null")
+			return nil
+		}
+		return writeJSONValue(buf, typed.ordered)
+	case *listValue:
+		if typed == nil || typed.items == nil {
+			buf.WriteString("[]")
+			return nil
+		}
+		return writeJSONArray(buf, typed.items)
+	case []interface{}:
+		if typed == nil {
+			buf.WriteString("null")
+			return nil
+		}
+		return writeJSONArray(buf, typed)
+	case []*ordered:
+		items := make([]interface{}, len(typed))
+		for i, item := range typed {
+			items[i] = item
+		}
+		return writeJSONArray(buf, items)
+	case []string:
+		items := make([]interface{}, len(typed))
+		for i, item := range typed {
+			items[i] = item
+		}
+		return writeJSONArray(buf, items)
+	case map[string]interface{}:
+		if typed == nil {
+			buf.WriteString("null")
+			return nil
+		}
+		keys := make([]string, 0, len(typed))
+		for key := range typed {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		buf.WriteByte('{')
+		for i, key := range keys {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			if err := writeJSONString(buf, key); err != nil {
+				return err
+			}
+			buf.WriteByte(':')
+			if err := writeJSONValue(buf, typed[key]); err != nil {
+				return err
+			}
+		}
+		buf.WriteByte('}')
+	default:
+		// 💡 構造体等は従来どおりencoding/jsonへ任せる
+		var inner bytes.Buffer
+		enc := json.NewEncoder(&inner)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(v); err != nil {
+			return err
+		}
+		buf.Write(bytes.TrimRight(inner.Bytes(), "\n"))
+	}
+	return nil
+}
+
+// 💡 配列をJSONとして書き足す
+func writeJSONArray(buf *bytes.Buffer,
+	items []interface{}) error {
+	buf.WriteByte('[')
+	for i, item := range items {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		if err := writeJSONValue(buf, item); err != nil {
+			return err
+		}
+	}
+	buf.WriteByte(']')
+	return nil
+}
+
+// 💡 文字列をHTML符号化なしでJSON文字列として書き足す
+func writeJSONString(buf *bytes.Buffer, text string) error {
+	var inner bytes.Buffer
+	enc := json.NewEncoder(&inner)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(text); err != nil {
+		return err
+	}
+	buf.Write(bytes.TrimRight(inner.Bytes(), "\n"))
+	return nil
 }
 
 // 💡 挿入順のままJSONへ変換する
@@ -183,6 +421,11 @@ type VM struct {
 	messageCounter int
 	lastMessage    interface{}
 	rngState       uint32
+	// 💡 saba test の偽Discord状態（fake.py 相当。dry-runとは分ける）
+	testFake      bool
+	fakeHistory   []*ordered
+	fakeChannelID string
+	fakeBot       interface{}
 }
 
 // 💡 値の文字列化（Node.js実行系のString()へそろえる）
@@ -219,7 +462,9 @@ func toText(v interface{}) string {
 	}
 }
 
-// 💡 数値の文字列化（整数は小数点を付けない）
+// 💡 数値の正準表記（JSのString(number)と同じ形）
+// 💡 整数値は小数点なし（1.0は1）、-0は0、指数表記は
+// 💡 絶対値が1e21以上か1e-6未満（0を除く）のときだけ使う
 func jsNumberText(t float64) string {
 	if math.IsNaN(t) {
 		return "NaN"
@@ -230,10 +475,68 @@ func jsNumberText(t float64) string {
 	if math.IsInf(t, -1) {
 		return "-Infinity"
 	}
-	if t == math.Trunc(t) && math.Abs(t) < 1e21 {
-		return fmt.Sprintf("%.0f", t)
+	if t == 0 {
+		return "0"
 	}
-	return fmt.Sprintf("%v", t)
+	sign := ""
+	if t < 0 {
+		sign = "-"
+	}
+	// 💡 指数表記から最短数字列と10進指数を取り出す
+	sci := strconv.FormatFloat(math.Abs(t), 'e', -1, 64)
+	mantissa, expText, _ := strings.Cut(sci, "e")
+	exponent, _ := strconv.Atoi(expText)
+	digits := strings.TrimRight(
+		strings.Replace(mantissa, ".", "", 1), "0")
+	if digits == "" {
+		digits = "0"
+	}
+	// 💡 小数点の位置（値 = 0.<digits> × 10^point）
+	point := exponent + 1
+	count := len(digits)
+	switch {
+	case count <= point && point <= 21:
+		return sign + digits + strings.Repeat("0", point-count)
+	case 0 < point && point <= 21:
+		return sign + digits[:point] + "." + digits[point:]
+	case -6 < point && point <= 0:
+		return sign + "0." + strings.Repeat("0", -point) + digits
+	default:
+		if count > 1 {
+			mantissa = digits[:1] + "." + digits[1:]
+		} else {
+			mantissa = digits
+		}
+		expSign := "+"
+		if exponent < 0 {
+			expSign = "-"
+			exponent = -exponent
+		}
+		return fmt.Sprintf("%s%se%s%d",
+			sign, mantissa, expSign, exponent)
+	}
+}
+
+// 💡 JSONへ書く数値（有限でなければnull）
+func jsJSONNumberText(value float64) string {
+	if math.IsNaN(value) || math.IsInf(value, 0) {
+		return "null"
+	}
+	return jsNumberText(value)
+}
+
+// 💡 JSON数値トークンを正準表記へ（整数は原文のまま保つ）
+func canonicalJSONNumberText(text string) string {
+	trimmed := strings.TrimPrefix(text, "-")
+	if trimmed != "" &&
+		strings.Trim(trimmed, "0123456789") == "" {
+		return text
+	}
+	value, err := strconv.ParseFloat(text, 64)
+	if err != nil {
+		return text
+	}
+	return jsJSONNumberText(value)
 }
 
 // 📌 参照型のリスト（append・添字代入が元の変数へ効くようにする）
@@ -731,6 +1034,14 @@ func (vm *VM) scope(
 		scope[k] = v
 	}
 	scope["__context__"] = context
+	if vm.testFake {
+		if channel := obj(context["channel"]); channel != nil {
+			vm.fakeChannelID = toText(channel["id"])
+		}
+		if context["bot"] != nil {
+			vm.fakeBot = context["bot"]
+		}
+	}
 	guildID := ""
 	if guild := obj(context["guild"]); guild != nil {
 		guildID = toText(guild["id"])
@@ -759,6 +1070,48 @@ func (vm *VM) saveStore() error {
 		}
 	}
 	return nil
+}
+
+// 💡 ブロックスコープ（runtime._exec_block と同じ）。
+// 💡 ブロック内でletし直した既存の名前は外側の値へ戻し、
+// 💡 初めてletした名前は外でも使える。代入はそのまま残る
+func (vm *VM) execBlock(body []interface{},
+	scope map[string]interface{}) error {
+	names := map[string]bool{}
+	stack := append([]interface{}{}, body...)
+	for len(stack) > 0 {
+		item := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		stmt := obj(item)
+		if stmt == nil {
+			continue
+		}
+		if str(stmt, "op") == "let" {
+			names[str(stmt, "name")] = true
+		}
+		for _, attr := range []string{
+			"then", "else", "body", "catch_body",
+			"finally_body"} {
+			stack = append(stack, list(stmt, attr)...)
+		}
+	}
+	shadowed := map[string]interface{}{}
+	for name := range names {
+		if value, exists := scope[name]; exists {
+			shadowed[name] = value
+		}
+	}
+	var result error
+	for _, sv := range body {
+		if err := vm.stmt(obj(sv), scope); err != nil {
+			result = err
+			break
+		}
+	}
+	for name, value := range shadowed {
+		scope[name] = value
+	}
+	return result
 }
 
 func (vm *VM) runBody(body []interface{},
@@ -1061,6 +1414,10 @@ func (vm *VM) payload(raw interface{},
 			"content", pageContent,
 			"embeds", inner.get("embeds")))
 	}
+	layout, err := vm.layoutEval(payload["layout"], scope, allow)
+	if err != nil {
+		return nil, err
+	}
 	attachments := []interface{}{}
 	for _, av := range list(payload, "attachments") {
 		v, err := vm.expr(obj(av), scope)
@@ -1072,7 +1429,7 @@ func (vm *VM) payload(raw interface{},
 	if allow == nil {
 		allow = []interface{}{}
 	}
-	return newOrdered(
+	result := newOrdered(
 		"content", content, "embeds", embeds,
 		"buttons", buttons, "selects", selects, "poll", poll,
 		"reference", reference, "stickers", stickers,
@@ -1082,7 +1439,13 @@ func (vm *VM) payload(raw interface{},
 		"silent", payload["silent"] == true,
 		"allow_mentions", allow, "allow_targets", targets,
 		"attachments", attachments,
-		"clear_attachments", payload["clear_attachments"] == true), nil
+		"clear_attachments", payload["clear_attachments"] == true)
+	// 💡 layoutが無いときはキー自体を出さない
+	// 💡 （他実行系のdry-run出力とそろえる）
+	if layout != nil {
+		result.setAfter("pages", "layout", layout)
+	}
+	return result, nil
 }
 
 // 💡 メッセージ系アクションを組み立てる（selects・pollも直下へ載せる）
@@ -1115,6 +1478,9 @@ func (vm *VM) messageAction(kind string,
 		action.set("selects", payload.get("selects"))
 		action.set("poll", payload.get("poll"))
 		action.set("pages", payload.get("pages"))
+		if payload.get("layout") != nil {
+			action.set("layout", payload.get("layout"))
+		}
 	}
 	return action, nil
 }
@@ -1297,10 +1663,8 @@ func (vm *VM) stmt(stmt map[string]interface{},
 		if truthy(cond) {
 			branch = list(stmt, "then")
 		}
-		for _, sv := range branch {
-			if err := vm.stmt(obj(sv), scope); err != nil {
-				return err
-			}
+		if err := vm.execBlock(branch, scope); err != nil {
+			return err
 		}
 	case "let", "assign":
 		v, err := vm.expr(obj(stmt["value"]), scope)
@@ -1379,34 +1743,27 @@ func (vm *VM) stmt(stmt map[string]interface{},
 		return &flow{kind: "throw", value: v,
 			line: int(asFloat(stmt["line"]))}
 	case "try":
-		err := func() error {
-			for _, sv := range list(stmt, "body") {
-				if e := vm.stmt(obj(sv), scope); e != nil {
-					return e
-				}
-			}
-			return nil
-		}()
+		err := vm.execBlock(list(stmt, "body"), scope)
 		if err != nil {
 			if f, ok := err.(*flow); ok && f.kind != "throw" {
-				return err
-			}
-			if stmt["has_catch"] != true {
-				return err
-			}
-			if name := str(stmt, "catch_name"); name != "" {
-				scope[name] = catchRecord(err, exprLine(stmt))
-			}
-			for _, sv := range list(stmt, "catch_body") {
-				if e := vm.stmt(obj(sv), scope); e != nil {
-					return e
+				// 💡 stop / return / break でもfinallyは実行する
+			} else if stmt["has_catch"] != true {
+				// 💡 catchが無ければfinallyの後でそのまま返す
+			} else {
+				if name := str(stmt, "catch_name"); name != "" {
+					scope[name] = catchRecord(
+						err, exprLine(stmt))
 				}
+				err = vm.execBlock(
+					list(stmt, "catch_body"), scope)
 			}
 		}
-		for _, sv := range list(stmt, "finally_body") {
-			if e := vm.stmt(obj(sv), scope); e != nil {
-				return e
-			}
+		if finallyErr := vm.execBlock(
+			list(stmt, "finally_body"), scope); finallyErr != nil {
+			return finallyErr
+		}
+		if err != nil {
+			return err
 		}
 	case "for":
 		iterable, err := vm.expr(obj(stmt["iterable"]), scope)
@@ -1432,27 +1789,44 @@ func (vm *VM) stmt(stmt map[string]interface{},
 				entries = append(entries, entry{k, value})
 			}
 		}
+		previous, hadPrevious := scope[str(stmt, "name")]
+		var previousValue interface{}
+		hadPreviousValue := false
+		if vn := str(stmt, "value_name"); vn != "" {
+			previousValue, hadPreviousValue = scope[vn]
+		}
+		var loopErr error
 		for _, e := range entries {
 			scope[str(stmt, "name")] = e.key
 			if vn := str(stmt, "value_name"); vn != "" {
 				scope[vn] = e.value
 			}
-			stop := false
-			for _, sv := range list(stmt, "body") {
-				if err := vm.stmt(obj(sv), scope); err != nil {
-					if f, ok := err.(*flow); ok &&
-						f.kind == "break" {
-						stop = true
-						break
-					} else if ok && f.kind == "continue" {
-						break
-					}
-					return err
+			if err := vm.execBlock(
+				list(stmt, "body"), scope); err != nil {
+				if f, ok := err.(*flow); ok &&
+					f.kind == "break" {
+					break
+				} else if ok && f.kind == "continue" {
+					continue
 				}
-			}
-			if stop {
+				loopErr = err
 				break
 			}
+		}
+		if hadPrevious {
+			scope[str(stmt, "name")] = previous
+		} else {
+			delete(scope, str(stmt, "name"))
+		}
+		if vn := str(stmt, "value_name"); vn != "" {
+			if hadPreviousValue {
+				scope[vn] = previousValue
+			} else {
+				delete(scope, vn)
+			}
+		}
+		if loopErr != nil {
+			return loopErr
 		}
 	case "while":
 		for {
@@ -1463,21 +1837,15 @@ func (vm *VM) stmt(stmt map[string]interface{},
 			if !truthy(cond) {
 				break
 			}
-			stop := false
-			for _, sv := range list(stmt, "body") {
-				if err := vm.stmt(obj(sv), scope); err != nil {
-					if f, ok := err.(*flow); ok &&
-						f.kind == "break" {
-						stop = true
-						break
-					} else if ok && f.kind == "continue" {
-						break
-					}
-					return err
+			if err := vm.execBlock(
+				list(stmt, "body"), scope); err != nil {
+				if f, ok := err.(*flow); ok &&
+					f.kind == "break" {
+					break
+				} else if ok && f.kind == "continue" {
+					continue
 				}
-			}
-			if stop {
-				break
+				return err
 			}
 		}
 	case "assign_index":
@@ -2392,11 +2760,66 @@ func loadIR(path string) (*IR, error) {
 }
 
 // 💡 IRのJSONを読み、形式と版を検査する
+// 💡 options等のキー順を保つため順序付きで読む（dry-runの
+// 💡 アクションJSONをPython/Rustとキー順までそろえる）
 func parseIR(data []byte) (*IR, error) {
-	var ir IR
-	if err := json.Unmarshal(data, &ir); err != nil {
+	decoded, err := decodeOrderedJSON(data)
+	root, isObject := decoded.(*ordered)
+	if err != nil || !isObject {
 		return nil, fmt.Errorf(
 			"中間表現を読めません。saba compile で作り直してください。")
+	}
+	ir := IR{Bot: obj(root.get("bot"))}
+	format, formatOK := root.get("format").(string)
+	version, versionOK := root.get("version").(float64)
+	if !formatOK || !versionOK ||
+		version != float64(int(version)) {
+		return nil, fmt.Errorf(
+			"中間表現を読めません。saba compile で作り直してください。")
+	}
+	ir.Format = format
+	ir.Version = int(version)
+	decls := func(key string) ([]map[string]interface{}, error) {
+		raw := root.get(key)
+		if raw == nil {
+			return nil, nil
+		}
+		items, isList := raw.([]interface{})
+		if !isList {
+			return nil, fmt.Errorf("中間表現を読めません")
+		}
+		out := make([]map[string]interface{}, 0, len(items))
+		for _, item := range items {
+			decl := obj(item)
+			if decl == nil {
+				return nil, fmt.Errorf("中間表現を読めません")
+			}
+			out = append(out, decl)
+		}
+		return out, nil
+	}
+	for _, entry := range []struct {
+		key  string
+		dest *[]map[string]interface{}
+	}{
+		{"handlers", &ir.Handlers},
+		{"commands", &ir.Commands},
+		{"command_groups", &ir.CommandGroups},
+		{"stores", &ir.Stores},
+		{"schedules", &ir.Schedules},
+		{"modals", &ir.Modals},
+		{"context_menus", &ir.ContextMenus},
+		{"prefix_commands", &ir.PrefixCommands},
+		{"reminders", &ir.Reminders},
+		{"histories", &ir.Histories},
+		{"functions", &ir.Functions},
+	} {
+		value, declErr := decls(entry.key)
+		if declErr != nil {
+			return nil, fmt.Errorf(
+				"中間表現を読めません。saba compile で作り直してください。")
+		}
+		*entry.dest = value
 	}
 	if ir.Format != "sabalang-ir" {
 		return nil, fmt.Errorf(
@@ -2459,6 +2882,185 @@ func newVM(ir *IR) (*VM, error) {
 	return vm, nil
 }
 
+// 💡 dry-runの添付ダミー（他実行系と同じ形）
+func dryRunAttachment(extensions []interface{},
+	size float64) *ordered {
+	extension := "png"
+	for _, item := range extensions {
+		if text := toText(item); text != "" {
+			extension = text
+			break
+		}
+	}
+	filename := "test." + extension
+	return newOrdered(
+		"id", "dry-run-attachment", "name", filename,
+		"filename", filename, "url", "", "size", size,
+		"spoiler", false)
+}
+
+// 💡 dry-runのmentionableダミー（文脈のメンバーを指す）
+func dryRunMentionable(member interface{}) *ordered {
+	record := obj(member)
+	return newOrdered(
+		"id", record["id"], "name", record["name"],
+		"mention", record["mention"], "kind", "member",
+		"target", member)
+}
+
+// 💡 数値項目があれば値と有無を返す
+func dryRunNumber(record map[string]interface{},
+	key string) (float64, bool) {
+	if value, ok := record[key].(float64); ok {
+		return value, true
+	}
+	return 0, false
+}
+
+// 💡 必須オプションへdry-run用の値を入れる
+// 💡 宣言した型どおりのダミー値にする（偽Discordの
+// 💡 dummyOptionsと同じ。数値へ文字列を渡して落ちないように）
+func dryRunOptions(command map[string]interface{},
+	ctx map[string]interface{}) map[string]interface{} {
+	options := map[string]interface{}{}
+	member := ctx["member"]
+	for _, optionValue := range list(command, "options") {
+		option := obj(optionValue)
+		if option["required"] != true {
+			continue
+		}
+		name := str(option, "name")
+		if choices := list(option, "choices"); len(choices) > 0 {
+			options[name] = obj(choices[0])["value"]
+			continue
+		}
+		switch str(option, "type") {
+		case "string":
+			value := "テスト"
+			if minimum, ok := dryRunNumber(
+				option, "min_length"); ok {
+				for float64(len([]rune(value))) < minimum {
+					value += "あ"
+				}
+			}
+			if maximum, ok := dryRunNumber(
+				option, "max_length"); ok {
+				runes := []rune(value)
+				limit := int(math.Max(maximum, 0))
+				if len(runes) > limit {
+					value = string(runes[:limit])
+				}
+			}
+			options[name] = value
+		case "number", "integer":
+			value := float64(1)
+			if minimum, ok := dryRunNumber(
+				option, "minimum"); ok {
+				value = minimum
+			}
+			if maximum, ok := dryRunNumber(
+				option, "maximum"); ok && value > maximum {
+				value = maximum
+			}
+			if str(option, "type") == "integer" {
+				value = math.Trunc(value)
+			}
+			options[name] = value
+		case "boolean":
+			options[name] = false
+		case "channel", "text_channel":
+			options[name] = ctx["channel"]
+		case "voice_channel":
+			options[name] = obj(member)["voice_channel"]
+		case "role":
+			roles := list(obj(ctx["guild"]), "roles")
+			if len(roles) > 0 {
+				options[name] = roles[0]
+			} else {
+				options[name] = nil
+			}
+		case "mentionable":
+			options[name] = dryRunMentionable(member)
+		case "attachment":
+			size := float64(1024)
+			if maximum, ok := dryRunNumber(
+				option, "max_size"); ok && size > maximum {
+				size = maximum
+			}
+			options[name] = dryRunAttachment(
+				list(option, "extensions"), size)
+		default: // 💡 member / user は文脈のメンバーを渡す
+			options[name] = member
+		}
+	}
+	return options
+}
+
+// 💡 モーダル送信のdry-run値を項目の種類どおりに作る
+// 💡 選択・ファイル系は偽Discordと同じく
+// 💡 <名前>_values の一覧と単体値の両方を渡す
+func dryRunModalValues(modal map[string]interface{},
+	ctx map[string]interface{}) map[string]interface{} {
+	values := map[string]interface{}{}
+	member := ctx["member"]
+	for _, fieldValue := range list(modal, "fields") {
+		field := obj(fieldValue)
+		name := str(field, "name")
+		kind := str(field, "kind")
+		if kind == "" || kind == "text" {
+			value := "テスト"
+			for _, suffix := range []string{
+				"capacity", "count", "number", "amount"} {
+				if strings.HasSuffix(name, suffix) {
+					value = "1"
+				}
+			}
+			values[name] = value
+			continue
+		}
+		var item interface{} = "テスト"
+		switch kind {
+		case "select":
+			if options := list(field, "options"); len(
+				options) > 0 {
+				raw := obj(obj(options[0])["value"])["value"]
+				if raw != nil {
+					item = raw
+				}
+			}
+		case "user_select":
+			item = member
+		case "role_select":
+			roles := list(obj(ctx["guild"]), "roles")
+			if len(roles) > 0 {
+				item = roles[0]
+			} else {
+				item = nil
+			}
+		case "channel_select":
+			item = ctx["channel"]
+		case "mentionable_select":
+			item = dryRunMentionable(member)
+		case "file_upload":
+			item = dryRunAttachment(
+				list(field, "extensions"), 1024)
+		}
+		values[name+"_values"] = &listValue{
+			items: []interface{}{item}}
+		maxValues, ok := dryRunNumber(field, "max_values")
+		if !ok {
+			maxValues = 1
+		}
+		if maxValues == 1 {
+			values[name] = item
+		} else {
+			values[name] = &listValue{
+				items: []interface{}{item}}
+		}
+	}
+	return values
+}
+
 // 📌 dry-run: Python版run_dry_runと同じ順序・文脈で実行する
 func runDryRun(vm *VM) error {
 	ir := vm.ir
@@ -2508,17 +3110,7 @@ func runDryRun(vm *VM) error {
 		}
 	}
 	for _, cmd := range ir.Commands {
-		options := map[string]interface{}{}
-		for _, ov := range list(cmd, "options") {
-			o := obj(ov)
-			if o["required"] == true {
-				if str(o, "type") == "voice_channel" {
-					options[str(o, "name")] = ctx["voice_channel"]
-				} else {
-					options[str(o, "name")] = "テスト"
-				}
-			}
-		}
+		options := dryRunOptions(cmd, ctx)
 		var path []string
 		for _, pv := range list(cmd, "path") {
 			path = append(path, toText(pv))
@@ -2538,17 +3130,7 @@ func runDryRun(vm *VM) error {
 		}
 	}
 	for _, cmd := range ir.PrefixCommands {
-		options := map[string]interface{}{}
-		for _, ov := range list(cmd, "options") {
-			o := obj(ov)
-			if o["required"] == true {
-				if str(o, "type") == "voice_channel" {
-					options[str(o, "name")] = ctx["voice_channel"]
-				} else {
-					options[str(o, "name")] = "テスト"
-				}
-			}
-		}
+		options := dryRunOptions(cmd, ctx)
 		if err := vm.runPrefixCommand(
 			str(cmd, "name"), options, ctx); err != nil {
 			return err
@@ -2564,6 +3146,12 @@ func runDryRun(vm *VM) error {
 			values[k] = v
 		}
 		values["selected"] = "テスト"
+		// 💡 選択件数・一覧・IDも偽Discordと同じ形で渡す
+		values["selected_count"] = float64(1)
+		values["selected_items"] = &listValue{
+			items: []interface{}{"テスト"}}
+		values["selected_ids"] = &listValue{
+			items: []interface{}{"テスト"}}
 		values["values"] = &listValue{items: []interface{}{"テスト"}}
 		values["component"] = newOrdered("id", h["target_id"])
 		if err := vm.runHandler(event, values,
@@ -2576,15 +3164,7 @@ func runDryRun(vm *VM) error {
 		for k, v := range ctx {
 			values[k] = v
 		}
-		for _, fv := range list(modal, "fields") {
-			name := str(obj(fv), "name")
-			value := "テスト"
-			for _, suffix := range []string{
-				"capacity", "count", "number", "amount"} {
-				if strings.HasSuffix(name, suffix) {
-					value = "1"
-				}
-			}
+		for name, value := range dryRunModalValues(modal, ctx) {
 			values[name] = value
 		}
 		if err := vm.runHandler(
@@ -2618,9 +3198,13 @@ func runDryRun(vm *VM) error {
 	return nil
 }
 
-// 📌 入口（--dry-runが無ければDiscordへ実接続する）
+// 📌 入口（check/compile/run はコンパイラ統合CLI、それ以外は
+// 💡 従来どおりIRファイル実行。--dry-runが無ければDiscordへ実接続）
 func main() {
 	args := os.Args[1:]
+	if code, handled := runCompilerCLI(args); handled {
+		os.Exit(code)
+	}
 	var ir *IR
 	var err error
 	if embeddedIR != "" && (len(args) == 0 || args[0] == "--dry-run") {

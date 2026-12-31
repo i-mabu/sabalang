@@ -117,13 +117,18 @@ await runDiscord(ir);
   戻り値です。
 - 音声操作（`join_voice` / `leave_voice` / `play` / `speak` /
   `pause_playback` / `resume_playback` / `stop_playback` /
-  `start_recording` / `stop_recording`）に対応します。
+  `start_recording` / `stop_recording` / `start_video` /
+  `stop_video` の11操作）に対応します（映像送信はRust単体版
+  サイドカーだけが実装し、Python／Go版サイドカーでは
+  明示エラー503。DAVEはPython版とRust単体版だけが処理し、
+  Go版サイドカーでは明示エラー503）。
   dry-runでは実接続せず、既存action記録の正規形
   （`kind` / `name` / `args` / `options`）で記録します。
   `speak` はIRの `speech_max_chars` / `speech_on_exceed` 宣言、
   録音と `join_voice listen` は `voice_recording` 宣言が必須で、
   無い場合は日本語エラーで止まります。実接続では共通音声
-  サイドカー（VOICEVOX / whisper / DAVE担当）へ委譲します。
+  サイドカー（Python／Go／Rust実装。VOICEVOX / whisper連携、
+  DAVE・映像の可否は上記のとおり）へ委譲します。
   環境変数 `SABA_VOICE_SIDECAR_URL`（localhostのURLのみ）と
   `SABA_VOICE_SIDECAR_TOKEN`（bearerトークン）の両方が必須で、
   未設定・外部ホスト指定・サイドカーの拒否・接続失敗は
@@ -137,6 +142,19 @@ await runDiscord(ir);
   keep_recordingはfalse、max_secondsは60）と、speech宣言の
   on_exceed truncate / split の適用はサイドカー側で行います
   （errorのときの文字数上限だけは実行系でも検査します）。
+
+- Components V2 `layout` の評価と実送信・編集
+  （IS_COMPONENTS_V2、content/embeds併用なし）、
+  メディア組み込み（`make_image` / `process_image` /
+  `overlay_image` / `frame_image` / `image_info`）、
+  宣言済み外部コマンド `run_external` に対応します。
+  メディア実処理はPNG中心で、他形式の加工・出力は明示エラーです（`image_info` は主要形式のヘッダを判定します）。外部コマンド出力が1MiBを超える場合は切り詰めて返し、終了コードは打ち切り時点の値になる場合があります。
+  `run_external` は宣言済みコマンドだけをシェルなし・
+  最小環境・入出力上限・timeout付きで実行し、
+  dry-run/テストでは実行せず明示エラーにします。
+  型付きdry-runダミー、`selected_count` / `selected_items` /
+  `selected_ids`、モーダル型別値もPython参照実装に
+  そろえています。
 - コマンド実行制限（guild_ids・contexts・guild_only・
   installs・channel_ids/channel_env・permissions・
   bot_permissions・bot_owner_only・クールダウン）は

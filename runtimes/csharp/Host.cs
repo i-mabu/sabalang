@@ -6,6 +6,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
@@ -73,6 +74,9 @@ internal sealed partial class Vm
         "invite_stats", "invite_stats_for", "store_entries",
         "store_sum", "store_count", "top_members",
         "tts_speakers", "transcribe_file", "delete_recording",
+        // 💡 メディア生成・加工と外部コマンド（ホスト境界）
+        "make_image", "process_image", "overlay_image",
+        "frame_image", "image_info", "run_external",
     };
 
     private static readonly HashSet<string> HostBuiltinSet =
@@ -105,6 +109,7 @@ internal sealed partial class Vm
             "join_voice", "leave_voice", "play", "speak",
             "pause_playback", "resume_playback", "stop_playback",
             "start_recording", "stop_recording",
+            "start_video", "stop_video",
         };
 
     // 💡 音声系のホスト境界組み込み
@@ -218,7 +223,9 @@ internal sealed partial class Vm
             "current", Value.FromText(""),
             "recording", Value.FromBool(false),
             "transcribing", Value.FromBool(false),
-            "listening", Value.FromBool(false));
+            "listening", Value.FromBool(false),
+            "streaming", Value.FromBool(false),
+            "stream", Value.FromText(""));
     }
 
     // 💡 正規アクションをvoice状態へ反映する
@@ -299,6 +306,15 @@ internal sealed partial class Vm
             case "stop_recording":
                 status.Set("recording", Value.FromBool(false));
                 status.Set("transcribing", Value.FromBool(false));
+                break;
+            case "start_video":
+                status.Set("streaming", Value.FromBool(true));
+                status.Set("stream", Value.FromText(
+                    args.Count > 0 ? Util.ToText(args[0]) : ""));
+                break;
+            case "stop_video":
+                status.Set("streaming", Value.FromBool(false));
+                status.Set("stream", Value.FromText(""));
                 break;
         }
         status.Set("queue_count", Value.FromNumber(queue.Count));
@@ -506,6 +522,58 @@ internal sealed partial class Vm
         return normalized;
     }
 
+    // 💡 動画ファイルの相対パスを検査する（playと同じ決め）
+    private static string CheckVideoPath(string text, Value stmt)
+    {
+        string path = text.Trim();
+        if (path.Contains("://")
+                || path.StartsWith(
+                    "http:", StringComparison.Ordinal)
+                || path.StartsWith(
+                    "https:", StringComparison.Ordinal))
+        {
+            throw Util.ErrorAt(
+                "start_video ではURLを配信できません。" +
+                "Botフォルダへ置いた動画ファイルの" +
+                "相対パスを指定してください。", stmt);
+        }
+        string normalized = path.Replace('\\', '/');
+        bool parent = false;
+        foreach (string part in normalized.Split('/'))
+        {
+            if (part == "..")
+            {
+                parent = true;
+            }
+        }
+        if (normalized.Length == 0
+                || normalized.StartsWith(
+                    "/", StringComparison.Ordinal)
+                || normalized.StartsWith(
+                    "~", StringComparison.Ordinal)
+                || parent)
+        {
+            throw Util.ErrorAt(
+                "start_video のパスはBotフォルダ内の" +
+                "相対パスにしてください" +
+                "（例: video/clip.mp4）。", stmt);
+        }
+        string suffix = "";
+        int dot = normalized.LastIndexOf('.');
+        if (dot >= 0)
+        {
+            suffix = normalized.Substring(dot).ToLowerInvariant();
+        }
+        if (suffix != ".mp4" && suffix != ".mov"
+                && suffix != ".webm" && suffix != ".mkv")
+        {
+            throw Util.ErrorAt(
+                "start_video できるのは mp4、mov、webm、mkv " +
+                "ファイルです。", stmt);
+        }
+        return path;
+    }
+
     // 💡 読み上げ上限と超過時の扱い（宣言なしは既定200文字・error）
     private (int Limit, string OnExceed) SpeechLimit(
         Dictionary<string, string>? environ)
@@ -646,6 +714,9 @@ internal sealed partial class Vm
                 allowed = new List<string>
                     { "transcribe", "keep_recording" };
                 break;
+            case "start_video":
+                allowed = new List<string> { "loop" };
+                break;
             default:
                 allowed = new List<string>();
                 break;
@@ -708,6 +779,18 @@ internal sealed partial class Vm
                             : Util.ToText(Util.Field(
                                 options, "reason"))))),
                 arg0));
+            return output;
+        }
+        if (name == "start_video")
+        {
+            string path = CheckVideoPath(
+                Util.ToText(arg0), stmt);
+            output.Add((VoiceRecord(name, guildId, Value.Null,
+                new List<Value> { Value.FromText(path) },
+                VoiceRec(
+                    "loop", Value.FromBool(Util.Truthy(
+                        Util.Field(options, "loop"))))),
+                null));
             return output;
         }
         if (name == "play" || name == "speak")
@@ -1166,9 +1249,11 @@ internal sealed partial class Vm
     {
         (string baseUrl, string token) = VoiceSidecarConfig(stmt);
         string url = baseUrl + path;
+        JsonNode? payloadNode = payload == null
+            ? null : Util.ToJson(payload);
         string json = payload == null ? ""
-            : Util.ToJson(payload)?.ToJsonString(JsonOptions())
-                ?? "{}";
+            : payloadNode == null ? "{}"
+            : Util.CanonicalJsonText(payloadNode);
         VoiceSidecarResponse response;
         try
         {
@@ -2418,7 +2503,7 @@ internal sealed partial class Vm
             JsonNode? node = Util.ToJson(json!);
             string text = node == null
                 ? "null"
-                : node.ToJsonString(JsonOptions());
+                : Util.CanonicalJsonText(node);
             plan.Body = Encoding.UTF8.GetBytes(text);
             if (!plan.Headers.ContainsKey("Content-Type"))
             {
@@ -2562,11 +2647,70 @@ internal sealed partial class Vm
             throw HttpError("httpのメソッドが正しくありません。",
                 line);
         }
+        Value recordedOptions = options.Kind == ValueKind.Record
+            ? options
+            : Value.NewRecord();
+        // 💡 POST/PUT/PATCHの2番目は本体の略記も受ける
+        // 💡 （Python本体runtimeと同じ。dry-run記録は元の形）
+        if (!DryRun && name != "http_request" &&
+            (method == "POST" || method == "PUT" ||
+                method == "PATCH") && args.Count > 1 &&
+            args[1].Kind != ValueKind.Null)
+        {
+            HashSet<string> optionKeys = new HashSet<string>
+            {
+                "headers", "body", "json", "timeout", "max_bytes",
+                "follow_redirects", "bearer_env", "header_env",
+                "query",
+            };
+            Value payload = args[1];
+            Value effective = Value.NewRecord();
+            if (payload.Kind == ValueKind.Record &&
+                payload.Fields.Count > 0 &&
+                payload.Fields.All(field =>
+                    optionKeys.Contains(field.Key)))
+            {
+                foreach (KeyValuePair<string, Value> field in
+                    payload.Fields)
+                {
+                    effective.Set(field.Key, field.Value);
+                }
+            }
+            else if (payload.Kind == ValueKind.Record ||
+                payload.Kind == ValueKind.List)
+            {
+                effective.Set("json", payload);
+            }
+            else
+            {
+                effective.Set("body",
+                    Value.FromText(Util.ToText(payload)));
+            }
+            if (args.Count > 2 &&
+                args[2].Kind != ValueKind.Null)
+            {
+                if (args[2].Kind != ValueKind.Record)
+                {
+                    throw HttpError(
+                        name + " のオプションはレコードに" +
+                        "してください。", line);
+                }
+                foreach (KeyValuePair<string, Value> field in
+                    args[2].Fields)
+                {
+                    effective.Set(field.Key, field.Value);
+                }
+            }
+            options = effective;
+        }
         if (options.Kind != ValueKind.Record)
         {
             options = Value.NewRecord();
         }
-        HttpPlan plan = PrepareHttp(method, rawUrl, options, line);
+        // 🔐 dry-runはURLだけ検証し、本体略記のキーは弾かない
+        HttpPlan plan = DryRun
+            ? PrepareHttp(method, rawUrl, Value.NewRecord(), line)
+            : PrepareHttp(method, rawUrl, options, line);
         if (DryRun)
         {
             Value action = Value.NewRecord();
@@ -2574,7 +2718,7 @@ internal sealed partial class Vm
             action.Set("name", Value.FromText(name));
             Value summaryArgs = Value.NewList();
             summaryArgs.Items.Add(Value.FromText(rawUrl));
-            summaryArgs.Items.Add(HostSummary(options));
+            summaryArgs.Items.Add(HostSummary(recordedOptions));
             action.Set("args", summaryArgs);
             Actions.Add(action);
             return RecordOfPairs(
@@ -2830,6 +2974,44 @@ internal sealed partial class Vm
         Scope scope, Value expr)
     {
         int line = Util.LineOf(expr);
+        if (name == "emoji_mention")
+        {
+            if (args.Count == 0)
+            {
+                return Value.FromText("");
+            }
+            Value target = args[0];
+            if (target.Kind == ValueKind.Record)
+            {
+                Value? mention = target.Get("mention");
+                if (mention != null &&
+                    Util.Truthy(mention))
+                {
+                    return Value.FromText(Util.ToText(mention));
+                }
+                string animated = Util.Truthy(
+                    target.Get("animated")) ? "a" : "";
+                return Value.FromText(
+                    "<" + animated + ":" +
+                    Util.ToText(target.Get("name")) + ":" +
+                    Util.ToText(target.Get("id")) + ">");
+            }
+            return Value.FromText(Util.ToText(target));
+        }
+        if (IsMediaBuiltin(name))
+        {
+            // 💡 実接続（ホストあり）だけ実際に生成・加工し、
+            // 💡 dry-run / テストでは決定的な記述子を返す
+            if (Host != null && !DryRun)
+            {
+                return MediaLive(name, args, line);
+            }
+            return MediaDescriptor(name, args, line);
+        }
+        if (name == "run_external")
+        {
+            return RunExternalBuiltin(args, line);
+        }
         if (IsVoiceBuiltin(name))
         {
             return VoiceBuiltin(expr, name, args, scope.Context);
@@ -2988,14 +3170,17 @@ internal sealed partial class Vm
                         ? Value.NewList()
                         : overwrites.DeepClone();
                 }
-                string key = name.Contains("member") ||
-                        name == "role_members"
-                    ? "members"
-                    : name.Contains("role") ? "roles"
-                    : name.Contains("channel") ||
+                // 💡 Python参照実装と同じ対応表だけを使う
+                // 💡 （role_members等はdry-runでは空一覧）
+                string key = name == "list_channels" ||
+                        name == "search_channels" ||
                         name == "list_categories" ? "channels"
-                    : name.Contains("invite") ? "invites"
-                    : name.Contains("thread") ? "threads"
+                    : name == "list_roles" ||
+                        name == "search_roles" ? "roles"
+                    : name == "list_members" ||
+                        name == "search_members" ? "members"
+                    : name == "list_invites" ? "invites"
+                    : name == "list_threads" ? "threads"
                     : "";
                 if (key.Length > 0 &&
                     guild.Kind == ValueKind.Record)
@@ -3072,10 +3257,29 @@ internal sealed partial class Vm
                 {
                     return Host.HostCall(name, args, context, line);
                 }
-                string path = name == "download_attachment"
-                    ? Util.ToText(ArgAt(args, 1))
-                    : Util.ToText(ArgAt(args, 0));
-                string filename = path.Replace('\\', '/');
+                Value raw = ArgAt(args, 0);
+                string path;
+                if (raw.Kind == ValueKind.Record)
+                {
+                    Value? picked = raw.Get("name");
+                    if (picked == null ||
+                        Util.ToText(picked).Length == 0)
+                    {
+                        picked = raw.Get("filename");
+                    }
+                    if (picked == null ||
+                        Util.ToText(picked).Length == 0)
+                    {
+                        picked = raw.Get("url");
+                    }
+                    path = Util.ToText(picked);
+                }
+                else
+                {
+                    path = Util.ToText(raw);
+                }
+                string filename = path.Replace('\\', '/')
+                    .TrimEnd('/');
                 int slash = filename.LastIndexOf('/');
                 if (slash >= 0)
                 {
@@ -3833,7 +4037,7 @@ internal static class SqliteStore
         JsonNode? node = Util.ToJson(value);
         return node == null
             ? "null"
-            : node.ToJsonString(Vm.JsonOptions());
+            : Util.CanonicalJsonText(node);
     }
 
     private static void SetPermissions(string path)

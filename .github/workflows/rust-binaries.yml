@@ -1,0 +1,156 @@
+# 📌 Rust単体バイナリを4プラットフォームでテスト・ビルドする共通定義
+# 💡 CI（push/PR）とRelease（タグ）で同じマトリクスを使い、
+# 💡 リリース時だけ成果物をアップロードする。手動実行でも確認できる
+name: Rust binaries
+
+on:
+  workflow_call:
+    inputs:
+      # 💡 Release側だけtrueにし、CIでは成果物を残さない
+      upload-artifact:
+        description: ビルドしたバイナリを成果物として残す
+        type: boolean
+        default: false
+      # 💡 テストを省く場合はfalse（既定は実機でテストも回す）
+      run-tests:
+        description: cargo testも実行する
+        type: boolean
+        default: true
+  workflow_dispatch:
+    inputs:
+      upload-artifact:
+        description: ビルドしたバイナリを成果物として残す
+        type: boolean
+        default: false
+      run-tests:
+        description: cargo testも実行する
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  # 📦 Rust単体バイナリは各OSランナーでネイティブビルドする
+  # 💡 クロスリンカを用意せず、テストも実機で回す。
+  # 💡 資産名はGo版と揃えて saba-rust-<os>-<arch>[.exe]
+  rust-binaries:
+    name: Rust binary (${{ matrix.asset }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      # 💡 1つのプラットフォームが落ちても他を最後まで出す
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset: saba-rust-linux-amd64
+            binary: saba
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            asset: saba-rust-linux-arm64
+            binary: saba
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: saba-rust-windows-amd64.exe
+            binary: saba.exe
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            asset: saba-rust-darwin-arm64
+            binary: saba
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      # 💡 依存クレートの取得だけをキャッシュする。
+      # 💡 targetはキャッシュせず、リリース成果物へ古い生成物を
+      # 💡 混ぜない（コンパイル自体は毎回やり直す）
+      - name: Cache Cargo registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: >-
+            rust-registry-${{ matrix.target }}-${{
+            hashFiles('runtimes/rust/standalone/Cargo.lock') }}
+          restore-keys: |
+            rust-registry-${{ matrix.target }}-
+
+      # 💡 音声テスト（再生・録音・映像）はffmpegが要る。
+      # 💡 ランナー標準では入っていないため、テスト前に用意する
+      # 💡 （無い環境ではテスト側が該当区間を省略する）
+      - name: Install ffmpeg
+        if: inputs.run-tests
+        shell: bash
+        run: |
+          if command -v ffmpeg >/dev/null 2>&1; then
+            ffmpeg -version | head -1
+          elif [ "$RUNNER_OS" = "Linux" ]; then
+            sudo apt-get update
+            sudo apt-get install -y ffmpeg
+          elif [ "$RUNNER_OS" = "macOS" ]; then
+            brew install ffmpeg
+          elif [ "$RUNNER_OS" = "Windows" ]; then
+            choco install ffmpeg -y --no-progress
+          fi
+          ffmpeg -version | head -1
+
+      # 💡 警告ゼロを維持する（生成コード含む）
+      - name: Test Rust standalone binary
+        if: inputs.run-tests
+        working-directory: runtimes/rust/standalone
+        env:
+          RUSTFLAGS: "-D warnings"
+        shell: bash
+        run: |
+          set -o pipefail
+          if ! cargo test --locked --release \
+              --target ${{ matrix.target }} 2>&1 | \
+              tee "$RUNNER_TEMP/cargo-test.txt"; then
+            # 💡 ログを開かなくても失敗したテスト名と理由が読めるようにする
+            "$(command -v python3 || command -v python)" - <<'PYEOF'
+          import os, pathlib
+          text = pathlib.Path(
+              os.environ["RUNNER_TEMP"], "cargo-test.txt"
+          ).read_text(encoding="utf-8", errors="replace")
+          lines = text.splitlines()
+          picked = [l for l in lines if l.startswith("---- ")
+                    or "panicked at" in l
+                    or l.startswith("test result: FAILED")]
+          tail = "\n".join(picked + lines[-30:])
+          esc = (tail.replace("%", "%25").replace("\r", "%0D")
+                 .replace("\n", "%0A"))
+          print(f"::error::{esc}")
+          PYEOF
+            exit 1
+          fi
+
+      - name: Build Rust standalone binary
+        working-directory: runtimes/rust/standalone
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo build --locked --release --target ${{ matrix.target }}
+
+      # 🧪 資産名へ寄せて、実機で版表示・検査・dry-runが通ること
+      - name: Stage and smoke-test asset
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "runtimes/rust/standalone/target/${{ matrix.target }}/release/${{ matrix.binary }}" \
+            "dist/${{ matrix.asset }}"
+          "./dist/${{ matrix.asset }}" --version
+          "./dist/${{ matrix.asset }}" check examples/ping.saba
+          "./dist/${{ matrix.asset }}" run examples/ping.saba --dry-run
+          ls -l dist
+
+      # 📦 Release側だけ成果物として渡す（CIでは残さない）
+      - uses: actions/upload-artifact@v4
+        if: inputs.upload-artifact
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error

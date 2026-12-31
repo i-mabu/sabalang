@@ -46,6 +46,7 @@ from .media import (
 )
 from .loader import ProgramReloader, load_program
 from .logbook import redact
+from .numfmt import canonical_json_dumps, canonical_json_loads
 from .stt import Recording, Transcript
 from .parser import parse_source
 from .runtime import (
@@ -1170,7 +1171,6 @@ class _RecordingAdapter:
 
     def http_request(self, prepared: dict[str, Any]) -> dict[str, Any]:
         """外部HTTPのスタブ応答を返す。実通信はしない。"""
-        import json as _json
 
         headers = {
             str(k): ("***" if str(k).lower() in {
@@ -1198,17 +1198,17 @@ class _RecordingAdapter:
             str(k).lower(): str(v)
             for k, v in (stub.get("headers") or {}).items()}
         if stub.get("json") is not None:
-            response_text = _json.dumps(
-                stub["json"], ensure_ascii=False)
+            response_text = canonical_json_dumps(stub["json"])
             response_headers.setdefault(
                 "content-type", "application/json")
-            parsed = stub["json"]
+            # 💡 大きな整数は実行値として倍精度へ丸める
+            parsed = canonical_json_loads(response_text)
         else:
             response_text = str(stub.get("text", ""))
             parsed = None
             if response_text.lstrip()[:1] in {"{", "["}:
                 try:
-                    parsed = _json.loads(response_text)
+                    parsed = canonical_json_loads(response_text)
                 except ValueError:
                     parsed = None
         size = len(response_text.encode("utf-8"))
@@ -2080,7 +2080,7 @@ class _RecordingAdapter:
             state = {"guild": guild, "channel": None, "current": None,
                      "queue": [], "paused": False,
                      "listening": False, "recording": None,
-                     "transcribing": False}
+                     "transcribing": False, "stream": ""}
             self.voice_states[guild_id] = state
         state["guild"] = guild
         return state
@@ -2091,7 +2091,8 @@ class _RecordingAdapter:
                     "paused": False, "channel": None,
                     "queue_count": 0, "current": "",
                     "recording": False, "transcribing": False,
-                    "listening": False}
+                    "listening": False, "streaming": False,
+                    "stream": ""}
         state = self._voice_state(guild)
         current = state["current"]
         return {
@@ -2104,6 +2105,8 @@ class _RecordingAdapter:
             "recording": state.get("recording") is not None,
             "transcribing": bool(state.get("transcribing")),
             "listening": bool(state.get("listening")),
+            "streaming": bool(state.get("stream")),
+            "stream": str(state.get("stream", "") or ""),
         }
 
     def join_voice(self, channel: Any, guild: Any,
@@ -2123,6 +2126,7 @@ class _RecordingAdapter:
         state["listening"] = False
         state["recording"] = None
         state["transcribing"] = False
+        state["stream"] = ""
         self._record("leave_voice", guild, options)
 
     # 📌 VCメンバー管理と録音
@@ -2248,6 +2252,22 @@ class _RecordingAdapter:
         state["queue"] = []
         state["paused"] = False
         self._record("stop_playback", guild, options)
+
+    def start_video(self, guild: Any, source: str,
+                    options: dict[str, Any]) -> None:
+        state = self._voice_state(guild)
+        if state["channel"] is None:
+            raise SabaError(
+                "まだVCに参加していません。先に join_voice で"
+                "参加してください。")
+        state["stream"] = source
+        self._record("start_video", guild, options, text=source)
+
+    def stop_video(self, guild: Any,
+                   options: dict[str, Any]) -> None:
+        state = self._voice_state(guild)
+        state["stream"] = ""
+        self._record("stop_video", guild, options)
 
     def finish_playback(self, guild: Any = None
                         ) -> tuple[dict[str, Any], Any] | None:

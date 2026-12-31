@@ -12,6 +12,8 @@ publish = false
 # 💡 ../main.rs のdry-run用mainを止め、このcrateの入口を使う
 default = ["live"]
 live = []
+# 💡 単体バイナリ側が入口を持つ場合にmainを止める
+standalone = []
 
 [dependencies]
 # 💡 依存は最小構成。版はCargo.lockで固定する

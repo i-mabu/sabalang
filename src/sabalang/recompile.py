@@ -280,14 +280,16 @@ PROGRAM_IR_JSON = {ir_json!r}
 def main() -> int:
     if "--dry-run" in sys.argv[1:]:
         from sabalang.ir_vm import IrVm
+        from sabalang.numfmt import canonical_json_dumps
 
         vm = IrVm(json.loads(PROGRAM_IR_JSON),
                   os.environ.get("SABA_IR_STORE_PATH") or None)
         actions = vm.run_dry_run()
         # 💡 Windowsの改行変換を避けてUTF-8のまま出す
+        # 💡 数値は正準表記（1.0は1）で他実行系とそろえる
         sys.stdout.buffer.write(
-            (json.dumps(actions, ensure_ascii=False,
-                        separators=(",", ":")) + "\\n")
+            (canonical_json_dumps(actions,
+                                  separators=(",", ":")) + "\\n")
             .encode("utf-8"))
         return 0
     # 🔐 トークンは環境変数からだけ読む。コードへは書かない
@@ -497,6 +499,16 @@ def _gen_rust(out: Path, runtimes: Path, source_name: str,
     _copy(src / "discord" / "src" / "host.rs",
           out / "src" / "host.rs")
     written.append("src/host.rs")
+    # 💡 host.rs が include! するメディア実装と埋め込みフォント
+    _copy(src / "discord" / "src" / "host_extras.rs",
+          out / "src" / "host_extras.rs")
+    written.append("src/host_extras.rs")
+    _copy(src / "discord" / "src" / "host_font.bin",
+          out / "src" / "host_font.bin")
+    written.append("src/host_font.bin")
+    _copy(src / "discord" / "FONT_LICENSE.txt",
+          out / "FONT_LICENSE.txt")
+    written.append("FONT_LICENSE.txt")
     ir_json = json.dumps(ir, ensure_ascii=False, indent=2)
     header = _header("//", source_name, "rust", ir)
     program = f'''{header}// 💡 中間表現（IR）。元の .saba の宣言順のまま入っています

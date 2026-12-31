@@ -4,12 +4,54 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 )
+
+// 💡 SQLiteがこのビルドで使えない場合の印（明示エラー用）
+var errSQLiteUnavailable = errors.New("SQLiteは使えません")
+
+// 📌 SQLiteのセル1件（型を保ったまま読む。import-store用）
+// 💡 kind はSQLiteの型番号（整数1・実数2・文字列3・
+// 💡 バイナリ4・NULL5）と同じ
+type sqliteCell struct {
+	kind    int
+	text    string
+	integer int64
+	real    float64
+	blob    []byte
+}
+
+// 💡 セルをPython版sqlite3と同じ型の値へ変える
+func (cell sqliteCell) value() interface{} {
+	switch cell.kind {
+	case 1:
+		return cell.integer
+	case 2:
+		return cell.real
+	case 3:
+		return cell.text
+	case 4:
+		return cell.blob
+	default:
+		return nil
+	}
+}
+
+// 📌 SQLite読み取りの失敗（開けない／読み取り失敗の区別用）
+type sqliteQueryError struct {
+	open    bool
+	message string
+}
+
+// 💡 失敗の説明を返す
+func (e *sqliteQueryError) Error() string {
+	return e.message
+}
 
 // 💡 storeトップレベルのキー順を記録する
 func (vm *VM) trackStoreKey(shared bool, key string) {
@@ -66,8 +108,8 @@ func decodeStoreJSON(raw []byte) (map[string]interface{}, []string, error) {
 			return nil, nil, err
 		}
 		key, _ := keyToken.(string)
-		var value interface{}
-		if err := decoder.Decode(&value); err != nil {
+		value, err := readOrderedValue(decoder)
+		if err != nil {
 			return nil, nil, err
 		}
 		data[key] = value
@@ -226,9 +268,9 @@ func (vm *VM) loadSQLiteStore(path string,
 					data[key] = bucket
 					track(key)
 				}
-				var value interface{}
-				if err := json.Unmarshal(
-					[]byte(row.value), &value); err != nil {
+				value, err := decodeOrderedJSON(
+					[]byte(row.value))
+				if err != nil {
 					return nil, nil, fmt.Errorf(
 						"SQLite storeの値を読めません: %s/%s",
 						scopeName, field)
@@ -242,9 +284,9 @@ func (vm *VM) loadSQLiteStore(path string,
 		for _, row := range rows {
 			if row.scope == "env_override" &&
 				row.scopeID == name && row.field == "state" {
-				var value interface{}
-				if err := json.Unmarshal(
-					[]byte(row.value), &value); err != nil {
+				value, err := decodeOrderedJSON(
+					[]byte(row.value))
+				if err != nil {
 					return nil, nil, fmt.Errorf(
 						"SQLite storeのenv上書きを読めません: %s", name)
 				}
