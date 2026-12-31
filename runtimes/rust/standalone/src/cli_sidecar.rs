@@ -1,14 +1,18 @@
 // 📌 音声サイドカー（Go単体版 cli_sidecar.go の転送層の移植）
 // 💡 localhost限定・ベアラートークン必須のHTTPで、Python版
-// 💡 サイドカーと同じ要求を受け付ける。DAVE本体は未実装のため
-// 💡 join_voice は明示エラーでPython版の起動を案内する。
+// 💡 サイドカーと同じ要求を受け付ける。DAVEコア（MLS・フレーム
+// 💡 暗号化・セッション状態機械）は実装済みだが、音声トランスポート
+// 💡 への配線と実Discord検証が未完了のため、join_voice は明示エラーで
+// 💡 Python版の起動を案内する。
 // 💡 話者一覧・文字起こし・録音削除・状態確認はそのまま使える
 
 const SIDECAR_MAX_BODY: usize = 65536;
 const SIDECAR_EXECUTE_TIMEOUT: u64 = 660;
 const SIDECAR_DAVE_MESSAGE: &str =
     "単体バイナリ版の音声サイドカーはDAVE（Discordの音声E2EE、MLS）\
-     に対応していないため、E2EE必須のこの通話へ参加できません。\
+     のコアを実装済みですが、音声トランスポートへの配線と\
+     実Discord検証が未完了のため、E2EE必須のこの通話へは\
+     まだ参加できません。\
      音声を使う場合はPython版の saba voice-sidecar\
      （discord.py＋davey）を起動してください。\
      話者一覧・文字起こし・録音削除はこのまま使えます。";

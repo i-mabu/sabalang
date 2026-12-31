@@ -275,6 +275,7 @@ dependencies = [
 name = "saba-rust"
 version = "0.37.1"
 dependencies = [
+ "ring",
  "rustls",
  "serde_json",
  "tungstenite",

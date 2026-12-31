@@ -143,6 +143,15 @@ SQLite指定時に明示エラーとなり、JSONへ黙って切り替えませ�
   で指定し、未設定・localhost以外は明示エラーです。speakは
   bot宣言の speech、録音と join_voice listen は
   voice_recording enabled がIRに無いとエラーです。
+- Rust単体バイナリ（`standalone/`）にはDAVE（Discord音声
+  E2EE）のコア（MLS・フレーム暗号化・セッション状態機械、
+  `standalone/src/dave/`）を実装済みで、RFCテストベクタと
+  モックゲートウェイのテストで検証しています。ただし音声
+  トランスポート（音声ゲートウェイWebSocket・UDP/RTP・Opus・
+  転送暗号化）は未配線・実Discord未検証のため、単体版
+  サイドカーの `join_voice` は明示エラーでPython版
+  サイドカー（discord.py＋davey）を案内します。自前実装の
+  P-256演算は定数時間ではなく通話ごとの使い捨て鍵前提です。
 - action文（leave_guildはguild_leave必須、その他は実接続で
   RESTへ）、message_effect（send戻り値はdry-runでは
   dry-run-message-N）、payloadのattachments /

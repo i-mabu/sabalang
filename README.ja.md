@@ -94,7 +94,9 @@ DISCORD_TOKEN=... saba run bot.saba
 `lsp`、`recompile`、`reference`、`import-store`、
 `--watch` ホットリロード、音声サイドカー（`voice-sidecar`、
 localhost限定・bearer必須。DAVE必須の通話ではPython版
-サイドカーが必要です）を担います。
+サイドカーが必要です。Rust版はDAVEコア（MLS・フレーム暗号化・
+セッション状態機械）を実装済みですが、音声トランスポートへ
+未配線で実Discord未検証です）を担います。
 SQLite storeは単体バイナリでも読み取りと
 `saba migrate-store` でのJSON store移行ができます。
 書き込みはLinux・cgo・libsqlite3ありのビルドだけです。
@@ -107,8 +109,15 @@ Rust単体バイナリも同じ4プラットフォーム分
 `voice-sidecar` / `migrate-store` / `reference` /
 `import-store` / `--watch` を含むCLIに対応します。生成IRは
 Python版・Go版とバイト一致します。Rust版音声サイドカーは
-転送層・話者一覧・文字起こし・録音削除・状態確認に対応し、
-VC参加はDAVE未対応の明示エラーでPython版サイドカーを案内します。
+転送層・話者一覧・文字起こし・録音削除・状態確認に対応します。
+DAVEコア（MLS ciphersuite 2・TreeKEM・Welcome/Commit処理・
+フレーム暗号化・音声ゲートウェイのセッション状態機械）は
+実装済みで、RFCテストベクタとモックゲートウェイのテストで
+検証しています。ただし音声トランスポート（音声ゲートウェイ
+WebSocket・UDP/RTP・Opus・転送暗号化）は未配線で、実Discord
+との相互運用も未確認のため、VC参加は明示エラーでPython版
+サイドカーを案内します。自前実装のP-256演算は定数時間では
+なく、通話ごとの使い捨て鍵前提です。
 実接続ではメディア実ファイル生成・加工（PNG・BMP・GIFの読み書き。
 JPEG・WebPはimage_infoの寸法取得のみで画素加工・出力は
 明示エラー）、許可リスト制run_externalのシェルなし実行、
