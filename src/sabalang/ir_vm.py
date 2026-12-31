@@ -2789,9 +2789,9 @@ class IrVm:
                 return sign + "".join(parts)
         except SabaError:
             raise
-        except Exception:
+        except Exception as exc:
             raise SabaError(
-                f"{name} の引数が正しくありません。", line) from None
+                f"{name} の引数が正しくありません。", line) from exc
         return _PURE_MISSING
 
     # 💡 日時文字列・epoch秒・レコードをUTCのdatetimeへ

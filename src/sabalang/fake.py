@@ -856,7 +856,7 @@ def _close_loop(loop: Any) -> None:
     if loop is not None and not loop.is_closed():
         try:
             loop.close()
-        except Exception:
+        except RuntimeError:
             pass
 
 
@@ -1917,7 +1917,7 @@ class _RecordingAdapter:
             self.dm_channels[member_id] = channel
             try:
                 member.dm_channel = channel
-            except Exception:
+            except (AttributeError, TypeError):
                 pass
         return channel
 
@@ -3172,7 +3172,7 @@ class FakeDiscord:
         if loop is not None and not loop.is_closed():
             try:
                 loop.close()
-            except Exception:
+            except RuntimeError:
                 pass
 
     def close(self) -> None:
