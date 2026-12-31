@@ -101,7 +101,8 @@ READMEとリリース文に明記します。
   共有先へ振り分け、未指定の実接続では黙って分断せず止める
 - 音声操作（join_voice・leave_voice・play・speak・
   pause_playback・resume_playback・stop_playback・
-  start_recording・stop_recording）は action としてIRへ保持し、
+  start_recording・stop_recording・
+  start_video・stop_video）は action としてIRへ保持し、
   speech・voice_recording等の宣言も保持する。dry-runでは
   正規アクションを記録し、実接続では各実行系が共通の
   音声サイドカー（localhost限定・bearerトークン必須のHTTP JSON）へ
@@ -113,8 +114,18 @@ READMEとリリース文に明記します。
   （許可リストと上限のみ）へ保持する。メディア組み込み
   （make_image・process_image・overlay_image・frame_image・
   image_info）と run_external はホスト境界で扱う。
-  Python版IR VMとGo単体バイナリは対応済みで、他言語実行系
-  （Node/TypeScript/C#/Java/Rust）は未対応（残件）
+  Python版IR VM、Go/Rust単体バイナリ、Node/TypeScript/
+  C#/Java実行系は対応済み。Components V2は実送信・編集で
+  IS_COMPONENTS_V2（32768）を付け、content/embedsと併用
+  しない。メディアはdry-run記述子を全実行系でそろえ、
+  実処理はNode/TypeScript/C#がPNG中心（他形式は明示
+  エラー、image_infoは主要形式のヘッダ判定）、Javaが
+  ImageIO対応形式（WebP出力は明示エラー）で簡易描画する。
+  run_externalは宣言済みコマンドだけをシェルなし・最小
+  環境・入出力上限・timeout付きで実行し、dry-run/テスト
+  では実行せず明示エラーにする。型付きdry-runダミー、
+  selected_count/items/ids、モーダル型別値も全実行系で
+  そろえる
 
 ## IR仕様
 

@@ -108,6 +108,19 @@ SABA_IR_STORE_PATH=/tmp/saba-store.json \
   文字数制限・channel_types・contexts・integration_types・
   default_member_permissions・ローカライズ名を含む。
   guild_ids指定は指定サーバーへだけ登録）
+
+- Components V2 `layout` の評価と実送信・編集
+  （IS_COMPONENTS_V2、content/embeds併用なし）、
+  メディア組み込み（`make_image` / `process_image` /
+  `overlay_image` / `frame_image` / `image_info`）、
+  宣言済み外部コマンド `run_external` に対応します。
+  メディア実処理はImageIO対応形式で処理し、WebP出力と未対応入力は明示エラーです。
+  `run_external` は宣言済みコマンドだけをシェルなし・
+  最小環境・入出力上限・timeout付きで実行し、
+  dry-run/テストでは実行せず明示エラーにします。
+  型付きdry-runダミー、`selected_count` / `selected_items` /
+  `selected_ids`、モーダル型別値もPython参照実装に
+  そろえています。
 - コマンド実行制限（guild_ids・contexts・guild_only・
   installs・channel_ids/channel_env・permissions・
   bot_permissions・bot_owner_only・クールダウン）を
@@ -126,7 +139,8 @@ SABA_IR_STORE_PATH=/tmp/saba-store.json \
   サーバー・reason必須、その他Discord操作）、set_presence
 - 音声操作（join_voice / leave_voice / play / speak /
   pause_playback / resume_playback / stop_playback /
-  start_recording / stop_recording）は、dry-runでは実接続せず
+  start_recording / stop_recording /
+  start_video / stop_video）は、dry-runでは実接続せず
   action記録に残し、実接続では共通音声サイドカーへ委譲。
   接続先は環境変数 `SABA_VOICE_SIDECAR_URL`（localhostの
   http URLだけ）と `SABA_VOICE_SIDECAR_TOKEN`（bearerトークン）

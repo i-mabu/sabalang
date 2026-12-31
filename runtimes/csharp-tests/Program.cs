@@ -2,6 +2,7 @@
 // 💡 実行は dotnet run --project runtimes/csharp-tests
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Text.Json;
 
 namespace SabaLang.CSharpRuntime.Tests;
@@ -609,6 +610,140 @@ public static class Program
             "http://127.0.0.1:8791/voice";
         Check(VoiceError(live, liveBody).Contains("localhost"),
             "経路付きURLでエラーにならない");
+
+
+        // 🧪 監査: 新IR残差（辞書・join・文字化・スコープ・絵文字）
+        string CallExpr(string name, params string[] args)
+        {
+            return "{\"kind\":\"call\",\"name\":\"" + name +
+                "\",\"line\":3,\"args\":[" +
+                string.Join(",", args) + "]}";
+        }
+        string PropExpr(string target, string name)
+        {
+            return "{\"kind\":\"property\",\"name\":\"" + name +
+                "\",\"line\":3,\"target\":" + target + "}";
+        }
+        string VarExpr(string name)
+        {
+            return "{\"kind\":\"var\",\"name\":\"" + name +
+                "\",\"line\":3}";
+        }
+        Vm auditVm = VoiceVm("\"name\":\"test\"");
+        Dictionary<string, Value> auditVars = RunBody(auditVm,
+            "[" + LetStmt("replaced", CallExpr("replace_dict",
+                Lit("\"abcab\""),
+                "{\"kind\":\"record\",\"line\":3,\"items\":[" +
+                "[\"ab\"," + Lit("\"X\"") + "],[\"a\"," +
+                Lit("\"Y\"") + "],[\"X\"," + Lit("\"Z\"") + "]]}")) +
+            "," + LetStmt("joined", CallExpr("join",
+                Lit("null"), Lit("\",\""))) +
+            "," + LetStmt("listed", CallExpr("to_text",
+                ListExpr(Lit("1"), Lit("null"), Lit("true"),
+                    RecordExpr("a", Lit("1"))))) +
+            "," + LetStmt("x", Lit("\"外\"")) +
+            ",{\"op\":\"if\",\"line\":3,\"condition\":" +
+            Lit("true") + ",\"then\":[" +
+            LetStmt("x", Lit("\"内\"")) + "," +
+            LetStmt("y", Lit("\"新規\"")) + "],\"else\":[]}" +
+            "," + LetStmt("emoji", CallExpr("emoji_mention",
+                "{\"kind\":\"record\",\"line\":3,\"items\":[" +
+                "[\"name\"," + Lit("\"saba\"") + "],[\"id\"," +
+                Lit("\"2\"") + "],[\"animated\"," + Lit("true") +
+                "]]}")) +
+            "," + LetStmt("made", CallExpr("make_image",
+                Lit("\"out/card.png\""),
+                RecordExpr("width", Lit("64")))) +
+            "," + LetStmt("made_name",
+                PropExpr(VarExpr("made"), "filename")) + "]");
+        Check(TextOf(auditVars, "replaced") == "XcX",
+            "replace_dictの最長一致・再走査なしが違う");
+        Check(TextOf(auditVars, "joined") == "",
+            "join(null)が空でない");
+        Check(TextOf(auditVars, "listed") ==
+            "1,,true,[object Object]",
+            "to_textのリスト・レコード表記が違う");
+        Check(TextOf(auditVars, "x") == "外" &&
+            TextOf(auditVars, "y") == "新規",
+            "ブロックスコープが違う");
+        Check(TextOf(auditVars, "emoji") == "<a:saba:2>",
+            "emoji_mentionが違う");
+        Check(TextOf(auditVars, "made_name") == "card.png",
+            "make_image dry-run記述子が違う");
+        Check(Util.CanonicalJsonText(
+            System.Text.Json.Nodes.JsonNode.Parse(
+                "{\"x\":\"🎋\"}")).Contains("🎋"),
+            "正準JSONで非BMP絵文字が逃がされた");
+        Check(Util.CanonicalJsonText(
+            System.Text.Json.Nodes.JsonNode.Parse(
+                "{\"x\":\"\\ud83c\"}")).Contains("\\ud83c"),
+            "正準JSONで孤立サロゲートが逃がされない");
+        // 🧪 監査: layout評価をactionへ残す
+        Vm layoutVm = VoiceVm("\"name\":\"test\"");
+        RunBody(layoutVm,
+            "[{\"op\":\"reply\",\"line\":3,\"value\":null," +
+            "\"ephemeral\":false,\"payload\":{\"content\":" +
+            Lit("\"本文\"") +
+            ",\"embeds\":[],\"buttons\":[],\"selects\":[]," +
+            "\"poll\":null,\"reference\":null,\"stickers\":[]," +
+            "\"media_urls\":[],\"pages\":[],\"layout\":{\"kind\":" +
+            "\"layout\",\"line\":3,\"items\":[{\"kind\":\"container\"," +
+            "\"line\":3,\"options\":{\"color\":" +
+            Lit("\"#112233\"") +
+            "},\"children\":[{\"kind\":\"text\",\"line\":3," +
+            "\"value\":" + Lit("\"見出し\"") + "}]}]}," +
+            "\"timeout\":null,\"owner_only\":false,\"silent\":true," +
+            "\"allow_mentions\":[],\"allow_targets\":[]," +
+            "\"attachments\":[],\"clear_attachments\":false}}]");
+        Check(layoutVm.Actions.Count == 1 &&
+            layoutVm.Actions[0].Get("layout")?.Get("items")?
+                .Items[0].Get("color")?.Number == 0x112233,
+            "layout評価がactionへ残らない");
+        // 🧪 監査: メディア実処理とrun_external
+        string auditDir = Directory.CreateTempSubdirectory(
+            "saba-audit-").FullName;
+        Vm liveVm = VoiceVm(
+            "\"name\":\"test\",\"external_commands\":[{" +
+            "\"name\":\"echo\",\"command\":\"printf\"," +
+            "\"timeout_seconds\":5,\"max_output_bytes\":1024," +
+            "\"max_input_bytes\":1024,\"line\":3}]");
+        liveVm.Host = new StubHost();
+        liveVm.DryRun = false;
+        liveVm.BaseDir = auditDir;
+        Dictionary<string, Value> liveVars = RunBody(liveVm,
+            "[" + LetStmt("made", CallExpr("make_image",
+                Lit("\"a.png\""),
+                "{\"kind\":\"record\",\"line\":3,\"items\":[" +
+                "[\"width\"," + Lit("64") + "],[\"height\"," +
+                Lit("32") + "]]}")) +
+            "," + LetStmt("info", CallExpr("image_info",
+                Lit("\"a.png\""))) +
+            "," + LetStmt("info_width",
+                PropExpr(VarExpr("info"), "width")) +
+            "," + LetStmt("echo", CallExpr("run_external",
+                Lit("\"echo\""),
+                ListExpr(Lit("\"hi\"")))) +
+            "," + LetStmt("echo_out",
+                PropExpr(VarExpr("echo"), "stdout")) + "]");
+        Check(File.Exists(Path.Combine(auditDir, "a.png")),
+            "make_image実処理でファイルができない");
+        Check(TextOf(liveVars, "info_width") == "64",
+            "image_info実処理の幅が違う");
+        Check(TextOf(liveVars, "echo_out") == "hi",
+            "run_external実処理のstdoutが違う");
+        string externalError = "";
+        try
+        {
+            RunBody(liveVm, "[" + LetStmt("x",
+                CallExpr("run_external", Lit("\"undeclared\""))) +
+                "]");
+        }
+        catch (SabaException auditError)
+        {
+            externalError = auditError.Message;
+        }
+        Check(externalError.Contains("external_commands"),
+            "未宣言外部コマンドが明示エラーにならない");
 
         if (_failures > 0)
         {

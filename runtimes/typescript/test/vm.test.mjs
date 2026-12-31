@@ -625,7 +625,7 @@ test('ホスト組み込みとdry-run順序', () => {
         name: 'cmd',
         path: ['cmd'],
         options: [
-          {name: 'need', required: true},
+          {name: 'need', type: 'string', required: true},
           {name: 'maybe', required: false},
         ],
         body: [
@@ -1297,4 +1297,329 @@ test("音声操作の実接続配線", async () => {
   assert.equal(errors.length, 1);
   assert.match(errors[0], /接続できません/);
   assert.deepEqual(sent, []);
+});
+
+// 🧪 監査: 新IR残差（辞書・join・文字化・スコープ・絵文字・数値）
+const auditList = (...items) => ({kind: "list", line: 1, items});
+const auditRecord = (items) => ({kind: "record", line: 1, items});
+const auditProp = (target, name) =>
+  ({kind: "property", line: 1, target, name});
+const auditLet = (name, value) => ({op: "let", line: 1, name, value});
+const auditTemplate = (parts) => ({kind: "template", line: 1, parts});
+const auditPayload = (layout, silent = false) => ({
+  content: literal("本文"), embeds: [], buttons: [], selects: [],
+  poll: null, reference: null, stickers: [], media_urls: [],
+  pages: [], layout, timeout: null, owner_only: false, silent,
+  allow_mentions: [], allow_targets: [], attachments: [],
+  clear_attachments: false,
+});
+const auditTexts = (actions) =>
+  actions.filter((a) => a.kind === "log").map((a) => a.text);
+
+test("監査: 純粋組み込みとブロックスコープ", () => {
+  const ir = v5Ir({handlers: [handler("ready", [
+    logStmt(call("replace_dict", literal("abcab"), auditRecord([
+      ["ab", literal("X")], ["a", literal("Y")],
+      ["X", literal("Z")]]))),
+    logStmt(call("join", literal(null), literal(","))),
+    logStmt(call("to_text", auditList(
+      literal(1), literal(null), literal(true),
+      auditRecord([["a", literal(1)]])))),
+    logStmt(call("to_text", auditRecord([["a", literal(1)]]))),
+    auditLet("x", literal("外")),
+    {op: "if", line: 1, condition: literal(true),
+      then: [auditLet("x", literal("内")),
+        auditLet("y", literal("新規"))], else: []},
+    logStmt(auditTemplate([vr("x"), "/", vr("y")])),
+    auditLet("i", literal("外側")),
+    {op: "for", line: 1, name: "i", value_name: null,
+      iterable: auditList(literal(1), literal(2)),
+      body: [logStmt(vr("i"))]},
+    logStmt(vr("i")),
+    logStmt(call("emoji_mention", auditRecord([
+      ["mention", literal("<:saba:1>")]]))),
+    logStmt(call("emoji_mention", auditRecord([
+      ["name", literal("saba")], ["id", literal("2")],
+      ["animated", literal(true)]]))),
+    logStmt(call("emoji_mention")),
+    logStmt(literal(1e21)),
+    logStmt(literal(0.1 + 0.2)),
+    logStmt(literal(-0)),
+  ])]});
+  assert.deepEqual(auditTexts(runDryRun(ir)), [
+    "XcX", "", "1,,true,[object Object]", "[object Object]",
+    "外/新規", "1", "2", "外側", "<:saba:1>", "<a:saba:2>", "",
+    "1e+21", "0.30000000000000004", "0",
+  ]);
+  const badJoin = v5Ir({handlers: [handler("ready", [
+    logStmt(call("join", literal("文字列"), literal(",")))])]});
+  assert.throws(() => runDryRun(badJoin), /join/);
+});
+
+// 🧪 監査: Components V2評価と実送信payload変換
+test("監査: layoutとComponents V2", () => {
+  const layout = {kind: "layout", line: 1, items: [
+    {kind: "container", line: 1,
+      options: {color: literal("#112233")}, children: [
+        {kind: "text", line: 1, value: literal("見出し")},
+        {kind: "separator", line: 1,
+          options: {spacing: literal("large")}},
+        {kind: "section", line: 1, children: [
+          {kind: "text", line: 1, value: literal("説明")}],
+          accessory: {item: {kind: "thumbnail", line: 1,
+            value: literal("https://example.com/a.png"),
+            options: {description: literal("画像")}}}},
+        {kind: "gallery", line: 1, children: [
+          {kind: "image", line: 1,
+            value: literal("attachment://b.png"), options: {}}]},
+        {kind: "action_row", line: 1, buttons: [
+          {id: "ok", label: literal("決定"), style: "primary",
+            url: null, emoji: null, disabled: false,
+            persistent: false}],
+          selects: [{kind: "string", id: "sel",
+            placeholder: literal("選ぶ"), options: [
+              {value: literal(1), label: literal("一"),
+                description: null, emoji: null, default: false}],
+            default: literal("1"), channel_types: [],
+            min_values: 1, max_values: 1, disabled: false,
+            persistent: false}]},
+      ]},
+  ]};
+  const ir = v5Ir({commands: [{name: "layout", path: ["layout"],
+    options: [], body: [{op: "reply", line: 1, value: null,
+      ephemeral: false, payload: auditPayload(layout, true)}]}]});
+  const action = runDryRun(ir)[0];
+  assert.equal(action.layout.items[0].color, 0x112233);
+  assert.deepEqual(action.payload.layout, action.layout);
+  const sent = discordMessagePayload(action);
+  assert.equal(sent.content, undefined);
+  assert.equal(sent.flags, 32768 + 4096);
+  assert.equal(sent.components[0].type, 17);
+  assert.equal(sent.components[0].accent_color, 0x112233);
+  assert.deepEqual(
+    sent.components[0].components.map((c) => c.type),
+    [10, 14, 9, 12, 1]);
+  const edited = discordMessagePayload(action, {forEdit: true});
+  assert.equal(edited.content, null);
+  assert.deepEqual(edited.embeds, []);
+  for (const bad of [
+    {kind: "container", line: 1,
+      options: {color: literal("#xyz")}, children: []},
+    {kind: "text", line: 1, value: literal("")},
+    {kind: "thumbnail", line: 1, value: literal("file:///x.png"),
+      options: {}},
+    {kind: "unknown", line: 1},
+  ]) {
+    const badIr = v5Ir({commands: [{name: "bad", path: ["bad"],
+      options: [], body: [{op: "reply", line: 1, value: null,
+        ephemeral: false,
+        payload: auditPayload({kind: "layout", line: 1,
+          items: [bad]})}]}]});
+    assert.throws(() => runDryRun(badIr));
+  }
+});
+
+// 🧪 監査: 型付きdry-runダミー・選択文脈・モーダル値
+test("監査: 型付きdry-run", () => {
+  const ir = v5Ir({
+    commands: [{name: "typed", path: ["typed"], options: [
+      {name: "text", type: "string", required: true,
+        min_length: 5},
+      {name: "num", type: "integer", required: true,
+        minimum: 2.9},
+      {name: "flag", type: "boolean", required: true},
+      {name: "file", type: "attachment", required: true,
+        extensions: ["jpg"], max_size: 10},
+      {name: "chan", type: "channel", required: true},
+      {name: "voice", type: "voice_channel", required: true},
+      {name: "role", type: "role", required: true},
+      {name: "mention", type: "mentionable", required: true},
+      {name: "member", type: "member", required: true},
+      {name: "choice", type: "string", required: true,
+        choices: [{name: "甲", value: "first"}]},
+    ], body: [logStmt(auditTemplate([
+      vr("text"), "/", vr("num"), "/", vr("flag"), "/",
+      auditProp(vr("file"), "filename"), "/",
+      auditProp(vr("file"), "size"), "/",
+      auditProp(vr("chan"), "name"), "/",
+      auditProp(vr("voice"), "id"), "/",
+      auditProp(vr("role"), "name"), "/",
+      auditProp(vr("mention"), "kind"), "/",
+      auditProp(vr("member"), "name"), "/", vr("choice"),
+    ]))]}],
+    handlers: [handler("select", [logStmt(auditTemplate([
+      vr("selected"), "/", vr("selected_count"), "/",
+      call("join", vr("selected_items"), literal(",")), "/",
+      call("join", vr("selected_ids"), literal(","))]))],
+      {target_id: "sel"})],
+    modals: [{id: "m", title: "m", fields: [
+      {name: "capacity"},
+      {name: "pick", kind: "select",
+        options: [{value: literal("chosen")}]},
+      {name: "who", kind: "user_select"},
+      {name: "role", kind: "role_select"},
+      {name: "chan", kind: "channel_select"},
+      {name: "mention", kind: "mentionable_select"},
+      {name: "file", kind: "file_upload", extensions: ["gif"]},
+      {name: "multi", kind: "select", max_values: 2,
+        options: [{value: literal("many")}]},
+    ]}],
+  });
+  // 💡 モーダル本文は別handlerで受ける
+  ir.handlers.push(handler("modal", [logStmt(auditTemplate([
+    vr("capacity"), "/", vr("pick"), "/",
+    auditProp(vr("who"), "name"), "/",
+    auditProp(vr("role"), "name"), "/",
+    auditProp(vr("chan"), "name"), "/",
+    auditProp(vr("mention"), "kind"), "/",
+    auditProp(vr("file"), "filename"), "/",
+    call("len", vr("multi")), "/",
+    call("len", vr("multi_values")),
+  ]))], {target_id: "m"}));
+  assert.deepEqual(auditTexts(runDryRun(ir)), [
+    "テストああ/2/false/test.jpg/6/テスト/" +
+      "dry-run-voice-channel/テスト/member/テスト/first",
+    "テスト/1/テスト/テスト",
+    "1/chosen/テスト/テスト/テスト/member/test.gif/1/1",
+  ]);
+});
+
+// 🧪 監査: メディアdry-run記述子
+test("監査: メディアdry-run記述子", () => {
+  const ir = v5Ir({handlers: [handler("ready", [
+    auditLet("made", call("make_image", literal("out/card.png"),
+      auditRecord([["width", literal(64)],
+        ["height", literal(32)], ["spoiler", literal(true)]]))),
+    logStmt(auditTemplate([
+      auditProp(vr("made"), "filename"), "/",
+      auditProp(vr("made"), "width"), "/",
+      auditProp(vr("made"), "height"), "/",
+      auditProp(vr("made"), "content_type")])),
+    auditLet("info", call("image_info", literal("src/a.png"))),
+    logStmt(auditTemplate([
+      auditProp(vr("info"), "format"), "/",
+      auditProp(vr("info"), "width"), "/",
+      auditProp(vr("info"), "height")])),
+    auditLet("processed", call("process_image",
+      literal("src/a.png"), literal("out/b.png"),
+      auditRecord([["width", literal(32)]]))),
+    logStmt(auditTemplate([
+      auditProp(vr("processed"), "width"), "/",
+      auditProp(vr("processed"), "height")])),
+    auditLet("over", call("overlay_image", literal("src/a.png"),
+      literal("src/b.png"), literal("out/c.png"))),
+    logStmt(auditTemplate([
+      auditProp(vr("over"), "filename"), "/",
+      auditProp(vr("over"), "width")])),
+    auditLet("framed", call("frame_image", literal("src/a.png"),
+      literal("out/f.png"),
+      auditRecord([["style", literal("gold")]]))),
+    logStmt(auditTemplate([
+      auditProp(vr("framed"), "filename"), "/",
+      auditProp(vr("framed"), "width")])),
+  ])]});
+  const texts = auditTexts(runDryRun(ir));
+  assert.deepEqual(texts.slice(0, 4), [
+    "SPOILER_card.png/64/32/image/png", "png/64/64",
+    "32/32", "c.png/64",
+  ]);
+  assert.match(texts[4], /^f\.png\/\d+$/);
+  assert.notEqual(texts[4], "f.png/64");
+  const badStyle = v5Ir({handlers: [handler("ready", [
+    logStmt(auditProp(call("frame_image", literal("a.png"),
+      literal("b.png"),
+      auditRecord([["style", literal("rainbow")]])), "width"))])]});
+  assert.throws(() => runDryRun(badStyle), /frame|額|style/);
+});
+
+// 🧪 監査: メディア実処理と外部コマンド（宣言・上限・環境分離）
+test("監査: メディア実処理とrun_external", () => {
+  const dir = mkdtempSync(join(tmpdir(), "saba-audit-"));
+  const decl = (name, command, maxOutput = 1024) => ({
+    name, command, timeout_seconds: 5,
+    max_output_bytes: maxOutput, max_input_bytes: 1024, line: 1,
+  });
+  const ir = v5Ir({bot: {...v5Ir().bot,
+    external_commands: [
+      decl("echo", process.execPath),
+      decl("fail", process.execPath),
+      decl("big", process.execPath),
+      decl("slow", process.execPath),
+      decl("missing", "/definitely/missing/saba-audit"),
+    ]}});
+  const vm = new IrVm(ir, {host: {}, baseDir: dir});
+  process.env.SABA_AUDIT_SECRET = "secret";
+  try {
+    vm.runBody([
+      auditLet("made", call("make_image", literal("a.png"),
+        auditRecord([["width", literal(64)],
+          ["height", literal(32)]]))),
+      auditLet("processed", call("process_image", literal("a.png"),
+        literal("b.png"),
+        auditRecord([["width", literal(32)]]))),
+      auditLet("over", call("overlay_image", literal("a.png"),
+        literal("b.png"), literal("c.png"))),
+      auditLet("framed", call("frame_image", literal("a.png"),
+        literal("f.png"))),
+      auditLet("info", call("image_info", literal("a.png"))),
+      logStmt(auditTemplate([
+        auditProp(vr("made"), "local_path"), "/",
+        auditProp(vr("processed"), "width"), "/",
+        auditProp(vr("processed"), "height"), "/",
+        auditProp(vr("over"), "filename"), "/",
+        auditProp(vr("framed"), "filename"), "/",
+        auditProp(vr("info"), "width"), "/",
+        auditProp(vr("info"), "height")])),
+      auditLet("echo", call("run_external", literal("echo"),
+        auditList(literal("-e"),
+          literal("process.stdout.write(process.argv[1] + ':' + " +
+            "String(process.env.SABA_AUDIT_SECRET))"),
+          literal("hi")))),
+      logStmt(auditTemplate([
+        auditProp(vr("echo"), "exit_code"), "/",
+        auditProp(vr("echo"), "stdout"), "/",
+        auditProp(vr("echo"), "truncated")])),
+      auditLet("failed", call("run_external", literal("fail"),
+        auditList(literal("-e"),
+          literal("process.stderr.write('bad');process.exit(3)")))),
+      logStmt(auditTemplate([
+        auditProp(vr("failed"), "exit_code"), "/",
+        auditProp(vr("failed"), "stderr")])),
+      auditLet("big", call("run_external", literal("big"),
+        auditList(literal("-e"),
+          literal("process.stdout.write('x'.repeat(2000))")))),
+      logStmt(auditTemplate([
+        call("len", auditProp(vr("big"), "stdout")), "/",
+        auditProp(vr("big"), "truncated")])),
+    ], {});
+  } finally {
+    delete process.env.SABA_AUDIT_SECRET;
+  }
+  assert.deepEqual(auditTexts(vm.actions), [
+    "a.png/32/16/c.png/f.png/64/32",
+    "0/hi:undefined/false", "3/bad", "1024/true",
+  ]);
+  assert.ok(readFileSync(join(dir, "a.png")).length > 0);
+  const live = (body, targetIr = ir) => () => {
+    const target = new IrVm(targetIr, {host: {}, baseDir: dir});
+    target.runBody(body, {});
+  };
+  assert.throws(live([auditLet("x", call("make_image",
+    literal("a.png")))]), /上書き|overwrite|あります/);
+  assert.throws(live([auditLet("x", call("make_image",
+    literal("../x.png")))]), /相対パス|外/);
+  assert.throws(live([auditLet("x", call("make_image",
+    literal("x.jpg")))]), /PNG|画像|形式/);
+  assert.throws(live([auditLet("x", call("run_external",
+    literal("slow"), auditList(literal("-e"),
+      literal("setTimeout(() => {}, 1000)")),
+    auditRecord([["timeout_seconds", literal(0.1)]])))]),
+    /外部コマンド|時間|timeout/);
+  assert.throws(live([auditLet("x", call("run_external",
+    literal("missing")))]), /外部コマンド|見つかり|実行/);
+  assert.throws(live([auditLet("x", call("run_external",
+    literal("undeclared")))]), /external_commands|許可/);
+  const dryIr = {...ir, handlers: [handler("ready", [
+    auditLet("x", call("run_external", literal("echo")))])]};
+  assert.throws(() => runDryRun(dryIr), /dry-run|テスト/);
 });

@@ -18,7 +18,11 @@
 // 💡 SABA_SHARED_STORE_PATHの共有先へ振り分ける（IR v5ホスト境界）。
 // 💡 envはbot宣言のallowにある非秘密名だけ、httpはallow/allow_localの
 // 💡 許可先だけへ送る。dry-runでは実環境・実通信を読まない。
+import java.awt.Graphics2D;
+import java.awt.RenderingHints;
+import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.math.BigDecimal;
 import java.io.IOException;
 import java.io.InputStream;
@@ -66,6 +70,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import javax.imageio.ImageIO;
 import javax.net.ssl.SNIHostName;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLSocket;
@@ -100,6 +105,8 @@ public class SabaVm {
     // 💡 dry-runでは空のままにして実環境を読まない
     Map<String, String> environ = new LinkedHashMap<String, String>();
     Host host;
+    // 💡 メディア生成・加工の基準フォルダ（nullなら現在フォルダ）
+    String baseDir;
     // 💡 サーバーごとのvoice状態と再生キュー（写し）
     final Map<String, Map<String, Object>> voiceStatuses =
         new LinkedHashMap<String, Map<String, Object>>();
@@ -967,6 +974,291 @@ public class SabaVm {
         return out;
     }
 
+
+    // 💡 layout内のボタンをPython参照実装と同じ形にする
+    private Map<String, Object> layoutButton(
+            Map<String, Object> button, Map<String, Object> scope,
+            List<Object> allow) {
+        Map<String, Object> out = new LinkedHashMap<String, Object>();
+        out.put("kind", "button");
+        out.put("id", button == null ? null : button.get("id"));
+        out.put("label", neutralize(toText(expr(
+            button == null ? null : obj(button.get("label")), scope)),
+            allow));
+        String style = button == null ? "" : str(button, "style");
+        out.put("style", style.isEmpty() ? "primary" : style);
+        out.put("url", button != null && button.get("url") != null
+            ? expr(obj(button.get("url")), scope) : null);
+        out.put("emoji", button != null && button.get("emoji") != null
+            ? expr(obj(button.get("emoji")), scope) : null);
+        out.put("disabled", Boolean.valueOf(button != null
+            && Boolean.TRUE.equals(button.get("disabled"))));
+        out.put("persistent", Boolean.valueOf(button != null
+            && Boolean.TRUE.equals(button.get("persistent"))));
+        return out;
+    }
+
+    // 💡 layout内の選択メニューをPython参照実装と同じ形にする
+    private Map<String, Object> layoutSelect(
+            Map<String, Object> sel, Map<String, Object> scope,
+            List<Object> allow) {
+        List<Object> options = new ArrayList<Object>();
+        for (Object optionValue : list(sel, "options")) {
+            Map<String, Object> o = obj(optionValue);
+            if (o == null) {
+                continue;
+            }
+            Map<String, Object> option =
+                new LinkedHashMap<String, Object>();
+            option.put("value",
+                toText(expr(obj(o.get("value")), scope)));
+            option.put("label", neutralize(
+                toText(expr(obj(o.get("label")), scope)), allow));
+            option.put("description", o.get("description") != null
+                ? neutralize(toText(expr(
+                    obj(o.get("description")), scope)), allow) : null);
+            option.put("emoji", o.get("emoji") != null
+                ? expr(obj(o.get("emoji")), scope) : null);
+            option.put("default",
+                Boolean.TRUE.equals(o.get("default")));
+            options.add(option);
+        }
+        String kind = sel == null ? "" : str(sel, "kind");
+        if (kind.isEmpty()) {
+            kind = "string";
+        }
+        List<Object> defaultValues = new ArrayList<Object>();
+        if (sel != null && sel.get("default") != null) {
+            Object raw = expr(obj(sel.get("default")), scope);
+            List<Object> rawList = asList(raw);
+            if (rawList != null) {
+                defaultValues.addAll(rawList);
+            } else {
+                defaultValues.add(raw);
+            }
+            if ("string".equals(kind)) {
+                List<Object> textValues = new ArrayList<Object>();
+                for (Object value : defaultValues) {
+                    textValues.add(toText(value));
+                }
+                defaultValues = textValues;
+                for (Object optionValue : options) {
+                    Map<String, Object> option = obj(optionValue);
+                    option.put("default", Boolean.valueOf(
+                        defaultValues.contains(option.get("value"))));
+                }
+            }
+        }
+        Map<String, Object> out = new LinkedHashMap<String, Object>();
+        out.put("kind", "select");
+        out.put("select_kind", kind);
+        out.put("id", sel == null ? null : sel.get("id"));
+        out.put("placeholder", sel != null
+                && sel.get("placeholder") != null
+            ? neutralize(toText(expr(
+                obj(sel.get("placeholder")), scope)), allow) : null);
+        out.put("options", options);
+        out.put("channel_types", sel != null
+                && sel.get("channel_types") != null
+            ? sel.get("channel_types") : new ArrayList<Object>());
+        out.put("default_values", defaultValues);
+        out.put("min_values", sel != null
+                && sel.get("min_values") != null
+            ? sel.get("min_values") : Double.valueOf(1));
+        out.put("max_values", sel != null
+                && sel.get("max_values") != null
+            ? sel.get("max_values") : Double.valueOf(1));
+        out.put("disabled", Boolean.valueOf(sel != null
+            && Boolean.TRUE.equals(sel.get("disabled"))));
+        out.put("persistent", Boolean.valueOf(sel != null
+            && Boolean.TRUE.equals(sel.get("persistent"))));
+        return out;
+    }
+
+    // 💡 layout評価中の件数・文字数
+    private static class LayoutState {
+        int count;
+        int textTotal;
+    }
+
+    private Object layoutOption(Map<String, Object> item, String key,
+            Map<String, Object> scope) {
+        Map<String, Object> options = obj(item.get("options"));
+        Object raw = options == null ? null : options.get(key);
+        return raw == null ? null : expr(obj(raw), scope);
+    }
+
+    private void checkLayoutUrl(String url, int line, String what) {
+        boolean ok = url.startsWith("https://")
+            || url.startsWith("http://")
+            || url.startsWith("attachment://");
+        if (!ok || url.codePointCount(0, url.length()) > 2048) {
+            throw errorAt(what
+                + " は https:// か http:// で始まるURLに"
+                + "してください。", line);
+        }
+    }
+
+    private Map<String, Object> layoutItem(
+            Map<String, Object> item, Map<String, Object> scope,
+            List<Object> allow, LayoutState state) {
+        state.count += 1;
+        String kind = item == null ? "" : str(item, "kind");
+        int line = lineOf(item);
+        Map<String, Object> out = new LinkedHashMap<String, Object>();
+        if ("container".equals(kind)) {
+            Object rawColor = layoutOption(item, "color", scope);
+            Object color = null;
+            if (rawColor != null) {
+                String text = toText(rawColor);
+                if (!text.matches("#[0-9A-Fa-f]{6}")) {
+                    throw errorAt(
+                        "color は #RRGGBB の形で書いてください。",
+                        line);
+                }
+                color = Double.valueOf(
+                    Integer.parseInt(text.substring(1), 16));
+            }
+            List<Object> children = new ArrayList<Object>();
+            for (Object child : list(item, "children")) {
+                children.add(layoutItem(obj(child), scope, allow,
+                    state));
+            }
+            out.put("kind", "container");
+            out.put("color", color);
+            out.put("spoiler", Boolean.valueOf(
+                truthy(layoutOption(item, "spoiler", scope))));
+            out.put("children", children);
+            return out;
+        }
+        if ("text".equals(kind)) {
+            String text = neutralize(toText(expr(
+                obj(item.get("value")), scope)), allow);
+            state.textTotal += text.codePointCount(0, text.length());
+            if (text.isEmpty()) {
+                throw errorAt("layout の text が空です。", line);
+            }
+            out.put("kind", "text");
+            out.put("content", text);
+            return out;
+        }
+        if ("separator".equals(kind)) {
+            Object visible = layoutOption(item, "visible", scope);
+            Object spacing = layoutOption(item, "spacing", scope);
+            out.put("kind", "separator");
+            out.put("visible", Boolean.valueOf(
+                visible == null || truthy(visible)));
+            out.put("spacing", spacing == null
+                || toText(spacing).isEmpty()
+                ? "small" : spacing);
+            return out;
+        }
+        if ("section".equals(kind)) {
+            List<Object> children = new ArrayList<Object>();
+            for (Object child : list(item, "children")) {
+                children.add(layoutItem(obj(child), scope, allow,
+                    state));
+            }
+            Map<String, Object> accessory =
+                obj(item.get("accessory"));
+            Object accessoryData;
+            if (accessory != null && accessory.get("button") != null) {
+                state.count += 1;
+                accessoryData = layoutButton(
+                    obj(accessory.get("button")), scope, allow);
+            } else if (accessory != null
+                    && accessory.get("item") != null) {
+                accessoryData = layoutItem(
+                    obj(accessory.get("item")), scope, allow, state);
+            } else {
+                throw errorAt(
+                    "section のアクセサリがありません。", line);
+            }
+            out.put("kind", "section");
+            out.put("children", children);
+            out.put("accessory", accessoryData);
+            return out;
+        }
+        if ("thumbnail".equals(kind) || "image".equals(kind)) {
+            String what = "thumbnail".equals(kind)
+                ? "thumbnail" : "gallery の image";
+            String url = toText(expr(obj(item.get("value")), scope));
+            checkLayoutUrl(url, line, what);
+            Object rawDescription =
+                layoutOption(item, "description", scope);
+            String description = null;
+            if (rawDescription != null) {
+                description = neutralize(
+                    toText(rawDescription), allow);
+                if (description.codePointCount(
+                        0, description.length()) > 1024) {
+                    throw errorAt(kind
+                        + " の description は1024文字以内に"
+                        + "してください。", line);
+                }
+            }
+            out.put("kind", kind);
+            out.put("url", url);
+            out.put("description", description);
+            out.put("spoiler", Boolean.valueOf(
+                truthy(layoutOption(item, "spoiler", scope))));
+            return out;
+        }
+        if ("gallery".equals(kind)) {
+            List<Object> children = new ArrayList<Object>();
+            for (Object child : list(item, "children")) {
+                children.add(layoutItem(obj(child), scope, allow,
+                    state));
+            }
+            out.put("kind", "gallery");
+            out.put("children", children);
+            return out;
+        }
+        if ("action_row".equals(kind)) {
+            List<Object> buttons = new ArrayList<Object>();
+            for (Object button : list(item, "buttons")) {
+                state.count += 1;
+                buttons.add(layoutButton(obj(button), scope, allow));
+            }
+            List<Object> selects = new ArrayList<Object>();
+            for (Object sel : list(item, "selects")) {
+                state.count += 1;
+                selects.add(layoutSelect(obj(sel), scope, allow));
+            }
+            out.put("kind", "action_row");
+            out.put("buttons", buttons);
+            out.put("selects", selects);
+            return out;
+        }
+        throw errorAt("知らない layout 部品です。", line);
+    }
+
+    // 💡 Components V2レイアウトをPython参照実装と同じ形で評価する
+    Map<String, Object> layoutEval(Map<String, Object> layout,
+            Map<String, Object> scope, List<Object> allow) {
+        if (layout == null) {
+            return null;
+        }
+        LayoutState state = new LayoutState();
+        List<Object> items = new ArrayList<Object>();
+        for (Object item : list(layout, "items")) {
+            items.add(layoutItem(obj(item), scope, allow, state));
+        }
+        if (state.count > 40) {
+            throw errorAt("layout の部品は合計40件までです。",
+                lineOf(layout));
+        }
+        if (state.textTotal > 4000) {
+            throw errorAt(
+                "layout の text は合計4000文字以内にしてください。",
+                lineOf(layout));
+        }
+        Map<String, Object> out = new LinkedHashMap<String, Object>();
+        out.put("kind", "layout");
+        out.put("items", items);
+        return out;
+    }
+
     Map<String, Object> payload(Object raw, Map<String, Object> scope) {
         Map<String, Object> payload = obj(raw);
         if (payload == null) {
@@ -1126,6 +1418,11 @@ public class SabaVm {
         out.put("stickers", stickers);
         out.put("media_urls", mediaUrls);
         out.put("pages", pages);
+        // 💡 layoutが無いときはキー自体を出さない
+        if (payload.get("layout") != null) {
+            out.put("layout", layoutEval(
+                obj(payload.get("layout")), scope, allow));
+        }
         out.put("timeout", payload.get("timeout"));
         out.put("owner_only", Boolean.TRUE.equals(payload.get("owner_only")));
         // 🔕 silentは通知抑制の指定（欠落・falseは通常送信）
@@ -1160,6 +1457,9 @@ public class SabaVm {
             action.put("selects", payload.get("selects"));
             action.put("poll", payload.get("poll"));
             action.put("pages", payload.get("pages"));
+            if (payload.get("layout") != null) {
+                action.put("layout", payload.get("layout"));
+            }
         }
         return action;
     }
@@ -1277,6 +1577,48 @@ public class SabaVm {
         throw new SabaError("代入演算子に対応していません: " + op);
     }
 
+
+    // 💡 ブロックスコープ（Python参照実装と同じ）。
+    // 💡 ブロック内でletし直した既存の名前は外側の値へ戻し、
+    // 💡 初めてletした名前は外でも使える。代入はそのまま残る
+    void execBlock(List<Object> body, Map<String, Object> scope) {
+        Set<String> names = new LinkedHashSet<String>();
+        List<Object> stack = new ArrayList<Object>();
+        if (body != null) {
+            stack.addAll(body);
+        }
+        while (!stack.isEmpty()) {
+            Map<String, Object> node =
+                obj(stack.remove(stack.size() - 1));
+            if (node == null) {
+                continue;
+            }
+            if ("let".equals(str(node, "op"))) {
+                names.add(str(node, "name"));
+            }
+            for (String attr : Arrays.asList("then", "else", "body",
+                    "catch_body", "finally_body")) {
+                stack.addAll(list(node, attr));
+            }
+        }
+        Map<String, Object> shadowed =
+            new LinkedHashMap<String, Object>();
+        for (String name : names) {
+            if (scope.containsKey(name)) {
+                shadowed.put(name, scope.get(name));
+            }
+        }
+        try {
+            if (body != null) {
+                for (Object s : body) {
+                    stmt(obj(s), scope);
+                }
+            }
+        } finally {
+            scope.putAll(shadowed);
+        }
+    }
+
     void stmt(Map<String, Object> stmt, Map<String, Object> scope) {
         if (stmt == null) {
             throw new SabaError("中間表現の命令に対応していません: ");
@@ -1367,9 +1709,7 @@ public class SabaVm {
             actions.add(action);
         } else if ("if".equals(op)) {
             boolean cond = truthy(expr(obj(stmt.get("condition")), scope));
-            for (Object s : list(stmt, cond ? "then" : "else")) {
-                stmt(obj(s), scope);
-            }
+            execBlock(list(stmt, cond ? "then" : "else"), scope);
         } else if ("let".equals(op) || "assign".equals(op)) {
             Object v = expr(obj(stmt.get("value")), scope);
             if ("assign".equals(op)) {
@@ -1425,9 +1765,7 @@ public class SabaVm {
         } else if ("try".equals(op)) {
             RuntimeException pending = null;
             try {
-                for (Object s : list(stmt, "body")) {
-                    stmt(obj(s), scope);
-                }
+                execBlock(list(stmt, "body"), scope);
             } catch (RuntimeException e) {
                 boolean control = e instanceof Flow
                     && !"throw".equals(((Flow) e).kind);
@@ -1439,18 +1777,14 @@ public class SabaVm {
                         scope.put(catchName, catchRecord(e, stmt));
                     }
                     try {
-                        for (Object s : list(stmt, "catch_body")) {
-                            stmt(obj(s), scope);
-                        }
+                        execBlock(list(stmt, "catch_body"), scope);
                     } catch (RuntimeException e2) {
                         pending = e2;
                     }
                 }
             }
             try {
-                for (Object s : list(stmt, "finally_body")) {
-                    stmt(obj(s), scope);
-                }
+                execBlock(list(stmt, "finally_body"), scope);
             } catch (RuntimeException e) {
                 pending = e;
             }
@@ -1470,53 +1804,67 @@ public class SabaVm {
                 for (Map.Entry<String, Object> e : map.entrySet()) {
                     entries.add(new Object[] {e.getKey(), e.getValue()});
                 }
-            }
-            for (Object[] entry : entries) {
-                checkStep(stmt);
-                scope.put(str(stmt, "name"), entry[0]);
-                String valueName = str(stmt, "value_name");
-                if (!valueName.isEmpty()) {
-                    scope.put(valueName, entry[1]);
+            } else if (iterable instanceof String) {
+                String text = (String) iterable;
+                for (int i = 0; i < text.length();) {
+                    int cp = text.codePointAt(i);
+                    entries.add(new Object[] {
+                        new String(Character.toChars(cp)), null});
+                    i += Character.charCount(cp);
                 }
-                boolean stop = false;
-                for (Object s : list(stmt, "body")) {
+            }
+            String loopName = str(stmt, "name");
+            String valueName = str(stmt, "value_name");
+            boolean hadPrevious = scope.containsKey(loopName);
+            Object previous = scope.get(loopName);
+            boolean hadPreviousValue = !valueName.isEmpty()
+                && scope.containsKey(valueName);
+            Object previousValue = valueName.isEmpty()
+                ? null : scope.get(valueName);
+            try {
+                for (Object[] entry : entries) {
+                    checkStep(stmt);
+                    scope.put(loopName, entry[0]);
+                    if (!valueName.isEmpty()) {
+                        scope.put(valueName, entry[1]);
+                    }
                     try {
-                        stmt(obj(s), scope);
+                        execBlock(list(stmt, "body"), scope);
                     } catch (Flow f) {
                         if ("break".equals(f.kind)) {
-                            stop = true;
                             break;
                         }
-                        if ("continue".equals(f.kind)) {
-                            break;
+                        if (!"continue".equals(f.kind)) {
+                            throw f;
                         }
-                        throw f;
                     }
                 }
-                if (stop) {
-                    break;
+            } finally {
+                if (hadPrevious) {
+                    scope.put(loopName, previous);
+                } else {
+                    scope.remove(loopName);
+                }
+                if (!valueName.isEmpty()) {
+                    if (hadPreviousValue) {
+                        scope.put(valueName, previousValue);
+                    } else {
+                        scope.remove(valueName);
+                    }
                 }
             }
         } else if ("while".equals(op)) {
             while (truthy(expr(obj(stmt.get("condition")), scope))) {
                 checkStep(stmt);
-                boolean stop = false;
-                for (Object s : list(stmt, "body")) {
-                    try {
-                        stmt(obj(s), scope);
-                    } catch (Flow f) {
-                        if ("break".equals(f.kind)) {
-                            stop = true;
-                            break;
-                        }
-                        if ("continue".equals(f.kind)) {
-                            break;
-                        }
+                try {
+                    execBlock(list(stmt, "body"), scope);
+                } catch (Flow f) {
+                    if ("break".equals(f.kind)) {
+                        break;
+                    }
+                    if (!"continue".equals(f.kind)) {
                         throw f;
                     }
-                }
-                if (stop) {
-                    break;
                 }
             }
         } else if ("assign_index".equals(op)) {
@@ -2094,7 +2442,8 @@ public class SabaVm {
             "remove_suffix", "count_text", "replace", "split",
             "substring", "slice_text", "repeat_text", "pad_left",
             "pad_right", "truncate_text", "parse_number", "to_number",
-            "to_text", "to_string", "format_number", "round_number",
+            "to_text", "to_string", "format_number", "replace_dict",
+            "apply_dictionary", "round_number",
             "floor_number", "ceil_number", "abs_number", "percent",
             "format_percent", "clamp_number", "min_number",
             "max_number", "keys", "values", "dict_values", "entries",
@@ -2500,6 +2849,52 @@ public class SabaVm {
             format.setRoundingMode(java.math.RoundingMode.HALF_UP);
             return format.format(num(args.get(0)));
         }
+        if ("replace_dict".equals(name)
+                || "apply_dictionary".equals(name)) {
+            if (argc != 2) {
+                return PURE_MISSING;
+            }
+            // 💡 最長一致で置換し、置換結果は再置換しない
+            String source = toText(args.get(0));
+            Map<String, Object> mapping = obj(args.get(1));
+            List<String[]> entries = new ArrayList<String[]>();
+            if (mapping != null) {
+                for (Map.Entry<String, Object> e
+                        : mapping.entrySet()) {
+                    if (!e.getKey().isEmpty()) {
+                        entries.add(new String[] {
+                            e.getKey(), toText(e.getValue())});
+                    }
+                }
+            }
+            if (entries.size() > 1000) {
+                throw new SabaError(
+                    "replace_dict の辞書は1000件までです。");
+            }
+            entries.sort((a, b) -> Integer.compare(
+                b[0].codePointCount(0, b[0].length()),
+                a[0].codePointCount(0, a[0].length())));
+            StringBuilder result = new StringBuilder();
+            int index = 0;
+            while (index < source.length()) {
+                String[] hit = null;
+                for (String[] entry : entries) {
+                    if (source.startsWith(entry[0], index)) {
+                        hit = entry;
+                        break;
+                    }
+                }
+                if (hit != null) {
+                    result.append(hit[1]);
+                    index += hit[0].length();
+                } else {
+                    int cp = source.codePointAt(index);
+                    result.appendCodePoint(cp);
+                    index += Character.charCount(cp);
+                }
+            }
+            return result.toString();
+        }
         if ("abs_number".equals(name)) {
             return argc == 1 ? Double.valueOf(Math.abs(num(args.get(0))))
                 : PURE_MISSING;
@@ -2737,9 +3132,14 @@ public class SabaVm {
                 return PURE_MISSING;
             }
             String separator = argc > 1 ? toText(args.get(1)) : "、";
+            List<Object> items = asList(args.get(0));
+            if (items == null && args.get(0) != null) {
+                throw new SabaError("join の引数が正しくありません。");
+            }
             StringBuilder b = new StringBuilder();
             boolean first = true;
-            for (Object item : requireList(args.get(0), name)) {
+            for (Object item : items == null
+                    ? new ArrayList<Object>() : items) {
                 if (!first) {
                     b.append(separator);
                 }
@@ -3348,7 +3748,9 @@ public class SabaVm {
             "invite_stats_for", "store_entries", "store_sum",
             "store_count", "top_members",
             "tts_speakers", "transcribe_file",
-            "delete_recording"));
+            "delete_recording", "make_image", "process_image",
+            "overlay_image", "frame_image", "image_info",
+            "run_external"));
 
     private static int lineOf(Map<String, Object> node) {
         Object line = node == null ? null : node.get("line");
@@ -4969,12 +5371,1109 @@ public class SabaVm {
     }
 
 
+
+    // 📌 メディア組み込み（make_image等）と外部コマンド
+    // 💡 dry-runではPython参照実装と同じ決定的な記述子を返し、
+    // 💡 実接続ではBotフォルダ内の画像をImageIOで生成・加工する。
+    // 💡 WebP出力などImageIOで扱えない形式は明示エラーにする
+    static final Set<String> MEDIA_BUILTINS =
+        new LinkedHashSet<String>(Arrays.asList(
+            "make_image", "process_image", "overlay_image",
+            "frame_image", "image_info"));
+    private static final Set<String> IMAGE_EXTENSIONS =
+        new LinkedHashSet<String>(Arrays.asList(
+            "png", "jpg", "jpeg", "gif", "webp", "bmp"));
+    private static final int MAX_IMAGE_PIXELS = 16000000;
+
+    private static Map<String, Object> mediaOptions(
+            List<Object> args, int index) {
+        Map<String, Object> options = args.size() > index
+            ? obj(args.get(index)) : null;
+        return options == null
+            ? new LinkedHashMap<String, Object>() : options;
+    }
+
+    private static int mediaInt(Object value) {
+        return mediaInt(value, 0);
+    }
+
+    private static int mediaInt(Object value, int fallback) {
+        double number = asFloat(value);
+        if (Double.isNaN(number) || Double.isInfinite(number)) {
+            return fallback;
+        }
+        if (number > Integer.MAX_VALUE) {
+            return Integer.MAX_VALUE;
+        }
+        if (number < Integer.MIN_VALUE) {
+            return Integer.MIN_VALUE;
+        }
+        return (int) number;
+    }
+
+    // 💡 Pythonのround（偶数丸め）にそろえる
+    private static int mediaRound(double value) {
+        return (int) Math.rint(value);
+    }
+
+    private static int[] mediaSourceDims(Object source) {
+        String label;
+        Map<String, Object> map = obj(source);
+        if (map != null) {
+            int width = mediaInt(map.get("width"));
+            int height = mediaInt(map.get("height"));
+            if (width != 0 && height != 0) {
+                return new int[] {width, height};
+            }
+            Object picked = truthy(map.get("filename"))
+                ? map.get("filename") : map.get("path");
+            label = toText(picked);
+        } else {
+            label = toText(source);
+        }
+        // 💡 偽Discordの合成PNGは64x64
+        return label.toLowerCase(java.util.Locale.ROOT)
+                .endsWith(".png")
+            ? new int[] {64, 64} : new int[] {0, 0};
+    }
+
+    private static String mediaExtension(String label) {
+        String name = label == null ? ""
+            : label.replace('\\', '/');
+        int slash = name.lastIndexOf('/');
+        if (slash >= 0) {
+            name = name.substring(slash + 1);
+        }
+        int dot = name.lastIndexOf('.');
+        return dot >= 0 ? name.substring(dot + 1)
+            .toLowerCase(java.util.Locale.ROOT) : "";
+    }
+
+    private static Map<String, Object> mediaDescriptorRecord(
+            String path, int width, int height,
+            Map<String, Object> options) {
+        String normalized = path == null ? ""
+            : path.replace('\\', '/');
+        while (normalized.endsWith("/")) {
+            normalized = normalized.substring(
+                0, normalized.length() - 1);
+        }
+        String filename = normalized.contains("/")
+            ? normalized.substring(normalized.lastIndexOf('/') + 1)
+            : normalized;
+        if (filename.isEmpty()) {
+            filename = "file";
+        }
+        boolean spoiler = options != null
+            && truthy(options.get("spoiler"));
+        if (spoiler && !filename.startsWith("SPOILER_")) {
+            filename = "SPOILER_" + filename;
+        }
+        String extension = mediaExtension(filename);
+        Map<String, String> types =
+            new LinkedHashMap<String, String>();
+        types.put("png", "image/png");
+        types.put("jpg", "image/jpeg");
+        types.put("jpeg", "image/jpeg");
+        types.put("gif", "image/gif");
+        types.put("webp", "image/webp");
+        types.put("bmp", "image/bmp");
+        Map<String, Object> out = new LinkedHashMap<String, Object>();
+        out.put("id", "dry-run-attachment");
+        out.put("name", filename);
+        out.put("filename", filename);
+        out.put("url", path == null ? "" : path);
+        out.put("size", Double.valueOf(0));
+        out.put("spoiler", Boolean.valueOf(spoiler));
+        out.put("path", path == null ? "" : path);
+        out.put("width", Double.valueOf(width));
+        out.put("height", Double.valueOf(height));
+        out.put("content_type", types.containsKey(extension)
+            ? types.get(extension) : "application/octet-stream");
+        return out;
+    }
+
+    private static class FrameDims {
+        String style;
+        int innerW;
+        int innerH;
+        int totalW;
+        int totalH;
+    }
+
+    // 💡 frame_imageの寸法計算（Python参照実装と同じ）
+    private static FrameDims frameDims(int innerW, int innerH,
+            Map<String, Object> options, int line) {
+        String style = toText(options.get("style") == null
+            || !truthy(options.get("style"))
+            ? "gold" : options.get("style"))
+            .toLowerCase(java.util.Locale.ROOT);
+        if (!Arrays.asList("gold", "wood", "black", "white",
+                "silver", "金", "木", "黒", "白", "銀")
+                .contains(style)) {
+            throw errorAt("frame_image の style は gold（金）、"
+                + "wood（木）、black（黒）、white（白）、"
+                + "silver（銀）のどれかです。", line);
+        }
+        int width = innerW;
+        int height = innerH;
+        int targetW = mediaInt(options.get("width"));
+        if (targetW != 0 && width != 0 && targetW != width) {
+            height = Math.max(1,
+                mediaRound((double) height * targetW / width));
+            width = targetW;
+        }
+        int frameW = mediaInt(options.get("frame_width"));
+        if (frameW == 0) {
+            frameW = Math.max(20,
+                Math.min(76, mediaRound(width * 0.062)));
+        }
+        int mat = Math.max(10, mediaRound(frameW * 0.55));
+        double scale = Math.max(0.5, width / 800.0);
+        int plateLines = 0;
+        if (truthy(options.get("title"))) {
+            plateLines += 1;
+        }
+        if (truthy(options.get("author"))) {
+            plateLines += 1;
+        }
+        int bottomW = frameW;
+        if (plateLines > 0) {
+            bottomW = Math.max(frameW, mediaRound(
+                (plateLines > 1 ? 64 : 52) * scale));
+        }
+        Object shadowValue = options.get("shadow");
+        boolean shadow = shadowValue == null || truthy(shadowValue);
+        int pad = shadow ? mediaRound(frameW * 0.95) : 0;
+        FrameDims dims = new FrameDims();
+        dims.style = style;
+        dims.innerW = width;
+        dims.innerH = height;
+        dims.totalW = pad * 2 + frameW * 2 + mat * 2 + width;
+        dims.totalH = pad * 2 + frameW + bottomW + mat * 2 + height;
+        return dims;
+    }
+
+    // 💡 dry-runの決定的な記述子（Python参照実装と同じ）
+    Map<String, Object> mediaDescriptor(String name,
+            List<Object> args, int line) {
+        if ("make_image".equals(name)) {
+            Map<String, Object> options = mediaOptions(args, 1);
+            int width = mediaInt(options.get("width"), 800);
+            if (width == 0) {
+                width = 800;
+            }
+            int height = mediaInt(options.get("height"), 450);
+            if (height == 0) {
+                height = 450;
+            }
+            if (width < 16 || width > 4000
+                    || height < 16 || height > 4000) {
+                throw errorAt(
+                    "画像の幅と高さは16〜4000にしてください。", line);
+            }
+            return mediaDescriptorRecord(
+                args.isEmpty() ? "" : toText(args.get(0)),
+                width, height, options);
+        }
+        if ("image_info".equals(name)) {
+            Object source = args.isEmpty() ? "" : args.get(0);
+            int[] dims = mediaSourceDims(source);
+            Map<String, Object> map = obj(source);
+            String label;
+            if (map != null) {
+                Object picked = truthy(map.get("filename"))
+                    ? map.get("filename") : map.get("path");
+                label = toText(picked);
+            } else {
+                label = toText(source);
+            }
+            Map<String, Object> record = mediaDescriptorRecord(
+                label, dims[0], dims[1],
+                new LinkedHashMap<String, Object>());
+            String extension =
+                mediaExtension(toText(record.get("filename")));
+            Map<String, Object> out =
+                new LinkedHashMap<String, Object>();
+            out.put("filename", record.get("filename"));
+            out.put("extension", extension);
+            out.put("format", extension);
+            out.put("size", Double.valueOf(0));
+            out.put("width", Double.valueOf(dims[0]));
+            out.put("height", Double.valueOf(dims[1]));
+            out.put("content_type", record.get("content_type"));
+            return out;
+        }
+        if ("process_image".equals(name)) {
+            Map<String, Object> options = mediaOptions(args, 2);
+            int[] dims = mediaSourceDims(
+                args.isEmpty() ? null : args.get(0));
+            int width = dims[0];
+            int height = dims[1];
+            int cropW = mediaInt(options.get("crop_width"));
+            int cropH = mediaInt(options.get("crop_height"));
+            if (cropW != 0 || cropH != 0) {
+                width = cropW != 0 ? cropW
+                    : width - mediaInt(options.get("crop_x"));
+                height = cropH != 0 ? cropH
+                    : height - mediaInt(options.get("crop_y"));
+            }
+            int rotate = ((mediaInt(options.get("rotate")) % 360)
+                + 360) % 360;
+            if (rotate == 90 || rotate == 270) {
+                int tmp = width;
+                width = height;
+                height = tmp;
+            }
+            int targetW = mediaInt(options.get("width"));
+            int targetH = mediaInt(options.get("height"));
+            if (targetW != 0 || targetH != 0) {
+                if (targetW == 0) {
+                    targetW = height != 0 ? Math.max(1,
+                        mediaRound((double) width * targetH
+                            / height)) : 1;
+                }
+                if (targetH == 0) {
+                    targetH = width != 0 ? Math.max(1,
+                        mediaRound((double) height * targetW
+                            / width)) : 1;
+                }
+                width = targetW;
+                height = targetH;
+            }
+            return mediaDescriptorRecord(
+                args.size() > 1 ? toText(args.get(1)) : "",
+                width, height, options);
+        }
+        if ("overlay_image".equals(name)) {
+            Map<String, Object> options = mediaOptions(args, 3);
+            int[] dims = mediaSourceDims(
+                args.isEmpty() ? null : args.get(0));
+            return mediaDescriptorRecord(
+                args.size() > 2 ? toText(args.get(2)) : "",
+                dims[0], dims[1], options);
+        }
+        Map<String, Object> options = mediaOptions(args, 2);
+        int[] dims = mediaSourceDims(
+            args.isEmpty() ? null : args.get(0));
+        FrameDims frame = frameDims(dims[0], dims[1], options, line);
+        return mediaDescriptorRecord(
+            args.size() > 1 ? toText(args.get(1)) : "",
+            frame.totalW, frame.totalH, options);
+    }
+
+    private static class MediaPath {
+        Path path;
+        String clean;
+        String filename;
+    }
+
+    // 🔐 メディアのパスはBotフォルダ内の相対パスだけ許可する
+    private MediaPath resolveMediaPath(String label, int line) {
+        String text = label == null ? "" : label;
+        if (text.isEmpty()
+                || text.matches("^[A-Za-z][A-Za-z0-9+.-]*:.*")
+                || text.startsWith("/") || text.startsWith("\\")) {
+            throw errorAt("メディアのパスはBotフォルダ内の"
+                + "相対パスで指定してください。", line);
+        }
+        List<String> parts = new ArrayList<String>();
+        for (String part : text.replace('\\', '/').split("/")) {
+            if (!part.isEmpty() && !".".equals(part)) {
+                parts.add(part);
+            }
+        }
+        if (parts.isEmpty() || parts.contains("..")) {
+            throw errorAt("メディアのパスはBotフォルダの外を"
+                + "指せません。", line);
+        }
+        Path root = Paths.get(baseDir == null || baseDir.isEmpty()
+            ? "" : baseDir).toAbsolutePath().normalize();
+        Path full = root;
+        for (String part : parts) {
+            full = full.resolve(part);
+        }
+        full = full.normalize();
+        if (!full.equals(root) && !full.startsWith(root)) {
+            throw errorAt("メディアのパスはBotフォルダの外を"
+                + "指せません。", line);
+        }
+        MediaPath out = new MediaPath();
+        out.path = full;
+        out.clean = String.join("/", parts);
+        out.filename = parts.get(parts.size() - 1);
+        return out;
+    }
+
+    private static String mediaSourceLabel(Object source) {
+        Map<String, Object> map = obj(source);
+        if (map != null) {
+            for (String key : Arrays.asList("path", "local_path",
+                    "filename", "name")) {
+                if (truthy(map.get(key))) {
+                    return toText(map.get(key));
+                }
+            }
+            return "";
+        }
+        return toText(source);
+    }
+
+    // 💡 #RRGGBBを色にする（不正なら既定色、Go実行系と同じ）
+    private static int mediaParseColor(Object text, String fallback) {
+        String value = toText(text);
+        if (!value.matches("#[0-9A-Fa-f]{6}")) {
+            value = fallback;
+        }
+        return 0xFF000000 | Integer.parseInt(value.substring(1), 16);
+    }
+
+    // 💡 画像ヘッダから寸法だけ読む（image_info用）
+    private static int[] imageHeaderDims(byte[] data) {
+        if (data.length >= 24 && data[1] == 'P'
+                && data[2] == 'N' && data[3] == 'G') {
+            return new int[] {readIntBE(data, 16),
+                readIntBE(data, 20)};
+        }
+        if (data.length >= 10 && data[0] == 'G'
+                && data[1] == 'I' && data[2] == 'F') {
+            return new int[] {readShortLE(data, 6),
+                readShortLE(data, 8)};
+        }
+        if (data.length >= 26 && data[0] == 0x42
+                && data[1] == 0x4D) {
+            return new int[] {Math.abs(readIntLE(data, 18)),
+                Math.abs(readIntLE(data, 22))};
+        }
+        if (data.length >= 4 && (data[0] & 255) == 0xFF
+                && (data[1] & 255) == 0xD8) {
+            int pos = 2;
+            while (pos + 9 < data.length) {
+                if ((data[pos] & 255) != 0xFF) {
+                    break;
+                }
+                int marker = data[pos + 1] & 255;
+                int length = readShortBE(data, pos + 2);
+                if (marker == 0xC0 || marker == 0xC1
+                        || marker == 0xC2) {
+                    return new int[] {readShortBE(data, pos + 7),
+                        readShortBE(data, pos + 5)};
+                }
+                if (length < 2) {
+                    break;
+                }
+                pos += 2 + length;
+            }
+        }
+        if (data.length >= 30 && data[0] == 'R' && data[1] == 'I'
+                && data[2] == 'F' && data[3] == 'F'
+                && data[8] == 'W' && data[9] == 'E'
+                && data[10] == 'B' && data[11] == 'P') {
+            String kind = new String(data, 12, 4,
+                StandardCharsets.US_ASCII);
+            if ("VP8X".equals(kind)) {
+                return new int[] {
+                    1 + ((data[24] & 255)
+                        | ((data[25] & 255) << 8)
+                        | ((data[26] & 255) << 16)),
+                    1 + ((data[27] & 255)
+                        | ((data[28] & 255) << 8)
+                        | ((data[29] & 255) << 16))};
+            }
+            if ("VP8L".equals(kind) && data.length >= 25) {
+                int bits = readIntLE(data, 21);
+                return new int[] {1 + (bits & 0x3FFF),
+                    1 + ((bits >> 14) & 0x3FFF)};
+            }
+            if ("VP8 ".equals(kind)) {
+                return new int[] {readShortLE(data, 26) & 0x3FFF,
+                    readShortLE(data, 28) & 0x3FFF};
+            }
+        }
+        return new int[] {0, 0};
+    }
+
+    private static int readShortBE(byte[] data, int at) {
+        return ((data[at] & 255) << 8) | (data[at + 1] & 255);
+    }
+
+    private static int readShortLE(byte[] data, int at) {
+        return (data[at] & 255) | ((data[at + 1] & 255) << 8);
+    }
+
+    private static int readIntBE(byte[] data, int at) {
+        return ((data[at] & 255) << 24)
+            | ((data[at + 1] & 255) << 16)
+            | ((data[at + 2] & 255) << 8)
+            | (data[at + 3] & 255);
+    }
+
+    private static int readIntLE(byte[] data, int at) {
+        return (data[at] & 255)
+            | ((data[at + 1] & 255) << 8)
+            | ((data[at + 2] & 255) << 16)
+            | ((data[at + 3] & 255) << 24);
+    }
+
+    private static BufferedImage toArgb(BufferedImage source) {
+        if (source.getType() == BufferedImage.TYPE_INT_ARGB) {
+            return source;
+        }
+        BufferedImage out = new BufferedImage(source.getWidth(),
+            source.getHeight(), BufferedImage.TYPE_INT_ARGB);
+        Graphics2D g = out.createGraphics();
+        g.drawImage(source, 0, 0, null);
+        g.dispose();
+        return out;
+    }
+
+    private BufferedImage mediaLoadImage(Object source, int line) {
+        String label = mediaSourceLabel(source);
+        String extension = mediaExtension(label);
+        if (!IMAGE_EXTENSIONS.contains(extension)) {
+            throw errorAt("加工できるのは画像ファイルです。", line);
+        }
+        MediaPath resolved = resolveMediaPath(label, line);
+        File file = resolved.path.toFile();
+        if (!Files.isRegularFile(resolved.path)) {
+            throw errorAt("ファイルが見つかりません: " + label, line);
+        }
+        javax.imageio.stream.ImageInputStream input = null;
+        javax.imageio.ImageReader reader = null;
+        try {
+            input = ImageIO.createImageInputStream(file);
+            if (input == null) {
+                throw errorAt("画像ファイルを読めません: " + label,
+                    line);
+            }
+            java.util.Iterator<javax.imageio.ImageReader> readers =
+                ImageIO.getImageReaders(input);
+            if (!readers.hasNext()) {
+                throw errorAt("この実行系ではこの画像形式を"
+                    + "加工できません。PNGなどに変換してから"
+                    + "使ってください。", line);
+            }
+            reader = readers.next();
+            reader.setInput(input);
+            int width = reader.getWidth(0);
+            int height = reader.getHeight(0);
+            if (width <= 0 || height <= 0
+                    || (long) width * height > MAX_IMAGE_PIXELS) {
+                throw errorAt("画像の大きさが上限を超えています。",
+                    line);
+            }
+            BufferedImage image = reader.read(0);
+            if (image == null) {
+                throw errorAt("画像ファイルを読めません: " + label,
+                    line);
+            }
+            return toArgb(image);
+        } catch (IOException e) {
+            throw errorAt("画像ファイルを読めません: " + label, line);
+        } finally {
+            if (reader != null) {
+                reader.dispose();
+            }
+            if (input != null) {
+                try {
+                    input.close();
+                } catch (IOException ignored) {
+                    // 💡 読んだ後の後片付け失敗は結果へ影響させない
+                }
+            }
+        }
+    }
+
+    private Map<String, Object> mediaSaveImage(BufferedImage image,
+            String dest, Map<String, Object> options, int line) {
+        String extension = mediaExtension(dest);
+        if (!IMAGE_EXTENSIONS.contains(extension)) {
+            throw errorAt("出力先は画像ファイルにしてください。", line);
+        }
+        String format = "jpg".equals(extension) ? "jpeg" : extension;
+        if ("webp".equals(format)) {
+            throw errorAt("この実行系ではWebP画像出力はできません。"
+                + "出力先を .png などにしてください。", line);
+        }
+        MediaPath resolved = resolveMediaPath(dest, line);
+        if (Files.exists(resolved.path)
+                && !truthy(options.get("overwrite"))) {
+            throw errorAt(dest + " はすでにあります。"
+                + "overwrite: true で上書きできます。", line);
+        }
+        BufferedImage output = image;
+        if ("jpeg".equals(format) || "bmp".equals(format)) {
+            output = new BufferedImage(image.getWidth(),
+                image.getHeight(), BufferedImage.TYPE_INT_RGB);
+            Graphics2D g = output.createGraphics();
+            g.setColor(java.awt.Color.WHITE);
+            g.fillRect(0, 0, output.getWidth(), output.getHeight());
+            g.drawImage(image, 0, 0, null);
+            g.dispose();
+        }
+        try {
+            Path parent = resolved.path.getParent();
+            if (parent != null) {
+                Files.createDirectories(parent);
+            }
+            if (!ImageIO.write(output, format,
+                    resolved.path.toFile())) {
+                throw errorAt("この実行系ではこの画像形式へ"
+                    + "出力できません。出力先を .png などに"
+                    + "してください。", line);
+            }
+            Map<String, Object> record = mediaDescriptorRecord(
+                resolved.clean, image.getWidth(), image.getHeight(),
+                options);
+            record.put("id", resolved.clean);
+            record.put("size",
+                Double.valueOf(Files.size(resolved.path)));
+            record.put("local_path", resolved.clean);
+            return record;
+        } catch (IOException e) {
+            throw errorAt("画像を書き出せません: " + dest, line);
+        }
+    }
+
+    private static BufferedImage mediaResize(BufferedImage image,
+            int width, int height) {
+        BufferedImage out = new BufferedImage(width, height,
+            BufferedImage.TYPE_INT_ARGB);
+        Graphics2D g = out.createGraphics();
+        g.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+            RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+        g.drawImage(image, 0, 0, width, height, null);
+        g.dispose();
+        return out;
+    }
+
+    // 💡 実接続のメディア処理（Go実行系と同じ簡易描画）
+    Map<String, Object> mediaLive(String name, List<Object> args,
+            int line) {
+        if ("make_image".equals(name)) {
+            if (args.isEmpty()) {
+                throw errorAt(
+                    "make_image には出力先のパスが必要です。", line);
+            }
+            Map<String, Object> options = mediaOptions(args, 1);
+            int width = mediaInt(options.get("width"));
+            if (width == 0) {
+                width = 800;
+            }
+            int height = mediaInt(options.get("height"));
+            if (height == 0) {
+                height = 450;
+            }
+            if (width < 16 || width > 4000
+                    || height < 16 || height > 4000) {
+                throw errorAt(
+                    "画像の幅と高さは16〜4000にしてください。", line);
+            }
+            if ((long) width * height > MAX_IMAGE_PIXELS) {
+                throw errorAt("画像の大きさが上限を超えています。",
+                    line);
+            }
+            int base = mediaParseColor(options.get("color"),
+                "#5865F2");
+            int accent;
+            if (truthy(options.get("accent"))) {
+                accent = mediaParseColor(options.get("accent"),
+                    "#5865F2");
+            } else {
+                accent = 0xFF000000
+                    | ((255 - ((base >> 16) & 255) / 2) << 16)
+                    | ((255 - ((base >> 8) & 255) / 2) << 8)
+                    | (255 - (base & 255) / 2);
+            }
+            BufferedImage image = new BufferedImage(width, height,
+                BufferedImage.TYPE_INT_ARGB);
+            int band = Math.max(8, height / 8);
+            int top = Math.max(4, height / 40);
+            for (int y = 0; y < height; y++) {
+                int color = y >= height - band || y < top
+                    ? accent : base;
+                for (int x = 0; x < width; x++) {
+                    image.setRGB(x, y, color);
+                }
+            }
+            return mediaSaveImage(image, toText(args.get(0)),
+                options, line);
+        }
+        if ("image_info".equals(name)) {
+            Object source = args.isEmpty() ? "" : args.get(0);
+            String label = mediaSourceLabel(source);
+            MediaPath resolved = resolveMediaPath(label, line);
+            try {
+                byte[] data = Files.readAllBytes(resolved.path);
+                int[] dims = imageHeaderDims(data);
+                if (dims[0] == 0 || dims[1] == 0) {
+                    return mediaDescriptor(name, args, line);
+                }
+                Map<String, Object> record = mediaDescriptorRecord(
+                    label, dims[0], dims[1],
+                    new LinkedHashMap<String, Object>());
+                String extension =
+                    mediaExtension(toText(record.get("filename")));
+                Map<String, Object> out =
+                    new LinkedHashMap<String, Object>();
+                out.put("filename", record.get("filename"));
+                out.put("extension", extension);
+                out.put("format", extension);
+                out.put("size", Double.valueOf(data.length));
+                out.put("width", Double.valueOf(dims[0]));
+                out.put("height", Double.valueOf(dims[1]));
+                out.put("content_type", record.get("content_type"));
+                return out;
+            } catch (IOException e) {
+                // 💡 読めない対象は記述子の寸法で返す（Go実行系と同じ）
+                return mediaDescriptor(name, args, line);
+            }
+        }
+        if ("process_image".equals(name)) {
+            if (args.size() < 2) {
+                throw errorAt(
+                    "process_image には対象と出力先が必要です。", line);
+            }
+            Map<String, Object> options = mediaOptions(args, 2);
+            BufferedImage image = mediaLoadImage(args.get(0), line);
+            int cropX = mediaInt(options.get("crop_x"));
+            int cropY = mediaInt(options.get("crop_y"));
+            int cropW = mediaInt(options.get("crop_width"));
+            int cropH = mediaInt(options.get("crop_height"));
+            if (cropW != 0 || cropH != 0) {
+                cropW = cropW != 0 ? cropW
+                    : image.getWidth() - cropX;
+                cropH = cropH != 0 ? cropH
+                    : image.getHeight() - cropY;
+                if (cropX < 0 || cropY < 0 || cropW <= 0
+                        || cropH <= 0
+                        || cropX + cropW > image.getWidth()
+                        || cropY + cropH > image.getHeight()) {
+                    throw errorAt("切り抜き範囲が画像の外です。", line);
+                }
+                image = toArgb(image.getSubimage(
+                    cropX, cropY, cropW, cropH));
+            }
+            if (truthy(options.get("grayscale"))) {
+                for (int y = 0; y < image.getHeight(); y++) {
+                    for (int x = 0; x < image.getWidth(); x++) {
+                        int rgb = image.getRGB(x, y);
+                        int gray = (299 * ((rgb >> 16) & 255)
+                            + 587 * ((rgb >> 8) & 255)
+                            + 114 * (rgb & 255)) / 1000;
+                        image.setRGB(x, y, (rgb & 0xFF000000)
+                            | (gray << 16) | (gray << 8) | gray);
+                    }
+                }
+            }
+            String flip = toText(options.get("flip"));
+            if ("horizontal".equals(flip)
+                    || "vertical".equals(flip)) {
+                BufferedImage flipped = new BufferedImage(
+                    image.getWidth(), image.getHeight(),
+                    BufferedImage.TYPE_INT_ARGB);
+                for (int y = 0; y < image.getHeight(); y++) {
+                    for (int x = 0; x < image.getWidth(); x++) {
+                        int sx = "horizontal".equals(flip)
+                            ? image.getWidth() - 1 - x : x;
+                        int sy = "vertical".equals(flip)
+                            ? image.getHeight() - 1 - y : y;
+                        flipped.setRGB(x, y, image.getRGB(sx, sy));
+                    }
+                }
+                image = flipped;
+            } else if (!flip.isEmpty()) {
+                throw errorAt(
+                    "flip は horizontal か vertical です。", line);
+            }
+            int rotate = ((mediaInt(options.get("rotate")) % 360)
+                + 360) % 360;
+            if (rotate != 0 && rotate != 90 && rotate != 180
+                    && rotate != 270) {
+                throw errorAt(
+                    "rotate は0、90、180、270のどれかです。", line);
+            }
+            for (int turn = 0; turn < rotate / 90; turn++) {
+                BufferedImage rotated = new BufferedImage(
+                    image.getHeight(), image.getWidth(),
+                    BufferedImage.TYPE_INT_ARGB);
+                for (int y = 0; y < rotated.getHeight(); y++) {
+                    for (int x = 0; x < rotated.getWidth(); x++) {
+                        rotated.setRGB(x, y, image.getRGB(y,
+                            image.getHeight() - 1 - x));
+                    }
+                }
+                image = rotated;
+            }
+            int targetW = mediaInt(options.get("width"));
+            int targetH = mediaInt(options.get("height"));
+            if (targetW != 0 || targetH != 0) {
+                if (targetW == 0) {
+                    targetW = Math.max(1, mediaRound(
+                        (double) image.getWidth() * targetH
+                            / image.getHeight()));
+                }
+                if (targetH == 0) {
+                    targetH = Math.max(1, mediaRound(
+                        (double) image.getHeight() * targetW
+                            / image.getWidth()));
+                }
+                if (targetW < 1 || targetW > 4000
+                        || targetH < 1 || targetH > 4000) {
+                    throw errorAt(
+                        "画像の幅と高さは1〜4000にしてください。",
+                        line);
+                }
+                image = mediaResize(image, targetW, targetH);
+            }
+            return mediaSaveImage(image, toText(args.get(1)),
+                options, line);
+        }
+        if ("overlay_image".equals(name)) {
+            if (args.size() < 3) {
+                throw errorAt("overlay_image には対象・重ね画像・"
+                    + "出力先が必要です。", line);
+            }
+            Map<String, Object> options = mediaOptions(args, 3);
+            BufferedImage base = mediaLoadImage(args.get(0), line);
+            BufferedImage over = mediaLoadImage(args.get(1), line);
+            int targetW = mediaInt(options.get("width"));
+            int targetH = mediaInt(options.get("height"));
+            if (targetW != 0 || targetH != 0) {
+                over = mediaResize(over,
+                    targetW != 0 ? targetW : base.getWidth(),
+                    targetH != 0 ? targetH : base.getHeight());
+            }
+            int posX = mediaInt(options.get("x"));
+            int posY = mediaInt(options.get("y"));
+            for (int y = 0; y < over.getHeight(); y++) {
+                for (int x = 0; x < over.getWidth(); x++) {
+                    int dx = posX + x;
+                    int dy = posY + y;
+                    if (dx < 0 || dy < 0 || dx >= base.getWidth()
+                            || dy >= base.getHeight()) {
+                        continue;
+                    }
+                    int src = over.getRGB(x, y);
+                    int alpha = (src >>> 24) & 255;
+                    if (alpha == 0) {
+                        continue;
+                    }
+                    if (alpha == 255) {
+                        base.setRGB(dx, dy, src);
+                        continue;
+                    }
+                    int dst = base.getRGB(dx, dy);
+                    double ratio = alpha / 255.0;
+                    int r = (int) (((src >> 16) & 255) * ratio
+                        + ((dst >> 16) & 255) * (1 - ratio));
+                    int g = (int) (((src >> 8) & 255) * ratio
+                        + ((dst >> 8) & 255) * (1 - ratio));
+                    int b = (int) ((src & 255) * ratio
+                        + (dst & 255) * (1 - ratio));
+                    base.setRGB(dx, dy, 0xFF000000
+                        | (r << 16) | (g << 8) | b);
+                }
+            }
+            return mediaSaveImage(base, toText(args.get(2)),
+                options, line);
+        }
+        if (args.size() < 2) {
+            throw errorAt(
+                "frame_image には対象と出力先が必要です。", line);
+        }
+        Map<String, Object> options = mediaOptions(args, 2);
+        BufferedImage image = mediaLoadImage(args.get(0), line);
+        FrameDims dims = frameDims(image.getWidth(),
+            image.getHeight(), options, line);
+        if (dims.innerW != image.getWidth()
+                || dims.innerH != image.getHeight()) {
+            image = mediaResize(image, dims.innerW, dims.innerH);
+        }
+        Map<String, int[]> palettes =
+            new LinkedHashMap<String, int[]>();
+        palettes.put("gold", new int[] {0xFF926E20, 0xFFD4AF37,
+            0xFFFAE696});
+        palettes.put("wood", new int[] {0xFF5A3C23, 0xFF8B5E3C,
+            0xFFBE9164});
+        palettes.put("black", new int[] {0xFF0A0A0A, 0xFF232323,
+            0xFF5A5A5A});
+        palettes.put("white", new int[] {0xFFC8C8C8, 0xFFF5F5F5,
+            0xFFFFFFFF});
+        palettes.put("silver", new int[] {0xFF828791, 0xFFC0C0C0,
+            0xFFF0F2F5});
+        Map<String, String> aliases =
+            new LinkedHashMap<String, String>();
+        aliases.put("金", "gold");
+        aliases.put("木", "wood");
+        aliases.put("黒", "black");
+        aliases.put("白", "white");
+        aliases.put("銀", "silver");
+        String paletteName = aliases.containsKey(dims.style)
+            ? aliases.get(dims.style) : dims.style;
+        int[] palette = palettes.containsKey(paletteName)
+            ? palettes.get(paletteName) : palettes.get("gold");
+        BufferedImage framed = new BufferedImage(dims.totalW,
+            dims.totalH, BufferedImage.TYPE_INT_ARGB);
+        int offsetX = (dims.totalW - dims.innerW) / 2;
+        int offsetY = (dims.totalH - dims.innerH) / 2;
+        for (int y = 0; y < dims.totalH; y++) {
+            for (int x = 0; x < dims.totalW; x++) {
+                if (x >= offsetX && x < offsetX + dims.innerW
+                        && y >= offsetY
+                        && y < offsetY + dims.innerH) {
+                    framed.setRGB(x, y,
+                        image.getRGB(x - offsetX, y - offsetY));
+                    continue;
+                }
+                int edge = Math.min(Math.min(x, y),
+                    Math.min(dims.totalW - 1 - x,
+                        dims.totalH - 1 - y));
+                int color = edge < 3 ? palette[0]
+                    : edge < offsetX - 8 ? palette[1] : palette[2];
+                framed.setRGB(x, y, color);
+            }
+        }
+        return mediaSaveImage(framed, toText(args.get(1)),
+            options, line);
+    }
+
+    // 🔐 外部コマンド実行（run_external）
+    // 🔐 bot宣言のexternal_commands許可リストだけを、シェルなし・
+    // 🔐 入出力上限・タイムアウト・最小環境変数で実行する
+    private static class CappedOutput {
+        byte[] bytes = new byte[0];
+        boolean truncated;
+    }
+
+    private static CappedOutput readCapped(InputStream input,
+            int maxOutput) {
+        CappedOutput out = new CappedOutput();
+        ByteArrayOutputStream kept = new ByteArrayOutputStream();
+        byte[] buffer = new byte[8192];
+        try {
+            int read;
+            while ((read = input.read(buffer)) >= 0) {
+                if (kept.size() < maxOutput) {
+                    int take = Math.min(read,
+                        maxOutput - kept.size());
+                    kept.write(buffer, 0, take);
+                    if (take < read) {
+                        out.truncated = true;
+                    }
+                } else if (read > 0) {
+                    out.truncated = true;
+                }
+            }
+        } catch (IOException ignored) {
+            // 💡 プロセス終了で閉じた出力は読めた分まで使う
+        }
+        out.bytes = kept.toByteArray();
+        return out;
+    }
+
+    private Map<String, Object> runExternalLive(
+            Map<String, Object> decl, String name,
+            List<String> argv, String inputText,
+            Map<String, Object> options, int line) {
+        double timeout = asFloat(decl.get("timeout_seconds"));
+        if (timeout == 0 || Double.isNaN(timeout)) {
+            timeout = 10;
+        }
+        if (options.get("timeout_seconds") != null) {
+            double requested =
+                asFloat(options.get("timeout_seconds"));
+            if (requested < timeout) {
+                timeout = requested;
+            }
+        }
+        if (!(timeout > 0)) {
+            throw errorAt(
+                "run_external の timeout が正しくありません。", line);
+        }
+        int maxOutput = mediaInt(decl.get("max_output_bytes"));
+        if (maxOutput <= 0) {
+            maxOutput = 65536;
+        }
+        List<String> command = new ArrayList<String>();
+        command.add(toText(decl.get("command")));
+        command.addAll(argv);
+        ProcessBuilder builder = new ProcessBuilder(command);
+        builder.redirectErrorStream(false);
+        Map<String, String> env = builder.environment();
+        env.clear();
+        for (String key : Arrays.asList("PATH", "LANG", "LC_ALL",
+                "TZ", "SYSTEMROOT", "WINDIR", "TEMP", "TMP")) {
+            String value = System.getenv(key);
+            if (value != null) {
+                env.put(key, value);
+            }
+        }
+        Process process;
+        try {
+            process = builder.start();
+        } catch (IOException e) {
+            String message = e.getMessage() == null
+                ? "" : e.getMessage();
+            if (message.contains("error=2")
+                    || message.contains("No such file")
+                    || message.contains("Cannot run program")) {
+                throw errorAt("外部コマンド " + name
+                    + " の実行ファイルが見つかりません。"
+                    + "bot 宣言の command の場所を確認してください。",
+                    line);
+            }
+            throw errorAt("外部コマンド " + name
+                + " を実行できませんでした。", line);
+        }
+        final int cap = maxOutput;
+        CompletableFuture<CappedOutput> stdoutFuture =
+            CompletableFuture.supplyAsync(
+                () -> readCapped(process.getInputStream(), cap));
+        CompletableFuture<CappedOutput> stderrFuture =
+            CompletableFuture.supplyAsync(
+                () -> readCapped(process.getErrorStream(), cap));
+        CompletableFuture<Void> stdinFuture =
+            CompletableFuture.runAsync(() -> {
+                try {
+                    OutputStream stdin = process.getOutputStream();
+                    stdin.write(inputText.getBytes(
+                        StandardCharsets.UTF_8));
+                    stdin.close();
+                } catch (IOException ignored) {
+                    // 💡 相手が先に終わった場合の入力破棄は正常
+                }
+            });
+        boolean finished;
+        try {
+            finished = process.waitFor(
+                Math.max(1L, Math.round(timeout * 1000)),
+                TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            process.destroyForcibly();
+            throw errorAt("外部コマンド " + name
+                + " の実行を中断しました。", line);
+        }
+        if (!finished) {
+            process.destroyForcibly();
+            try {
+                process.waitFor(5, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            throw errorAt("外部コマンド " + name
+                + " が時間内に終わりませんでした。", line);
+        }
+        CappedOutput stdout = stdoutFuture.join();
+        CappedOutput stderr = stderrFuture.join();
+        stdinFuture.join();
+        Map<String, Object> out = new LinkedHashMap<String, Object>();
+        out.put("exit_code", Double.valueOf(process.exitValue()));
+        out.put("stdout", new String(stdout.bytes,
+            StandardCharsets.UTF_8));
+        out.put("stderr", new String(stderr.bytes,
+            StandardCharsets.UTF_8));
+        out.put("truncated", Boolean.valueOf(
+            stdout.truncated || stderr.truncated));
+        return out;
+    }
+
+    private Object runExternalBuiltin(List<Object> args, int line) {
+        String declName = args.isEmpty() ? "" : toText(args.get(0));
+        Map<String, Object> decl = null;
+        for (Object value : list(bot(), "external_commands")) {
+            Map<String, Object> entry = obj(value);
+            if (entry != null
+                    && declName.equals(str(entry, "name"))) {
+                decl = entry;
+            }
+        }
+        if (decl == null) {
+            throw errorAt("外部コマンド " + declName
+                + " は bot 宣言の external_commands で"
+                + "許可されていません。明示opt-inが必要です。", line);
+        }
+        List<String> argv = new ArrayList<String>();
+        if (args.size() > 1 && args.get(1) != null) {
+            List<Object> rawArgs = asList(args.get(1));
+            if (rawArgs == null) {
+                throw errorAt("run_external の2番目は引数のリストに"
+                    + "してください。", line);
+            }
+            if (rawArgs.size() > 32) {
+                throw errorAt(
+                    "run_external の引数は32件までです。", line);
+            }
+            for (Object item : rawArgs) {
+                if (!(item instanceof String)
+                        && !(item instanceof Number)) {
+                    throw errorAt("run_external の引数は文字列か"
+                        + "数値のリストにしてください。", line);
+                }
+                String text = toText(item);
+                if (text.codePointCount(0, text.length()) > 4000
+                        || text.indexOf('\0') >= 0) {
+                    throw errorAt("run_external の引数が長すぎるか、"
+                        + "使えない文字が入っています。", line);
+                }
+                argv.add(text);
+            }
+        }
+        Map<String, Object> options = mediaOptions(args, 2);
+        String inputText = toText(options.get("input"));
+        int maxInput = mediaInt(decl.get("max_input_bytes"));
+        if (maxInput <= 0) {
+            maxInput = 65536;
+        }
+        if (inputText.getBytes(StandardCharsets.UTF_8).length
+                > maxInput) {
+            throw errorAt("run_external の入力は" + maxInput
+                + "バイト以内にしてください。", line);
+        }
+        if (host == null || dryRun) {
+            // 💡 偽Discordと同じくdry-run / テストでは実実行しない
+            throw errorAt("外部コマンド " + declName
+                + " は dry-run / テストでは実行しません。"
+                + "偽Discordの external_stubs へ結果を"
+                + "用意してください。", line);
+        }
+        return runExternalLive(decl, declName, argv, inputText,
+            options, line);
+    }
+
     Object hostBuiltin(String name, List<Object> args,
             Map<String, Object> scope, Map<String, Object> expr) {
         int line = lineOf(expr);
         Map<String, Object> ctx = obj(scope.get("__context__"));
         if (ctx == null) {
             ctx = new LinkedHashMap<String, Object>();
+        }
+        if ("emoji_mention".equals(name)) {
+            if (args.isEmpty()) {
+                return "";
+            }
+            Map<String, Object> target = obj(args.get(0));
+            if (target != null) {
+                if (truthy(target.get("mention"))) {
+                    return toText(target.get("mention"));
+                }
+                return "<" + (truthy(target.get("animated"))
+                    ? "a" : "") + ":" + toText(target.get("name"))
+                    + ":" + toText(target.get("id")) + ">";
+            }
+            return toText(args.get(0));
+        }
+        if (MEDIA_BUILTINS.contains(name)) {
+            // 💡 実接続（ホストあり）だけ実際に生成・加工し、
+            // 💡 dry-run / テストでは決定的な記述子を返す
+            if (host != null && !dryRun) {
+                return mediaLive(name, args, line);
+            }
+            return mediaDescriptor(name, args, line);
+        }
+        if ("run_external".equals(name)) {
+            return runExternalBuiltin(args, line);
         }
         if (isVoiceBuiltin(name)) {
             return voiceBuiltin(name, args, ctx, line);
@@ -5433,6 +6932,41 @@ public class SabaVm {
         if (options == null) {
             options = new LinkedHashMap<String, Object>();
         }
+        Map<String, Object> recordedOptions = options;
+        if (!dryRun && !"http_request".equals(name)
+                && ("POST".equals(method) || "PUT".equals(method)
+                    || "PATCH".equals(method))
+                && args.size() > 1 && args.get(1) != null) {
+            // 💡 POST/PUT/PATCHの2番目は本体の略記も受ける
+            // 💡 （Python本体runtimeと同じ。dry-run記録は元の形）
+            Set<String> optionKeys = new LinkedHashSet<String>(
+                Arrays.asList("headers", "body", "json", "timeout",
+                    "max_bytes", "follow_redirects", "bearer_env",
+                    "header_env", "query"));
+            Object payload = args.get(1);
+            Map<String, Object> payloadMap = obj(payload);
+            Map<String, Object> effective =
+                new LinkedHashMap<String, Object>();
+            if (payloadMap != null && !payloadMap.isEmpty()
+                    && optionKeys.containsAll(payloadMap.keySet())) {
+                effective.putAll(payloadMap);
+            } else if (payloadMap != null
+                    || asList(payload) != null) {
+                effective.put("json", payload);
+            } else {
+                effective.put("body", toText(payload));
+            }
+            if (args.size() > 2 && args.get(2) != null) {
+                Map<String, Object> extra = obj(args.get(2));
+                if (extra == null) {
+                    throw errorAt(name
+                        + " のオプションはレコードにしてください。",
+                        line);
+                }
+                effective.putAll(extra);
+            }
+            options = effective;
+        }
         // 💡 許可ホスト検証はdry-runでも必ず行う
         validateHttpUrl(url, line);
         if (dryRun) {
@@ -5442,7 +6976,7 @@ public class SabaVm {
             action.put("name", name);
             List<Object> actionArgs = new ArrayList<Object>();
             actionArgs.add(url);
-            actionArgs.add(hostSummary(options));
+            actionArgs.add(hostSummary(recordedOptions));
             action.put("args", actionArgs);
             actions.add(action);
             Map<String, Object> result =
@@ -7683,7 +9217,15 @@ public class SabaVm {
                     b.append("\\r");
                 } else if (c == '\t') {
                     b.append("\\t");
-                } else if (c < 0x20) {
+                } else if (c < 0x20
+                        || (Character.isHighSurrogate(c)
+                            && (i + 1 >= s.length()
+                                || !Character.isLowSurrogate(
+                                    s.charAt(i + 1))))
+                        || (Character.isLowSurrogate(c)
+                            && (i == 0
+                                || !Character.isHighSurrogate(
+                                    s.charAt(i - 1))))) {
                     b.append(String.format("\\u%04x", (int) c));
                 } else {
                     b.append(c);
@@ -8045,7 +9587,7 @@ public class SabaVm {
             }
         }
 
-        private static Path validateLocalPath(String rawPath,
+        private Path validateLocalPath(String rawPath,
                 int line) {
             if (rawPath == null || rawPath.trim().isEmpty()) {
                 throw errorAt(
@@ -8071,7 +9613,9 @@ public class SabaVm {
                         + "使えます。", line);
                 }
             }
-            Path base = Paths.get("").toAbsolutePath().normalize();
+            Path base = Paths.get(vm.baseDir == null
+                || vm.baseDir.isEmpty() ? "" : vm.baseDir)
+                .toAbsolutePath().normalize();
             Path resolved = base.resolve(relative).normalize();
             if (!resolved.startsWith(base)) {
                 throw errorAt(
@@ -8122,7 +9666,8 @@ public class SabaVm {
                 int line) {
             Map<String, Object> map = obj(descriptor);
             String path = map == null ? toText(descriptor)
-                : str(map, "path");
+                : !str(map, "local_path").isEmpty()
+                    ? str(map, "local_path") : str(map, "path");
             String url = map == null ? "" : str(map, "url");
             String filename = map == null ? ""
                 : !str(map, "filename").isEmpty()
@@ -9753,7 +11298,13 @@ public class SabaVm {
                 if (select == null) {
                     continue;
                 }
-                String kind = str(select, "kind");
+                String kind = str(select, "select_kind");
+                if (kind.isEmpty()) {
+                    kind = str(select, "kind");
+                }
+                if (kind.isEmpty()) {
+                    kind = "string";
+                }
                 Map<String, Object> item =
                     new LinkedHashMap<String, Object>();
                 item.put("type", Double.valueOf(selectTypes.containsKey(kind)
@@ -9817,9 +11368,12 @@ public class SabaVm {
                     }
                 }
                 if (!"string".equals(kind)
-                        && select.get("default") != null) {
+                        && (select.get("default_values") != null
+                            || select.get("default") != null)) {
                     List<Object> defaults = new ArrayList<Object>();
-                    Object fallback = select.get("default");
+                    Object fallback = select.get("default_values") != null
+                        ? select.get("default_values")
+                        : select.get("default");
                     List<Object> values = asList(fallback);
                     if (values == null) {
                         values = new ArrayList<Object>();
@@ -9867,14 +11421,201 @@ public class SabaVm {
             data.put("flags", Double.valueOf(value | flags));
         }
 
+
+        // 💡 ボタン1件をDiscord形式にする
+        private Map<String, Object> buttonComponent(
+                Map<String, Object> button) {
+            Map<String, Integer> styles =
+                new LinkedHashMap<String, Integer>();
+            styles.put("primary", 1);
+            styles.put("secondary", 2);
+            styles.put("success", 3);
+            styles.put("danger", 4);
+            styles.put("link", 5);
+            Map<String, Object> item =
+                new LinkedHashMap<String, Object>();
+            item.put("type", Double.valueOf(2));
+            String style = button == null ? "" : str(button, "style");
+            item.put("style", Double.valueOf(
+                styles.containsKey(style) ? styles.get(style) : 1));
+            String label = button == null
+                ? "" : toText(button.get("label"));
+            if (!label.isEmpty()) {
+                item.put("label", label);
+            }
+            if ("link".equals(style) && button.get("url") != null) {
+                item.put("url", toText(button.get("url")));
+            } else {
+                item.put("custom_id",
+                    button == null ? "" : str(button, "id"));
+            }
+            Map<String, Object> emoji = button == null
+                ? null : emojiObject(button.get("emoji"));
+            if (emoji != null) {
+                item.put("emoji", emoji);
+            }
+            if (button != null
+                    && Boolean.TRUE.equals(button.get("disabled"))) {
+                item.put("disabled", Boolean.TRUE);
+            }
+            return item;
+        }
+
+        // 💡 選択メニュー1件をDiscord形式にする
+        private Map<String, Object> selectComponent(
+                Map<String, Object> select) {
+            Map<String, Object> action =
+                new LinkedHashMap<String, Object>();
+            List<Object> selects = new ArrayList<Object>();
+            selects.add(select);
+            action.put("selects", selects);
+            List<Object> rows = componentRows(action);
+            if (rows.isEmpty()) {
+                return new LinkedHashMap<String, Object>();
+            }
+            Map<String, Object> row = obj(rows.get(0));
+            List<Object> components = list(row, "components");
+            return components.isEmpty()
+                ? new LinkedHashMap<String, Object>()
+                : obj(components.get(0));
+        }
+
+        // 💡 Components V2レイアウトをDiscordのcomponents JSONにする
+        // 💡 種別番号: section 9 / text 10 / thumbnail 11 /
+        // 💡 gallery 12 / separator 14 / container 17
+        List<Object> layoutComponents(Map<String, Object> layout) {
+            List<Object> out = new ArrayList<Object>();
+            for (Object item : list(layout, "items")) {
+                out.add(layoutComponent(obj(item)));
+            }
+            return out;
+        }
+
+        private Map<String, Object> layoutComponent(
+                Map<String, Object> item) {
+            String kind = item == null ? "" : str(item, "kind");
+            Map<String, Object> out =
+                new LinkedHashMap<String, Object>();
+            if ("container".equals(kind)) {
+                List<Object> children = new ArrayList<Object>();
+                for (Object child : list(item, "children")) {
+                    children.add(layoutComponent(obj(child)));
+                }
+                out.put("type", Double.valueOf(17));
+                out.put("components", children);
+                out.put("spoiler", Boolean.valueOf(
+                    Boolean.TRUE.equals(item.get("spoiler"))));
+                if (item.get("color") != null) {
+                    out.put("accent_color", Double.valueOf(
+                        (int) asFloat(item.get("color"))));
+                }
+                return out;
+            }
+            if ("text".equals(kind)) {
+                out.put("type", Double.valueOf(10));
+                out.put("content", toText(item.get("content")));
+                return out;
+            }
+            if ("separator".equals(kind)) {
+                out.put("type", Double.valueOf(14));
+                out.put("divider", Boolean.valueOf(
+                    !Boolean.FALSE.equals(item.get("visible"))));
+                out.put("spacing", Double.valueOf(
+                    "large".equals(toText(item.get("spacing")))
+                        ? 2 : 1));
+                return out;
+            }
+            if ("section".equals(kind)) {
+                List<Object> children = new ArrayList<Object>();
+                for (Object child : list(item, "children")) {
+                    children.add(layoutComponent(obj(child)));
+                }
+                Map<String, Object> accessory =
+                    obj(item.get("accessory"));
+                out.put("type", Double.valueOf(9));
+                out.put("components", children);
+                out.put("accessory", accessory != null
+                        && "button".equals(str(accessory, "kind"))
+                    ? buttonComponent(accessory)
+                    : layoutComponent(accessory));
+                return out;
+            }
+            if ("thumbnail".equals(kind)) {
+                Map<String, Object> media =
+                    new LinkedHashMap<String, Object>();
+                media.put("url", toText(item.get("url")));
+                out.put("type", Double.valueOf(11));
+                out.put("media", media);
+                out.put("spoiler", Boolean.valueOf(
+                    Boolean.TRUE.equals(item.get("spoiler"))));
+                if (item.get("description") != null) {
+                    out.put("description",
+                        toText(item.get("description")));
+                }
+                return out;
+            }
+            if ("gallery".equals(kind)) {
+                List<Object> items = new ArrayList<Object>();
+                for (Object childValue : list(item, "children")) {
+                    Map<String, Object> child = obj(childValue);
+                    Map<String, Object> media =
+                        new LinkedHashMap<String, Object>();
+                    media.put("url", child == null
+                        ? "" : toText(child.get("url")));
+                    Map<String, Object> entry =
+                        new LinkedHashMap<String, Object>();
+                    entry.put("media", media);
+                    entry.put("spoiler", Boolean.valueOf(child != null
+                        && Boolean.TRUE.equals(child.get("spoiler"))));
+                    if (child != null
+                            && child.get("description") != null) {
+                        entry.put("description",
+                            toText(child.get("description")));
+                    }
+                    items.add(entry);
+                }
+                out.put("type", Double.valueOf(12));
+                out.put("items", items);
+                return out;
+            }
+            if ("action_row".equals(kind)) {
+                List<Object> components = new ArrayList<Object>();
+                for (Object button : list(item, "buttons")) {
+                    components.add(buttonComponent(obj(button)));
+                }
+                for (Object sel : list(item, "selects")) {
+                    components.add(selectComponent(obj(sel)));
+                }
+                out.put("type", Double.valueOf(1));
+                out.put("components", components);
+                return out;
+            }
+            throw new SabaError("知らない layout 部品 " + kind
+                + " です。");
+        }
+
+        private Map<String, Object> actionLayout(
+                Map<String, Object> action) {
+            Map<String, Object> layout = obj(action.get("layout"));
+            if (layout != null) {
+                return layout;
+            }
+            Map<String, Object> payload = obj(action.get("payload"));
+            return payload == null ? null : obj(payload.get("layout"));
+        }
+
         private Map<String, Object> discordPayload(
                 Map<String, Object> action) {
             Map<String, Object> payload = obj(action.get("payload"));
+            Map<String, Object> layout = actionLayout(action);
             Map<String, Object> data = new LinkedHashMap<String, Object>();
-            String content = toText(action.get("text"));
-            List<Object> embeds = list(action, "embeds");
+            String content = layout == null
+                ? toText(action.get("text")) : "";
+            List<Object> embeds = layout == null
+                ? list(action, "embeds") : new ArrayList<Object>();
             // 💡 pagesは最初のページを表示する
-            List<Object> pages = list(action, "pages");
+            List<Object> pages = layout == null
+                ? list(action, "pages") : new ArrayList<Object>();
             if (!pages.isEmpty()) {
                 Map<String, Object> first = obj(pages.get(0));
                 if (first != null) {
@@ -9887,7 +11628,7 @@ public class SabaVm {
                     }
                 }
             }
-            if (payload != null) {
+            if (payload != null && layout == null) {
                 for (Object mediaValue : list(payload, "media_urls")) {
                     List<Object> pair = asList(mediaValue);
                     if (pair != null && pair.size() >= 2) {
@@ -9919,7 +11660,8 @@ public class SabaVm {
             if (!embedItems.isEmpty()) {
                 data.put("embeds", embedItems);
             }
-            List<Object> rows = componentRows(action);
+            List<Object> rows = layout == null
+                ? componentRows(action) : layoutComponents(layout);
             if (!rows.isEmpty()) {
                 data.put("components", rows);
             }
@@ -10045,13 +11787,17 @@ public class SabaVm {
                     && Boolean.TRUE.equals(payload.get("silent"))) {
                 addFlags(data, 4096);
             }
+            if (layout != null) {
+                // 💡 IS_COMPONENTS_V2
+                addFlags(data, 32768);
+            }
             boolean hasAttachments = payload != null
                 && !list(payload, "attachments").isEmpty();
             if (payload != null && Boolean.TRUE.equals(
                     payload.get("clear_attachments"))) {
                 data.put("attachments", new ArrayList<Object>());
             }
-            if (!data.containsKey("content")
+            if (layout == null && !data.containsKey("content")
                     && !data.containsKey("embeds")
                     && !data.containsKey("components")
                     && !data.containsKey("poll")
@@ -11167,6 +12913,19 @@ public class SabaVm {
             return data;
         }
 
+        // 🔕 編集では通知抑制・ephemeralを外し、V2だけ残す
+        private void keepLayoutFlags(Map<String, Object> data) {
+            Object flags = data.get("flags");
+            if (flags instanceof Number) {
+                int kept = ((Number) flags).intValue() & 32768;
+                if (kept == 0) {
+                    data.remove("flags");
+                } else {
+                    data.put("flags", Double.valueOf(kept));
+                }
+            }
+        }
+
         // 💡 編集・更新では投票・返信参照・ステッカー・通知抑制を送れない
         private Map<String, Object> editPayload(
                 Map<String, Object> action) {
@@ -11174,8 +12933,11 @@ public class SabaVm {
             data.remove("poll");
             data.remove("message_reference");
             data.remove("sticker_ids");
-            // 🔕 編集では通知抑制フラグは付けない
-            data.remove("flags");
+            keepLayoutFlags(data);
+            if (actionLayout(action) != null) {
+                data.put("content", null);
+                data.put("embeds", new ArrayList<Object>());
+            }
             return data;
         }
 
@@ -11195,7 +12957,9 @@ public class SabaVm {
             Object timeout = payload.get("timeout");
             if (timeout instanceof Number
                     && ((Number) timeout).doubleValue() > 0) {
-                List<Object> rows = componentRows(action);
+                Map<String, Object> layout = actionLayout(action);
+                List<Object> rows = layout == null
+                    ? componentRows(action) : layoutComponents(layout);
                 if (rows.isEmpty()) {
                     return;
                 }
@@ -11415,8 +13179,12 @@ public class SabaVm {
                         } else if (state.deferred
                                 && !state.deferredUpdate
                                 && !state.originalEdited) {
-                            // 🔕 元メッセージの編集ではflagsを付けない
-                            data.remove("flags");
+                            keepLayoutFlags(data);
+                            if (actionLayout(action) != null) {
+                                data.put("content", null);
+                                data.put("embeds",
+                                    new ArrayList<Object>());
+                            }
                             restMessageQuiet("PATCH", "/webhooks/"
                                 + segment(appId) + "/"
                                 + segment(state.token)
@@ -11855,7 +13623,7 @@ public class SabaVm {
                 ? str(options, "content") : str(options, "text");
             action.put("text", text);
             for (String key : Arrays.asList("embeds", "buttons",
-                    "selects", "poll")) {
+                    "selects", "poll", "layout")) {
                 if (options.get(key) != null) {
                     action.put(key, options.get(key));
                 }
@@ -11865,7 +13633,8 @@ public class SabaVm {
             for (String key : Arrays.asList("attachments",
                     "clear_attachments", "stickers", "media_urls",
                     "reference", "silent", "allow_mentions",
-                    "allow_targets", "pages", "timeout", "owner_only")) {
+                    "allow_targets", "pages", "layout", "timeout",
+                    "owner_only")) {
                 if (options.get(key) != null) {
                     payload.put(key, options.get(key));
                 }
@@ -11951,7 +13720,12 @@ public class SabaVm {
                     if (state.deferred && !state.deferredUpdate
                             && !state.originalEdited
                             && !"update".equals(kind)) {
-                        data.remove("flags");
+                        keepLayoutFlags(data);
+                        if (actionLayout(action) != null) {
+                            data.put("content", null);
+                            data.put("embeds",
+                                new ArrayList<Object>());
+                        }
                         Map<String, Object> sent = obj(restMessage(
                             "PATCH", "/webhooks/" + segment(appId)
                                 + "/" + segment(state.token)
@@ -15775,6 +17549,190 @@ public class SabaVm {
         return out;
     }
 
+
+    // 💡 dry-runの添付ダミー（Python参照実装と同じ形）
+    static Map<String, Object> dryRunAttachment(
+            List<Object> extensions, Object size) {
+        String ext = "png";
+        if (extensions != null) {
+            for (Object value : extensions) {
+                if (truthy(value)) {
+                    ext = toText(value);
+                    break;
+                }
+            }
+        }
+        String filename = "test." + ext;
+        Map<String, Object> out = new LinkedHashMap<String, Object>();
+        out.put("id", "dry-run-attachment");
+        out.put("name", filename);
+        out.put("filename", filename);
+        out.put("url", "");
+        out.put("size", size == null ? Double.valueOf(1024) : size);
+        out.put("spoiler", Boolean.FALSE);
+        return out;
+    }
+
+    // 💡 dry-runのmentionableダミー（文脈のメンバーを指す）
+    static Map<String, Object> dryRunMentionable(
+            Map<String, Object> member) {
+        Map<String, Object> out = new LinkedHashMap<String, Object>();
+        out.put("id", member == null ? null : member.get("id"));
+        out.put("name", member == null ? null : member.get("name"));
+        out.put("mention",
+            member == null ? null : member.get("mention"));
+        out.put("kind", "member");
+        out.put("target", member);
+        return out;
+    }
+
+    // 💡 必須オプションへ宣言した型どおりのダミー値を入れる
+    static Map<String, Object> dryRunOptions(
+            Map<String, Object> command, Map<String, Object> ctx) {
+        Map<String, Object> options =
+            new LinkedHashMap<String, Object>();
+        Map<String, Object> member = obj(ctx.get("member"));
+        Map<String, Object> guild = obj(ctx.get("guild"));
+        List<Object> roles = list(guild, "roles");
+        for (Object optionValue : list(command, "options")) {
+            Map<String, Object> option = obj(optionValue);
+            if (option == null
+                    || !Boolean.TRUE.equals(option.get("required"))) {
+                continue;
+            }
+            String name = str(option, "name");
+            List<Object> choices = list(option, "choices");
+            if (!choices.isEmpty()) {
+                Map<String, Object> first = obj(choices.get(0));
+                options.put(name,
+                    first == null ? null : first.get("value"));
+                continue;
+            }
+            String type = str(option, "type");
+            if ("string".equals(type)) {
+                String value = "テスト";
+                if (option.get("min_length") != null) {
+                    int min = (int) asFloat(option.get("min_length"));
+                    while (value.codePointCount(0, value.length())
+                            < min) {
+                        value += "あ";
+                    }
+                }
+                if (option.get("max_length") != null) {
+                    int max = Math.max(0,
+                        (int) asFloat(option.get("max_length")));
+                    if (value.codePointCount(0, value.length())
+                            > max) {
+                        value = value.substring(0,
+                            value.offsetByCodePoints(0, max));
+                    }
+                }
+                options.put(name, value);
+            } else if ("number".equals(type)
+                    || "integer".equals(type)) {
+                double value = option.get("minimum") == null
+                    ? 1 : asFloat(option.get("minimum"));
+                if (option.get("maximum") != null
+                        && value > asFloat(option.get("maximum"))) {
+                    value = asFloat(option.get("maximum"));
+                }
+                if ("integer".equals(type)) {
+                    value = value < 0 ? Math.ceil(value)
+                        : Math.floor(value);
+                }
+                options.put(name, Double.valueOf(value));
+            } else if ("boolean".equals(type)) {
+                options.put(name, Boolean.FALSE);
+            } else if ("channel".equals(type)
+                    || "text_channel".equals(type)) {
+                options.put(name, ctx.get("channel"));
+            } else if ("voice_channel".equals(type)) {
+                options.put(name, member == null
+                    ? null : member.get("voice_channel"));
+            } else if ("role".equals(type)) {
+                options.put(name,
+                    roles.isEmpty() ? null : roles.get(0));
+            } else if ("mentionable".equals(type)) {
+                options.put(name, dryRunMentionable(member));
+            } else if ("attachment".equals(type)) {
+                Object size = Double.valueOf(1024);
+                if (option.get("max_size") != null
+                        && 1024 > asFloat(option.get("max_size"))) {
+                    size = option.get("max_size");
+                }
+                options.put(name, dryRunAttachment(
+                    list(option, "extensions"), size));
+            } else {
+                // 💡 member / user は文脈のメンバーを渡す
+                options.put(name, member);
+            }
+        }
+        return options;
+    }
+
+    // 💡 モーダル送信のdry-run値を項目の種類どおりに作る
+    static Map<String, Object> dryRunModalValues(
+            Map<String, Object> modal, Map<String, Object> ctx) {
+        Map<String, Object> values =
+            new LinkedHashMap<String, Object>();
+        Map<String, Object> member = obj(ctx.get("member"));
+        Map<String, Object> guild = obj(ctx.get("guild"));
+        List<Object> roles = list(guild, "roles");
+        for (Object fieldValue : list(modal, "fields")) {
+            Map<String, Object> field = obj(fieldValue);
+            if (field == null) {
+                continue;
+            }
+            String fieldName = str(field, "name");
+            String kind = str(field, "kind");
+            if (kind.isEmpty() || "text".equals(kind)) {
+                values.put(fieldName,
+                    fieldName.endsWith("capacity")
+                        || fieldName.endsWith("count")
+                        || fieldName.endsWith("number")
+                        || fieldName.endsWith("amount")
+                        ? "1" : "テスト");
+                continue;
+            }
+            Object item;
+            if ("select".equals(kind)) {
+                item = "テスト";
+                List<Object> fieldOptions = list(field, "options");
+                if (!fieldOptions.isEmpty()) {
+                    Map<String, Object> first =
+                        obj(fieldOptions.get(0));
+                    Map<String, Object> literal = first == null
+                        ? null : obj(first.get("value"));
+                    if (literal != null
+                            && literal.get("value") != null) {
+                        item = literal.get("value");
+                    }
+                }
+            } else if ("user_select".equals(kind)) {
+                item = member;
+            } else if ("role_select".equals(kind)) {
+                item = roles.isEmpty() ? null : roles.get(0);
+            } else if ("channel_select".equals(kind)) {
+                item = ctx.get("channel");
+            } else if ("mentionable_select".equals(kind)) {
+                item = dryRunMentionable(member);
+            } else if ("file_upload".equals(kind)) {
+                item = dryRunAttachment(
+                    list(field, "extensions"), null);
+            } else {
+                item = "テスト";
+            }
+            List<Object> itemList = new ArrayList<Object>();
+            itemList.add(item);
+            values.put(fieldName + "_values", itemList);
+            double maxValues = field.get("max_values") == null
+                ? 1 : asFloat(field.get("max_values"));
+            values.put(fieldName,
+                maxValues == 1 ? item : itemList);
+        }
+        return values;
+    }
+
     private static void writeLine(boolean error, String text) {
         try {
             byte[] bytes = (text + "\n").getBytes(StandardCharsets.UTF_8);
@@ -15989,16 +17947,7 @@ public class SabaVm {
                     continue;
                 }
                 Map<String, Object> options =
-                    new LinkedHashMap<String, Object>();
-                for (Object oValue : list(cmd, "options")) {
-                    Map<String, Object> o = obj(oValue);
-                    if (o != null
-                            && Boolean.TRUE.equals(o.get("required"))) {
-                        options.put(str(o, "name"),
-                            "voice_channel".equals(str(o, "type"))
-                                ? voiceChannel : "テスト");
-                    }
-                }
+                    dryRunOptions(cmd, ctx);
                 List<String> path = new ArrayList<String>();
                 for (Object part : list(cmd, "path")) {
                     path.add(toText(part));
@@ -16020,18 +17969,8 @@ public class SabaVm {
                 if (cmd == null) {
                     continue;
                 }
-                Map<String, Object> options =
-                    new LinkedHashMap<String, Object>();
-                for (Object oValue : list(cmd, "options")) {
-                    Map<String, Object> o = obj(oValue);
-                    if (o != null
-                            && Boolean.TRUE.equals(o.get("required"))) {
-                        options.put(str(o, "name"),
-                            "voice_channel".equals(str(o, "type"))
-                                ? voiceChannel : "テスト");
-                    }
-                }
-                vm.runPrefixCommand(str(cmd, "name"), options, ctx);
+                vm.runPrefixCommand(str(cmd, "name"),
+                    dryRunOptions(cmd, ctx), ctx);
             }
             for (Object handlerValue : list(ir, "handlers")) {
                 Map<String, Object> handler = obj(handlerValue);
@@ -16044,6 +17983,16 @@ public class SabaVm {
                 Map<String, Object> componentCtx =
                     new LinkedHashMap<String, Object>(ctx);
                 componentCtx.put("selected", "テスト");
+                // 💡 選択件数・一覧・IDも偽Discordと同じ形で渡す
+                componentCtx.put("selected_count",
+                    Double.valueOf(1));
+                List<Object> selectedItems =
+                    new ArrayList<Object>();
+                selectedItems.add("テスト");
+                componentCtx.put("selected_items", selectedItems);
+                List<Object> selectedIds = new ArrayList<Object>();
+                selectedIds.add("テスト");
+                componentCtx.put("selected_ids", selectedIds);
                 List<Object> componentValues =
                     new ArrayList<Object>();
                 componentValues.add("テスト");
@@ -16061,18 +18010,7 @@ public class SabaVm {
                 Map<String, Object> modalValues =
                     new LinkedHashMap<String, Object>();
                 modalValues.putAll(ctx);
-                for (Object fValue : list(modal, "fields")) {
-                    Map<String, Object> f = obj(fValue);
-                    if (f != null) {
-                        String fieldName = str(f, "name");
-                        modalValues.put(fieldName,
-                            fieldName.endsWith("capacity")
-                                || fieldName.endsWith("count")
-                                || fieldName.endsWith("number")
-                                || fieldName.endsWith("amount")
-                                ? "1" : "テスト");
-                    }
-                }
+                modalValues.putAll(dryRunModalValues(modal, ctx));
                 vm.runHandler("modal", modalValues,
                     str(modal, "id"));
             }

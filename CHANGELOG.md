@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+- 🧩 Node/TypeScript/C#/Java実行系の新IR残差をそろえた。
+  Components V2 `layout` の評価と実送信・編集、メディア
+  組み込み5件、`run_external`、`replace_dict` /
+  `apply_dictionary`、型付きdry-runダミーと選択・モーダル
+  文脈、`join(null)`、リスト・レコードの文字化、
+  ブロックスコープ、`emoji_mention`、HTTP payload短縮形、
+  C#の正準JSON非BMP絵文字をPython参照実装へ合わせた。
+  メディア実処理はNode/TypeScript/C#がPNG中心（他形式は
+  明示エラー）、JavaがImageIO対応形式（WebP出力は明示
+  エラー）で、実Discord目視は未実施
+
 - 🖼️ Rust単体バイナリのメディア対応を広げた。JPEGは
   ロスレス予測（SOF3、予測子1〜7・ポイント変換・
   リスタート時の予測リセット・任意の標本化率、ffmpeg等の

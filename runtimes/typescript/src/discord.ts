@@ -43,6 +43,8 @@ export function messageSendFlags(
   let flags = 0;
   if (!forEdit && action?.payload?.silent) flags |= 4096;
   if (ephemeral) flags |= 64;
+  // 💡 Components V2（IS_COMPONENTS_V2）
+  if (action?.layout || action?.payload?.layout) flags |= 32768;
   return flags || undefined;
 }
 
@@ -379,11 +381,135 @@ function embedColor(color) {
   return undefined;
 }
 
+// 💡 ボタン1件をDiscord形式にする
+function buttonComponent(button) {
+  const styles = {primary: 1, secondary: 2, success: 3,
+    danger: 4, link: 5};
+  return {
+    type: 2,
+    label: button.label,
+    style: styles[button.style] ?? 1,
+    disabled: Boolean(button.disabled),
+    ...(button.style === "link" && button.url
+      ? {url: button.url} : {custom_id: button.id}),
+    emoji: emojiData(button.emoji),
+  };
+}
+// 💡 選択メニュー1件をDiscord形式にする
+function selectComponent(sel) {
+  const types = {string: 3, user: 5, role: 6, mentionable: 7,
+    channel: 8};
+  const channelTypes = {text: 0, voice: 2, category: 4,
+    news: 5, announcement: 5, thread: 11, forum: 15,
+    stage: 13};
+  const kind = sel.select_kind ?? sel.kind ?? "string";
+  const component = {
+    type: types[kind] ?? 3,
+    custom_id: sel.id,
+    placeholder: sel.placeholder || undefined,
+    min_values: sel.min_values ?? 1,
+    max_values: sel.max_values ?? 1,
+    disabled: Boolean(sel.disabled),
+    options: kind === "string" && sel.options?.length
+      ? sel.options.map((option) => ({
+          label: String(option.label),
+          value: String(option.value),
+          description: option.description || undefined,
+          emoji: emojiData(option.emoji),
+          default: Boolean(option.default),
+        })) : undefined,
+    channel_types: kind === "channel" &&
+        sel.channel_types?.length
+      ? sel.channel_types.map((t) => channelTypes[t])
+        .filter((t) => t !== undefined) : undefined,
+  };
+  const defaults = sel.default_values ?? sel.default;
+  if (defaults !== null && defaults !== undefined &&
+      kind !== "string") {
+    const rows = Array.isArray(defaults) ? defaults : [defaults];
+    const type = {user: "user", role: "role",
+      channel: "channel", mentionable: "user"}[kind] ?? "user";
+    component.default_values = rows.map((value) => ({
+      id: String(value && typeof value === "object"
+        ? value.id : value),
+      type,
+    })).filter((row) => row.id && row.id !== "null" &&
+      row.id !== "undefined");
+    if (!component.default_values.length) {
+      delete component.default_values;
+    }
+  }
+  return component;
+}
+// 💡 Components V2レイアウトをDiscordのcomponents JSONにする
+// 💡 種別番号: section 9 / text 10 / thumbnail 11 / gallery 12 /
+// 💡 separator 14 / container 17（Go実行系と同じ）
+export function layoutComponents(layout) {
+  const walk = (item) => {
+    switch (item.kind) {
+      case "container": {
+        const out = {type: 17,
+          components: (item.children ?? []).map(walk),
+          spoiler: Boolean(item.spoiler)};
+        if (item.color !== null && item.color !== undefined) {
+          out.accent_color = Math.trunc(item.color);
+        }
+        return out;
+      }
+      case "text":
+        return {type: 10, content: toText(item.content)};
+      case "separator":
+        return {type: 14, divider: item.visible !== false,
+          spacing: item.spacing === "large" ? 2 : 1};
+      case "section": {
+        const accessory = item.accessory ?? {};
+        return {type: 9,
+          components: (item.children ?? []).map(walk),
+          accessory: accessory.kind === "button"
+            ? buttonComponent(accessory) : walk(accessory)};
+      }
+      case "thumbnail": {
+        const out = {type: 11, media: {url: toText(item.url)},
+          spoiler: Boolean(item.spoiler)};
+        if (item.description !== null &&
+            item.description !== undefined) {
+          out.description = toText(item.description);
+        }
+        return out;
+      }
+      case "gallery":
+        return {type: 12, items: (item.children ?? []).map(
+          (image) => {
+            const entry = {media: {url: toText(image.url)},
+              spoiler: Boolean(image.spoiler)};
+            if (image.description !== null &&
+                image.description !== undefined) {
+              entry.description = toText(image.description);
+            }
+            return entry;
+          })};
+      case "action_row":
+        return {type: 1, components: [
+          ...(item.buttons ?? []).map(buttonComponent),
+          ...(item.selects ?? []).map(selectComponent),
+        ]};
+      default:
+        throw sabaError(
+          `知らない layout 部品 ${item.kind} です。`, 1);
+    }
+  };
+  return (layout?.items ?? []).map(walk);
+}
+
 // 📌 アクションをdiscord.jsの送信データへ変換する
 export function discordMessagePayload(action, {
   forEdit = false, ephemeral = false, baseDir = null,
 } = {}) {
-  const payload = {content: action.text || undefined,
+  const layout = action.layout ?? action.payload?.layout ?? null;
+  // 💡 Components V2はcontent / embedsと併用できない
+  const payload = {
+    content: layout ? (forEdit ? null : undefined)
+      : action.text || undefined,
     allowedMentions: {parse: []}};
   const flags = messageSendFlags(action, {forEdit, ephemeral});
   if (flags) payload.flags = flags;
@@ -394,7 +520,7 @@ export function discordMessagePayload(action, {
   if (allow.includes("replied_user")) {
     payload.allowedMentions.repliedUser = true;
   }
-  if (action.embeds?.length) {
+  if (!layout && action.embeds?.length) {
     payload.embeds = action.embeds.map((embed) => ({
       title: embed.title || undefined,
       description: embed.description || undefined,
@@ -415,50 +541,22 @@ export function discordMessagePayload(action, {
         inline: Boolean(field.inline)})),
     }));
   }
-  const components = [];
-  if (action.buttons?.length) {
-    const styles = {primary: 1, secondary: 2, success: 3,
-      danger: 4, link: 5};
-    for (let i = 0; i < action.buttons.length; i += 5) {
-      components.push({type: 1, components:
-        action.buttons.slice(i, i + 5).map((button) => ({
-          type: 2,
-          label: button.label,
-          style: styles[button.style] ?? 1,
-          disabled: Boolean(button.disabled),
-          ...(button.style === "link" && button.url
-            ? {url: button.url} : {custom_id: button.id}),
-          emoji: emojiData(button.emoji),
-        }))});
+  let components = [];
+  if (layout) {
+    components = layoutComponents(layout);
+    if (forEdit) payload.embeds = [];
+  } else {
+    if (action.buttons?.length) {
+      for (let i = 0; i < action.buttons.length; i += 5) {
+        components.push({type: 1, components:
+          action.buttons.slice(i, i + 5).map(buttonComponent)});
+      }
     }
-  }
-  if (action.selects?.length) {
-    const types = {string: 3, user: 5, role: 6, mentionable: 7,
-      channel: 8};
-    const channelTypes = {text: 0, voice: 2, category: 4,
-      news: 5, announcement: 5, thread: 11, forum: 15,
-      stage: 13};
-    for (const sel of action.selects) {
-      components.push({type: 1, components: [{
-        type: types[sel.kind] ?? 3,
-        custom_id: sel.id,
-        placeholder: sel.placeholder || undefined,
-        min_values: sel.min_values ?? 1,
-        max_values: sel.max_values ?? 1,
-        disabled: Boolean(sel.disabled),
-        options: sel.kind === "string" && sel.options?.length
-          ? sel.options.map((option) => ({
-              label: String(option.label),
-              value: String(option.value),
-              description: option.description || undefined,
-              emoji: emojiData(option.emoji),
-              default: Boolean(option.default),
-            })) : undefined,
-        channel_types: sel.kind === "channel" &&
-            sel.channel_types?.length
-          ? sel.channel_types.map((t) => channelTypes[t])
-            .filter((t) => t !== undefined) : undefined,
-      }]});
+    if (action.selects?.length) {
+      for (const sel of action.selects) {
+        components.push(
+          {type: 1, components: [selectComponent(sel)]});
+      }
     }
   }
   if (components.length) payload.components = components;
@@ -478,7 +576,7 @@ export function discordMessagePayload(action, {
       ? reference.id : reference;
     if (id) payload.messageReference = String(id);
   }
-  const media = action.payload?.media_urls ?? [];
+  const media = layout ? [] : action.payload?.media_urls ?? [];
   if (media.length) {
     payload.content = [payload.content,
       ...media.map(([, url]) => url)].filter(Boolean).join("\n");
@@ -1446,6 +1544,7 @@ export async function runDiscord(
     sharedStorePath: deps.sharedStorePath ??
       process.env.SABA_SHARED_STORE_PATH ?? null,
     environ: deps.environ ?? process.env,
+    baseDir,
   });
   vm.host = createDiscordHost({client, vm, state, baseDir});
 

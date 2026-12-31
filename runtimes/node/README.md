@@ -27,7 +27,8 @@ DISCORD_TOKEN=... node saba-vm.mjs bot.ir.json
   payloadの `attachments` / `clear_attachments` に対応します。
 - 音声操作（`join_voice` / `leave_voice` / `play` / `speak` /
   `pause_playback` / `resume_playback` / `stop_playback` /
-  `start_recording` / `stop_recording`）に対応します。
+  `start_recording` / `stop_recording` /
+  `start_video` / `stop_video`）に対応します。
   dry-runでは実接続せず、既存action記録の正規形
   （`kind` / `name` / `args` / `options`）で記録します。
   `speak` はIRの `speech_max_chars` / `speech_on_exceed` 宣言、
@@ -47,6 +48,19 @@ DISCORD_TOKEN=... node saba-vm.mjs bot.ir.json
   keep_recordingはfalse、max_secondsは60）と、speech宣言の
   on_exceed truncate / split の適用はサイドカー側で行います
   （errorのときの文字数上限だけは実行系でも検査します）。
+
+- Components V2 `layout` の評価と実送信・編集
+  （IS_COMPONENTS_V2、content/embeds併用なし）、
+  メディア組み込み（`make_image` / `process_image` /
+  `overlay_image` / `frame_image` / `image_info`）、
+  宣言済み外部コマンド `run_external` に対応します。
+  メディア実処理はPNG中心で、他形式の加工・出力は明示エラーです（`image_info` は主要形式のヘッダを判定します）。外部コマンド出力が1MiBを超える場合は切り詰めて返し、終了コードは打ち切り時点の値になる場合があります。
+  `run_external` は宣言済みコマンドだけをシェルなし・
+  最小環境・入出力上限・timeout付きで実行し、
+  dry-run/テストでは実行せず明示エラーにします。
+  型付きdry-runダミー、`selected_count` / `selected_items` /
+  `selected_ids`、モーダル型別値もPython参照実装に
+  そろえています。
 - ホスト組み込み（find/fetch/list/search/create系、`session_*`、
   `invite_*`、ロール・権限判定、`is_bot_owner`、
   `local_file` / `spoiler_file` / `download_attachment`、
