@@ -1261,15 +1261,18 @@ class Checker:
         """
         previous_permissions = self._actor_permissions
         previous_owner_only = self._actor_bot_owner_only
-        self._actor_permissions = frozenset(decl.permissions)  # type: ignore[attr-defined]
-        self._actor_bot_owner_only = bool(decl.bot_owner_only)  # type: ignore[attr-defined]
+        self._actor_permissions = frozenset(
+            decl.permissions)  # type: ignore[attr-defined]
+        self._actor_bot_owner_only = bool(
+            decl.bot_owner_only)  # type: ignore[attr-defined]
         if decl.bot_owner_only:  # type: ignore[attr-defined]
             self._uses_bot_owner = True
         try:
             self._check_body(
                 body, scope, context,
                 frozenset(decl.permissions)  # type: ignore[attr-defined]
-                | frozenset(decl.bot_permissions),  # type: ignore[attr-defined]
+                | frozenset(
+                    decl.bot_permissions),  # type: ignore[attr-defined]
                 guild_only)
         finally:
             self._actor_permissions = previous_permissions
@@ -2084,7 +2087,8 @@ class Checker:
                         + suggestion_suffix(context, CONTEXT_NAMES)
                         + "使えるのは "
                         "guild、bot_dm、private_channel です。", line)
-            if (target.guild_only and contexts != ["guild"]):  # type: ignore[attr-defined]
+            if (target.guild_only  # type: ignore[attr-defined]
+                    and contexts != ["guild"]):
                 raise self.error(
                     "guild_only と contexts が食い違っています。"
                     "どちらかだけ書いてください。", line)
@@ -2155,11 +2159,13 @@ class Checker:
             if not 1 <= seconds <= 7 * 86400:
                 raise self.error(
                     "cooldown は1秒〜7日にしてください。", line)
-            if target.cooldown_scope not in COOLDOWN_SCOPES:  # type: ignore[attr-defined]
+            if (target.cooldown_scope  # type: ignore[attr-defined]
+                    not in COOLDOWN_SCOPES):
                 raise self.error(
                     "cooldown の per は user、guild、channel、global "
                     "のどれかです。", line)
-            if not 1 <= target.cooldown_rate <= 100:  # type: ignore[attr-defined]
+            if not (1 <= target.cooldown_rate  # type: ignore[attr-defined]
+                    <= 100):
                 raise self.error(
                     "cooldown の rate は1〜100にしてください。", line)
 
@@ -2167,7 +2173,9 @@ class Checker:
                              name_is_command: bool = False,
                              name_allows_space: bool = False) -> None:
         line = target.line  # type: ignore[attr-defined]
-        for locale, text in target.name_localizations.items():  # type: ignore[attr-defined]
+        for locale, text in (
+                target.name_localizations  # type: ignore[attr-defined]
+                .items()):
             if locale not in LOCALES:
                 raise self.error(
                     f"知らないロケール {locale} です。"
@@ -2185,7 +2193,9 @@ class Checker:
                         "コマンド名の多言語化は小文字にしてください。",
                         line)
             self._warn_token_like(text, line)
-        for locale, text in target.description_localizations.items():  # type: ignore[attr-defined]
+        for locale, text in (
+                target.description_localizations  # type: ignore[attr-defined]
+                .items()):
             if locale not in LOCALES:
                 raise self.error(
                     f"知らないロケール {locale} です。"
@@ -2568,9 +2578,11 @@ class Checker:
     def _check_declared_permissions(self, decl: object) -> None:
         """permission と bot_permission の両宣言を検査する。"""
         self._check_permissions(
-            decl.permissions, decl.line, "permission")  # type: ignore[attr-defined]
+            decl.permissions,  # type: ignore[attr-defined]
+            decl.line, "permission")
         self._check_permissions(
-            decl.bot_permissions, decl.line, "bot_permission")  # type: ignore[attr-defined]
+            decl.bot_permissions,  # type: ignore[attr-defined]
+            decl.line, "bot_permission")
         overlap = (set(decl.permissions)  # type: ignore[attr-defined]
                    & set(decl.bot_permissions))  # type: ignore[attr-defined]
         if overlap:
@@ -2663,7 +2675,8 @@ class Checker:
                 raise self.error(
                     f"変数名に {stmt.name} は使えません"
                     "（store の保存領域です）。", stmt.line)
-            scope[stmt.name] = self._check_expr(stmt.value, scope, context, permissions, guild_only)
+            scope[stmt.name] = self._check_expr(stmt.value, scope, context,
+                permissions, guild_only)
         elif isinstance(stmt, ast.Assign):
             self._check_assign(stmt, scope, context, permissions,
                                guild_only)
@@ -2677,11 +2690,14 @@ class Checker:
                 raise self.error(
                     "reset できるのは store の項目だけです。", stmt.line)
         elif isinstance(stmt, ast.If):
-            cond_type = self._check_expr(stmt.condition, scope, context, permissions, guild_only)
+            cond_type = self._check_expr(stmt.condition, scope, context,
+                permissions, guild_only)
             if cond_type not in {"boolean", "unknown"}:
                 raise self.error("if の条件は真偽値にしてください。", stmt.line)
-            self._check_body(stmt.then_body, scope, context, permissions, guild_only, block=True)
-            self._check_body(stmt.else_body, scope, context, permissions, guild_only, block=True)
+            self._check_body(stmt.then_body, scope, context,
+                permissions, guild_only, block=True)
+            self._check_body(stmt.else_body, scope, context,
+                permissions, guild_only, block=True)
         elif context == "disconnect" and isinstance(
                 stmt, (ast.Reply, ast.Followup, ast.Send, ast.Update,
                        ast.Defer, ast.ShowModal, ast.Typing,
@@ -2735,7 +2751,8 @@ class Checker:
                         "message", "prefix_command", "message_edit",
                         "reaction_add", "reaction_remove", "function"})
             else:
-                self._check_expr(stmt.value, scope, context, permissions, guild_only)
+                self._check_expr(stmt.value, scope, context,
+                    permissions, guild_only)
         elif isinstance(stmt, ast.Defer):
             if context not in {
                     "command", "button", "select", "modal", "function"}:
@@ -2764,7 +2781,8 @@ class Checker:
                     allow_sticker=False, allow_clear=True,
                     allow_silent=False)
             else:
-                self._check_expr(stmt.value, scope, context, permissions, guild_only)
+                self._check_expr(stmt.value, scope, context,
+                    permissions, guild_only)
         elif isinstance(stmt, ast.Typing):
             if stmt.channel is not None:
                 channel_type = self._check_expr(
@@ -2782,7 +2800,8 @@ class Checker:
                 stmt.channel, stmt.options, scope, context, permissions,
                 guild_only, stmt.line)
         elif isinstance(stmt, ast.Send):
-            channel_type = self._check_expr(stmt.channel, scope, context, permissions, guild_only)
+            channel_type = self._check_expr(stmt.channel, scope, context,
+                permissions, guild_only)
             if channel_type not in {"channel", "unknown"}:
                 raise self.error(
                     "send の最初にはチャンネルが必要です。", stmt.line
@@ -2795,9 +2814,11 @@ class Checker:
                     raise self.error(
                         "ブロック形式では allow_mentions などを"
                         "ブロックの中へ書いてください。", stmt.line)
-                self._check_payload(stmt.payload, scope, context, permissions, guild_only)
+                self._check_payload(stmt.payload, scope, context,
+                    permissions, guild_only)
             else:
-                self._check_expr(stmt.value, scope, context, permissions, guild_only)
+                self._check_expr(stmt.value, scope, context,
+                    permissions, guild_only)
         elif isinstance(stmt, ast.Update):
             if context not in {"button", "select", "function"}:
                 raise self.error(
@@ -2818,7 +2839,8 @@ class Checker:
                     allow_sticker=False, allow_clear=True,
                     allow_silent=False)
             else:
-                self._check_expr(stmt.value, scope, context, permissions, guild_only)
+                self._check_expr(stmt.value, scope, context,
+                    permissions, guild_only)
         elif isinstance(stmt, ast.ShowModal):
             if context not in {"command", "button", "select",
                                "function"}:
@@ -3018,7 +3040,8 @@ class Checker:
                 raise self.error(
                     "log のレベルは debug、info、warn、error の"
                     "どれかです。", stmt.line)
-            self._check_expr(stmt.value, scope, context, permissions, guild_only)
+            self._check_expr(stmt.value, scope, context,
+                permissions, guild_only)
         elif isinstance(stmt, ast.Stop):
             pass
         else:  # pragma: no cover - 内部エラー
@@ -4203,7 +4226,8 @@ class Checker:
                        allow_clear: bool = False,
                        allow_silent: bool = True) -> None:
         if payload.content is not None:
-            self._check_text_expr(payload.content, scope, context, "content", permissions, guild_only)
+            self._check_text_expr(payload.content, scope, context, "content",
+                permissions, guild_only)
         if len(payload.embeds) > 10:
             raise self.error("embed は10件までです。", payload.line)
         for embed in payload.embeds:
@@ -4318,7 +4342,8 @@ class Checker:
                 if len(page.embeds) > 10:
                     raise self.error("embed は10件までです。", page.line)
                 for embed in page.embeds:
-                    self._check_embed(embed, scope, context, permissions, guild_only)
+                    self._check_embed(embed, scope, context,
+                        permissions, guild_only)
         if (payload.content is None and not payload.embeds
                 and not payload.pages and not payload.buttons
                 and not payload.selects and payload.layout is None
@@ -4335,7 +4360,8 @@ class Checker:
             raise self.error(
                 f"ボタン {button.id} が重なっています。", button.line)
         seen.add(button.id)
-        self._check_text_expr(button.label, scope, context, "button のラベル", permissions, guild_only)
+        self._check_text_expr(button.label, scope, context, "button のラベル",
+            permissions, guild_only)
         if button.style not in {
                 "primary", "secondary", "success", "danger", "link"}:
             raise self.error(
@@ -4345,7 +4371,8 @@ class Checker:
             if button.url is None:
                 raise self.error(
                     "link ボタンには url が必要です。", button.line)
-            self._check_text_expr(button.url, scope, context, "url", permissions, guild_only)
+            self._check_text_expr(button.url, scope, context, "url",
+                permissions, guild_only)
             self._check_url(button.url, button.line, "link ボタンの url")
             if button.persistent:
                 raise self.error(
@@ -4354,7 +4381,8 @@ class Checker:
             raise self.error(
                 "url は link ボタンだけに書けます。", button.line)
         if button.emoji is not None:
-            self._check_text_expr(button.emoji, scope, context, "emoji", permissions, guild_only)
+            self._check_text_expr(button.emoji, scope, context, "emoji",
+                permissions, guild_only)
         if button.persistent:
             self._require_literal(button.label, button.line,
                                   "persistent ボタンのラベル")
@@ -4380,7 +4408,8 @@ class Checker:
         self._check_text_expr(
             select.placeholder, scope, context, "placeholder",
             permissions, guild_only)
-        if not 0 <= select.min_values <= 25 or not 1 <= select.max_values <= 25:
+        if (not 0 <= select.min_values <= 25
+                or not 1 <= select.max_values <= 25):
             raise self.error(
                 "min_values と max_values の範囲が正しくありません。",
                 select.line)
@@ -4419,7 +4448,8 @@ class Checker:
                     if channel_type not in CHANNEL_TYPES:
                         raise self.error(
                             f"知らないチャンネルの種類 {channel_type} です。"
-                                + suggestion_suffix(channel_type, CHANNEL_TYPES)
+                                + suggestion_suffix(
+                                    channel_type, CHANNEL_TYPES)
                                 + "使えるのは "
                                 + "、".join(sorted(CHANNEL_TYPES))
                                 + " です。", select.line)
@@ -4463,14 +4493,20 @@ class Checker:
         seen_values: set[str] = set()
         for option in options:
             if scope:
-                self._check_text_expr(option.value, scope, context, "option の値", permissions, guild_only)
-                self._check_text_expr(option.label, scope, context, "option のラベル", permissions, guild_only)
+                self._check_text_expr(
+                    option.value, scope, context, "option の値",
+                    permissions, guild_only)
+                self._check_text_expr(
+                    option.label, scope, context, "option のラベル",
+                    permissions, guild_only)
                 if option.description is not None:
                     self._check_text_expr(
                         option.description, scope, context, "option の説明",
                         permissions, guild_only)
                 if option.emoji is not None:
-                    self._check_text_expr(option.emoji, scope, context, "emoji", permissions, guild_only)
+                    self._check_text_expr(
+                        option.emoji, scope, context, "emoji",
+                        permissions, guild_only)
             else:
                 # 💡 モーダル宣言の option は固定文字列だけ
                 for expr, what in (
@@ -4733,7 +4769,8 @@ class Checker:
             if key in seen:
                 raise self.error(f"embed の {key} が重なっています。", line)
             seen.add(key)
-            self._check_text_expr(expr, scope, context, key, permissions, guild_only)
+            self._check_text_expr(expr, scope, context, key,
+                permissions, guild_only)
             if key in limits and isinstance(expr, ast.Literal):
                 if len(str(expr.value)) > limits[key]:
                     raise self.error(
@@ -4758,8 +4795,10 @@ class Checker:
         if len(embed.fields) > 25:
             raise self.error("embed の field は25件までです。", embed.line)
         for field_decl in embed.fields:
-            self._check_text_expr(field_decl.name, scope, context, "field 名", permissions, guild_only)
-            self._check_text_expr(field_decl.value, scope, context, "field の値", permissions, guild_only)
+            self._check_text_expr(field_decl.name, scope, context, "field 名",
+                permissions, guild_only)
+            self._check_text_expr(field_decl.value, scope, context, "field の値",
+                permissions, guild_only)
             if isinstance(field_decl.name, ast.Literal) and len(
                     str(field_decl.name.value)) > 256:
                 raise self.error(
@@ -4851,7 +4890,8 @@ class Checker:
                 if isinstance(part, str):
                     self._warn_token_like(part, expr.line)
                 else:
-                    self._check_expr(part, scope, context, permissions, guild_only)
+                    self._check_expr(part, scope, context,
+                        permissions, guild_only)
             return "string"
         if isinstance(expr, ast.Var):
             if expr.name not in scope:
@@ -4877,7 +4917,8 @@ class Checker:
                 self._require_voice_intent(expr.line, "voice")
             return scope[expr.name]
         if isinstance(expr, ast.Property):
-            target_type = self._check_expr(expr.target, scope, context, permissions, guild_only)
+            target_type = self._check_expr(expr.target, scope, context,
+                permissions, guild_only)
             # 💡 message.content は特権 intent が必須
             if (target_type in {"member", "user"}
                     and expr.name in {"status", "activity", "activities",
@@ -4957,7 +4998,8 @@ class Checker:
                 )
             return props[expr.name]
         if isinstance(expr, ast.Unary):
-            operand_type = self._check_expr(expr.operand, scope, context, permissions, guild_only)
+            operand_type = self._check_expr(expr.operand, scope, context,
+                permissions, guild_only)
             if expr.op == "exists":
                 return "boolean"
             if expr.op == "not":
@@ -4968,7 +5010,8 @@ class Checker:
                 raise self.error("- の後ろは数値にしてください。", expr.line)
             return "number"
         if isinstance(expr, ast.Binary):
-            return self._check_binary(expr, scope, context, permissions, guild_only)
+            return self._check_binary(expr, scope, context,
+                permissions, guild_only)
         if isinstance(expr, (ast.Send, ast.Reply, ast.Followup)):
             # 💡 送信の戻り値（送信したメッセージ）を受ける式。
             # 文としての検査をそのまま通す
@@ -4996,7 +5039,8 @@ class Checker:
         if isinstance(expr.func, ast.Var):
             name = expr.func.name
             if name in {"member_store_for", "guild_store_for"}:
-                scope_name = "member" if name == "member_store_for" else "guild"
+                scope_name = (
+                    "member" if name == "member_store_for" else "guild")
                 if scope_name not in self.store_decls:
                     raise self.error(
                         f"{name} を使うには store {scope_name} の宣言が"
@@ -6962,7 +7006,8 @@ class Checker:
                                      guild_only) for arg in expr.args]
 
         if name == "purge_messages":
-            # 💡 purge_messages(channel, limit) / (channel, limit, {from: member})
+            # 💡 purge_messages(channel, limit) /
+            # 💡 (channel, limit, {from: member})
             if len(expr.args) not in {2, 3}:
                 raise self.error(
                     "purge_messages は (channel, 上限) の形で"
@@ -7170,14 +7215,16 @@ class Checker:
                 return "list"
             if left == "string" or right == "string":
                 return "string"
-            if left in {"number", "unknown"} and right in {"number", "unknown"}:
+            if (left in {"number", "unknown"}
+                    and right in {"number", "unknown"}):
                 return "number"
             raise self.error("+ の両側は数値か文字列にしてください。", expr.line)
         # 💡 - * / %
         if op == "*" and left in {"string", "list"} and right in {
                 "number", "unknown"}:
             return left
-        if left not in {"number", "unknown"} or right not in {"number", "unknown"}:
+        if (left not in {"number", "unknown"}
+                or right not in {"number", "unknown"}):
             raise self.error(f"{op} の両側は数値にしてください。", expr.line)
         return "number"
 

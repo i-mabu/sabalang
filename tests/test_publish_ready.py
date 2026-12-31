@@ -28,6 +28,31 @@ class PublishReadyTest(unittest.TestCase):
         self.assertEqual(project["name"], "sabalang")
         self.assertEqual(project["license"], {"text": "MIT"})
 
+    # 💡 版数は __init__.py の __version__ だけが正本で、
+    # pyproject.toml は dynamic version でそれを読むこと。
+    # 公開名 __all__ も _LAZY から生成され二重管理でないこと
+    def test_version_and_public_names_single_source(self) -> None:
+        import sabalang
+
+        data = tomllib.loads(
+            (ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertNotIn("version", data["project"])
+        self.assertEqual(data["project"]["dynamic"], ["version"])
+        self.assertEqual(
+            data["tool"]["setuptools"]["dynamic"]["version"],
+            {"attr": "sabalang.__version__"})
+        self.assertEqual(
+            sabalang.__all__, [*sabalang._LAZY, "__version__"])
+        self.assertEqual(
+            len(sabalang.__all__), len(set(sabalang.__all__)))
+        # 💡 Python側の他所へ版数を書き写していないこと
+        for path in (ROOT / "src" / "sabalang").glob("*.py"):
+            if path.name == "__init__.py":
+                continue
+            self.assertNotIn(
+                sabalang.__version__,
+                path.read_text(encoding="utf-8"), path.name)
+
 
 if __name__ == "__main__":
     unittest.main()

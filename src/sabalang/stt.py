@@ -36,6 +36,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
+from . import __version__
 from .errors import SabaError
 from .extras import split_command
 
@@ -417,7 +418,7 @@ class SpeechToText:
                     "Content-Type": content_type,
                     "Content-Length": str(len(body)),
                     "Accept": "application/json",
-                    "User-Agent": "SabaLang/0.38.0",
+                    "User-Agent": f"SabaLang/{__version__}",
                 }
                 if self._api_key:
                     headers["Authorization"] = (

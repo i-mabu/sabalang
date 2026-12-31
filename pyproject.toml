@@ -4,7 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sabalang"
-version = "0.38.0"
+# 💡 版数は src/sabalang/__init__.py の __version__ が正本
+dynamic = ["version"]
 description = "SabaLang, a beginner-friendly language for Discord bots inside a safety mechanism"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -51,6 +52,9 @@ image = ["Pillow==13.0.0"]
 
 [project.scripts]
 saba = "sabalang.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "sabalang.__version__" }
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -1,0 +1,380 @@
+{
+  "format": "sabalang-ir",
+  "version": 5,
+  "bot": {
+    "name": "panelbot",
+    "intents": [
+      "guilds"
+    ],
+    "presence_status": "",
+    "presence_activity": "",
+    "presence_text": "",
+    "prefix": null,
+    "timezone": "Asia/Tokyo",
+    "reminder_restart": "fire",
+    "owner_ids": [],
+    "owner_env": "",
+    "sync_mode": "global",
+    "sync_guild_ids": [],
+    "presence_url": "",
+    "voice_recording": false,
+    "shard_mode": "",
+    "shard_count": null,
+    "shard_ids": [],
+    "log_level": "info",
+    "log_format": "text",
+    "http_allow_hosts": [],
+    "http_allow_local": [],
+    "http_allow_http": false,
+    "http_timeout": 5.0,
+    "http_max_bytes": 262144,
+    "env_allow": [],
+    "env_override": [],
+    "guild_leave": false,
+    "speech_max_chars": 200,
+    "speech_on_exceed": "error",
+    "execution_log": false,
+    "external_commands": []
+  },
+  "handlers": [
+    {
+      "event": "button",
+      "target_id": "open_feedback",
+      "line": 39,
+      "permissions": [],
+      "bot_permissions": [],
+      "bot_owner_only": false,
+      "guild_only": false,
+      "body": [
+        {
+          "op": "show_modal",
+          "modal": "feedback",
+          "defaults": null,
+          "line": 40
+        }
+      ]
+    },
+    {
+      "event": "button",
+      "target_id": "yes",
+      "line": 43,
+      "permissions": [],
+      "bot_permissions": [],
+      "bot_owner_only": false,
+      "guild_only": false,
+      "body": [
+        {
+          "op": "reply",
+          "value": {
+            "kind": "literal",
+            "value": "はいが選ばれました",
+            "line": 44
+          },
+          "payload": null,
+          "ephemeral": true,
+          "line": 44
+        }
+      ]
+    },
+    {
+      "event": "select",
+      "target_id": "fruit",
+      "line": 47,
+      "permissions": [],
+      "bot_permissions": [],
+      "bot_owner_only": false,
+      "guild_only": false,
+      "body": [
+        {
+          "op": "reply",
+          "value": {
+            "kind": "template",
+            "line": 48,
+            "parts": [
+              {
+                "kind": "var",
+                "name": "selected",
+                "line": 48
+              },
+              " が選ばれました"
+            ]
+          },
+          "payload": null,
+          "ephemeral": true,
+          "line": 48
+        }
+      ]
+    },
+    {
+      "event": "modal",
+      "target_id": "feedback",
+      "line": 51,
+      "permissions": [],
+      "bot_permissions": [],
+      "bot_owner_only": false,
+      "guild_only": false,
+      "body": [
+        {
+          "op": "reply",
+          "value": {
+            "kind": "template",
+            "line": 52,
+            "parts": [
+              "感想を受け付けました: ",
+              {
+                "kind": "var",
+                "name": "message",
+                "line": 52
+              }
+            ]
+          },
+          "payload": null,
+          "ephemeral": true,
+          "line": 52
+        }
+      ]
+    }
+  ],
+  "commands": [
+    {
+      "name": "panel",
+      "path": [
+        "panel"
+      ],
+      "description": "操作パネルを表示します",
+      "line": 16,
+      "permissions": [],
+      "bot_permissions": [],
+      "bot_owner_only": false,
+      "guild_only": false,
+      "kind": "slash",
+      "aliases": [],
+      "prefix": null,
+      "contexts": null,
+      "installs": null,
+      "guild_ids": [],
+      "cooldown_seconds": null,
+      "cooldown_scope": "user",
+      "cooldown_rate": 1,
+      "name_localizations": {},
+      "description_localizations": {},
+      "channel_ids": [],
+      "channel_env": "",
+      "options": [],
+      "body": [
+        {
+          "op": "reply",
+          "value": null,
+          "payload": {
+            "line": 19,
+            "content": {
+              "kind": "literal",
+              "value": "選んでください",
+              "line": 20
+            },
+            "embeds": [
+              {
+                "line": 21,
+                "items": [
+                  [
+                    "title",
+                    {
+                      "kind": "literal",
+                      "value": "操作パネル",
+                      "line": 22
+                    },
+                    22
+                  ],
+                  [
+                    "description",
+                    {
+                      "kind": "literal",
+                      "value": "ボタンか選択メニューを使ってください",
+                      "line": 23
+                    },
+                    23
+                  ],
+                  [
+                    "color",
+                    {
+                      "kind": "literal",
+                      "value": "#5865F2",
+                      "line": 24
+                    },
+                    24
+                  ],
+                  [
+                    "footer",
+                    {
+                      "kind": "literal",
+                      "value": "SabaLang",
+                      "line": 26
+                    },
+                    26
+                  ]
+                ],
+                "fields": [
+                  {
+                    "name": {
+                      "kind": "literal",
+                      "value": "状態",
+                      "line": 25
+                    },
+                    "value": {
+                      "kind": "literal",
+                      "value": "稼働中",
+                      "line": 25
+                    },
+                    "inline": true,
+                    "line": 25
+                  }
+                ]
+              }
+            ],
+            "buttons": [
+              {
+                "id": "yes",
+                "label": {
+                  "kind": "literal",
+                  "value": "はい",
+                  "line": 29
+                },
+                "style": "success",
+                "url": null,
+                "emoji": null,
+                "disabled": false,
+                "persistent": false,
+                "line": 29
+              },
+              {
+                "id": "open_feedback",
+                "label": {
+                  "kind": "literal",
+                  "value": "感想を書く",
+                  "line": 30
+                },
+                "style": "primary",
+                "url": null,
+                "emoji": null,
+                "disabled": false,
+                "persistent": false,
+                "line": 30
+              }
+            ],
+            "timeout": null,
+            "owner_only": false,
+            "allow_mentions": [],
+            "allow_targets": [],
+            "selects": [
+              {
+                "id": "fruit",
+                "kind": "string",
+                "placeholder": {
+                  "kind": "literal",
+                  "value": "好きな果物を選んでください",
+                  "line": 32
+                },
+                "options": [
+                  {
+                    "value": {
+                      "kind": "literal",
+                      "value": "apple",
+                      "line": 33
+                    },
+                    "label": {
+                      "kind": "literal",
+                      "value": "りんご",
+                      "line": 33
+                    },
+                    "description": {
+                      "kind": "literal",
+                      "value": "赤い果物",
+                      "line": 33
+                    },
+                    "emoji": null,
+                    "default": false,
+                    "line": 33
+                  },
+                  {
+                    "value": {
+                      "kind": "literal",
+                      "value": "banana",
+                      "line": 34
+                    },
+                    "label": {
+                      "kind": "literal",
+                      "value": "バナナ",
+                      "line": 34
+                    },
+                    "description": {
+                      "kind": "literal",
+                      "value": "黄色い果物",
+                      "line": 34
+                    },
+                    "emoji": null,
+                    "default": false,
+                    "line": 34
+                  }
+                ],
+                "min_values": 1,
+                "max_values": 1,
+                "disabled": false,
+                "persistent": false,
+                "channel_types": [],
+                "default": null,
+                "line": 32
+              }
+            ],
+            "poll": null,
+            "reference": null,
+            "stickers": [],
+            "media_urls": [],
+            "pages": [],
+            "layout": null,
+            "silent": false,
+            "attachments": [],
+            "clear_attachments": false
+          },
+          "ephemeral": false,
+          "line": 19
+        }
+      ]
+    }
+  ],
+  "command_groups": [],
+  "stores": [],
+  "schedules": [],
+  "modals": [
+    {
+      "id": "feedback",
+      "title": "感想を聞かせてください",
+      "line": 6,
+      "fields": [
+        {
+          "name": "message",
+          "label": "感想",
+          "style": "paragraph",
+          "required": true,
+          "placeholder": "",
+          "default": "",
+          "min_length": null,
+          "max_length": 500,
+          "kind": "text",
+          "description": "",
+          "options": [],
+          "min_values": null,
+          "max_values": null,
+          "channel_types": [],
+          "default_expr": null,
+          "max_size": null,
+          "extensions": []
+        }
+      ]
+    }
+  ],
+  "context_menus": [],
+  "prefix_commands": [],
+  "reminders": [],
+  "histories": [],
+  "functions": []
+}

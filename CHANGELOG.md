@@ -19,6 +19,20 @@
   エラーが残るモジュールは当面除外を明記）、未使用
   importを解消した
 
+- 🧹 外部レビューの整理系指摘に対応した。実行系を正式
+  （Python・Node.js）と実験的（TypeScript・Go・C#・Java・
+  Rust）に区分し、定義をIR.mdと各実行系READMEへ明記した。
+  全実行系共通のテストデータ5ケース（原稿・IR・期待
+  アクション列）を `runtimes/testdata/` へ追加し、CIの
+  各ジョブで期待値とdiffするようにした。版数は
+  `src/sabalang/__init__.py` の `__version__` だけを正本とし、
+  pyproject.tomlはdynamic versionで読み、公開名 `__all__` は
+  `_LAZY` から生成する形にした。checker.py（42行）と
+  parser.py（25行）の79文字超えを折り返し、未使用importを
+  削除した（再エクスポートと可用性確認のimportは保持）。
+  READMEは導入と最小例だけを残し、詳しい仕様を `docs/` へ
+  分けた（日本語マニュアルが正本、英語ガイドも同様に分割）
+
 ## [0.38.0] - 2026-12-31
 
 - 🧪 Rust単体バイナリのCI（4プラットフォーム）で、ffmpegが無い

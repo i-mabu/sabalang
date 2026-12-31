@@ -1,0 +1,389 @@
+{
+  "format": "sabalang-ir",
+  "version": 5,
+  "bot": {
+    "name": "storebot",
+    "intents": [
+      "guilds",
+      "guild_messages",
+      "message_content"
+    ],
+    "presence_status": "",
+    "presence_activity": "",
+    "presence_text": "",
+    "prefix": null,
+    "timezone": "Asia/Tokyo",
+    "reminder_restart": "fire",
+    "owner_ids": [],
+    "owner_env": "",
+    "sync_mode": "global",
+    "sync_guild_ids": [],
+    "presence_url": "",
+    "voice_recording": false,
+    "shard_mode": "",
+    "shard_count": null,
+    "shard_ids": [],
+    "log_level": "info",
+    "log_format": "text",
+    "http_allow_hosts": [],
+    "http_allow_local": [],
+    "http_allow_http": false,
+    "http_timeout": 5.0,
+    "http_max_bytes": 262144,
+    "env_allow": [],
+    "env_override": [],
+    "guild_leave": false,
+    "speech_max_chars": 200,
+    "speech_on_exceed": "error",
+    "execution_log": false,
+    "external_commands": []
+  },
+  "handlers": [
+    {
+      "event": "message",
+      "target_id": null,
+      "line": 14,
+      "permissions": [],
+      "bot_permissions": [],
+      "bot_owner_only": false,
+      "guild_only": false,
+      "body": [
+        {
+          "op": "if",
+          "condition": {
+            "kind": "binary",
+            "op": "contains",
+            "left": {
+              "kind": "property",
+              "name": "content",
+              "target": {
+                "kind": "var",
+                "name": "message",
+                "line": 15
+              },
+              "line": 15
+            },
+            "right": {
+              "kind": "literal",
+              "value": "おはよう",
+              "line": 15
+            },
+            "line": 15
+          },
+          "then": [
+            {
+              "op": "assign_property",
+              "target": {
+                "kind": "var",
+                "name": "guild_store",
+                "line": 16
+              },
+              "name": "greetings",
+              "assign_op": "+=",
+              "value": {
+                "kind": "literal",
+                "value": 1,
+                "line": 16
+              },
+              "line": 16
+            },
+            {
+              "op": "assign_property",
+              "target": {
+                "kind": "var",
+                "name": "member_store",
+                "line": 17
+              },
+              "name": "points",
+              "assign_op": "+=",
+              "value": {
+                "kind": "literal",
+                "value": 1,
+                "line": 17
+              },
+              "line": 17
+            },
+            {
+              "op": "reply",
+              "value": {
+                "kind": "template",
+                "line": 18,
+                "parts": [
+                  "ポイントは ",
+                  {
+                    "kind": "property",
+                    "name": "points",
+                    "target": {
+                      "kind": "var",
+                      "name": "member_store",
+                      "line": 18
+                    },
+                    "line": 18
+                  },
+                  "、あいさつは ",
+                  {
+                    "kind": "property",
+                    "name": "greetings",
+                    "target": {
+                      "kind": "var",
+                      "name": "guild_store",
+                      "line": 18
+                    },
+                    "line": 18
+                  },
+                  " 回目です"
+                ]
+              },
+              "payload": null,
+              "ephemeral": false,
+              "line": 18
+            }
+          ],
+          "else": [],
+          "line": 15
+        }
+      ]
+    }
+  ],
+  "commands": [
+    {
+      "name": "points",
+      "path": [
+        "points"
+      ],
+      "description": "自分のポイントを確認します",
+      "line": 22,
+      "permissions": [],
+      "bot_permissions": [],
+      "bot_owner_only": false,
+      "guild_only": false,
+      "kind": "slash",
+      "aliases": [],
+      "prefix": null,
+      "contexts": null,
+      "installs": null,
+      "guild_ids": [],
+      "cooldown_seconds": null,
+      "cooldown_scope": "user",
+      "cooldown_rate": 1,
+      "name_localizations": {},
+      "description_localizations": {},
+      "channel_ids": [],
+      "channel_env": "",
+      "options": [],
+      "body": [
+        {
+          "op": "reply",
+          "value": {
+            "kind": "template",
+            "line": 24,
+            "parts": [
+              "ポイント: ",
+              {
+                "kind": "property",
+                "name": "points",
+                "target": {
+                  "kind": "var",
+                  "name": "member_store",
+                  "line": 24
+                },
+                "line": 24
+              }
+            ]
+          },
+          "payload": null,
+          "ephemeral": true,
+          "line": 24
+        }
+      ]
+    },
+    {
+      "name": "remind_demo",
+      "path": [
+        "remind_demo"
+      ],
+      "description": "リマインダーを予約します",
+      "line": 37,
+      "permissions": [],
+      "bot_permissions": [],
+      "bot_owner_only": false,
+      "guild_only": false,
+      "kind": "slash",
+      "aliases": [],
+      "prefix": null,
+      "contexts": null,
+      "installs": null,
+      "guild_ids": [],
+      "cooldown_seconds": null,
+      "cooldown_scope": "user",
+      "cooldown_rate": 1,
+      "name_localizations": {},
+      "description_localizations": {},
+      "channel_ids": [],
+      "channel_env": "",
+      "options": [],
+      "body": [
+        {
+          "op": "remind",
+          "name": "water",
+          "args": [
+            {
+              "kind": "literal",
+              "value": "水分補給の時間です",
+              "line": 39
+            }
+          ],
+          "delay_seconds": {
+            "kind": "binary",
+            "op": "*",
+            "left": {
+              "kind": "literal",
+              "value": 10,
+              "line": 39
+            },
+            "right": {
+              "kind": "literal",
+              "value": 60,
+              "line": 39
+            },
+            "line": 39
+          },
+          "at_text": null,
+          "line": 39
+        },
+        {
+          "op": "reply",
+          "value": {
+            "kind": "template",
+            "line": 40,
+            "parts": [
+              "予約しました。未実行は ",
+              {
+                "kind": "call",
+                "name": "reminder_count",
+                "args": [],
+                "line": 40
+              },
+              " 件です"
+            ]
+          },
+          "payload": null,
+          "ephemeral": false,
+          "line": 40
+        }
+      ]
+    }
+  ],
+  "command_groups": [],
+  "stores": [
+    {
+      "scope": "member",
+      "shared": false,
+      "line": 6,
+      "fields": [
+        {
+          "name": "points",
+          "type": "number",
+          "default": 0,
+          "has_default": true,
+          "shared": false
+        }
+      ]
+    },
+    {
+      "scope": "guild",
+      "shared": false,
+      "line": 10,
+      "fields": [
+        {
+          "name": "greetings",
+          "type": "number",
+          "default": 0,
+          "has_default": true,
+          "shared": false
+        }
+      ]
+    }
+  ],
+  "schedules": [
+    {
+      "name": "heartbeat",
+      "kind": "interval",
+      "time": "",
+      "timezone": "Asia/Tokyo",
+      "interval_seconds": 1800,
+      "per_guild": false,
+      "line": 27,
+      "permissions": [],
+      "bot_permissions": [],
+      "bot_owner_only": false,
+      "body": [
+        {
+          "op": "log",
+          "value": {
+            "kind": "literal",
+            "value": "稼働確認です",
+            "line": 30
+          },
+          "level": "info",
+          "line": 30
+        }
+      ]
+    }
+  ],
+  "modals": [],
+  "context_menus": [],
+  "prefix_commands": [],
+  "reminders": [
+    {
+      "name": "water",
+      "params": [
+        "text"
+      ],
+      "param_types": [
+        "string"
+      ],
+      "line": 33,
+      "permissions": [],
+      "bot_permissions": [],
+      "bot_owner_only": false,
+      "guild_only": false,
+      "body": [
+        {
+          "op": "send",
+          "channel": {
+            "kind": "var",
+            "name": "channel",
+            "line": 34
+          },
+          "value": {
+            "kind": "template",
+            "line": 34,
+            "parts": [
+              {
+                "kind": "property",
+                "name": "mention",
+                "target": {
+                  "kind": "var",
+                  "name": "member",
+                  "line": 34
+                },
+                "line": 34
+              },
+              " ",
+              {
+                "kind": "var",
+                "name": "text",
+                "line": 34
+              }
+            ]
+          },
+          "payload": null,
+          "line": 34
+        }
+      ]
+    }
+  ],
+  "histories": [],
+  "functions": []
+}

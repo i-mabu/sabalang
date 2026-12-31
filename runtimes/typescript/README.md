@@ -1,5 +1,7 @@
 # 📌 SabaLang TypeScript実行系
 
+> 区分: **実験的**（dry-runの意味論は共通テストデータとCIで一致確認済み、実Discord接続は未確認）。区分の定義は [IR.md](../../IR.md) を参照してください。
+
 `.saba` をコンパイルした中間表現（IR、形式 `sabalang-ir`）を
 TypeScriptで実行する実行系です。意味論とdry-runのアクション形式は
 Node.js実行系（`runtimes/node/saba-vm.mjs`）とそろえています。

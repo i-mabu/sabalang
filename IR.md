@@ -26,15 +26,48 @@ bot.saba ── saba compile ──> bot.ir.json ──┬─ Python実行系（
 
 ## 言語ごとの対応範囲
 
-| 言語 | 実行系 | dry-run | 実Discord接続 | 主な対応 |
-|---|---|---|---|---|
-| Python | `src/sabalang/ir_vm.py`、本体はdiscord.py | 対応 | 本体で対応 | 参照実装。IRの意味論の正本 |
-| Node.js | `runtimes/node/saba-vm.mjs` | 対応 | discord.jsで対応 | slash／context menu／prefix／button／modal／schedule／reminder、Embed・ボタンpayload |
-| TypeScript | `runtimes/typescript/` | 対応 | discord.jsで対応 | 型付き入口。依存はpackage-lockで固定 |
-| Go | `runtimes/go/` | 対応 | 標準ライブラリで対応 | 外部依存なし。Gateway WebSocketとRESTを標準ライブラリで実装 |
-| C# | `runtimes/csharp/` | 対応 | 標準ライブラリで対応 | 外部依存なし。ClientWebSocketとHttpClientで実装 |
-| Java | `runtimes/java/` | 対応 | 標準ライブラリで対応 | 外部依存なし。java.net.httpで実装（JDK 11以降） |
-| Rust | `runtimes/rust/` | 対応 | Cargoプロジェクトで対応 | dry-run単体は外部クレートなし。実接続は`runtimes/rust/discord/`、依存はCargo.lockで固定 |
+実行系は次の2区分で扱います。区分は対応範囲の広さではなく、
+配布と実Discord確認の有無で決めます。
+
+- **正式**: 配布済み（PyPI／リリース資産）で、実Discord接続を
+  確認済みの実行系。互換性を壊す変更はCHANGELOGへ明記します
+- **実験的**: dry-runの意味論は共通テストデータ
+  （`runtimes/testdata/`）とCIでPython参照実装との一致を
+  確認していますが、実Discordでの目視確認が未実施か、
+  まだ配布されていない（Unreleased）実行系。実接続の
+  細部（表示・再接続・レート制限まわり）は変わる場合が
+  あります。実Discord確認と配布がそろった時点で正式へ
+  移します
+
+| 言語 | 区分 | 実行系 | dry-run | 実Discord接続 | 主な対応 |
+|---|---|---|---|---|---|
+| Python | 正式 | `src/sabalang/ir_vm.py`、本体はdiscord.py | 対応 | 本体で対応 | 参照実装。IRの意味論の正本 |
+| Node.js | 正式 | `runtimes/node/saba-vm.mjs` | 対応 | discord.jsで対応 | slash／context menu／prefix／button／modal／schedule／reminder、Embed・ボタンpayload |
+| TypeScript | 実験的 | `runtimes/typescript/` | 対応 | discord.jsで対応（実Discord未確認） | 型付き入口。依存はpackage-lockで固定 |
+| Go | 実験的 | `runtimes/go/` | 対応 | 標準ライブラリで対応（Unreleased、実Discord目視未実施） | 外部依存なし。Gateway WebSocketとRESTを標準ライブラリで実装 |
+| C# | 実験的 | `runtimes/csharp/` | 対応 | 標準ライブラリで対応（実Discord未確認） | 外部依存なし。ClientWebSocketとHttpClientで実装 |
+| Java | 実験的 | `runtimes/java/` | 対応 | 標準ライブラリで対応（実Discord未確認） | 外部依存なし。java.net.httpで実装（JDK 11以降） |
+| Rust | 実験的 | `runtimes/rust/` | 対応 | Cargoプロジェクトで対応（単体バイナリはUnreleased、実Discord目視未実施） | dry-run単体は外部クレートなし。実接続は`runtimes/rust/discord/`、依存はCargo.lockで固定 |
+
+## 共通テストデータ
+
+全実行系で同じ入力・同じ期待値を使う共通テストデータを
+`runtimes/testdata/` に置きます。ケースごとに `.saba`
+（原稿）、`.ir.json`（コンパイル済みIR）、`.actions.json`
+（dry-runアクション列の期待値、正準JSON 1行）の3点が
+そろいます。基本コマンド／式と数値表記／storeと
+定時実行／画面部品／制御構文の5ケースです。
+
+- Python参照実装との一致（原稿からIRの再生成と
+  アクション列）は `tests/test_runtime_testdata.py` で
+  確認します
+- Node.js／TypeScript／Go／C#／Java／Rustの各実行系は
+  CIの各ジョブで全ケースのdry-run出力を
+  `.actions.json` とdiffします
+- ケースの追加・更新手順は
+  [runtimes/testdata/README.md](runtimes/testdata/README.md)
+  を参照してください。意味論を変える変更では、期待値の
+  更新理由をCHANGELOGへ書きます
 
 全言語で、IRの宣言・文・式・store・history・reminder・
 Embed／ボタン／選択メニュー／投票payloadは同じ意味で実行します。
