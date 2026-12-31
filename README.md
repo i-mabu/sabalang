@@ -127,8 +127,10 @@ Python sidecar). The SQLite store can be read and migrated to the
 JSON store with `saba migrate-store` in the standalone binary;
 writing to SQLite needs a Linux cgo build with libsqlite3.
 
-A Rust standalone binary (`saba-rust-<os>-<arch>`) is also
-available. It combines the compiler and the Rust runtime
+A Rust standalone binary is also available for the same four
+platforms (`saba-rust-linux-amd64`, `saba-rust-linux-arm64`,
+`saba-rust-windows-amd64.exe`, and `saba-rust-darwin-arm64`).
+It combines the compiler and the Rust runtime
 (dry-run plus real Discord connection) in one binary and covers
 `check` / `compile` / `run` / `new` / `format` / `test` /
 `doctor`. The generated IR is byte-identical to the Python and

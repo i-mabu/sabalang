@@ -14,13 +14,79 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # 📦 Rust単体バイナリは各OSランナーでネイティブビルドする
+  # 💡 クロスリンカを用意せず、テストも実機で回す。
+  # 💡 資産名はGo版と揃えて saba-rust-<os>-<arch>[.exe]
+  rust-binaries:
+    name: Rust binary (${{ matrix.asset }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset: saba-rust-linux-amd64
+            binary: saba
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            asset: saba-rust-linux-arm64
+            binary: saba
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: saba-rust-windows-amd64.exe
+            binary: saba.exe
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            asset: saba-rust-darwin-arm64
+            binary: saba
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      # 💡 警告ゼロを維持する（生成コード含む）
+      - name: Test and build Rust standalone binary
+        working-directory: runtimes/rust/standalone
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          cargo test --locked --release --target ${{ matrix.target }}
+          cargo build --locked --release --target ${{ matrix.target }}
+
+      - name: Stage and smoke-test asset
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "runtimes/rust/standalone/target/${{ matrix.target }}/release/${{ matrix.binary }}" \
+            "dist/${{ matrix.asset }}"
+          "./dist/${{ matrix.asset }}" --version
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
+
   release:
+    needs: rust-binaries
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v7
+
+      # 📦 マトリクスで作ったRust単体バイナリ4種を集める
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: saba-rust-*
+          path: dist
+          merge-multiple: true
+
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -39,6 +105,12 @@ jobs:
           version = tomllib.load(open("pyproject.toml", "rb"))["project"]["version"]
           tag = os.environ["TAG"]
           assert tag == f"v{version}", f"tag {tag} != pyproject version {version}"
+          # 💡 Rust単体バイナリの版もタグと揃っていること
+          cargo = tomllib.load(
+              open("runtimes/rust/standalone/Cargo.toml", "rb"))
+          rust_version = cargo["package"]["version"]
+          assert tag == f"v{rust_version}", \
+              f"tag {tag} != Cargo.toml version {rust_version}"
           print(f"version ok: {tag}")
           PY
 
@@ -73,19 +145,8 @@ jobs:
               -o "../../dist/saba-$os-$arch$ext" .
           done
 
-      - uses: dtolnay/rust-toolchain@stable
-
-      # 📦 Rust単体バイナリ（コンパイラ＋実行系、check/compile/run統合）
-      # 💡 クロスビルドはリンカが要るため、現状はホスト
-      # 💡 （linux/amd64）のみ。他プラットフォームはマトリクス化が残件
-      - name: Build Rust standalone binary
-        run: |
-          cd runtimes/rust/standalone
-          cargo test --locked --release
-          cargo build --locked --release
-          cp target/release/saba ../../dist/saba-rust-linux-amd64
-
       # 📦 wheelとsdistを作り、チェックサムを添える
+      # 💡 SHA256SUMSはGo版・Rust版の単体バイナリ全8種を含む
       # 💡 編集可能インストールが作るbuild/がモジュールを隠すため-Iで実行する
       - name: Build wheel and sdist
         run: |
@@ -96,7 +157,24 @@ jobs:
       - name: Verify artifacts
         run: |
           python - <<'PY'
-          import glob, tarfile, zipfile
+          import glob, os, tarfile, zipfile
+          # 💡 単体バイナリはGo版・Rust版とも4プラットフォーム揃うこと
+          expected = [
+              f"saba-{os_name}-{arch}{ext}"
+              for os_name, arch, ext in (
+                  ("linux", "amd64", ""), ("linux", "arm64", ""),
+                  ("windows", "amd64", ".exe"),
+                  ("darwin", "arm64", ""))
+          ] + [
+              f"saba-rust-{os_name}-{arch}{ext}"
+              for os_name, arch, ext in (
+                  ("linux", "amd64", ""), ("linux", "arm64", ""),
+                  ("windows", "amd64", ".exe"),
+                  ("darwin", "arm64", ""))
+          ]
+          missing = [name for name in expected
+                     if not os.path.isfile(f"dist/{name}")]
+          assert not missing, f"missing standalone binaries: {missing}"
           wheels = glob.glob("dist/*.whl")
           sdists = glob.glob("dist/*.tar.gz")
           assert len(wheels) == 1 and len(sdists) == 1, (wheels, sdists)
@@ -150,6 +228,8 @@ jobs:
               "- wheel（`sabalang-" + version + "-py3-none-any.whl`）\n"
               "- sdist（`sabalang-" + version + ".tar.gz`）\n"
               "- 単体バイナリ（`saba-<os>-<arch>`、Python不要でcheck/compile/run可能）\n"
+              "- Rust単体バイナリ（`saba-rust-<os>-<arch>`、"
+              "linux/amd64・linux/arm64・windows/amd64・darwin/arm64）\n"
               "- `SHA256SUMS`\n"
           )
           pathlib.Path("release-notes.md").write_text(

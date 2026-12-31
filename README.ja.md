@@ -99,7 +99,9 @@ SQLite storeは単体バイナリでも読み取りと
 `saba migrate-store` でのJSON store移行ができます。
 書き込みはLinux・cgo・libsqlite3ありのビルドだけです。
 
-Rust単体バイナリ（`saba-rust-<os>-<arch>`）もあります。
+Rust単体バイナリも同じ4プラットフォーム分
+（`saba-rust-linux-amd64`、`saba-rust-linux-arm64`、
+`saba-rust-windows-amd64.exe`、`saba-rust-darwin-arm64`）あります。
 コンパイラとRust実行系（dry-run＋Discord実接続）を1バイナリに
 まとめたもので、`check` / `compile` / `run` / `new` / `format` /
 `test` / `doctor` に対応します。生成IRはPython版・Go版と
