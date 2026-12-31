@@ -2549,6 +2549,185 @@ func newVM(ir *IR) (*VM, error) {
 	return vm, nil
 }
 
+// 💡 dry-runの添付ダミー（他実行系と同じ形）
+func dryRunAttachment(extensions []interface{},
+	size float64) *ordered {
+	extension := "png"
+	for _, item := range extensions {
+		if text := toText(item); text != "" {
+			extension = text
+			break
+		}
+	}
+	filename := "test." + extension
+	return newOrdered(
+		"id", "dry-run-attachment", "name", filename,
+		"filename", filename, "url", "", "size", size,
+		"spoiler", false)
+}
+
+// 💡 dry-runのmentionableダミー（文脈のメンバーを指す）
+func dryRunMentionable(member interface{}) *ordered {
+	record := obj(member)
+	return newOrdered(
+		"id", record["id"], "name", record["name"],
+		"mention", record["mention"], "kind", "member",
+		"target", member)
+}
+
+// 💡 数値項目があれば値と有無を返す
+func dryRunNumber(record map[string]interface{},
+	key string) (float64, bool) {
+	if value, ok := record[key].(float64); ok {
+		return value, true
+	}
+	return 0, false
+}
+
+// 💡 必須オプションへdry-run用の値を入れる
+// 💡 宣言した型どおりのダミー値にする（偽Discordの
+// 💡 dummyOptionsと同じ。数値へ文字列を渡して落ちないように）
+func dryRunOptions(command map[string]interface{},
+	ctx map[string]interface{}) map[string]interface{} {
+	options := map[string]interface{}{}
+	member := ctx["member"]
+	for _, optionValue := range list(command, "options") {
+		option := obj(optionValue)
+		if option["required"] != true {
+			continue
+		}
+		name := str(option, "name")
+		if choices := list(option, "choices"); len(choices) > 0 {
+			options[name] = obj(choices[0])["value"]
+			continue
+		}
+		switch str(option, "type") {
+		case "string":
+			value := "テスト"
+			if minimum, ok := dryRunNumber(
+				option, "min_length"); ok {
+				for float64(len([]rune(value))) < minimum {
+					value += "あ"
+				}
+			}
+			if maximum, ok := dryRunNumber(
+				option, "max_length"); ok {
+				runes := []rune(value)
+				limit := int(math.Max(maximum, 0))
+				if len(runes) > limit {
+					value = string(runes[:limit])
+				}
+			}
+			options[name] = value
+		case "number", "integer":
+			value := float64(1)
+			if minimum, ok := dryRunNumber(
+				option, "minimum"); ok {
+				value = minimum
+			}
+			if maximum, ok := dryRunNumber(
+				option, "maximum"); ok && value > maximum {
+				value = maximum
+			}
+			if str(option, "type") == "integer" {
+				value = math.Trunc(value)
+			}
+			options[name] = value
+		case "boolean":
+			options[name] = false
+		case "channel", "text_channel":
+			options[name] = ctx["channel"]
+		case "voice_channel":
+			options[name] = obj(member)["voice_channel"]
+		case "role":
+			roles := list(obj(ctx["guild"]), "roles")
+			if len(roles) > 0 {
+				options[name] = roles[0]
+			} else {
+				options[name] = nil
+			}
+		case "mentionable":
+			options[name] = dryRunMentionable(member)
+		case "attachment":
+			size := float64(1024)
+			if maximum, ok := dryRunNumber(
+				option, "max_size"); ok && size > maximum {
+				size = maximum
+			}
+			options[name] = dryRunAttachment(
+				list(option, "extensions"), size)
+		default: // 💡 member / user は文脈のメンバーを渡す
+			options[name] = member
+		}
+	}
+	return options
+}
+
+// 💡 モーダル送信のdry-run値を項目の種類どおりに作る
+// 💡 選択・ファイル系は偽Discordと同じく
+// 💡 <名前>_values の一覧と単体値の両方を渡す
+func dryRunModalValues(modal map[string]interface{},
+	ctx map[string]interface{}) map[string]interface{} {
+	values := map[string]interface{}{}
+	member := ctx["member"]
+	for _, fieldValue := range list(modal, "fields") {
+		field := obj(fieldValue)
+		name := str(field, "name")
+		kind := str(field, "kind")
+		if kind == "" || kind == "text" {
+			value := "テスト"
+			for _, suffix := range []string{
+				"capacity", "count", "number", "amount"} {
+				if strings.HasSuffix(name, suffix) {
+					value = "1"
+				}
+			}
+			values[name] = value
+			continue
+		}
+		var item interface{} = "テスト"
+		switch kind {
+		case "select":
+			if options := list(field, "options"); len(
+				options) > 0 {
+				raw := obj(obj(options[0])["value"])["value"]
+				if raw != nil {
+					item = raw
+				}
+			}
+		case "user_select":
+			item = member
+		case "role_select":
+			roles := list(obj(ctx["guild"]), "roles")
+			if len(roles) > 0 {
+				item = roles[0]
+			} else {
+				item = nil
+			}
+		case "channel_select":
+			item = ctx["channel"]
+		case "mentionable_select":
+			item = dryRunMentionable(member)
+		case "file_upload":
+			item = dryRunAttachment(
+				list(field, "extensions"), 1024)
+		}
+		values[name+"_values"] = &listValue{
+			items: []interface{}{item}}
+		maxValues, ok := dryRunNumber(field, "max_values")
+		if !ok {
+			maxValues = 1
+		}
+		if maxValues == 1 {
+			values[name] = item
+		} else {
+			values[name] = &listValue{
+				items: []interface{}{item}}
+		}
+	}
+	return values
+}
+
 // 📌 dry-run: Python版run_dry_runと同じ順序・文脈で実行する
 func runDryRun(vm *VM) error {
 	ir := vm.ir
@@ -2598,17 +2777,7 @@ func runDryRun(vm *VM) error {
 		}
 	}
 	for _, cmd := range ir.Commands {
-		options := map[string]interface{}{}
-		for _, ov := range list(cmd, "options") {
-			o := obj(ov)
-			if o["required"] == true {
-				if str(o, "type") == "voice_channel" {
-					options[str(o, "name")] = ctx["voice_channel"]
-				} else {
-					options[str(o, "name")] = "テスト"
-				}
-			}
-		}
+		options := dryRunOptions(cmd, ctx)
 		var path []string
 		for _, pv := range list(cmd, "path") {
 			path = append(path, toText(pv))
@@ -2628,17 +2797,7 @@ func runDryRun(vm *VM) error {
 		}
 	}
 	for _, cmd := range ir.PrefixCommands {
-		options := map[string]interface{}{}
-		for _, ov := range list(cmd, "options") {
-			o := obj(ov)
-			if o["required"] == true {
-				if str(o, "type") == "voice_channel" {
-					options[str(o, "name")] = ctx["voice_channel"]
-				} else {
-					options[str(o, "name")] = "テスト"
-				}
-			}
-		}
+		options := dryRunOptions(cmd, ctx)
 		if err := vm.runPrefixCommand(
 			str(cmd, "name"), options, ctx); err != nil {
 			return err
@@ -2654,6 +2813,12 @@ func runDryRun(vm *VM) error {
 			values[k] = v
 		}
 		values["selected"] = "テスト"
+		// 💡 選択件数・一覧・IDも偽Discordと同じ形で渡す
+		values["selected_count"] = float64(1)
+		values["selected_items"] = &listValue{
+			items: []interface{}{"テスト"}}
+		values["selected_ids"] = &listValue{
+			items: []interface{}{"テスト"}}
 		values["values"] = &listValue{items: []interface{}{"テスト"}}
 		values["component"] = newOrdered("id", h["target_id"])
 		if err := vm.runHandler(event, values,
@@ -2666,15 +2831,7 @@ func runDryRun(vm *VM) error {
 		for k, v := range ctx {
 			values[k] = v
 		}
-		for _, fv := range list(modal, "fields") {
-			name := str(obj(fv), "name")
-			value := "テスト"
-			for _, suffix := range []string{
-				"capacity", "count", "number", "amount"} {
-				if strings.HasSuffix(name, suffix) {
-					value = "1"
-				}
-			}
+		for name, value := range dryRunModalValues(modal, ctx) {
 			values[name] = value
 		}
 		if err := vm.runHandler(
