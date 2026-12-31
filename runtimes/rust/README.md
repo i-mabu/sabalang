@@ -142,7 +142,8 @@ SQLite指定時に明示エラーとなり、JSONへ黙って切り替えませ�
   host:portだけ例外）。
 - 音声操作（join_voice / leave_voice / play / speak /
   pause_playback / resume_playback / stop_playback /
-  start_recording / stop_recording）は、dry-runでは実接続せず
+  start_recording / stop_recording / start_video /
+  stop_video）は、dry-runでは実接続せず
   action記録に残し、実接続では共通音声サイドカーへ委譲します。
   接続先は環境変数 `SABA_VOICE_SIDECAR_URL`（localhostの
   http URLだけ）と `SABA_VOICE_SIDECAR_TOKEN`（bearerトークン）
@@ -158,9 +159,11 @@ SQLite指定時に明示エラーとなり、JSONへ黙って切り替えませ�
   VC参加・退出・移動、再生キュー・一時停止・ループ・音量、
   読み上げ、録音・文字起こし、ステージVCにも対応します。
   RFCテストベクタとモックGateway/UDPの統合テストで検証して
-  いますが、実Discordとの相互運用は未確認です。映像・画面
-  共有（Go Live）はDAVEフレームのH264/H265/AV1対応と映像
-  フレーム送信APIまでで、音声操作の入口がないため未配線です。
+  いますが、実Discordとの相互運用は未確認です。通常VCの映像は
+  `start_video` / `stop_video` で送れます（H264 RTP送信、
+  DAVE必須時はフレーム暗号化、モック検証まで。実Discord
+  表示は未確認）。Go Live専用の画面共有ストリームは
+  対象外です。本体Gatewayは切断時にresumeします。
   自前実装のP-256演算は定数時間ではなく通話ごとの使い捨て
   鍵前提です。
 - action文（leave_guildはguild_leave必須、その他は実接続で

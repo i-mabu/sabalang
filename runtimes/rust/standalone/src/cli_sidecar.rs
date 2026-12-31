@@ -885,6 +885,42 @@ impl SidecarBackend for DiscordSidecarBackend {
                 self.stop_playback(&request.guild_id);
                 Ok(self.voice_result(request))
             }
+            "start_video" => {
+                require_ffmpeg()?;
+                let source = request
+                    .args
+                    .first()
+                    .and_then(|value| value.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let path = resolve_sidecar_path(
+                    &self.audio_base,
+                    &source,
+                    "start_video のパスはBotフォルダ内の相対パスにしてください。",
+                )?;
+                if !path.is_file() {
+                    return Err(format!(
+                        "動画ファイル {} が見つかりません。Botフォルダからの相対パスを確認してください。",
+                        source
+                    ));
+                }
+                let loop_playback = request
+                    .options
+                    .get("loop")
+                    .map(|value| value.truthy())
+                    .unwrap_or(false);
+                self.start_video(
+                    &request.guild_id,
+                    &source,
+                    path,
+                    loop_playback,
+                )?;
+                Ok(self.voice_result(request))
+            }
+            "stop_video" => {
+                self.stop_video(&request.guild_id);
+                Ok(self.voice_result(request))
+            }
             "start_recording" => {
                 let notice = request
                     .options

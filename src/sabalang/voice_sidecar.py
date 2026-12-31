@@ -599,6 +599,11 @@ class DiscordVoiceBackend:
             await self.manager.resume_playback(guild, options)
         elif name == "stop_playback":
             await self.manager.stop_playback(guild, options)
+        elif name == "start_video":
+            await self.manager.start_video(
+                guild, request["args"][0], options)
+        elif name == "stop_video":
+            await self.manager.stop_video(guild, options)
         elif name == "start_recording":
             # 💡 告知送信は実行系側。ここでは告知先の実在だけ確かめる
             await self._channel(

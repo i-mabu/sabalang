@@ -78,6 +78,8 @@ func sidecarErrorStatus(message string) int {
 		"入っていません", "有効化されていません",
 		// 💡 単体バイナリ版で音声接続が未対応な場合も503
 		"単体バイナリ版の音声サイドカーは",
+		"Go単体版の音声サイドカーはDAVE",
+		"映像配信はこの音声サイドカーでは",
 	} {
 		if strings.Contains(message, text) {
 			return 503
@@ -919,7 +921,8 @@ func sidecarInitialStatus() *ordered {
 		"connected", false, "playing", false, "paused", false,
 		"channel", nil, "queue_count", 0,
 		"current", "", "recording", false,
-		"transcribing", false, "listening", false)
+		"transcribing", false, "listening", false,
+		"streaming", false, "stream", "")
 }
 
 // 💡 サーバーごとの音声状態
@@ -1166,6 +1169,9 @@ func (backend *discordSidecarBackend) execute(
 	case "stop_playback":
 		backend.stopPlayback(request.guildID)
 		return backend.voiceResult(request), nil
+	case "start_video", "stop_video":
+		// 💡 Go版は映像送信を持たないため明示エラーにする
+		return nil, fmt.Errorf("%s", videoUnsupportedError)
 	case "start_recording":
 		noticeID := toText(
 			obj(request.options)["notice_channel_id"])

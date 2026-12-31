@@ -19,12 +19,33 @@
   （参加者一覧付き）と playback_end / recording_end /
   transcription イベントもPython版・Go版と同じ形で使える。
   DAVEフレームはOpus/VP8/VP9に加えH264/H265（Annex Bの
-  NAL単位）・AV1（OBU列）の非暗号化範囲にも対応し、映像
-  フレーム送信APIを用意した。ただしSabaLangの音声操作に
-  映像・画面共有（Go Live）の入口がないため、そちらは
-  トランスポート層までで未配線。検証はモックGateway/UDPの
-  統合テスト（平文・DAVE・ステージ・resume）と公式暗号
-  テストベクタで行い、実Discord確認は未実施
+  NAL単位）・AV1（OBU列）の非暗号化範囲にも対応する。
+  検証はモックGateway/UDPの統合テスト（平文・DAVE・
+  ステージ・resume）と公式暗号テストベクタで行い、
+  実Discord確認は未実施
+- 📹 映像操作 `start_video` / `stop_video` を追加した。
+  Botフォルダ内の動画ファイル（mp4・mov・webm・mkv、
+  URL・絶対パス・`..` 不可、`loop` オプション、`permission
+  stream` 必須）を通常VCのカメラ映像として送る。voice状態に
+  `streaming` / `stream` を追加し、全実行系の正規化・
+  dry-run・偽Discordで同じ遷移にした。Rust単体版
+  サイドカーは音声Gateway Identifyの映像申告、Readyの
+  映像SSRC/RTX SSRC、Select ProtocolのH264申告、op 12、
+  本体Gateway op 4の `self_video`、ffmpeg変換したH264
+  Annex BのRTP送信（単一NAL/FU-A、DAVE必須時はフレーム
+  暗号化）まで実装し、モックGateway/UDPで検証した。
+  Python版・Go版サイドカーでは明示エラー（503）にする。
+  Go Live専用の別ストリーム接続は対象外で、Discord側の
+  Bot映像制限と実Discord表示は未確認
+- 🔁 Rust版・Go版サイドカーの本体Gatewayへresumeを実装した。
+  READYの `session_id` / `resume_gateway_url` と連番を保持し、
+  切断時はop 6 Resume、op 7はresume前提で閉じ、op 9の
+  resumable偽とclose 4007/4009ではセッションを捨てて
+  Identifyし直す。heartbeat ACKなしの接続は閉じて
+  再接続し、バックオフへjitterを付けた。Go版は音声Gateway
+  resume（op 7）も実装し、DAVE必須通話の503案内に
+  Rust単体版 `saba-rust voice-sidecar` を追加した
+  （Go版DAVE本体は未実装のまま）
 - 🧪 Rust単体バイナリの4プラットフォーム
   （linux/amd64・linux/arm64・windows/amd64・darwin/arm64）
   確認を、タグpush時だけでなくCI（push/PR）でも回すようにした。

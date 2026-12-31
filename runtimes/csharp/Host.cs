@@ -105,6 +105,7 @@ internal sealed partial class Vm
             "join_voice", "leave_voice", "play", "speak",
             "pause_playback", "resume_playback", "stop_playback",
             "start_recording", "stop_recording",
+            "start_video", "stop_video",
         };
 
     // 💡 音声系のホスト境界組み込み
@@ -218,7 +219,9 @@ internal sealed partial class Vm
             "current", Value.FromText(""),
             "recording", Value.FromBool(false),
             "transcribing", Value.FromBool(false),
-            "listening", Value.FromBool(false));
+            "listening", Value.FromBool(false),
+            "streaming", Value.FromBool(false),
+            "stream", Value.FromText(""));
     }
 
     // 💡 正規アクションをvoice状態へ反映する
@@ -299,6 +302,15 @@ internal sealed partial class Vm
             case "stop_recording":
                 status.Set("recording", Value.FromBool(false));
                 status.Set("transcribing", Value.FromBool(false));
+                break;
+            case "start_video":
+                status.Set("streaming", Value.FromBool(true));
+                status.Set("stream", Value.FromText(
+                    args.Count > 0 ? Util.ToText(args[0]) : ""));
+                break;
+            case "stop_video":
+                status.Set("streaming", Value.FromBool(false));
+                status.Set("stream", Value.FromText(""));
                 break;
         }
         status.Set("queue_count", Value.FromNumber(queue.Count));
@@ -506,6 +518,58 @@ internal sealed partial class Vm
         return normalized;
     }
 
+    // 💡 動画ファイルの相対パスを検査する（playと同じ決め）
+    private static string CheckVideoPath(string text, Value stmt)
+    {
+        string path = text.Trim();
+        if (path.Contains("://")
+                || path.StartsWith(
+                    "http:", StringComparison.Ordinal)
+                || path.StartsWith(
+                    "https:", StringComparison.Ordinal))
+        {
+            throw Util.ErrorAt(
+                "start_video ではURLを配信できません。" +
+                "Botフォルダへ置いた動画ファイルの" +
+                "相対パスを指定してください。", stmt);
+        }
+        string normalized = path.Replace('\\', '/');
+        bool parent = false;
+        foreach (string part in normalized.Split('/'))
+        {
+            if (part == "..")
+            {
+                parent = true;
+            }
+        }
+        if (normalized.Length == 0
+                || normalized.StartsWith(
+                    "/", StringComparison.Ordinal)
+                || normalized.StartsWith(
+                    "~", StringComparison.Ordinal)
+                || parent)
+        {
+            throw Util.ErrorAt(
+                "start_video のパスはBotフォルダ内の" +
+                "相対パスにしてください" +
+                "（例: video/clip.mp4）。", stmt);
+        }
+        string suffix = "";
+        int dot = normalized.LastIndexOf('.');
+        if (dot >= 0)
+        {
+            suffix = normalized.Substring(dot).ToLowerInvariant();
+        }
+        if (suffix != ".mp4" && suffix != ".mov"
+                && suffix != ".webm" && suffix != ".mkv")
+        {
+            throw Util.ErrorAt(
+                "start_video できるのは mp4、mov、webm、mkv " +
+                "ファイルです。", stmt);
+        }
+        return path;
+    }
+
     // 💡 読み上げ上限と超過時の扱い（宣言なしは既定200文字・error）
     private (int Limit, string OnExceed) SpeechLimit(
         Dictionary<string, string>? environ)
@@ -646,6 +710,9 @@ internal sealed partial class Vm
                 allowed = new List<string>
                     { "transcribe", "keep_recording" };
                 break;
+            case "start_video":
+                allowed = new List<string> { "loop" };
+                break;
             default:
                 allowed = new List<string>();
                 break;
@@ -708,6 +775,18 @@ internal sealed partial class Vm
                             : Util.ToText(Util.Field(
                                 options, "reason"))))),
                 arg0));
+            return output;
+        }
+        if (name == "start_video")
+        {
+            string path = CheckVideoPath(
+                Util.ToText(arg0), stmt);
+            output.Add((VoiceRecord(name, guildId, Value.Null,
+                new List<Value> { Value.FromText(path) },
+                VoiceRec(
+                    "loop", Value.FromBool(Util.Truthy(
+                        Util.Field(options, "loop"))))),
+                null));
             return output;
         }
         if (name == "play" || name == "speak")

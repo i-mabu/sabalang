@@ -145,6 +145,10 @@ struct GuildVoiceInner {
     stage_speaker: bool,
     // 💡 再生ループの取消（pause/stop/leave/切断）
     play_cancel: Option<Arc<AtomicBool>>,
+    // 💡 映像配信中かどうかと対象ファイル・取消
+    streaming: bool,
+    stream: String,
+    video_cancel: Option<Arc<AtomicBool>>,
 }
 
 impl GuildVoiceState {
@@ -313,6 +317,18 @@ impl DiscordSidecarBackend {
             (
                 "listening",
                 JVal::Bool(connected && inner.listening),
+            ),
+            (
+                "streaming",
+                JVal::Bool(connected && inner.streaming),
+            ),
+            (
+                "stream",
+                JVal::Str(if connected && inner.streaming {
+                    inner.stream.clone()
+                } else {
+                    String::new()
+                }),
             ),
         ])
     }
@@ -505,7 +521,7 @@ impl DiscordSidecarBackend {
     // 💡 接続と再生・録音を破棄する（録音ファイルは残さない）
     fn teardown_voice(&self, guild_id: &str, clear_queue: bool) {
         let state = self.voice_state(guild_id);
-        let (conn, current, cancel, queued, recording) = {
+        let (conn, current, cancel, queued, recording, video_cancel) = {
             let mut inner = state.inner.lock().unwrap();
             let conn = inner.conn.take();
             inner.channel_id = String::new();
@@ -523,8 +539,14 @@ impl DiscordSidecarBackend {
                 Vec::new()
             };
             let recording = inner.recording.take();
-            (conn, current, cancel, queued, recording)
+            inner.streaming = false;
+            inner.stream = String::new();
+            let video_cancel = inner.video_cancel.take();
+            (conn, current, cancel, queued, recording, video_cancel)
         };
+        if let Some(cancel) = video_cancel {
+            cancel.store(true, Ordering::SeqCst);
+        }
         if let Some(cancel) = cancel {
             cancel.store(true, Ordering::SeqCst);
         }
@@ -811,6 +833,130 @@ impl DiscordSidecarBackend {
                 ]),
             ),
         ]);
+    }
+
+    // 📌 映像配信の開始（通常VCのカメラ映像）
+    // 💡 ffmpegでH264 Annex B（30fps）へ変換し、アクセス
+    // 💡 ユニット単位でRTP送信する。Go Live専用接続は対象外
+    fn start_video(
+        &self,
+        guild_id: &str,
+        source: &str,
+        path: PathBuf,
+        loop_playback: bool,
+    ) -> Result<(), String> {
+        let state = self.voice_state(guild_id);
+        let (conn, channel_id, listening) = {
+            let inner = state.inner.lock().unwrap();
+            (
+                inner.conn.clone(),
+                inner.channel_id.clone(),
+                inner.listening,
+            )
+        };
+        let conn = match conn {
+            Some(conn) if conn.is_connected() => conn,
+            _ => return Err(not_joined_message()),
+        };
+        self.ensure_stage_speaker(guild_id, &channel_id)?;
+        // 💡 先にop 12とop 4 self_videoで映像開始を通知する
+        conn.set_video_streaming(true)?;
+        if let Err(error) = self.gateway.send_voice_state_with_video(
+            guild_id,
+            &channel_id,
+            !listening,
+            true,
+        ) {
+            let _ = conn.set_video_streaming(false);
+            return Err(error);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut inner = state.inner.lock().unwrap();
+            if let Some(old) = inner.video_cancel.take() {
+                old.store(true, Ordering::SeqCst);
+            }
+            inner.streaming = true;
+            inner.stream = source.to_string();
+            inner.video_cancel = Some(cancel.clone());
+        }
+        let weak = self.self_weak();
+        let guild_id_owned = guild_id.to_string();
+        std::thread::spawn(move || {
+            let result =
+                stream_video_h264(&cancel, &conn, &path, loop_playback);
+            if let Some(backend) =
+                weak.as_ref().and_then(|w| w.upgrade())
+            {
+                backend.video_finished(
+                    &guild_id_owned,
+                    &cancel,
+                    result,
+                );
+            }
+        });
+        Ok(())
+    }
+
+    // 📌 映像配信の停止（未配信でも成功する）
+    fn stop_video(&self, guild_id: &str) {
+        let state = self.voice_state(guild_id);
+        let (conn, channel_id, listening, cancel, was_streaming) = {
+            let mut inner = state.inner.lock().unwrap();
+            let was_streaming = inner.streaming;
+            inner.streaming = false;
+            inner.stream = String::new();
+            (
+                inner.conn.clone(),
+                inner.channel_id.clone(),
+                inner.listening,
+                inner.video_cancel.take(),
+                was_streaming,
+            )
+        };
+        if let Some(cancel) = cancel {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        if was_streaming {
+            if let Some(conn) = &conn {
+                let _ = conn.set_video_streaming(false);
+            }
+            if !channel_id.is_empty() {
+                let _ = self.gateway.send_voice_state_with_video(
+                    guild_id,
+                    &channel_id,
+                    !listening,
+                    false,
+                );
+            }
+        }
+    }
+
+    // 💡 映像配信の自然終了・失敗時の後片付け
+    fn video_finished(
+        &self,
+        guild_id: &str,
+        cancel: &Arc<AtomicBool>,
+        result: Result<(), String>,
+    ) {
+        let state = self.voice_state(guild_id);
+        let current = {
+            let inner = state.inner.lock().unwrap();
+            inner
+                .video_cancel
+                .as_ref()
+                .map(|current| Arc::ptr_eq(current, cancel))
+                .unwrap_or(false)
+        };
+        if !current {
+            return;
+        }
+        if let Err(error) = &result {
+            if error != "cancelled" {
+                eprintln!("音声サイドカー: 映像配信: {}", error);
+            }
+        }
+        self.stop_video(guild_id);
     }
 
     // 📌 一時停止・再開・停止（未参加でも成功する）
@@ -1256,6 +1402,203 @@ impl<R: io::Read> OggPacketReader<R> {
         }
         Ok(())
     }
+}
+
+// 💡 ffmpegで動画をH264 Annex Bへ変換して送る（30fps固定）
+fn stream_video_h264(
+    cancel: &Arc<AtomicBool>,
+    conn: &Arc<VoiceConnection>,
+    path: &Path,
+    loop_playback: bool,
+) -> Result<(), String> {
+    loop {
+        let mut command = std::process::Command::new("ffmpeg");
+        if loop_playback {
+            command.args(["-stream_loop", "-1"]);
+        }
+        command
+            .args(["-v", "error", "-re", "-i"])
+            .arg(path)
+            .args([
+                "-an",
+                "-vf",
+                "fps=30,scale='min(1280,iw)':-2",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-tune",
+                "zerolatency",
+                "-pix_fmt",
+                "yuv420p",
+                "-g",
+                "60",
+                "-f",
+                "h264",
+                "pipe:1",
+            ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        let mut child =
+            command.spawn().map_err(|error| error.to_string())?;
+        let stdout = child.stdout.take().ok_or_else(|| {
+            "映像配信中にエラーが発生しました。ffmpeg と動画ファイルを確認してください。"
+                .to_string()
+        })?;
+        let result = (|| -> Result<(), String> {
+            let mut reader =
+                H264AccessUnitReader::new(io::BufReader::new(stdout));
+            let start = Instant::now();
+            let mut frame_index = 0u64;
+            loop {
+                if cancel.load(Ordering::SeqCst) {
+                    return Err("cancelled".to_string());
+                }
+                let unit = match reader.read_access_unit() {
+                    Ok(unit) => unit,
+                    Err(_) if frame_index > 0 => break,
+                    Err(_) => {
+                        return Err(
+                            "映像配信中にエラーが発生しました。ffmpeg と動画ファイルを確認してください。"
+                                .to_string(),
+                        );
+                    }
+                };
+                if unit.is_empty() {
+                    break;
+                }
+                let target = start
+                    + Duration::from_millis(frame_index * 1000 / 30);
+                if !sleep_until(cancel, target) {
+                    return Err("cancelled".to_string());
+                }
+                conn.send_h264_access_unit(&unit, 30)?;
+                frame_index += 1;
+            }
+            Ok(())
+        })();
+        if cancel.load(Ordering::SeqCst) {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+        // 💡 loop時はffmpeg側で繰り返すため、ここでは戻らない
+        return result;
+    }
+}
+
+// 📌 H264 Annex Bのアクセスユニット読み取り
+// 💡 AUD（NAL型9）または次のVCL開始で区切る簡易分割。
+// 💡 ffmpeg出力はAUD無しのため、SPS/PPS/SEI＋VCLを1件に束ねる
+struct H264AccessUnitReader<R: io::Read> {
+    reader: io::BufReader<R>,
+    pending: Vec<u8>,
+    eof: bool,
+}
+
+impl<R: io::Read> H264AccessUnitReader<R> {
+    fn new(reader: io::BufReader<R>) -> H264AccessUnitReader<R> {
+        H264AccessUnitReader {
+            reader,
+            pending: Vec::new(),
+            eof: false,
+        }
+    }
+
+    // 💡 アクセスユニットを1件読む（終端は空）
+    fn read_access_unit(&mut self) -> Result<Vec<u8>, String> {
+        loop {
+            if let Some(unit) = self.take_access_unit(false) {
+                return Ok(unit);
+            }
+            if self.eof {
+                return Ok(self
+                    .take_access_unit(true)
+                    .unwrap_or_default());
+            }
+            use io::Read;
+            let mut buffer = vec![0u8; 65536];
+            match self.reader.read(&mut buffer) {
+                Ok(0) => self.eof = true,
+                Ok(count) => {
+                    self.pending.extend_from_slice(&buffer[..count]);
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+    }
+
+    // 💡 溜まった分から確定したアクセスユニットを取り出す
+    fn take_access_unit(&mut self, flush: bool) -> Option<Vec<u8>> {
+        let starts = annex_b_starts(&self.pending);
+        if starts.len() < 2 {
+            if flush && !self.pending.is_empty() {
+                return Some(std::mem::take(&mut self.pending));
+            }
+            return None;
+        }
+        // 💡 2件目のVCL（型1/5）開始位置で切る
+        let mut seen_vcl = false;
+        for (start, prefix) in starts.iter().skip(1) {
+            let nal_type = self
+                .pending
+                .get(start + prefix)
+                .map(|byte| byte & 0x1f)
+                .unwrap_or(0);
+            if nal_type == 9 && seen_vcl {
+                let unit: Vec<u8> =
+                    self.pending.drain(..*start).collect();
+                return Some(unit);
+            }
+            if matches!(nal_type, 1 | 5) {
+                if seen_vcl {
+                    // 💡 直前のSPS/PPS/SEIは次ユニット側へ残す
+                    let mut cut = *start;
+                    for (prev_start, prev_prefix) in starts.iter().rev()
+                    {
+                        if *prev_start >= *start {
+                            continue;
+                        }
+                        let prev_type = self
+                            .pending
+                            .get(prev_start + prev_prefix)
+                            .map(|byte| byte & 0x1f)
+                            .unwrap_or(0);
+                        if matches!(prev_type, 6 | 7 | 8) {
+                            cut = *prev_start;
+                        } else {
+                            break;
+                        }
+                    }
+                    let unit: Vec<u8> =
+                        self.pending.drain(..cut).collect();
+                    return Some(unit);
+                }
+                seen_vcl = true;
+            }
+        }
+        if flush && !self.pending.is_empty() {
+            return Some(std::mem::take(&mut self.pending));
+        }
+        None
+    }
+}
+
+// 💡 Annex B開始コードの位置一覧
+fn annex_b_starts(data: &[u8]) -> Vec<(usize, usize)> {
+    let mut starts = Vec::new();
+    let mut index = 0usize;
+    while index + 3 <= data.len() {
+        if data[index..].starts_with(&[0, 0, 0, 1]) {
+            starts.push((index, 4));
+            index += 4;
+        } else if data[index..].starts_with(&[0, 0, 1]) {
+            starts.push((index, 3));
+            index += 3;
+        } else {
+            index += 1;
+        }
+    }
+    starts
 }
 
 // 💡 Ogg Opusヘッダページ（OpusHead＋OpusTags）

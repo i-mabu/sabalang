@@ -6860,7 +6860,7 @@ mod tests {
             "{\"id\":\"555\",\"name\":\"vc\",\"type\":\"voice\"}",
         );
         let body = format!(
-            "[{},{},{},{},{},{},{},{},{}]",
+            "[{},{},{},{},{},{},{},{},{},{},{}]",
             action(
                 "join_voice",
                 &channel,
@@ -6888,6 +6888,12 @@ mod tests {
                 ),
             ),
             action("stop_recording", "", ""),
+            action(
+                "start_video",
+                &lit("\"video/clip.mp4\""),
+                &format!("\"loop\":{}", lit("true")),
+            ),
+            action("stop_video", "", ""),
             action("leave_voice", "", ""),
         );
         let bot = "\"intents\":[\"guilds\",\"guild_voice_states\"],\

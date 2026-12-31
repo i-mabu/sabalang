@@ -176,11 +176,14 @@ Poly1305は標準ライブラリに無いためRFC 8439とXChaCha
 ただしDAVE（MLSによる音声E2EE）は未実装です。Discordは
 2026-03-01以降E2EE必須で、DAVE未対応の接続は音声
 Gatewayに拒否されます。その場合は `join_voice` の時点で、
-Python版サイドカー（discord.py＋davey）への案内付き
-明示エラー（503）になります。話者一覧・文字起こし・
-録音削除・状態取得はその場合も使えます。E2EE必須の
-通話で音声を使う場合はPython版の `saba voice-sidecar` を
-起動してください。DAVEを単体バイナリへ入れるには、
+Rust単体版 `saba-rust voice-sidecar`、またはPython版
+サイドカー（discord.py＋davey）への案内付き明示エラー
+（503）になります。話者一覧・文字起こし・録音削除・
+状態取得はその場合も使えます。E2EE必須の通話で音声を
+使う場合はRust単体版かPython版のサイドカーを
+起動してください。本体Gatewayと音声Gatewayは切断時に
+resumeを試みます。映像操作（`start_video` /
+`stop_video`）はGo版では明示エラーです。DAVEを単体バイナリへ入れるには、
 MLS（RFC 9420）グループ鍵合意・TreeKEM・HPKE・
 外部送信者提案・epoch遷移と送信者ラチェットまでを
 自前実装するか、libdave（C++）へのcgo依存を入れる
@@ -263,7 +266,9 @@ storeの保存先ファイルは、ホストが環境変数
   clear_attachmentsに対応します。
 - 音声操作（join_voice / leave_voice / play / speak /
   pause_playback / resume_playback / stop_playback /
-  start_recording / stop_recording）に対応します。
+  start_recording / stop_recording / start_video /
+  stop_video）に対応します（映像送信はRust版サイドカー
+  だけ。Go版サイドカーでは明示エラー）。
   dry-runでは実接続せず、既存action記録の正規形
   （kind / name / args / options）で記録します。speakはIRの
   speech_max_chars / speech_on_exceed宣言、録音と
@@ -360,13 +365,14 @@ Go実行系でもこの前提は変わりません。
   履歴・reminder・共有スキーマの移行は未対応です。
 - 音声サイドカーのDAVE（MLSによるE2EE）は未実装です。
   E2EE必須の通話では `join_voice` が明示エラー（503）に
-  なり、Python版サイドカー（discord.py＋davey）が必要です。
+  なり、Rust単体版 `saba-rust voice-sidecar`、または
+  Python版サイドカー（discord.py＋davey）が必要です。
   VC参加・再生・録音の転送層（音声Gateway v8・UDP・RTP・
-  転送暗号化）と話者一覧・文字起こし・録音削除・状態取得は
-  実装済みで、モックGateway/UDPの単体テストで確認して
-  います。実Discordでの目視確認は未実施です。
-  音声Gatewayの再接続（Resume）・ステージVCの
-  スピーカー申請・映像は未対応です。
+  転送暗号化、本体Gateway・音声Gatewayのresume含む）と
+  話者一覧・文字起こし・録音削除・状態取得は実装済みで、
+  モックGateway/UDPの単体テストで確認しています。
+  実Discordでの目視確認は未実施です。映像送信は未対応で
+  明示エラーにします。
 - prefixコマンドで実行者権限の判定材料が取れない場合は
   安全側に倒して拒否します。Bot側権限の判定材料が不明な
   場合はPython版と同じく通します。

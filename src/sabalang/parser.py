@@ -2263,6 +2263,7 @@ class Parser:
                 "edit_channel_overwrite", "sync_channel_permissions",
                 "lock_channel", "unlock_channel", "send_sticker",
                 "start_recording", "stop_recording",
+                "start_video", "stop_video",
                 "leave_guild"}:
             return self.parse_action_statement()
         if self._is_ident("return"):
@@ -2508,6 +2509,7 @@ class Parser:
             "lock_channel": 1, "unlock_channel": 1,
             "send_sticker": 2,
             "start_recording": 0, "stop_recording": 0,
+            "start_video": 1, "stop_video": 0,
             "leave_guild": 1,
         }[kind]
         # 💡 修飾語と衝突しないよう、対象は単独の式として読む操作

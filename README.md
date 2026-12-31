@@ -78,7 +78,9 @@ added unless there is a strong reason.
 Of the 140 items in the coverage table, 133 are supported; the
 remaining 7 are intentionally out of scope (for example arbitrary
 file read/write, direct async syntax, classes, URL playback, and
-Go Live screen sharing). See
+the dedicated Go Live screen-sharing stream connection; normal
+voice-channel video via `start_video` / `stop_video` is supported
+in the Rust sidecar). See
 [Out of scope and unverified areas](#out-of-scope-and-unverified-areas).
 
 ## Start here
@@ -151,10 +153,18 @@ UDP/RTP, Opus, transport encryption preferring
 also supported, DAVE op 21-31, and resume on disconnect) are
 wired up and covered by RFC test vectors and mock Gateway/UDP
 integration tests; real-Discord interoperability is unverified.
-Video and screen sharing (Go Live) are covered only up to the
-DAVE frame unencrypted ranges for H264/H265/AV1 and a video
-frame sending API, since SabaLang voice operations have no
-entry point for them yet. The hand-written P-256 arithmetic is
+Normal voice-channel video is available through
+`start_video "video/clip.mp4"` / `stop_video` in the Rust
+sidecar: it declares video in the voice-gateway Identify, uses
+the Ready video/RTX SSRCs, declares H264 in Select Protocol,
+sends op 12 and main-gateway op 4 `self_video`, and streams
+ffmpeg-converted H264 Annex B over RTP (single-NAL/FU-A, with
+DAVE frame encryption when required), verified against mock
+Gateway/UDP only. The dedicated Go Live screen-sharing stream
+connection remains out of scope, Discord may restrict bot
+video, and real-Discord display is unverified. Python/Go
+sidecars return an explicit error for video operations. The
+sidecar main Gateway also resumes (op 6) after disconnects. The hand-written P-256 arithmetic is
 not constant-time and is meant for per-call ephemeral keys only.
 On a real connection it also generates/processes media files
 (PNG/BMP/GIF/JPEG/WebP read/write with in-tree codecs;
@@ -1229,7 +1239,10 @@ saba doctor bot.saba
 ## Out of scope and unverified areas
 
 Intentionally out of scope: arbitrary file read/write, direct
-async syntax, classes, URL playback, and Go Live screen sharing,
+async syntax, classes, URL playback, and the dedicated Go Live
+screen-sharing stream connection (normal voice-channel video via
+`start_video` / `stop_video` in the Rust sidecar is supported,
+mock-verified only),
 along with raw Gateway events and hybrid commands. These are the
 7 unsupported items of the 140-item coverage table; the other 133
 are supported.
