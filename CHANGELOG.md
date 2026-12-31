@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+- 🧪 Rust単体バイナリの4プラットフォーム
+  （linux/amd64・linux/arm64・windows/amd64・darwin/arm64）
+  確認を、タグpush時だけでなくCI（push/PR）でも回すようにした。
+  Releaseと共通のreusable workflow
+  （`.github/workflows/rust-binaries.yml`）で各OSランナーの
+  ネイティブテスト・releaseビルド・実機smoke
+  （`--version`・`check`・dry-run）を行い、CIでは
+  `runtimes/rust/` 配下かビルド定義が変わったときだけ実行して
+  成果物は残さない。依存クレートの取得はキャッシュするが、
+  `target` はキャッシュせずリリース成果物へ古い生成物を
+  混ぜない。手動実行（workflow_dispatch）でも確認できる
+
 - 🔧 Python版・Go単体版のIR dry-runをRust単体版へそろえた。
   必須オプションは宣言した型どおりのダミー値（choices・
   数値・真偽・チャンネル・ロール・メンバー・添付等）になり、
