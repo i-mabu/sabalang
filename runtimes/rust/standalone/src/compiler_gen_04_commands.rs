@@ -1,6 +1,8 @@
 // 📌 Python版コンパイラの移植（生成コード）
 // 💡 src/sabalang/commands.py と同じ手順。手で直さず
 // 💡 runtimes/rust/standalone/gen/compiler_gen.py で再生成すること
+// 💡 Pythonのローカルは冒頭で全てnil宣言するため、
+// 💡 未使用代入等の警告は生成関数ごとに許可している
 
 thread_local! { static G_COMMANDS_ACTIVITY_TYPES: std::cell::RefCell<PyValue> = std::cell::RefCell::new(py_nil()); }
 thread_local! { static G_COMMANDS_AUDIT_LOG_ACTIONS: std::cell::RefCell<PyValue> = std::cell::RefCell::new(py_nil()); }
@@ -27,13 +29,13 @@ thread_local! { static G_COMMANDS_SYSTEM_CHANNEL_FLAGS: std::cell::RefCell<PyVal
 thread_local! { static G_COMMANDS_THREAD_AUTO_ARCHIVE_MINUTES: std::cell::RefCell<PyValue> = std::cell::RefCell::new(py_nil()); }
 thread_local! { static G_COMMANDS__GUILD_ID: std::cell::RefCell<PyValue> = std::cell::RefCell::new(py_nil()); }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_commands_is_guild_id(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_text: PyValue = py_pos(pos, kw, 0, "text", py_missing());
 	return py_bool(py_truthy(&py_call(py_get_attr(G_COMMANDS__GUILD_ID.with(|c| c.borrow().clone()), "match"), &[v_text.clone()], &py_nil())));
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_commands_resolve_commands(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_program: PyValue = py_pos(pos, kw, 0, "program", py_missing());
 	let mut v_command: PyValue = py_nil();
@@ -51,7 +53,7 @@ pub fn fn_commands_resolve_commands(self_: PyValue, pos: &[PyValue], kw: &PyValu
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_commands__resolve_group(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_group: PyValue = py_pos(pos, kw, 0, "group", py_missing());
 	let mut v_path: PyValue = py_pos(pos, kw, 1, "path", py_missing());
@@ -149,7 +151,7 @@ pub fn fn_commands__resolve_group(self_: PyValue, pos: &[PyValue], kw: &PyValue)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_commands_registration_options(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_command: PyValue = py_pos(pos, kw, 0, "command", py_missing());
 	return py_bin_op(0, {
@@ -175,14 +177,14 @@ py_list_of(tmp1_out)
 });
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_commands_CooldownTracker___init__(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let _ = py_set_attr(v_self.clone(), "_uses", py_dict_of(vec![]));
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_commands_CooldownTracker_check(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_command: PyValue = py_pos(pos, kw, 0, "command", py_missing());
@@ -254,14 +256,14 @@ py_string(tmp5)
 	return py_float(0.0);
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_commands_CooldownTracker_reset(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let _ = py_clear(py_get_attr(v_self.clone(), "_uses"));
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_commands_cooldown_notice(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_remaining: PyValue = py_pos(pos, kw, 0, "remaining", py_missing());
 	let mut v_text: PyValue = py_nil();
@@ -303,7 +305,7 @@ py_string(tmp4)
 };
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_commands_context_notice(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_command: PyValue = py_pos(pos, kw, 0, "command", py_missing());
 	let mut v_context: PyValue = py_kw(kw, "context", py_missing());
@@ -338,7 +340,7 @@ pub fn fn_commands_context_notice(self_: PyValue, pos: &[PyValue], kw: &PyValue)
 	return py_nil();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_commands_channel_restriction_ids(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let v_command = PyCell::new(py_pos(pos, kw, 0, "command", py_missing()));
 	let mut v_program: PyValue = py_pos(pos, kw, 1, "program", py_missing());
@@ -412,7 +414,7 @@ py_list_of(tmp1_out)
 	return py_builtin("list", &[py_get_attr(v_command.get(), "channel_ids")], &py_nil());
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_commands_channel_notice(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_command: PyValue = py_pos(pos, kw, 0, "command", py_missing());
 	let mut v_program: PyValue = py_pos(pos, kw, 1, "program", py_missing());
@@ -430,7 +432,7 @@ pub fn fn_commands_channel_notice(self_: PyValue, pos: &[PyValue], kw: &PyValue)
 	return G_COMMANDS_CHANNEL_NOTICE.with(|c| c.borrow().clone());
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_commands_sync_plan(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_program: PyValue = py_pos(pos, kw, 0, "program", py_missing());
 	let mut v_bot: PyValue = py_nil();
@@ -507,7 +509,7 @@ return py_bin_op(0, py_str_lit("/"), py_get_attr(v_command.clone(), "qualified_n
 	return py_dict_of(vec![py_str_lit("mode"), v_mode.clone(), py_str_lit("global"), v_global_names.clone(), py_str_lit("guilds"), v_guild_names.clone()]);
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_commands_registered_names(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_program: PyValue = py_pos(pos, kw, 0, "program", py_missing());
 	let mut v_guild_id: PyValue = py_pos(pos, kw, 1, "guild_id", py_nil());
@@ -519,7 +521,7 @@ pub fn fn_commands_registered_names(self_: PyValue, pos: &[PyValue], kw: &PyValu
 	return py_builtin("list", &[py_dict_get_or(py_index(v_plan.clone(), py_str_lit("guilds")), v_guild_id.clone(), || py_list_of(vec![]))], &py_nil());
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_commands_split_prefix_args(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let v_text = PyCell::new(py_pos(pos, kw, 0, "text", py_missing()));
 	let tmp1_v_text = v_text.clone();
@@ -538,7 +540,7 @@ pub fn fn_commands_split_prefix_args(self_: PyValue, pos: &[PyValue], kw: &PyVal
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_commands_usage_text(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_command: PyValue = py_pos(pos, kw, 0, "command", py_missing());
 	let mut v_prefix: PyValue = py_pos(pos, kw, 1, "prefix", py_missing());
@@ -583,7 +585,7 @@ py_string(tmp4)
 	return py_join(py_str_lit(" "), v_parts.clone());
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_commands_normalize_autocomplete(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_values: PyValue = py_pos(pos, kw, 0, "values", py_missing());
 	let mut v_option: PyValue = py_pos(pos, kw, 1, "option", py_missing());
@@ -635,7 +637,7 @@ pub fn fn_commands_normalize_autocomplete(self_: PyValue, pos: &[PyValue], kw: &
 	return v_choices.clone();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn py_init_commands() {
 	let _ = py_register_class("CooldownTracker", py_class("CooldownTracker", vec![("__init__", py_func("__init__", fn_commands_CooldownTracker___init__)), ("check", py_func("check", fn_commands_CooldownTracker_check)), ("reset", py_func("reset", fn_commands_CooldownTracker_reset))]));
 	G_COMMANDS_LOCALES.with(|c| *c.borrow_mut() = py_set_of(vec![py_str_lit("en-US"), py_str_lit("en-GB"), py_str_lit("bg"), py_str_lit("zh-CN"), py_str_lit("zh-TW"), py_str_lit("hr"), py_str_lit("cs"), py_str_lit("da"), py_str_lit("nl"), py_str_lit("fi"), py_str_lit("fr"), py_str_lit("de"), py_str_lit("el"), py_str_lit("hi"), py_str_lit("hu"), py_str_lit("id"), py_str_lit("it"), py_str_lit("ja"), py_str_lit("ko"), py_str_lit("lt"), py_str_lit("no"), py_str_lit("pl"), py_str_lit("pt-BR"), py_str_lit("ro"), py_str_lit("ru"), py_str_lit("es-ES"), py_str_lit("es-419"), py_str_lit("sv-SE"), py_str_lit("th"), py_str_lit("tr"), py_str_lit("uk"), py_str_lit("vi")]));

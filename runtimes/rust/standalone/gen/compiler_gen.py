@@ -38,6 +38,14 @@ MODULES = [
     ("07", "ir"),
 ]
 
+# 💡 生成関数ごとの警告許可。Pythonのローカルは関数冒頭で
+# 💡 全てnil宣言してから代入するため、読まれる前に上書き
+# 💡 される代入（unused_assignments）や未使用のローカルが
+# 💡 構造上避けられない。手書きコードには適用しない
+GENERATED_ALLOW = (
+    "#[allow(unused_variables, unused_mut, unused_assignments, "
+    "dead_code, non_snake_case, unused_braces)]")
+
 BUILTINS = {
     "len", "str", "repr", "bool", "int", "float", "list", "tuple",
     "set", "frozenset", "dict", "sorted", "reversed", "any", "all",
@@ -1659,7 +1667,7 @@ class Generator:
                 scope.self_param = positional[0].arg
                 scope.class_name = class_name
                 scope.class_methods = set(class_methods or ())
-        lines = ["#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]",
+        lines = [GENERATED_ALLOW,
                  f"pub fn {rust_name}(self_: PyValue, pos: &[PyValue], "
                  f"kw: &PyValue) -> PyValue {{"]
         lines.extend("\t" + line
@@ -1688,8 +1696,7 @@ class Generator:
                             class_methods=methods))
                         body_lines.append("")
         # 💡 初期化: クラス登録とトップレベル文を順に実行する
-        body_lines.append(
-            "#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]")
+        body_lines.append(GENERATED_ALLOW)
         body_lines.append(f"pub fn py_init_{module.name}() {{")
         for node in module.tree.body:
             if isinstance(node, ast.ClassDef):
@@ -1720,6 +1727,8 @@ class Generator:
             "手で直さず",
             "// 💡 runtimes/rust/standalone/gen/compiler_gen.py "
             "で再生成すること",
+            "// 💡 Pythonのローカルは冒頭で全てnil宣言するため、",
+            "// 💡 未使用代入等の警告は生成関数ごとに許可している",
             "",
         ]
         for name in sorted(module.globals):

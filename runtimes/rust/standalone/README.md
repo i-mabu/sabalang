@@ -2,6 +2,10 @@
 
 コンパイラ（`.saba` → IR）とRust実行系（dry-run＋Discord実接続）を
 1バイナリにまとめた単体版です。Pythonは要りません。
+リリース時はGo単体版と同じ4プラットフォーム
+（linux/amd64・linux/arm64・windows/amd64・darwin/arm64）分を
+各OSランナーでネイティブビルドし、`saba-rust-<os>-<arch>`
+としてGitHub Releaseへ添付します。
 
 ## 💡 使い方
 

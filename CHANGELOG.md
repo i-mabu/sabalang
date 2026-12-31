@@ -12,8 +12,12 @@
   バイト一致する。`sync`・`lsp`・`recompile`・
   `voice-sidecar`・`migrate-store`・`reference`・
   `import-store`・`--watch` は未対応で明示エラーになる
-  （Go単体版かPython版を使う）。リリース時は
-  `saba-rust-<os>-<arch>` をGitHub Releaseへ添付する。
+  （Go単体版かPython版を使う）。リリース時はGo版と同じ
+  4プラットフォーム（linux/amd64・linux/arm64・
+  windows/amd64・darwin/arm64）分の
+  `saba-rust-<os>-<arch>` を各OSランナーでビルドして
+  GitHub Releaseへ添付し、SHA256SUMSへ含める。
+  生成コードのビルド警告も解消し、警告ゼロでビルドできる。
   `test` は偽Discordのケース単位テストでexamples全208件が
   成功し、コンパイラは割り当て削減でnightcalm 5体合計の
   check・compileともGo単体版より速くなった。Rust実行系へ

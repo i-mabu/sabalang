@@ -456,9 +456,12 @@ jobs:
       - name: Build Rust Discord runtime
         working-directory: runtimes/rust/discord
         run: cargo build --locked
-      # 💡 Rust単体バイナリはcheck/compile/runが1つで完結すること
+      # 💡 Rust単体バイナリはcheck/compile/runが1つで完結し、
+      # 💡 生成コード含め警告ゼロでビルドできること
       - name: Build Rust standalone binary
         working-directory: runtimes/rust/standalone
+        env:
+          RUSTFLAGS: "-D warnings"
         run: cargo build --locked --release
       - name: Check Rust standalone compiler output
         run: |
