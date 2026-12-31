@@ -7942,6 +7942,33 @@ mod tests {
         println!("decoded {}x{}", image.width, image.height);
     }
 
+
+    // 🧪 VP8符号化の相互運用確認用（手動実行のみ）
+    // 💡 SABA_VP8_DUMPのパスへ写真的な絵のロッシーWebPを書く
+    #[test]
+    #[ignore]
+    fn media_vp8_dump() {
+        let path =
+            env::var("SABA_VP8_DUMP").expect("SABA_VP8_DUMP");
+        let mut photo =
+            RgbaImage::filled(128, 96, [0, 0, 0, 255]);
+        for y in 0..96 {
+            for x in 0..128 {
+                let wave = ((x as f64 / 9.0).sin()
+                    * (y as f64 / 7.0).cos()
+                    * 40.0) as i32;
+                photo.set(x as i64, y as i64, [
+                    (x * 2 + wave).clamp(0, 255) as u8,
+                    (y * 2 + 60 - wave).clamp(0, 255) as u8,
+                    ((x + y) + 80).min(255) as u8,
+                    if x < 32 { 128 } else { 255 },
+                ]);
+            }
+        }
+        fs::write(&path, webp_encode_lossy(&photo)).expect("dump");
+        println!("wrote {}", path);
+    }
+
     // 🧪 画像コーデック往復（PNG・BMP・GIF・JPEG・WebP）
     #[test]
     fn media_codecs_roundtrip() {
@@ -8274,6 +8301,223 @@ mod tests {
         assert_eq!(decoded.get(23, 17), [230, 238, 24, 255]);
     }
 
+
+    // 🧪 ロスレス・12bit JPEGとVP8ロッシー符号化
+    #[test]
+    fn media_lossless_jpeg_and_vp8_encode() {
+        // 💡 ロスレス予測子4・7（合成フィクスチャ、ffmpegで
+        // 💡 復号一致を確認したもの）
+        let pred4: Vec<u8> = vec![
+            255,216,255,196,0,31,0,0,1,5,1,1,1,1,1,1,
+            0,0,0,0,0,0,0,0,1,2,3,4,5,6,7,8,
+            9,10,11,255,195,0,11,8,0,7,0,9,1,1,17,0,
+            255,218,0,8,1,1,0,4,0,0,249,255,0,123,123,123,
+            123,123,123,123,123,68,0,15,207,253,16,0,13,16,0,252,
+            255,0,253,0,209,0,0,209,0,63,63,255,0,64,13,16,
+            0,15,255,217,
+        ];
+        let pred7: Vec<u8> = vec![
+            255,216,255,196,0,31,0,0,1,5,1,1,1,1,1,1,
+            0,0,0,0,0,0,0,0,1,2,3,4,5,6,7,8,
+            9,10,11,255,195,0,11,8,0,7,0,9,1,1,17,0,
+            255,218,0,8,1,1,0,7,0,0,249,255,0,123,123,123,
+            123,123,123,123,123,71,99,99,99,99,99,99,99,225,125,29,
+            141,141,141,141,141,141,143,23,209,216,216,216,216,216,216,248,
+            95,99,71,99,99,99,99,99,99,197,246,52,118,54,54,54,
+            54,62,23,216,216,209,216,216,216,216,216,241,125,141,143,255,
+            217,
+        ];
+        let rst5: Vec<u8> = vec![
+            255,216,255,196,0,31,0,0,1,5,1,1,1,1,1,1,
+            0,0,0,0,0,0,0,0,1,2,3,4,5,6,7,8,
+            9,10,11,255,221,0,4,0,5,255,195,0,11,8,0,5,
+            0,13,1,1,17,0,255,218,0,8,1,1,0,4,0,0,
+            249,255,0,79,79,79,79,255,208,231,180,244,244,244,255,0,
+            255,209,239,180,244,252,91,83,255,210,243,237,77,77,77,79,
+            255,211,232,245,53,53,53,63,255,212,240,111,45,213,213,213,
+            255,213,118,174,174,174,175,255,214,246,191,133,53,117,120,79,
+            255,215,230,181,181,181,181,191,255,208,244,157,109,111,133,117,
+            191,255,209,243,109,110,111,95,95,255,210,232,117,245,245,245,
+            255,0,255,211,241,61,125,125,125,127,255,217,
+        ];
+        let al2: Vec<u8> = vec![
+            255,216,255,196,0,31,0,0,1,5,1,1,1,1,1,1,
+            0,0,0,0,0,0,0,0,1,2,3,4,5,6,7,8,
+            9,10,11,255,195,0,11,8,0,5,0,9,1,1,17,0,
+            255,218,0,8,1,1,0,1,0,2,231,231,158,121,231,158,
+            121,238,207,60,243,207,60,252,53,217,231,158,121,248,105,231,
+            187,60,243,240,211,207,60,247,103,225,167,158,121,231,159,255,
+            217,
+        ];
+        let p12: Vec<u8> = vec![
+            255,216,255,196,0,31,0,0,1,5,1,1,1,1,1,1,
+            0,0,0,0,0,0,0,0,1,2,3,4,5,6,7,8,
+            9,10,11,255,195,0,11,12,0,5,0,9,1,1,17,0,
+            255,218,0,8,1,1,0,4,0,0,58,94,151,165,233,122,
+            94,151,165,233,109,128,0,91,0,0,182,0,1,108,0,3,
+            255,217,
+        ];
+        let s420: Vec<u8> = vec![
+            255,216,255,196,0,31,0,0,1,5,1,1,1,1,1,1,
+            0,0,0,0,0,0,0,0,1,2,3,4,5,6,7,8,
+            9,10,11,255,195,0,17,8,0,16,0,16,3,1,34,0,
+            2,17,0,3,17,0,255,218,0,12,3,1,0,2,0,3,
+            0,4,0,0,249,254,204,225,233,22,108,132,133,155,33,33,
+            102,200,72,89,178,18,22,108,132,133,155,33,33,102,200,72,
+            78,78,16,128,0,0,0,0,0,0,0,0,0,4,228,225,
+            8,0,0,0,0,0,0,0,0,0,0,78,78,16,128,0,
+            0,0,0,0,0,0,0,0,4,228,225,8,0,0,0,0,
+            0,0,0,0,0,0,78,78,16,128,0,0,0,0,0,0,
+            0,0,0,4,228,225,8,0,0,0,0,0,0,0,0,0,
+            0,78,78,16,128,0,0,0,0,0,0,0,0,0,7,255,
+            217,
+        ];
+        let dct12: Vec<u8> = vec![
+            255,216,255,219,0,131,16,0,8,0,8,0,8,0,8,0,
+            8,0,8,0,8,0,8,0,8,0,8,0,8,0,8,0,
+            8,0,8,0,8,0,8,0,8,0,8,0,8,0,8,0,
+            8,0,8,0,8,0,8,0,8,0,8,0,8,0,8,0,
+            8,0,8,0,8,0,8,0,8,0,8,0,8,0,8,0,
+            8,0,8,0,8,0,8,0,8,0,8,0,8,0,8,0,
+            8,0,8,0,8,0,8,0,8,0,8,0,8,0,8,0,
+            8,0,8,0,8,0,8,0,8,0,8,0,8,0,8,0,
+            8,0,8,0,8,0,8,255,196,0,49,0,0,1,5,1,
+            1,1,1,1,1,0,0,0,0,0,0,0,0,1,2,3,
+            4,5,6,7,8,9,10,11,16,1,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,255,193,0,11,12,0,
+            16,0,16,1,1,17,0,255,218,0,8,1,1,0,0,63,
+            0,255,0,64,7,243,254,255,0,31,247,250,0,63,255,217,
+        ];
+        let prog12: Vec<u8> = vec![
+            255,216,255,219,0,131,16,0,8,0,8,0,8,0,8,0,
+            8,0,8,0,8,0,8,0,8,0,8,0,8,0,8,0,
+            8,0,8,0,8,0,8,0,8,0,8,0,8,0,8,0,
+            8,0,8,0,8,0,8,0,8,0,8,0,8,0,8,0,
+            8,0,8,0,8,0,8,0,8,0,8,0,8,0,8,0,
+            8,0,8,0,8,0,8,0,8,0,8,0,8,0,8,0,
+            8,0,8,0,8,0,8,0,8,0,8,0,8,0,8,0,
+            8,0,8,0,8,0,8,0,8,0,8,0,8,0,8,0,
+            8,0,8,0,8,0,8,255,196,0,49,0,0,1,5,1,
+            1,1,1,1,1,0,0,0,0,0,0,0,0,1,2,3,
+            4,5,6,7,8,9,10,11,16,1,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,64,255,194,0,11,12,0,
+            16,0,16,1,1,17,0,255,218,0,8,1,1,0,0,0,
+            0,255,0,64,15,231,255,0,252,127,255,0,208,3,255,218,
+            0,8,1,1,0,1,63,0,7,255,217,
+        ];
+
+        let decoded = media_decode(&pred4).expect("pred4");
+        assert_eq!((decoded.width, decoded.height), (9, 7));
+        assert_eq!(decoded.get(5, 5), [235, 235, 235, 255]);
+        assert_eq!(decoded.get(8, 6), [86, 86, 86, 255]);
+        let decoded = media_decode(&pred7).expect("pred7");
+        assert_eq!(decoded.get(5, 5), [235, 235, 235, 255]);
+        // 💡 リスタート間隔5（区間外近傍は初期値へ戻る）
+        let decoded = media_decode(&rst5).expect("rst5");
+        assert_eq!(decoded.get(0, 4)[0], 92);
+        assert_eq!(decoded.get(12, 4)[0], 112);
+        // 💡 ポイント変換Al=2
+        let decoded = media_decode(&al2).expect("al2");
+        assert_eq!(decoded.get(8, 0)[0], 224);
+        assert_eq!(decoded.get(0, 4)[0], 208);
+        // 💡 12bitロスレス（8bitへ換算）
+        let decoded = media_decode(&p12).expect("p12");
+        assert_eq!(decoded.get(0, 0)[0], 128);
+        assert_eq!(decoded.get(8, 0)[0], 146);
+        // 💡 4:2:0標本化のロスレス
+        let decoded = media_decode(&s420).expect("s420");
+        assert_eq!((decoded.width, decoded.height), (16, 16));
+        assert!((decoded.get(0, 0)[0] as i32 - 101).abs() <= 2);
+        // 💡 12bit DCT（逐次・プログレッシブとも同じ絵）
+        for fixture in [&dct12, &prog12] {
+            let decoded = media_decode(fixture).expect("dct12");
+            assert_eq!(decoded.get(0, 0)[0], 191);
+            assert_eq!(decoded.get(8, 0)[0], 159);
+            assert_eq!(decoded.get(0, 8)[0], 64);
+            assert_eq!(decoded.get(8, 8)[0], 128);
+        }
+        // 💡 算術符号・階層型は理由付きの明示エラー
+        let arith: Vec<u8> = vec![
+            255, 216, 255, 201, 0, 11, 8, 0, 16, 0, 16, 1, 1,
+            17, 0,
+        ];
+        assert!(matches!(
+            media_decode(&arith),
+            Err(message) if message.contains("算術符号")
+        ));
+        let hier: Vec<u8> = vec![
+            255, 216, 255, 222, 0, 11, 8, 0, 16, 0, 16, 1, 1,
+            17, 0,
+        ];
+        assert!(matches!(
+            media_decode(&hier),
+            Err(message) if message.contains("階層型")
+        ));
+        // 💡 ブール符号器は復号器と対になる
+        let mut state: u64 = 0x9e37_79b9;
+        let mut writer = Vp8BoolWriter::new();
+        let mut sequence = Vec::new();
+        for _ in 0..5000 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1);
+            let prob = ((state >> 33) % 255 + 1) as u8;
+            let bit = ((state >> 40) & 1) as u32;
+            writer.put(prob, bit);
+            sequence.push((prob, bit));
+        }
+        let packed = writer.finish();
+        let mut reader = Vp8Bool::new(&packed);
+        for (prob, bit) in sequence {
+            assert_eq!(reader.get(prob), bit);
+        }
+        // 💡 写真的な絵はVP8ロッシーが選ばれ、alphaは完全一致
+        let mut photo =
+            RgbaImage::filled(128, 96, [0, 0, 0, 255]);
+        for y in 0..96 {
+            for x in 0..128 {
+                let wave = ((x as f64 / 9.0).sin()
+                    * (y as f64 / 7.0).cos()
+                    * 40.0) as i32;
+                photo.set(x as i64, y as i64, [
+                    (x * 2 + wave).clamp(0, 255) as u8,
+                    (y * 2 + 60 - wave).clamp(0, 255) as u8,
+                    ((x + y) + 80).min(255) as u8,
+                    if x < 32 { 128 } else { 255 },
+                ]);
+            }
+        }
+        let lossy = webp_encode_lossy(&photo);
+        let decoded = media_decode(&lossy).expect("vp8 decode");
+        assert_eq!((decoded.width, decoded.height), (128, 96));
+        let mut total = 0f64;
+        for (a, b) in decoded.pixels.iter().zip(photo.pixels.iter())
+        {
+            assert_eq!(a[3], b[3]);
+            for channel in 0..3 {
+                total +=
+                    (a[channel] as f64 - b[channel] as f64).abs();
+            }
+        }
+        assert!(
+            total / (128.0 * 96.0 * 3.0) < 10.0,
+            "mean {}",
+            total / (128.0 * 96.0 * 3.0)
+        );
+        let chosen = media_encode(&photo, "webp").expect("webp");
+        assert!(chosen
+            .windows(4)
+            .any(|window| window == b"VP8 "));
+        // 💡 平坦な絵はロスレスのまま完全一致する
+        let flat = RgbaImage::filled(64, 64, [200, 30, 90, 255]);
+        let chosen = media_encode(&flat, "webp").expect("webp");
+        assert!(chosen
+            .windows(4)
+            .any(|window| window == b"VP8L"));
+        let decoded = media_decode(&chosen).expect("flat decode");
+        assert_eq!(decoded.pixels, flat.pixels);
+    }
+
     // 🧪 アニメーション保持と文字描画
     #[test]
     fn media_animation_and_text() {
@@ -8392,6 +8636,57 @@ mod tests {
         assert!(dark > 200, "dark {}", dark);
         let (fitted, scale) = media_fit_text("夜凪テスト", 4, 64);
         assert!(media_text_width(&fitted) * scale <= 64);
+        // 💡 複合絵文字（ZWJ・国旗・キーキャップ・肌色・
+        // 💡 虹旗・タグ国旗）はそれぞれ1セルで描く
+        let composites = [
+            "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+            "\u{1f1ef}\u{1f1f5}",
+            "1\u{fe0f}\u{20e3}",
+            "\u{1f44d}\u{1f3fd}",
+            "\u{1f3f3}\u{fe0f}\u{200d}\u{1f308}",
+            "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\
+             \u{e006e}\u{e0067}\u{e007f}",
+        ];
+        for composite in composites {
+            assert_eq!(
+                media_text_width(composite),
+                16,
+                "{:?}",
+                composite
+            );
+            let mut canvas =
+                RgbaImage::filled(32, 32, [255, 255, 255, 255]);
+            let drawn = media_draw_text(
+                &mut canvas,
+                0,
+                0,
+                composite,
+                2,
+                [0, 0, 0],
+            );
+            assert_eq!(drawn, 32);
+            let colored = canvas
+                .pixels
+                .iter()
+                .filter(|pixel| {
+                    pixel[0] < 240
+                        || pixel[1] < 240
+                        || pixel[2] < 240
+                })
+                .count();
+            assert!(colored > 20, "{:?} {}", composite, colored);
+        }
+        assert_eq!(
+            media_text_width(&composites.join("")),
+            16 * composites.len()
+        );
+        // 💡 切り詰めでも複合絵文字を割らない
+        let (fitted, _) = media_fit_text(
+            &format!("{}夜凪", composites[0]),
+            1,
+            40,
+        );
+        assert!(fitted.starts_with(composites[0]));
     }
 
     // 🧪 メディア実ファイル・run_external・モックREST送信

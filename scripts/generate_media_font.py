@@ -6,7 +6,10 @@
 # 💡 runtimes/rust/discord/src/host_font.bin へ書く
 # 💡 収録範囲はASCII・Latin-1・半角カナ・JIS X 0208第一・
 # 💡 第二水準（記号・かな・漢字）と一部の約物、単体で描ける
-# 💡 絵文字。範囲外の文字は実行系が豆腐（□）で描く
+# 💡 絵文字に加え、絵文字フォントのGSUB合字表にある複合
+# 💡 絵文字（ZWJ連結・国旗・肌色・キーキャップ・タグ国旗等）
+# 💡 のシーケンスも末尾のSEQ1区画へ収める。範囲外の文字は
+# 💡 実行系が豆腐（□）で描く
 # 💡 使い方: python3 scripts/generate_media_font.py
 # 💡   [CJKフォントTTCパス] [絵文字フォントTTFパス]
 # 💡 Pillowが必要。生成物だけをリポジトリへ入れるため、通常の
@@ -126,6 +129,37 @@ def render_emoji(font: ImageFont.FreeTypeFont, char: str) -> bytes:
     return bytes(packed)
 
 
+def emoji_sequences(font_path: str) -> list[tuple[int, ...]]:
+    """絵文字フォントのGSUB合字表から複合絵文字の一覧を作る。"""
+    try:
+        from fontTools.ttLib import TTFont
+
+        font = TTFont(font_path)
+    except Exception:
+        return []
+    cmap = font.getBestCmap()
+    reverse: dict[str, list[int]] = {}
+    for code, name in cmap.items():
+        reverse.setdefault(name, []).append(code)
+    sequences: set[tuple[int, ...]] = set()
+    gsub = font["GSUB"].table
+    for lookup in gsub.LookupList.Lookup:
+        for subtable in lookup.SubTable:
+            ligatures = getattr(subtable, "ligatures", None)
+            if not ligatures:
+                continue
+            for first, entries in ligatures.items():
+                for entry in entries:
+                    names = [first] + list(entry.Component)
+                    if all(name in reverse for name in names):
+                        sequences.add(
+                            tuple(
+                                min(reverse[name]) for name in names
+                            )
+                        )
+    return sorted(sequences)
+
+
 def main() -> None:
     font_path = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_FONT
     emoji_path = (
@@ -171,6 +205,25 @@ def main() -> None:
         out += struct.pack("<IB", code, kind)
     for _, _, bitmap in entries:
         out += bitmap
+    # 💡 複合絵文字シーケンス（SEQ1区画: 件数、各件は長さ・
+    # 💡 コードポイント列・16x16 RGBA4444ビットマップ）
+    sequences = []
+    if emoji is not None:
+        emoji_notdef = render_emoji(emoji, "\U0010FFFF")
+        for sequence in emoji_sequences(emoji_path):
+            text = "".join(chr(code) for code in sequence)
+            bitmap = render_emoji(emoji, text)
+            if bitmap == emoji_notdef or not any(bitmap):
+                continue
+            sequences.append((sequence, bitmap))
+    out += b"SEQ1"
+    out += struct.pack("<I", len(sequences))
+    for sequence, bitmap in sequences:
+        out += struct.pack("<B", len(sequence))
+        for code in sequence:
+            out += struct.pack("<I", code)
+        out += bitmap
+    print(f"{len(sequences)} emoji sequences")
     packed = zlib.compress(bytes(out), 9)
     dest = (
         Path(__file__).resolve().parent.parent
