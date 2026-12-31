@@ -97,7 +97,7 @@ fn sqlite_check_sidecars(path: &str) -> Result<(), String> {
                 return Err(format!(
                     "SQLite store {} には未反映の{}があります。\
                      Botを停止してcheckpoint（WALを本体へ反映）\
-                     してから再実行するか、Linuxでcgo有効・\
+                     してから再実行するか、Linux/macOSでcgo有効・\
                      libsqlite3ありのビルドを使ってください。",
                     path, suffix
                 ));

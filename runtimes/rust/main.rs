@@ -1772,7 +1772,7 @@ impl Vm {
     // 💡 += 等をSQLiteの即時取引で原子的に行う
     // 💡 （Python版SqliteStore.add相当。他プロセスと競合しても
     // 💡 加減が消えない）。対象でなければNone
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn atomic_store_assign(
         &self,
         bucket: &Value,
@@ -1855,8 +1855,8 @@ impl Vm {
         }))
     }
 
-    // 💡 非Unixでは原子的な加減を使わない（通常経路へ落とす）
-    #[cfg(not(unix))]
+    // 💡 SQLiteが使えない環境では原子的な加減を使わない（通常経路へ落とす）
+    #[cfg(not(any(unix, windows)))]
     fn atomic_store_assign(
         &self,
         _bucket: &Value,
@@ -7283,7 +7283,7 @@ impl Vm {
     }
 
     // 💡 env上書きのSQLite原子更新
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn mutate_env_state_sqlite(
         &self,
         path: &Path,
@@ -7349,8 +7349,8 @@ impl Vm {
         }
     }
 
-    // 💡 非UnixではSQLite上書きを使えない旨を明示する
-    #[cfg(not(unix))]
+    // 💡 SQLiteが使えない環境ではSQLite上書きを使えない旨を明示する
+    #[cfg(not(any(unix, windows)))]
     fn mutate_env_state_sqlite(
         &self,
         _path: &Path,
@@ -11635,19 +11635,82 @@ fn load_store_path(
     load_json_store(path)
 }
 
-// 📌 SQLite（システムlibsqlite3をdlopenし、依存を増やさない）
+// 📌 SQLite（システムのlibsqlite3を動的に読み、依存を増やさない）
+// 🔐 純Rustのファイル形式writerは作らない。B-tree・freelist・
+// 🔐 WAL/journal・libsqlite3互換ロックまで再現しないと、共有
+// 🔐 storeを他プロセス（Python版等）と同時に書くときに既存DBを
+// 🔐 壊す恐れがあるため、書き込みは本物のlibsqlite3に任せる
 // 💡 表の形はPython版store.pyの_create_tablesと完全互換にする
 // 💡 （既存Python DBを開け、Rust新規DBをPython版でも開ける）
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod sqlite_ffi {
     use std::ffi::{c_char, c_int, c_void, CString};
 
-    // 💡 dlopen/dlsymの宣言
+    // 💡 dlopen/dlsymの宣言（Unix）
+    #[cfg(unix)]
     extern "C" {
         fn dlopen(filename: *const c_char, flag: c_int)
             -> *mut c_void;
         fn dlsym(handle: *mut c_void, symbol: *const c_char)
             -> *mut c_void;
+    }
+
+    // 💡 LoadLibraryA/GetProcAddressの宣言（Windows）
+    // 💡 winsqlite3.dllはWindows 10以降に標準で入っている
+    #[cfg(windows)]
+    extern "system" {
+        fn LoadLibraryA(filename: *const c_char) -> *mut c_void;
+        fn GetProcAddress(
+            handle: *mut c_void,
+            symbol: *const c_char,
+        ) -> *mut c_void;
+    }
+
+    // 💡 ライブラリを開く（OSごとの名前を順に試す）
+    unsafe fn open_library() -> *mut c_void {
+        #[cfg(unix)]
+        {
+            for name in [
+                "libsqlite3.so.0",
+                "libsqlite3.so",
+                "libsqlite3.dylib",
+            ] {
+                if let Ok(c_name) = CString::new(name) {
+                    let handle = dlopen(c_name.as_ptr(), 2);
+                    if !handle.is_null() {
+                        return handle;
+                    }
+                }
+            }
+            std::ptr::null_mut()
+        }
+        #[cfg(windows)]
+        {
+            for name in ["winsqlite3.dll", "sqlite3.dll"] {
+                if let Ok(c_name) = CString::new(name) {
+                    let handle = LoadLibraryA(c_name.as_ptr());
+                    if !handle.is_null() {
+                        return handle;
+                    }
+                }
+            }
+            std::ptr::null_mut()
+        }
+    }
+
+    // 💡 ライブラリから記号を引く
+    unsafe fn lookup(
+        handle: *mut c_void,
+        symbol: *const c_char,
+    ) -> *mut c_void {
+        #[cfg(unix)]
+        {
+            dlsym(handle, symbol)
+        }
+        #[cfg(windows)]
+        {
+            GetProcAddress(handle, symbol)
+        }
     }
 
     // 💡 sqlite3関数の型
@@ -11716,22 +11779,11 @@ mod sqlite_ffi {
     // 🔐 libsqlite3を読み込む（無ければ明示エラー）
     pub fn load() -> Result<Sqlite, String> {
         unsafe {
-            let mut handle: *mut c_void = std::ptr::null_mut();
-            for name in [
-                "libsqlite3.so.0",
-                "libsqlite3.so",
-                "libsqlite3.dylib",
-            ] {
-                if let Ok(c_name) = CString::new(name) {
-                    handle = dlopen(c_name.as_ptr(), 2);
-                    if !handle.is_null() {
-                        break;
-                    }
-                }
-            }
+            let handle = open_library();
             if handle.is_null() {
                 return Err(
-                    "SQLite storeにはシステムのlibsqlite3が必要です。\
+                    "SQLite storeにはシステムのlibsqlite3\
+                     （Windowsではwinsqlite3.dll）が必要です。\
                      JSON保存先を使うか、libsqlite3を入れてください。\
                      （黙ってJSONへは切り替えません）"
                         .to_string(),
@@ -11740,7 +11792,7 @@ mod sqlite_ffi {
             macro_rules! sym {
                 ($name:literal, $ty:ty) => {{
                     let c_name = CString::new($name).unwrap();
-                    let ptr = dlsym(handle, c_name.as_ptr());
+                    let ptr = lookup(handle, c_name.as_ptr());
                     if ptr.is_null() {
                         return Err(
                             "libsqlite3の関数を読めません。".to_string(),
@@ -11790,13 +11842,13 @@ enum SqlParam {
 }
 
 // 💡 SQLite接続（開くたびにPython版と同じ表を用意する）
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct SqliteConn {
     sqlite: sqlite_ffi::Sqlite,
     db: *mut std::ffi::c_void,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl Drop for SqliteConn {
     // 💡 接続を閉じる（WALの後始末はSQLite側に任せる）
     fn drop(&mut self) {
@@ -11807,11 +11859,15 @@ impl Drop for SqliteConn {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl SqliteConn {
     // 💡 接続を開き、Python版store.pyと同じ表と索引を用意する
     fn open(path: &Path) -> VmResult<SqliteConn> {
         use std::ffi::CString;
+        // 💡 中身のある既存DBかどうか（新規・空ファイルと分ける）
+        let existed = fs::metadata(path)
+            .map(|info| info.len() > 0)
+            .unwrap_or(false);
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 let _ = fs::create_dir_all(parent);
@@ -11838,12 +11894,22 @@ impl SqliteConn {
             ));
         }
         let conn = SqliteConn { sqlite, db };
+        conn.exec("PRAGMA busy_timeout=5000")?;
+        // 🔐 既存DBは書き込む前に整合性を確かめる。壊れていたら
+        // 🔐 表の作成やWAL化もせず、そのまま止める
+        if existed {
+            conn.integrity_check(path)?;
+        }
         // 💡 複数プロセスで同じファイルを使う前提の設定
         // 💡 （Python版と同じWAL＋busy_timeout 5秒）
         conn.exec("PRAGMA journal_mode=WAL")?;
-        conn.exec("PRAGMA busy_timeout=5000")?;
-        conn.create_tables()?;
+        // 🔐 既存DBの形を変える場合だけ、先に退避コピーを取る
+        if existed && conn.schema_needs_change()? {
+            conn.backup_before_migration(path)?;
+        }
+        conn.create_tables_in_transaction()?;
         // 💡 保存内容を他人に読まれにくくする（WAL側も含める）
+        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             for suffix in ["", "-wal", "-shm"] {
@@ -11859,6 +11925,164 @@ impl SqliteConn {
             }
         }
         Ok(conn)
+    }
+
+    // 🔐 既存DBの整合性を確かめる（壊れていたら書き込まず止める）
+    fn integrity_check(&self, path: &Path) -> VmResult<()> {
+        let rows = self
+            .query("PRAGMA integrity_check(1)", &[])
+            .map_err(|_| {
+                flow_error(format!(
+                    "SQLite store {} を読めません。ファイルが\
+                     壊れているか、SQLite形式ではありません。\
+                     上書きせずに止めるので、退避してから\
+                     再実行してください。",
+                    path.display()
+                ))
+            })?;
+        let first = rows
+            .first()
+            .and_then(|row| row.first().cloned().flatten())
+            .unwrap_or_default();
+        if first == "ok" {
+            return Ok(());
+        }
+        fail(format!(
+            "SQLite store {} の整合性検査に失敗しました: {}。\
+             上書きせずに止めるので、ファイルを退避してから\
+             再実行してください。",
+            path.display(),
+            first
+        ))
+    }
+
+    // 💡 既存DBの形を変える必要があるか（表・列・索引の不足）
+    fn schema_needs_change(&self) -> VmResult<bool> {
+        let wanted: [(&str, &[&str]); 4] = [
+            (
+                "sabalang_store",
+                &["scope", "scope_id", "field", "value", "updated_at"],
+            ),
+            (
+                "sabalang_shared_schema",
+                &["scope", "field", "type_name", "default_value"],
+            ),
+            (
+                "sabalang_history",
+                &[
+                    "id",
+                    "name",
+                    "guild_id",
+                    "member_id",
+                    "data",
+                    "created_at",
+                ],
+            ),
+            (
+                "sabalang_reminders",
+                &[
+                    "id",
+                    "name",
+                    "due_at",
+                    "guild_id",
+                    "channel_id",
+                    "member_id",
+                    "guild_name",
+                    "channel_name",
+                    "member_name",
+                    "payload",
+                    "status",
+                    "created_at",
+                ],
+            ),
+        ];
+        for (table, columns) in wanted {
+            let existing = self.table_columns(table)?;
+            if existing.is_empty()
+                || columns.iter().any(|name| {
+                    !existing.iter().any(|saved| saved == name)
+                })
+            {
+                return Ok(true);
+            }
+        }
+        let indexes = self.query(
+            "SELECT name FROM sqlite_master WHERE type='index'",
+            &[],
+        )?;
+        let names: Vec<String> = indexes
+            .iter()
+            .filter_map(|row| row.first().cloned().flatten())
+            .collect();
+        Ok(!names
+            .iter()
+            .any(|name| name == "sabalang_history_lookup")
+            || !names
+                .iter()
+                .any(|name| name == "sabalang_reminders_due"))
+    }
+
+    // 🔐 形を変える前に退避コピーを取る（VACUUM INTO・上書きなし）
+    fn backup_before_migration(
+        &self,
+        path: &Path,
+    ) -> VmResult<()> {
+        let secs = now_seconds().floor() as i64;
+        let days = secs.div_euclid(86400);
+        let rest = secs.rem_euclid(86400);
+        let (year, month, day) = civil_from_days(days);
+        let stamp = format!(
+            "{:04}{:02}{:02}-{:02}{:02}{:02}",
+            year,
+            month,
+            day,
+            rest / 3600,
+            (rest % 3600) / 60,
+            rest % 60
+        );
+        let mut dest = format!("{}.bak-{}", path.display(), stamp);
+        let mut counter = 2;
+        while fs::metadata(&dest).is_ok() {
+            dest = format!(
+                "{}.bak-{}-{}",
+                path.display(),
+                stamp,
+                counter
+            );
+            counter += 1;
+        }
+        // 💡 パスは文字列リテラルとして埋め込むため引用符を逃がす
+        let escaped = dest.replace('\'', "''");
+        self.exec(&format!("VACUUM INTO '{}'", escaped))
+            .map_err(|_| {
+                flow_error(format!(
+                    "SQLite store {} の退避コピー {} を作れません。\
+                     形を変えずに止めます。",
+                    path.display(),
+                    dest
+                ))
+            })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(
+                &dest,
+                fs::Permissions::from_mode(0o600),
+            );
+        }
+        Ok(())
+    }
+
+    // 💡 表の用意は1つの取引で行う（途中失敗で半端な形を残さない）
+    fn create_tables_in_transaction(&self) -> VmResult<()> {
+        self.exec("BEGIN IMMEDIATE")?;
+        match self.create_tables() {
+            Ok(()) => self.exec("COMMIT"),
+            Err(flow) => {
+                let _ = self.exec("ROLLBACK");
+                Err(flow)
+            }
+        }
     }
 
     // 💡 Python版_create_tablesと完全互換の表を作る
@@ -12265,14 +12489,14 @@ impl SqliteConn {
 
 // 💡 接続はプロセス内で使い回す（項目ごとの開閉とDDL競合を避ける）
 // 💡 読み書きは都度行うので他プロセスの変更はそのまま見える
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 thread_local! {
     static SQLITE_CONNS: RefCell<HashMap<PathBuf, Rc<SqliteConn>>> =
         RefCell::new(HashMap::new());
 }
 
 // 💡 キャッシュ済み接続を返す（無ければ開いて表を用意する）
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn sqlite_conn(path: &Path) -> VmResult<Rc<SqliteConn>> {
     if let Some(conn) = SQLITE_CONNS.with(|conns| {
         conns.borrow().get(path).cloned()
@@ -12289,13 +12513,13 @@ fn sqlite_conn(path: &Path) -> VmResult<Rc<SqliteConn>> {
 }
 
 // 💡 SQLite保存先の表を用意する（起動時確認）
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn sqlite_prepare(path: &Path) -> VmResult<()> {
     sqlite_conn(path).map(|_| ())
 }
 
 // 💡 store項目を1件読む（Python版get相当）
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn sqlite_get_row(
     path: &Path,
     scope: &str,
@@ -12329,7 +12553,7 @@ fn sqlite_get_row(
 }
 
 // 💡 store項目を1件書く（Python版set相当）
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn sqlite_set_row(
     path: &Path,
     scope: &str,
@@ -12355,7 +12579,7 @@ fn sqlite_set_row(
 }
 
 // 💡 store項目を1件消す（Python版delete相当）
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn sqlite_delete_row(
     path: &Path,
     scope: &str,
@@ -12376,7 +12600,7 @@ fn sqlite_delete_row(
 }
 
 // 💡 保存済み項目を列挙する（Python版entries相当）
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn sqlite_entries(
     path: &Path,
     scope: &str,
@@ -12408,7 +12632,7 @@ fn sqlite_entries(
 
 // 💡 共有storeの定義を登録し、食い違いを弾く
 // 💡 （Python版register_shared_schema相当。登録と検査は同じ取引）
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn sqlite_register_shared_schema(
     ir: &Value,
     path: &Path,
@@ -12556,7 +12780,7 @@ fn sqlite_register_shared_schema(
 }
 
 // 💡 履歴へ追記して間引く（Python版append_history相当）
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn sqlite_append_history(
     path: &Path,
     name: &str,
@@ -12621,7 +12845,7 @@ fn sqlite_append_history(
 }
 
 // 💡 履歴を新しい順に読む（Python版list_history相当）
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn sqlite_list_history(
     path: &Path,
     name: &str,
@@ -12683,7 +12907,7 @@ fn sqlite_list_history(
 }
 
 // 💡 履歴の件数を数える（Python版count_history相当）
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn sqlite_count_history(
     path: &Path,
     name: &str,
@@ -12711,7 +12935,7 @@ fn sqlite_count_history(
 }
 
 // 💡 リマインダー行をレコードへそろえる
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn reminder_row_record(row: &[Option<String>]) -> Value {
     let text = |index: usize| -> String {
         row.get(index).cloned().flatten().unwrap_or_default()
@@ -12745,7 +12969,7 @@ fn reminder_row_record(row: &[Option<String>]) -> Value {
 }
 
 // 💡 未実行リマインダーを読む（Python版list_reminders相当）
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn sqlite_list_reminders(path: &Path) -> VmResult<Vec<Value>> {
     let conn = sqlite_conn(path)?;
     let rows = conn.query(
@@ -12759,7 +12983,7 @@ fn sqlite_list_reminders(path: &Path) -> VmResult<Vec<Value>> {
 }
 
 // 💡 リマインダーを1件入れる（Python版schedule_reminder相当）
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn sqlite_insert_reminder(
     path: &Path,
     row: &Value,
@@ -12792,7 +13016,7 @@ fn sqlite_insert_reminder(
 }
 
 // 💡 リマインダーを取り消す（Python版cancel_reminder相当）
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn sqlite_cancel_reminder(
     path: &Path,
     reminder_id: &str,
@@ -12820,7 +13044,7 @@ fn sqlite_cancel_reminder(
 }
 
 // 💡 実行済みリマインダーを落とす（未実行の分だけ）
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn sqlite_finish_reminders(
     path: &Path,
     ids: &[String],
@@ -12841,25 +13065,36 @@ fn sqlite_finish_reminders(
             Err(_) => SqlParam::Text(id.clone()),
         })
         .collect();
-    conn.execute(
-        &format!(
-            "UPDATE sabalang_reminders SET status='done' \
-             WHERE status='pending' AND id IN ({})",
-            placeholders
-        ),
-        &params,
-    )?;
-    // 💡 古い実行済み・取消済みは掃除する（Python版claim相当）
-    conn.execute(
-        "DELETE FROM sabalang_reminders \
-         WHERE status!='pending' AND due_at<?",
-        &[SqlParam::Real(now_seconds() - 7.0 * 86400.0)],
-    )?;
-    Ok(())
+    // 💡 完了付けと掃除は1つの取引で行う
+    conn.exec("BEGIN IMMEDIATE")?;
+    let inner = (|| -> VmResult<()> {
+        conn.execute(
+            &format!(
+                "UPDATE sabalang_reminders SET status='done' \
+                 WHERE status='pending' AND id IN ({})",
+                placeholders
+            ),
+            &params,
+        )?;
+        // 💡 古い実行済み・取消済みは掃除する（Python版claim相当）
+        conn.execute(
+            "DELETE FROM sabalang_reminders \
+             WHERE status!='pending' AND due_at<?",
+            &[SqlParam::Real(now_seconds() - 7.0 * 86400.0)],
+        )?;
+        Ok(())
+    })();
+    match inner {
+        Ok(()) => conn.exec("COMMIT"),
+        Err(flow) => {
+            let _ = conn.exec("ROLLBACK");
+            Err(flow)
+        }
+    }
 }
 
 // 💡 期限切れを落とす（Python版drop_overdue_reminders相当）
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn sqlite_drop_overdue_reminders(
     path: &Path,
     now: f64,
@@ -12873,8 +13108,8 @@ fn sqlite_drop_overdue_reminders(
     Ok(())
 }
 
-// 💡 非UnixではSQLiteを使えない旨を明示する
-#[cfg(not(unix))]
+// 💡 SQLiteが使えない環境ではSQLiteを使えない旨を明示する
+#[cfg(not(any(unix, windows)))]
 fn sqlite_unavailable<T>() -> VmResult<T> {
     fail(
         "SQLite storeはこのビルドでは使えません。JSON保存先を\
@@ -12883,14 +13118,14 @@ fn sqlite_unavailable<T>() -> VmResult<T> {
     )
 }
 
-// 💡 非Unix向けの受け口（表の用意）
-#[cfg(not(unix))]
+// 💡 SQLiteが使えない環境向けの受け口（表の用意）
+#[cfg(not(any(unix, windows)))]
 fn sqlite_prepare(_path: &Path) -> VmResult<()> {
     sqlite_unavailable()
 }
 
-// 💡 非Unix向けの受け口（項目の読み取り）
-#[cfg(not(unix))]
+// 💡 SQLiteが使えない環境向けの受け口（項目の読み取り）
+#[cfg(not(any(unix, windows)))]
 fn sqlite_get_row(
     _path: &Path,
     _scope: &str,
@@ -12900,8 +13135,8 @@ fn sqlite_get_row(
     sqlite_unavailable()
 }
 
-// 💡 非Unix向けの受け口（項目の書き込み）
-#[cfg(not(unix))]
+// 💡 SQLiteが使えない環境向けの受け口（項目の書き込み）
+#[cfg(not(any(unix, windows)))]
 fn sqlite_set_row(
     _path: &Path,
     _scope: &str,
@@ -12912,8 +13147,8 @@ fn sqlite_set_row(
     sqlite_unavailable()
 }
 
-// 💡 非Unix向けの受け口（項目の削除）
-#[cfg(not(unix))]
+// 💡 SQLiteが使えない環境向けの受け口（項目の削除）
+#[cfg(not(any(unix, windows)))]
 fn sqlite_delete_row(
     _path: &Path,
     _scope: &str,
@@ -12923,8 +13158,8 @@ fn sqlite_delete_row(
     sqlite_unavailable()
 }
 
-// 💡 非Unix向けの受け口（項目の列挙）
-#[cfg(not(unix))]
+// 💡 SQLiteが使えない環境向けの受け口（項目の列挙）
+#[cfg(not(any(unix, windows)))]
 fn sqlite_entries(
     _path: &Path,
     _scope: &str,
@@ -12933,8 +13168,8 @@ fn sqlite_entries(
     sqlite_unavailable()
 }
 
-// 💡 非Unix向けの受け口（共有定義の登録）
-#[cfg(not(unix))]
+// 💡 SQLiteが使えない環境向けの受け口（共有定義の登録）
+#[cfg(not(any(unix, windows)))]
 fn sqlite_register_shared_schema(
     _ir: &Value,
     _path: &Path,
@@ -12942,8 +13177,8 @@ fn sqlite_register_shared_schema(
     sqlite_unavailable()
 }
 
-// 💡 非Unix向けの受け口（履歴の追記）
-#[cfg(not(unix))]
+// 💡 SQLiteが使えない環境向けの受け口（履歴の追記）
+#[cfg(not(any(unix, windows)))]
 fn sqlite_append_history(
     _path: &Path,
     _name: &str,
@@ -12956,8 +13191,8 @@ fn sqlite_append_history(
     sqlite_unavailable()
 }
 
-// 💡 非Unix向けの受け口（履歴の読み取り）
-#[cfg(not(unix))]
+// 💡 SQLiteが使えない環境向けの受け口（履歴の読み取り）
+#[cfg(not(any(unix, windows)))]
 fn sqlite_list_history(
     _path: &Path,
     _name: &str,
@@ -12968,8 +13203,8 @@ fn sqlite_list_history(
     sqlite_unavailable()
 }
 
-// 💡 非Unix向けの受け口（履歴の件数）
-#[cfg(not(unix))]
+// 💡 SQLiteが使えない環境向けの受け口（履歴の件数）
+#[cfg(not(any(unix, windows)))]
 fn sqlite_count_history(
     _path: &Path,
     _name: &str,
@@ -12979,14 +13214,14 @@ fn sqlite_count_history(
     sqlite_unavailable()
 }
 
-// 💡 非Unix向けの受け口（リマインダーの読み取り）
-#[cfg(not(unix))]
+// 💡 SQLiteが使えない環境向けの受け口（リマインダーの読み取り）
+#[cfg(not(any(unix, windows)))]
 fn sqlite_list_reminders(_path: &Path) -> VmResult<Vec<Value>> {
     sqlite_unavailable()
 }
 
-// 💡 非Unix向けの受け口（リマインダーの追加）
-#[cfg(not(unix))]
+// 💡 SQLiteが使えない環境向けの受け口（リマインダーの追加）
+#[cfg(not(any(unix, windows)))]
 fn sqlite_insert_reminder(
     _path: &Path,
     _row: &Value,
@@ -12994,8 +13229,8 @@ fn sqlite_insert_reminder(
     sqlite_unavailable()
 }
 
-// 💡 非Unix向けの受け口（リマインダーの取消）
-#[cfg(not(unix))]
+// 💡 SQLiteが使えない環境向けの受け口（リマインダーの取消）
+#[cfg(not(any(unix, windows)))]
 fn sqlite_cancel_reminder(
     _path: &Path,
     _reminder_id: &str,
@@ -13005,8 +13240,8 @@ fn sqlite_cancel_reminder(
     sqlite_unavailable()
 }
 
-// 💡 非Unix向けの受け口（リマインダーの完了）
-#[cfg(not(unix))]
+// 💡 SQLiteが使えない環境向けの受け口（リマインダーの完了）
+#[cfg(not(any(unix, windows)))]
 fn sqlite_finish_reminders(
     _path: &Path,
     _ids: &[String],
@@ -13014,8 +13249,8 @@ fn sqlite_finish_reminders(
     sqlite_unavailable()
 }
 
-// 💡 非Unix向けの受け口（期限切れの破棄）
-#[cfg(not(unix))]
+// 💡 SQLiteが使えない環境向けの受け口（期限切れの破棄）
+#[cfg(not(any(unix, windows)))]
 fn sqlite_drop_overdue_reminders(
     _path: &Path,
     _now: f64,
@@ -14510,5 +14745,157 @@ mod numjson_tests {
             "{\"rate\":1,\"volume\":0,\
              \"items\":[2,1e-7,null,null]}"
         );
+    }
+}
+
+// 📌 SQLite書き込みの安全策テスト
+#[cfg(all(test, any(unix, windows)))]
+mod sqlite_safety_tests {
+    use super::*;
+
+    // 🧪 一時フォルダを作る（libsqlite3が無い環境ではNone）
+    fn temp_dir(name: &str) -> Option<PathBuf> {
+        if sqlite_ffi::load().is_err() {
+            return None;
+        }
+        let dir = env::temp_dir().join(format!(
+            "saba-rust-sqlite-safety-{}-{}",
+            name,
+            process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Some(dir)
+    }
+
+    // 🧪 退避コピーの一覧
+    fn backups(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .filter(|path| {
+                path.to_string_lossy().contains(".bak-")
+            })
+            .collect()
+    }
+
+    // 🧪 壊れた既存DBは上書きせず明示エラーになること
+    #[test]
+    fn corrupt_db_is_rejected_unchanged() {
+        let Some(dir) = temp_dir("corrupt") else {
+            return;
+        };
+        let path = dir.join("store.db");
+        let garbage = b"not a sqlite database at all".to_vec();
+        fs::write(&path, &garbage).unwrap();
+        assert!(SqliteConn::open(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), garbage);
+        assert!(backups(&dir).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 🧪 形を変える前に退避コピーを取り、既存行を残すこと
+    #[test]
+    fn migration_takes_backup_and_keeps_rows() {
+        let Some(dir) = temp_dir("migrate") else {
+            return;
+        };
+        let path = dir.join("store.db");
+        {
+            let conn = SqliteConn::open(&path).unwrap();
+            // 🧪 新規作成では退避コピーを作らない
+            assert!(backups(&dir).is_empty());
+            conn.execute(
+                "INSERT INTO sabalang_store \
+                 (scope, scope_id, field, value) \
+                 VALUES ('global', 'global', 'count', '3')",
+                &[],
+            )
+            .unwrap();
+            // 🧪 旧版の形（updated_atなし）を再現する
+            conn.exec(
+                "ALTER TABLE sabalang_store \
+                 DROP COLUMN updated_at",
+            )
+            .unwrap();
+        }
+        let conn = SqliteConn::open(&path).unwrap();
+        assert_eq!(backups(&dir).len(), 1);
+        let rows = conn
+            .query(
+                "SELECT value FROM sabalang_store \
+                 WHERE scope='global' AND field='count'",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            rows[0][0].clone().unwrap_or_default(),
+            "3"
+        );
+        assert!(conn
+            .table_columns("sabalang_store")
+            .unwrap()
+            .iter()
+            .any(|name| name == "updated_at"));
+        drop(conn);
+        // 🧪 形がそろった後は退避コピーを増やさない
+        let conn = SqliteConn::open(&path).unwrap();
+        drop(conn);
+        assert_eq!(backups(&dir).len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 🧪 store・履歴・リマインダーの往復
+    #[test]
+    fn store_history_reminder_round_trip() {
+        let Some(dir) = temp_dir("roundtrip") else {
+            return;
+        };
+        let path = dir.join("store.db");
+        sqlite_set_row(
+            &path,
+            "global",
+            "global",
+            "greeting",
+            &Value::Str("こんにちは".to_string()),
+        )
+        .unwrap();
+        let loaded =
+            sqlite_get_row(&path, "global", "global", "greeting")
+                .unwrap()
+                .unwrap();
+        assert!(matches!(&loaded, Value::Str(text) if text == "こんにちは"));
+        let data = Value::object(vec![(
+            "text".to_string(),
+            Value::Str("メモ".to_string()),
+        )]);
+        sqlite_append_history(
+            &path,
+            "notes",
+            "guild-1",
+            "member-1",
+            &data,
+            10,
+            "2026-12-31T00:00:00+00:00",
+        )
+        .unwrap();
+        let history = sqlite_list_history(
+            &path,
+            "notes",
+            "guild-1",
+            None,
+            10,
+        )
+        .unwrap();
+        assert_eq!(history.len(), 1);
+        let row = Value::object(vec![
+            ("name".to_string(), Value::Str("wake".to_string())),
+            ("due_at".to_string(), Value::Num(9999999999.0)),
+        ]);
+        let id = sqlite_insert_reminder(&path, &row).unwrap();
+        assert_eq!(sqlite_list_reminders(&path).unwrap().len(), 1);
+        sqlite_finish_reminders(&path, &[id]).unwrap();
+        assert!(sqlite_list_reminders(&path).unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

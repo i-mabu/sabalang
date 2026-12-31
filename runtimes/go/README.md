@@ -17,9 +17,10 @@ examples全件でPython版とIRがバイト一致すること、エラー文面�
 Goモジュール依存は追加しません（`go.mod` に依存なし）。
 Discord Gateway（WebSocket over TLS、RFC6455クライアントを
 自前実装）とREST APIは標準ライブラリで完結します。
-SQLite storeへの書き込みだけは、Linux・cgo有効時に
-システムのlibsqlite3.so.0をcgoで使います（新規モジュール
-依存なし）。単体バイナリ（cgo無効）・非Linuxでは、既存の
+SQLite storeへの書き込みだけは、Linux/macOS・cgo有効時に
+システムのlibsqlite3（Linuxはlibsqlite3.so.0、macOSは
+libsqlite3.dylib）をcgo経由でdlopenして使います（新規
+モジュール依存なし）。単体バイナリ（cgo無効）・Windows等では、既存の
 SQLite storeは純Goの読み取り専用パーサ（ヘッダ・表B-tree・
 overflowページ・レコード解析）で読めますが、書き込みは
 明示エラーとなり、JSONへ黙って切り替えません。既存DBを
@@ -30,8 +31,14 @@ JSON storeへ移行してください。純Goの書き込み互換は実装し�
 同時に書く場合のlibsqlite3互換ロックと取引まで再現しない
 と、同じファイルにある履歴・reminder・共有スキーマを壊す
 恐れがあるためです。SQLiteへ書き込み続けたい場合は、
-Linuxでcgo有効・libsqlite3ありのビルド（下記）かPython版を
-使ってください。
+Linux/macOSでcgo有効・libsqlite3ありのビルド（下記）、
+Rust単体バイナリ（Windowsではwinsqlite3.dllを使う）か
+Python版を使ってください。書き込み経路では、既存DBを開く
+ときに `PRAGMA integrity_check` で整合性を確かめ、壊れて
+いれば上書きせず明示エラーで止めます。表・列・索引を足す
+など既存DBの形を変える場合だけ、先に `VACUUM INTO` で
+`<DB>.bak-YYYYMMDD-HHMMSS` へ退避コピーを取り、表の用意と
+保存は取引（BEGIN IMMEDIATE〜COMMIT）で行います。
 
 ## 💡 使い方
 
@@ -68,7 +75,7 @@ CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o saba .
 `--field` / `--id-column` / `--value-column` /
 `--overwrite` / `--dry-run` 対応、移行元SQLiteは
 読み取り専用で開きます）。保存先はSQLiteのため、
-書き込みにはLinux・cgo有効・libsqlite3ありのビルドが
+書き込みにはLinux/macOS・cgo有効・libsqlite3ありのビルドが
 必要です（`--dry-run` の検査と件数表示はJSON / CSV
 移行元ならどのビルドでも使えます）。
 
@@ -117,10 +124,12 @@ SABA_IR_STORE_PATH=store.json SABA_SHARED_STORE_PATH=shared.json \
   UTF-16やWITHOUT ROWIDのDB、壊れたDBは明示エラーに
   なります。
 
-SQLiteへ書き込み続ける場合は、Linuxでcgo有効のビルドを
-使います。libsqlite3はdlopenで読むため、開発パッケージ
-（libsqlite3-dev等）は不要で、実行環境にlibsqlite3.so.0が
-あれば動きます。ビルドにはgccが必要です。
+SQLiteへ書き込み続ける場合は、Linux/macOSでcgo有効の
+ビルドを使います。libsqlite3はdlopenで読むため、開発
+パッケージ（libsqlite3-dev等）は不要で、実行環境に
+libsqlite3.so.0（macOSはlibsqlite3.dylib）があれば
+動きます。ビルドにはgcc（macOSはXcode Command Line
+Tools）が必要です。
 
 ```bash
 cd runtimes/go
@@ -354,8 +363,8 @@ Go実行系でもこの前提は変わりません。
   サイドカーが無い環境では音声操作はエラーになります
   （黙って成功にはなりません）。文脈のvoice.connected等の
   状態反映は未対応です。
-- SQLiteへの書き込みはLinux・cgo・システムlibsqlite3.so.0が
-  必要です。読み取りとJSON storeへの移行は純Goで担います
+- SQLiteへの書き込みはLinux/macOS・cgo・システムの
+  libsqlite3が必要です。読み取りとJSON storeへの移行は純Goで担います
   （書き込み互換を入れない理由は冒頭の説明を見てください）。
   履歴・reminder・共有スキーマの移行は未対応です。
 - 音声サイドカーのDAVE（MLSによるE2EE）は未実装です。

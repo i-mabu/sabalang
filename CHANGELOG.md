@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+- 💾 SQLite storeの書き込みを安全化し、対応OSを広げた。
+  Rust単体バイナリはWindowsでも `winsqlite3.dll` を動的に
+  読み込んでSQLiteへ書けるようになり（Linux/macOSは従来どおり
+  システムのlibsqlite3）、Go版のcgoビルドはmacOS
+  （libsqlite3.dylib）でも書き込めるようになった。既存DBは
+  書き込む前に `PRAGMA integrity_check` で整合性を確かめ、
+  壊れていれば上書きせず明示エラーで止める。表・列・索引を
+  足すなど既存DBの形を変える場合だけ、先に `VACUUM INTO` で
+  `<DB>.bak-YYYYMMDD-HHMMSS` へ退避コピーを取り、表の用意と
+  保存・履歴追記・リマインダー完了は取引で行う。純Go/Rustの
+  SQLiteファイル形式writerは、B-tree・freelist・
+  WAL/journal・libsqlite3互換ロックまで再現しないと共有
+  storeを他プロセスと同時に書くときに既存DBを壊す恐れが
+  あるため、意図的に実装せず、書き込みは本物のlibsqlite3に
+  任せる（読み取りとJSON storeへの移行は純Go/Rustのまま）
+
 - 🔊 Rust単体バイナリの音声サイドカーへ音声トランスポートを
   配線し、DAVE必須の通話へも参加できるようにした。本体
   Gateway（op4・VOICE_STATE/SERVER_UPDATE・再接続）、音声

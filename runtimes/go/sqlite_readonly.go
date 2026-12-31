@@ -50,7 +50,7 @@ func sqliteCheckSidecars(path string) error {
 			return fmt.Errorf(
 				"SQLite store %s には未反映の%sがあります。"+
 					"Botを停止してcheckpoint（WALを本体へ反映）"+
-					"してから再実行するか、Linuxでcgo有効・"+
+					"してから再実行するか、Linux/macOSでcgo有効・"+
 					"libsqlite3ありのビルドを使ってください。",
 				path, suffix)
 		}
