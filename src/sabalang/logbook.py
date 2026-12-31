@@ -6,7 +6,6 @@ SABA_LOG_FORMAT / SABA_LOG_FILE で上書きできる。トークンら
 しき文字列と認証情報は出力前に伏せる。
 """
 
-import json
 import logging
 import os
 import re
@@ -14,6 +13,8 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
+
+from .numfmt import canonical_json_dumps
 
 # 📌 レベルと形式
 LOG_LEVELS = ("debug", "info", "warn", "error")
@@ -82,7 +83,8 @@ class _JsonFormatter(logging.Formatter):
         extra = getattr(record, "saba_extra", None)
         if isinstance(extra, dict) and extra:
             payload.update(extra)
-        return json.dumps(payload, ensure_ascii=False)
+        # 💡 数値は正準表記（1.0は1、指数はJSと同じ形）
+        return canonical_json_dumps(payload)
 
 
 def configure_logging(

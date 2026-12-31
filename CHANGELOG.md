@@ -29,6 +29,22 @@
   JSONでは `null`。IRファイル自体は従来表記を保ち生成IRの
   バイト一致は変わらない。`scripts/dry_run_parity.py` は
   数値表記を吸収せず生JSONテキストで厳密比較する
+- 🔢 数値表記の残差も統一した。内部プロトコル
+  （音声サイドカーHTTP・VOICEVOX `audio_query` 再送・
+  TTSコマンドの `{rate}`・LSP・JSONログ）とHTTP数値
+  ヘッダー・クエリ値、Java／C#実行系の `to_text`・JSON
+  書き出し、Rust版Discord payload
+  （serde_json経由で `1e-6` / `1e+20` へずれていた分）も
+  正準表記にした。Go版dry-runはIR・store・HTTP応答JSONの
+  辞書キー順を保つようになり、Python／Rustとキー順まで
+  一致する（parity確認も生テキスト厳密比較へ変更）。
+  Sabaの数値は全実行系でIEEE 754倍精度とし、
+  `9007199254740991`（`2^53 - 1`）を超える整数は実行値に
+  なるときに最も近い倍精度へ丸める（Python版の任意精度整数
+  保持を解消。大きなIDは文字列で持つ）。IRファイル自体は
+  バイト一致優先で従来表記を保ち、import-store／
+  migrate-storeのファイル移行中とLSPリクエストIDは
+  整数表記を正確に保つ（実行値として読むと丸める）
 - 🔐 Rust単体バイナリへDAVE（Discord音声E2EE）のコアを実装した。
   MLS 1.0 ciphersuite 2（P-256 ECDH/ECDSA・AES-128-GCM・
   SHA-256、HPKE、TreeKEM、external_senders・Add/Remove提案・

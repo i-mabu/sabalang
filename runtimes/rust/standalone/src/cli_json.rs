@@ -1,6 +1,7 @@
 // 📌 CLI用JSON値（順序と数値表記を保つ）
 // 💡 migrate-store / import-store / lsp / voice-sidecar で使う
-// 💡 数値は原文のまま保持し、大きな整数の精度を落とさない
+// 💡 数値は原文のまま保持し、移行では大きな整数の精度を落とさない
+// 💡 書き出しは用途別に正準表記（to_canonical_*）と原文保持を使い分ける
 
 #[derive(Clone, Debug, PartialEq)]
 enum JVal {
@@ -202,13 +203,6 @@ impl JVal {
         }
     }
 
-    // 💡 1行JSON（GoのmarshalJSONValueと同じ詰めた形）
-    fn to_compact(&self) -> String {
-        let mut out = String::new();
-        self.write_json(&mut out, None, 0, false);
-        out
-    }
-
     // 💡 数値を正準表記にした1行JSON（store保存用）
     fn to_canonical_compact(&self) -> String {
         let mut out = String::new();
@@ -220,13 +214,6 @@ impl JVal {
     fn to_indent(&self) -> String {
         let mut out = String::new();
         self.write_json(&mut out, Some(2), 0, false);
-        out
-    }
-
-    // 💡 Python json.dumps既定（区切り ", " と ": "）
-    fn to_py_text(&self) -> String {
-        let mut out = String::new();
-        self.write_py_json(&mut out, false);
         out
     }
 

@@ -4,7 +4,6 @@ package main
 import (
 	"context"
 	"crypto/tls"
-	"encoding/json"
 	"fmt"
 	"io"
 	"math"
@@ -526,8 +525,7 @@ func (vm *VM) liveHTTP(method, rawURL string,
 		if strings.Contains(contentType, "json") ||
 			strings.HasPrefix(trimmed, "{") ||
 			strings.HasPrefix(trimmed, "[") {
-			var decoded interface{}
-			if json.Unmarshal(data, &decoded) == nil {
+			if decoded, err := decodeOrderedJSON(data); err == nil {
 				jsonValue = wrapLists(decoded)
 			}
 		}

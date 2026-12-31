@@ -1166,9 +1166,11 @@ internal sealed partial class Vm
     {
         (string baseUrl, string token) = VoiceSidecarConfig(stmt);
         string url = baseUrl + path;
+        JsonNode? payloadNode = payload == null
+            ? null : Util.ToJson(payload);
         string json = payload == null ? ""
-            : Util.ToJson(payload)?.ToJsonString(JsonOptions())
-                ?? "{}";
+            : payloadNode == null ? "{}"
+            : Util.CanonicalJsonText(payloadNode);
         VoiceSidecarResponse response;
         try
         {
@@ -2418,7 +2420,7 @@ internal sealed partial class Vm
             JsonNode? node = Util.ToJson(json!);
             string text = node == null
                 ? "null"
-                : node.ToJsonString(JsonOptions());
+                : Util.CanonicalJsonText(node);
             plan.Body = Encoding.UTF8.GetBytes(text);
             if (!plan.Headers.ContainsKey("Content-Type"))
             {
@@ -3833,7 +3835,7 @@ internal static class SqliteStore
         JsonNode? node = Util.ToJson(value);
         return node == null
             ? "null"
-            : node.ToJsonString(Vm.JsonOptions());
+            : Util.CanonicalJsonText(node);
     }
 
     private static void SetPermissions(string path)

@@ -19,6 +19,7 @@
 // 💡 envはbot宣言のallowにある非秘密名だけ、httpはallow/allow_localの
 // 💡 許可先だけへ送る。dry-runでは実環境・実通信を読まない。
 import java.io.ByteArrayOutputStream;
+import java.math.BigDecimal;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -321,11 +322,8 @@ public class SabaVm {
             return ((Boolean) value).booleanValue() ? "true" : "false";
         }
         if (value instanceof Number) {
-            double d = ((Number) value).doubleValue();
-            if (d == Math.rint(d) && Math.abs(d) < 1e15) {
-                return Long.toString((long) d);
-            }
-            return Double.toString(d);
+            return canonicalNumberText(
+                ((Number) value).doubleValue());
         }
         if (value instanceof String) {
             return (String) value;
@@ -345,6 +343,171 @@ public class SabaVm {
             return b.toString();
         }
         return "[object Object]";
+    }
+
+    // 💡 数値の正準表記（JavaScript String(number) と同じ形）
+    // 💡 1.0は1、-0は0、指数表記は絶対値が1e21以上か
+    // 💡 0でなく1e-6未満のときだけ使う
+    // 💡 Double.toStringの数字列は最短でない場合があるため
+    // 💡 （最小の非正規数は4.9E-324）短い候補から順に
+    // 💡 往復できるものを探し、最も近い候補を選ぶ
+    static String canonicalNumberText(double d) {
+        if (Double.isNaN(d)) {
+            return "NaN";
+        }
+        if (Double.isInfinite(d)) {
+            return d > 0 ? "Infinity" : "-Infinity";
+        }
+        if (d == 0) {
+            return "0";
+        }
+        String sign = d < 0 ? "-" : "";
+        double abs = Math.abs(d);
+        String text = Double.toString(abs);
+        int expPart = 0;
+        int eIndex = text.indexOf('E');
+        if (eIndex >= 0) {
+            expPart = Integer.parseInt(text.substring(eIndex + 1));
+            text = text.substring(0, eIndex);
+        }
+        int dot = text.indexOf('.');
+        String digits;
+        int point;
+        if (dot >= 0) {
+            digits = text.substring(0, dot)
+                + text.substring(dot + 1);
+            point = dot + expPart;
+        } else {
+            digits = text;
+            point = text.length() + expPart;
+        }
+        int lead = 0;
+        while (lead < digits.length() - 1
+                && digits.charAt(lead) == '0') {
+            lead += 1;
+        }
+        if (lead > 0) {
+            digits = digits.substring(lead);
+            point -= lead;
+        }
+        int trail = digits.length();
+        while (trail > 1 && digits.charAt(trail - 1) == '0') {
+            trail -= 1;
+        }
+        digits = digits.substring(0, trail);
+        // 💡 短い数字列から順に、往復できる候補を探す
+        String chosen = digits;
+        int chosenPoint = point;
+        for (int len = 1; len <= digits.length(); len++) {
+            String rounded = roundDigits(digits, len);
+            String best = null;
+            int bestPoint = point;
+            BigDecimal bestDiff = null;
+            for (int delta = -1; delta <= 1; delta++) {
+                String cand = shiftDigits(rounded, delta);
+                if (cand == null) {
+                    continue;
+                }
+                int candPoint = point;
+                String candDigits = cand;
+                if (candDigits.length() > len) {
+                    // 💡 999+1=1000 のような繰り上がり
+                    candDigits = candDigits.substring(0, len);
+                    candPoint += 1;
+                }
+                if (candDigits.charAt(0) == '0') {
+                    continue;
+                }
+                double parsed = Double.parseDouble(
+                    candDigits + "E" + (candPoint - len));
+                if (parsed != abs) {
+                    continue;
+                }
+                BigDecimal value = new BigDecimal(candDigits)
+                    .scaleByPowerOfTen(candPoint - len);
+                BigDecimal diff = value
+                    .subtract(new BigDecimal(abs)).abs();
+                boolean better = best == null
+                    || diff.compareTo(bestDiff) < 0
+                    || (diff.compareTo(bestDiff) == 0
+                        && (candDigits.charAt(len - 1) - '0') % 2 == 0
+                        && (best.charAt(len - 1) - '0') % 2 != 0);
+                if (better) {
+                    best = candDigits;
+                    bestPoint = candPoint;
+                    bestDiff = diff;
+                }
+            }
+            if (best != null) {
+                chosen = best;
+                chosenPoint = bestPoint;
+                break;
+            }
+        }
+        int count = chosen.length();
+        int exponent = chosenPoint - 1;
+        if (count <= chosenPoint && chosenPoint <= 21) {
+            return sign + chosen
+                + "0".repeat(chosenPoint - count);
+        }
+        if (0 < chosenPoint && chosenPoint <= 21) {
+            return sign + chosen.substring(0, chosenPoint)
+                + "." + chosen.substring(chosenPoint);
+        }
+        if (-6 < chosenPoint && chosenPoint <= 0) {
+            return sign + "0." + "0".repeat(-chosenPoint)
+                + chosen;
+        }
+        String mantissa = count > 1
+            ? chosen.charAt(0) + "." + chosen.substring(1)
+            : chosen;
+        return sign + mantissa + "e"
+            + (exponent >= 0 ? "+" : "-")
+            + Math.abs(exponent);
+    }
+
+    // 💡 数字列を指定桁へ丸める（次の桁が5以上なら繰り上げ）
+    private static String roundDigits(String digits, int len) {
+        if (digits.length() <= len) {
+            return digits;
+        }
+        String head = digits.substring(0, len);
+        if (digits.charAt(len) >= '5') {
+            String shifted = shiftDigits(head, 1);
+            return shifted == null ? head : shifted;
+        }
+        return head;
+    }
+
+    // 💡 数字列へ -1 / 0 / +1 する（0以下になる場合はnull）
+    private static String shiftDigits(String digits, int delta) {
+        if (delta == 0) {
+            return digits;
+        }
+        char[] chars = digits.toCharArray();
+        int i = chars.length - 1;
+        if (delta > 0) {
+            while (i >= 0 && chars[i] == '9') {
+                chars[i] = '0';
+                i -= 1;
+            }
+            if (i < 0) {
+                return "1" + new String(chars);
+            }
+            chars[i] += 1;
+            return new String(chars);
+        }
+        while (i >= 0 && chars[i] == '0') {
+            chars[i] = '9';
+            i -= 1;
+        }
+        if (i < 0) {
+            return null;
+        }
+        chars[i] -= 1;
+        String result = new String(chars);
+        return result.charAt(0) == '0' && result.length() > 1
+            ? null : result;
     }
 
     static boolean truthy(Object value) {
@@ -5184,11 +5347,9 @@ public class SabaVm {
                 ? "True" : "False";
         }
         if (value instanceof Number) {
-            double d = ((Number) value).doubleValue();
-            if (d == Math.rint(d) && Math.abs(d) < 1e15) {
-                return Long.toString((long) d) + ".0";
-            }
-            return Double.toString(d);
+            // 💡 数値は正準表記（HTTPヘッダー・クエリ等）
+            return canonicalNumberText(
+                ((Number) value).doubleValue());
         }
         return toText(value);
     }
@@ -7411,10 +7572,8 @@ public class SabaVm {
                 double d = ((Number) value).doubleValue();
                 if (Double.isNaN(d) || Double.isInfinite(d)) {
                     b.append("null");
-                } else if (d == Math.rint(d) && Math.abs(d) < 1e15) {
-                    b.append(Long.toString((long) d));
                 } else {
-                    b.append(Double.toString(d));
+                    b.append(canonicalNumberText(d));
                 }
             } else if (value instanceof String) {
                 writeString(b, (String) value);

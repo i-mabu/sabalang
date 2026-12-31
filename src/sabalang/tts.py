@@ -22,6 +22,7 @@ from typing import Any, Mapping
 
 from .errors import SabaError
 from .extras import split_command
+from .numfmt import canonical_json_dumps, canonical_number_text
 
 # 💡 合成結果の上限。暴走したエンジンから守る
 _MAX_AUDIO_BYTES = 20 * 1024 * 1024
@@ -165,7 +166,8 @@ class TextToSpeech:
         synthesis_query = urllib.parse.urlencode({"speaker": speaker})
         audio = self._request_bytes(
             f"{self.url}/synthesis?{synthesis_query}",
-            data=json.dumps(audio_query).encode("utf-8"),
+            # 💡 数値は正準表記（audio_queryの再送でも意味は同じ）
+            data=canonical_json_dumps(audio_query).encode("utf-8"),
             content_type="application/json")
         return self._write_temp(audio)
 
@@ -235,7 +237,8 @@ class TextToSpeech:
             "{text}": text,
             "{output}": str(output),
             "{speaker}": str(speaker),
-            "{rate}": str(rate),
+            # 💡 数値は正準表記（他実行系の{rate}と同じ）
+            "{rate}": canonical_number_text(rate),
         }
         # 💡 シェルを使わず、文章は1つの引数として渡す
         command = []

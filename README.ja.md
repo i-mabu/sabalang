@@ -3388,11 +3388,21 @@ reminder・history、Embed／ボタン／選択メニュー／投票／
 小数点を付けず（`1.0` は `1`）、`-0` は `0`、指数表記は
 絶対値が `1e21` 以上か `1e-6` 未満のときだけ使います
 （例: `1e+21`、`1.5e-7`。`0.00001` は固定表記）。
-対象は `to_text`、dry-runアクションのJSON、store・履歴・
-セッション・reminderの保存値、HTTPの `json` 本文、
-Discordへのpayloadです。IRファイル自体は従来表記
-（`1.0` は `1.0` のまま）を保ち、生成IRのバイト一致を
-壊しません。
+対象は `to_text`、dry-runアクションのJSON（辞書のキー順も
+含む）、store・履歴・セッション・reminderの保存値、HTTPの
+`json` 本文と数値のヘッダー・クエリ値、Discordへのpayload、
+音声サイドカーHTTP、LSP、JSONログで、Python・Node.js・
+TypeScript・Go・C#・Java・Rustの全実行系に適用します。
+Sabaの数値は全実行系でIEEE 754倍精度です。
+`9007199254740991`（`2^53 - 1`）を超える整数は、実行値に
+なるときに最も近い倍精度へ丸めます（例:
+`9007199254740993` は `9007199254740992`）。DiscordのID等の
+大きな整数は文字列で持ってください。IRファイル自体は
+従来表記（`1.0` は `1.0` のまま）を保ち、生成IRの
+バイト一致を壊しません。import-store／migrate-storeは
+ファイル移行の間だけ保存済み整数の表記を保ちます（Sabaの
+数値として読むと上記のとおり丸めます）。LSPのリクエストIDも
+正確な値を保ちます。
 
 ```bash
 saba compile examples/ir-bot.saba --out ir-bot.ir.json

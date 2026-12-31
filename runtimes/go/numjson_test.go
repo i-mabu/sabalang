@@ -2,6 +2,7 @@
 package main
 
 import (
+	"encoding/json"
 	"math"
 	"testing"
 )
@@ -75,4 +76,81 @@ func mapValueForImport() interface{} {
 	dict.set("score", 2.0)
 	dict.set("tiny", 1e-7)
 	return dict
+}
+
+// 🧪 サイドカーHTTPのJSONは区切り従来どおりで数値は正準表記
+func TestSidecarCanonicalJSONText(t *testing.T) {
+	value := newOrdered(
+		"rate", 1.0,
+		"tiny", 1e-7,
+		"big", json.Number("9007199254740993"),
+		"query", newOrdered("speedScale", json.Number("1.0")),
+	)
+	expected := `{"rate": 1, "tiny": 1e-7, ` +
+		`"big": 9007199254740993, "query": {"speedScale": 1}}`
+	if got := sidecarJSONText(value); got != expected {
+		t.Errorf("sidecarJSONText = %s, want %s", got, expected)
+	}
+}
+
+// 🧪 IRのoptions等のキー順を保ちdry-runを他実行系とそろえる
+func TestParseIRPreservesKeyOrder(t *testing.T) {
+	ir, err := parseIR([]byte(`{
+		"format": "sabalang-ir", "version": 5,
+		"bot": {"name": "t"},
+		"handlers": [{
+			"event": "ready",
+			"body": [{
+				"kind": "create_role",
+				"options": {
+					"name": "メンバー",
+					"color": "#5865F2",
+					"hoist": true
+				}
+			}]
+		}],
+		"commands": [], "command_groups": [], "stores": [],
+		"schedules": [], "modals": [], "context_menus": [],
+		"prefix_commands": [], "reminders": [],
+		"histories": [], "functions": []
+	}`))
+	if err != nil {
+		t.Fatalf("parseIRエラー: %v", err)
+	}
+	handler := ir.Handlers[0]
+	body := list(handler, "body")
+	stmt := obj(body[0])
+	options := stmt["options"]
+	keys, _ := objectKeys(options)
+	expected := []string{"name", "color", "hoist"}
+	if len(keys) != len(expected) {
+		t.Fatalf("optionsキー = %v, want %v", keys, expected)
+	}
+	for i, key := range expected {
+		if keys[i] != key {
+			t.Errorf("optionsキー[%d] = %q, want %q",
+				i, keys[i], key)
+		}
+	}
+	summary, err := marshalJSONValue(hostSummary(options))
+	if err != nil {
+		t.Fatalf("JSON化エラー: %v", err)
+	}
+	want := `{"name":"メンバー","color":"#5865F2","hoist":true}`
+	if string(summary) != want {
+		t.Errorf("hostSummary = %s, want %s", summary, want)
+	}
+}
+
+// 🧪 store/HTTP等のJSON読込でもキー順を保つ
+func TestDecodeOrderedJSONKeyOrder(t *testing.T) {
+	value, err := decodeOrderedJSON(
+		[]byte(`{"deny":["attach_files"],"allow":[1.0]}`))
+	if err != nil {
+		t.Fatalf("decodeOrderedJSONエラー: %v", err)
+	}
+	keys, _ := objectKeys(value)
+	if len(keys) != 2 || keys[0] != "deny" || keys[1] != "allow" {
+		t.Errorf("キー順 = %v, want [deny allow]", keys)
+	}
 }

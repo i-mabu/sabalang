@@ -23,7 +23,9 @@ from .env_config import (effective_env_list, empty_env_override,
                          parse_env_list)
 from .http_client import perform_request, validate_url
 from .ir import IR_FORMAT, IR_VERSION, SUPPORTED_IR_VERSIONS
-from .numfmt import canonical_json_dumps, canonical_number_text
+from .numfmt import (
+    canonical_json_dumps, canonical_json_loads,
+    canonical_number_text, normalize_number)
 from .voice_spec import (
     VOICE_ACTIONS,
     VOICE_BUILTINS,
@@ -69,7 +71,7 @@ def to_text(value: Any) -> str:
         return "false"
     # 💡 数値は正準表記にする（1.0は1、指数はJSと同じ形）
     if isinstance(value, (int, float)):
-        return canonical_number_text(value)
+        return canonical_number_text(normalize_number(value))
     # 💡 リスト・レコードは他実行系（JSのString()）と同じ表記にする
     if isinstance(value, list):
         return ",".join(
@@ -207,7 +209,7 @@ class IrVm:
             self.store_data = self._load_sqlite(store_path)
         elif store_path and Path(store_path).exists():
             try:
-                loaded = json.loads(
+                loaded = canonical_json_loads(
                     Path(store_path).read_text(encoding="utf-8"))
             except (OSError, ValueError) as exc:
                 raise SabaError(
@@ -226,8 +228,9 @@ class IrVm:
                 shared_store_path):
             self.shared_data = self._load_sqlite(shared_store_path)
         elif shared_store_path and Path(shared_store_path).exists():
-            loaded = json.loads(Path(shared_store_path).read_text(
-                encoding="utf-8"))
+            loaded = canonical_json_loads(
+                Path(shared_store_path).read_text(
+                    encoding="utf-8"))
             if isinstance(loaded, dict):
                 self.shared_data = loaded
 
@@ -1378,16 +1381,21 @@ class IrVm:
             return value
         base = 0 if current is None else current
         if assign_op == "+=":
-            return base + value
+            return normalize_number(base + value)
         if assign_op == "-=":
-            return base - value
+            return normalize_number(base - value)
         if assign_op == "*=":
-            return base * value
+            return normalize_number(base * value)
         if assign_op == "/=":
-            return base / value
+            return normalize_number(base / value)
         raise SabaError(f"代入演算子に対応していません: {assign_op}", 1)
 
+    # 💡 実行値は倍精度へそろえる（大きな整数は丸める）
     def _expr(self, expr: dict, scope: dict[str, Any]) -> Any:
+        return normalize_number(self._expr_inner(expr, scope))
+
+    def _expr_inner(self, expr: dict,
+                    scope: dict[str, Any]) -> Any:
         kind = expr["kind"]
         if kind == "message_effect":
             self._stmt(expr["stmt"], scope)

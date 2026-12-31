@@ -8,11 +8,9 @@
 
 Go/RustバイナリはIRファイルと --dry-run を受けてアクション列の
 JSONを標準出力へ出すもの（runtimes/go・runtimes/rust/main.rs）。
-数値表記も含めて厳密に比較する（正準表記では 1.0 は 1、
-指数表記はJSと同じ形になる）。数値は原文トークンのまま
-比べるため 1 と 1.0 は不一致になる。辞書のキー順だけは
-比べない（Go実行系はIRのoptions等をmapで持ちキー順が
-変わるため）。
+数値表記も辞書のキー順も含めて生テキストで厳密に比較する
+（正準表記では 1.0 は 1、指数表記はJSと同じ形になる。
+1 と 1.0、キー順の違いはどちらも不一致になる）。
 """
 
 import argparse
@@ -30,29 +28,6 @@ from sabalang.ir import compile_program  # noqa: E402
 from sabalang.ir_vm import IrVm  # noqa: E402
 from sabalang.loader import load_program  # noqa: E402
 from sabalang.numfmt import canonical_json_dumps  # noqa: E402
-
-
-# 💡 数値トークンを原文のまま保持する入れ物
-class RawNumber(str):
-    pass
-
-
-# 💡 比較用に整える（数値は原文トークン、辞書はキー順を無視）
-def normalize(value):
-    if isinstance(value, RawNumber):
-        return ("number", str(value))
-    if isinstance(value, dict):
-        return ("dict", tuple(sorted(
-            (key, normalize(item)) for key, item in value.items())))
-    if isinstance(value, list):
-        return ("list", tuple(normalize(item) for item in value))
-    return value
-
-
-# 💡 JSONを数値トークン保持で読む
-def loads_raw(text):
-    return json.loads(text, parse_int=RawNumber,
-                      parse_float=RawNumber)
 
 
 # 💡 最初に食い違う場所を短く示す（生テキストの差分位置）
@@ -75,7 +50,7 @@ def run_binary(binary, ir_path):
                       f"{proc.stderr.strip()[:400]}")
     text = proc.stdout.strip()
     try:
-        loads_raw(text)
+        json.loads(text)
     except json.JSONDecodeError as exc:
         return None, f"JSONでない出力: {exc}"
     return text, ""
@@ -131,8 +106,7 @@ def main():
                                ("go", go_text)):
                 if text is None or rust_text is None:
                     continue
-                if normalize(loads_raw(text)) != normalize(
-                        loads_raw(rust_text)):
+                if text != rust_text:
                     problems.append(
                         f"{name}!=rust "
                         + first_text_diff(text, rust_text))

@@ -21,32 +21,12 @@ mod program;
 include!("../../main.rs");
 
 // 📌 JSON変換（VMのValueとserde_jsonの間）
-// 💡 VMの値をserde_jsonへ
-fn to_serde(value: &Value) -> serde_json::Value {
-    match value {
-        Value::Null => serde_json::Value::Null,
-        Value::Bool(flag) => serde_json::Value::Bool(*flag),
-        Value::Num(number) => {
-            // 💡 数値は正準表記で渡す（1.0は1、有限でなければnull）
-            if number.is_finite() {
-                serde_json::from_str(&format_number(*number))
-                    .unwrap_or(serde_json::Value::Null)
-            } else {
-                serde_json::Value::Null
-            }
-        }
-        Value::Str(text) => serde_json::Value::String(text.clone()),
-        Value::List(_) => serde_json::Value::Array(
-            value.items().iter().map(to_serde).collect(),
-        ),
-        Value::Object(_) => {
-            let mut map = serde_json::Map::new();
-            for (key, item) in value.entries() {
-                map.insert(key, to_serde(&item));
-            }
-            serde_json::Value::Object(map)
-        }
-    }
+// 💡 VMの値を正準表記のJSON文字列へ（1.0は1、-0は0、
+// 💡 指数表記はJSと同じ形、有限でなければnull）
+// 💡 serde_jsonの数値表示は1e-6や1e+20で正準表記とずれるため、
+// 💡 VM自前の書き出し（to_json）を使う
+fn canonical_json_text(value: &Value) -> String {
+    to_json(value).unwrap_or_else(|_| "null".to_string())
 }
 
 // 💡 serde_jsonの値をVMの値へ（数値はf64、IDは文字列のまま）
@@ -590,7 +570,7 @@ impl Rest {
         body: Option<&Value>,
     ) -> Result<Value, String> {
         let url = format!("{}{}", self.base, path);
-        let payload = body.map(|value| to_serde(value).to_string());
+        let payload = body.map(|value| canonical_json_text(value));
         for attempt in 0..3 {
             // 💡 ureqはボディ有無で型が分かれるため分岐する
             macro_rules! send_request {
@@ -3937,7 +3917,7 @@ impl Bot {
             ),
         ]);
         if sender
-            .send(to_serde(&payload).to_string())
+            .send(canonical_json_text(&payload))
             .is_ok()
         {
             self.chunk_requested.insert(guild_id);
@@ -5762,7 +5742,7 @@ fn gateway_once(
             10 => {
                 let payload = identify_payload(bot, token, session);
                 if outbound_tx
-                    .send(to_serde(&payload).to_string())
+                    .send(canonical_json_text(&payload))
                     .is_err()
                 {
                     break Ok(true);
@@ -6157,6 +6137,24 @@ mod tests {
             ("text", text_value("やあ")),
             ("payload", obj(payload)),
         ])
+    }
+
+    // 🧪 Discord payloadの数値は正準表記
+    // 💡 serde_json経由だと1e-6や1e+20へずれるため自前で書く
+    #[test]
+    fn canonical_json_text_numbers() {
+        let value = obj(vec![
+            ("tiny", Value::Num(0.000001)),
+            ("big", Value::Num(1e20)),
+            ("huge", Value::Num(1e21)),
+            ("rate", Value::Num(1.0)),
+            ("bad", Value::Num(f64::NAN)),
+        ]);
+        assert_eq!(
+            canonical_json_text(&value),
+            "{\"tiny\":0.000001,\"big\":100000000000000000000,\
+             \"huge\":1e+21,\"rate\":1,\"bad\":null}"
+        );
     }
 
     #[test]
@@ -7880,7 +7878,7 @@ mod tests {
         );
         assert!(body.get("content").is_none());
         assert!(body.get("embeds").is_none());
-        let json = to_serde(&body).to_string();
+        let json = canonical_json_text(&body);
         for needle in [
             "\"type\":17",
             "\"type\":10",

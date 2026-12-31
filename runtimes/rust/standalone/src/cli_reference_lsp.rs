@@ -764,7 +764,8 @@ struct LanguageServer<R: io::BufRead, W: io::Write> {
 impl<R: io::BufRead, W: io::Write> LanguageServer<R, W> {
     // 💡 1件送る
     fn send(&mut self, payload: &JVal) {
-        let body = payload.to_compact();
+        // 💡 数値は正準表記（診断の位置等は整数のまま）
+        let body = payload.to_canonical_compact();
         let _ = write!(
             self.writer,
             "Content-Length: {}\r\n\r\n{}",

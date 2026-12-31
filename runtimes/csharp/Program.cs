@@ -270,8 +270,8 @@ internal static class Util
             case ValueKind.Number:
                 if (!double.IsFinite(value.Number))
                 {
-                    throw new SabaException(
-                        "計算結果が大きすぎるため書き出せません。");
+                    // 💡 JSONではnull（他実行系と同じ）
+                    return null;
                 }
                 if (value.Number == Math.Truncate(value.Number) &&
                     Math.Abs(value.Number) <= 9007199254740991.0)
@@ -353,37 +353,225 @@ internal static class Util
         return ToText(value, depth);
     }
 
-    // 💡 数値の文字列化（整数は小数点を付けない）
+    // 💡 数値の正準表記（JavaScript String(number) と同じ形）
+    // 💡 1.0は1、-0は0、指数表記は絶対値が1e21以上か
+    // 💡 0でなく1e-6未満のときだけ使う
     public static string NumberToText(double number)
     {
-        if (!double.IsFinite(number))
+        if (double.IsNaN(number))
         {
-            throw new SabaException(
-                "計算結果が大きすぎるため文字列にできません。");
+            return "NaN";
         }
-        if (number == Math.Truncate(number) &&
-            Math.Abs(number) < 1e21)
+        if (double.IsInfinity(number))
         {
-            return number.ToString("F0", CultureInfo.InvariantCulture);
+            return number > 0 ? "Infinity" : "-Infinity";
         }
-        string text = number.ToString(CultureInfo.InvariantCulture);
+        if (number == 0)
+        {
+            return "0";
+        }
+        string sign = number < 0 ? "-" : "";
+        string text = Math.Abs(number)
+            .ToString(CultureInfo.InvariantCulture);
+        int expPart = 0;
         int eIndex = text.IndexOf('E');
         if (eIndex >= 0)
         {
-            string mantissa = text.Substring(0, eIndex);
-            string rawExponent = text.Substring(eIndex + 1);
-            bool negative = rawExponent.StartsWith(
-                "-", StringComparison.Ordinal);
-            string exponent = rawExponent
-                .TrimStart('+', '-').TrimStart('0');
-            if (exponent.Length == 0)
-            {
-                exponent = "0";
-            }
-            text = mantissa + "e" + (negative ? "-" : "") +
-                exponent;
+            expPart = int.Parse(
+                text.Substring(eIndex + 1),
+                CultureInfo.InvariantCulture);
+            text = text.Substring(0, eIndex);
         }
-        return text;
+        int dot = text.IndexOf('.');
+        string digits;
+        int point;
+        if (dot >= 0)
+        {
+            digits = text.Substring(0, dot) +
+                text.Substring(dot + 1);
+            point = dot + expPart;
+        }
+        else
+        {
+            digits = text;
+            point = text.Length + expPart;
+        }
+        int lead = 0;
+        while (lead < digits.Length - 1 && digits[lead] == '0')
+        {
+            lead += 1;
+        }
+        if (lead > 0)
+        {
+            digits = digits.Substring(lead);
+            point -= lead;
+        }
+        int trail = digits.Length;
+        while (trail > 1 && digits[trail - 1] == '0')
+        {
+            trail -= 1;
+        }
+        digits = digits.Substring(0, trail);
+        int count = digits.Length;
+        int exponent = point - 1;
+        if (count <= point && point <= 21)
+        {
+            return sign + digits +
+                new string('0', point - count);
+        }
+        if (0 < point && point <= 21)
+        {
+            return sign + digits.Substring(0, point) + "." +
+                digits.Substring(point);
+        }
+        if (-6 < point && point <= 0)
+        {
+            return sign + "0." + new string('0', -point) +
+                digits;
+        }
+        string mantissa = count > 1
+            ? digits[0] + "." + digits.Substring(1)
+            : digits;
+        return sign + mantissa + "e" +
+            (exponent >= 0 ? "+" : "-") + Math.Abs(exponent)
+                .ToString(CultureInfo.InvariantCulture);
+    }
+
+    // 💡 JSONを数値の正準表記で書き出す（キー順はそのまま）
+    // 💡 整数のJsonNodeは原文のまま、有限でない数値はnull
+    public static string CanonicalJsonText(JsonNode? node)
+    {
+        StringBuilder builder = new StringBuilder();
+        WriteCanonicalJson(builder, node);
+        return builder.ToString();
+    }
+
+    // 💡 正準表記のJSONを書き足す
+    private static void WriteCanonicalJson(
+        StringBuilder builder, JsonNode? node)
+    {
+        switch (node)
+        {
+            case null:
+                builder.Append("null");
+                return;
+            case JsonObject obj:
+                builder.Append('{');
+                bool firstField = true;
+                foreach (KeyValuePair<string, JsonNode?> field
+                    in obj)
+                {
+                    if (!firstField)
+                    {
+                        builder.Append(',');
+                    }
+                    firstField = false;
+                    builder.Append(JsonSerializer.Serialize(
+                        field.Key, Vm.JsonOptions()));
+                    builder.Append(':');
+                    WriteCanonicalJson(builder, field.Value);
+                }
+                builder.Append('}');
+                return;
+            case JsonArray array:
+                builder.Append('[');
+                bool firstItem = true;
+                foreach (JsonNode? item in array)
+                {
+                    if (!firstItem)
+                    {
+                        builder.Append(',');
+                    }
+                    firstItem = false;
+                    WriteCanonicalJson(builder, item);
+                }
+                builder.Append(']');
+                return;
+            case JsonValue value:
+                WriteCanonicalJsonValue(builder, value);
+                return;
+            default:
+                builder.Append("null");
+                return;
+        }
+    }
+
+    // 💡 JSONの単一値を正準表記で書き出す
+    private static void WriteCanonicalJsonValue(
+        StringBuilder builder, JsonValue value)
+    {
+        if (value.TryGetValue<JsonElement>(out JsonElement element))
+        {
+            switch (element.ValueKind)
+            {
+                case JsonValueKind.Number:
+                    if (element.TryGetInt64(out long integer))
+                    {
+                        builder.Append(integer.ToString(
+                            CultureInfo.InvariantCulture));
+                    }
+                    else if (element.TryGetUInt64(
+                        out ulong unsigned))
+                    {
+                        builder.Append(unsigned.ToString(
+                            CultureInfo.InvariantCulture));
+                    }
+                    else
+                    {
+                        builder.Append(NumberToText(
+                            element.GetDouble()));
+                    }
+                    return;
+                case JsonValueKind.String:
+                    builder.Append(JsonSerializer.Serialize(
+                        element.GetString(), Vm.JsonOptions()));
+                    return;
+                case JsonValueKind.True:
+                    builder.Append("true");
+                    return;
+                case JsonValueKind.False:
+                    builder.Append("false");
+                    return;
+                default:
+                    builder.Append("null");
+                    return;
+            }
+        }
+        if (value.TryGetValue<string>(out string? text))
+        {
+            builder.Append(JsonSerializer.Serialize(
+                text, Vm.JsonOptions()));
+        }
+        else if (value.TryGetValue<bool>(out bool flag))
+        {
+            builder.Append(flag ? "true" : "false");
+        }
+        else if (value.TryGetValue<long>(out long integer) &&
+            value.GetValueKind() == JsonValueKind.Number &&
+            IsIntegralNode(value))
+        {
+            builder.Append(integer.ToString(
+                CultureInfo.InvariantCulture));
+        }
+        else if (value.TryGetValue<double>(out double number))
+        {
+            builder.Append(double.IsFinite(number)
+                ? NumberToText(number)
+                : "null");
+        }
+        else
+        {
+            builder.Append("null");
+        }
+    }
+
+    // 💡 JsonValueが整数として作られたかどうか
+    // 💡 小数で作られた1.0を整数と取り違えないための判定
+    private static bool IsIntegralNode(JsonValue value)
+    {
+        string raw = value.ToJsonString();
+        return raw.IndexOf('.') < 0 &&
+            raw.IndexOf('E') < 0 && raw.IndexOf('e') < 0;
     }
 
     // 💡 条件として真かどうか
@@ -1151,7 +1339,7 @@ internal sealed partial class Vm
             JsonNode? json = Util.ToJson(data);
             string text = json == null
                 ? "{}"
-                : json.ToJsonString(JsonOptions());
+                : Util.CanonicalJsonText(json);
             File.WriteAllText(tmpPath, text, new UTF8Encoding(false));
             if (!OperatingSystem.IsWindows())
             {
@@ -3477,7 +3665,7 @@ internal static partial class Program
             }
             // 💡 標準出力はUTF-8のJSON1行に固定する
             Console.Out.Write(
-                output.ToJsonString(Vm.JsonOptions()) + "\n");
+                Util.CanonicalJsonText(output) + "\n");
             return 0;
         }
         catch (SabaException ex)

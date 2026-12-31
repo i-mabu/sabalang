@@ -18,6 +18,7 @@ from .checker import check_program
 from .errors import SabaError
 from .formatter import format_source
 from .loader import parse_tagged
+from .numfmt import canonical_json_dumps
 from .reference import format_entry, reference_entries, search_reference
 
 _WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -142,7 +143,8 @@ class LanguageServer:
 
     # 📌 1件送る
     def _send(self, payload: dict[str, Any]) -> None:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        # 💡 数値は正準表記（診断の位置等は整数のまま）
+        body = canonical_json_dumps(payload).encode("utf-8")
         self.writer.write(
             f"Content-Length: {len(body)}\r\n\r\n".encode("ascii"))
         self.writer.write(body)

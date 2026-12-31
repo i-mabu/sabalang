@@ -1770,7 +1770,7 @@ impl Rest {
         headers: &[(&str, &str)],
     ) -> Result<Value, String> {
         let url = format!("{}{}", self.base, path);
-        let payload = body.map(|value| to_serde(value).to_string());
+        let payload = body.map(|value| canonical_json_text(value));
         for attempt in 0..3 {
             macro_rules! send_req {
                 ($builder:expr) => {{
@@ -1955,7 +1955,7 @@ impl Rest {
              name=\"payload_json\"\r\nContent-Type: \
              application/json\r\n\r\n",
         );
-        push(&mut data, &to_serde(body).to_string());
+        push(&mut data, &canonical_json_text(body));
         push(&mut data, "\r\n");
         for (index, (filename, bytes)) in files.iter().enumerate() {
             push(&mut data, &format!("--{}\r\n", boundary));
@@ -5823,7 +5823,7 @@ fn action_call_live(
             let sender = state.borrow().presence_tx.clone();
             match sender {
                 Some(sender) => sender
-                    .send(to_serde(&packet).to_string())
+                    .send(canonical_json_text(&packet))
                     .map_err(|_| {
                         "Gatewayへ接続していないためpresenceを変更できません。"
                             .to_string()

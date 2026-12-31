@@ -1094,10 +1094,21 @@ integral values have no decimal point (`1.0` is written `1`),
 `-0` is `0`, and exponent notation is used only for magnitudes
 of `1e21` or more, or below `1e-6` (for example `1e+21` and
 `1.5e-7`, while `0.00001` stays in fixed notation). This applies
-to `to_text`, dry-run action JSON, store/history/session/reminder
-saved values, HTTP `json` bodies, and Discord payloads. The IR
-file itself keeps its existing notation (`1.0` stays `1.0`) so
-generated IR remains byte-identical across compilers.
+to `to_text`, dry-run action JSON (including dictionary key
+order), store/history/session/reminder saved values, HTTP `json`
+bodies and numeric header/query values, Discord payloads, the
+voice sidecar HTTP protocol, LSP messages, and JSON logs, in
+every runtime (Python, Node.js, TypeScript, Go, C#, Java, and
+Rust). Saba numbers are IEEE 754 binary64 in every runtime:
+integers beyond `9007199254740991` (`2^53 - 1`) round to the
+nearest binary64 value when they become execution values (for
+example `9007199254740993` becomes `9007199254740992`), so keep
+Discord IDs and similar large integers as strings. The IR file
+itself keeps its existing notation (`1.0` stays `1.0`) so
+generated IR remains byte-identical across compilers, and
+import-store/migrate-store keep the saved integer text while
+transferring files (reading such a value as a Saba number rounds
+it as above). LSP request IDs are also kept exact.
 
 ```bash
 saba compile examples/ir-bot.saba --out ir-bot.ir.json

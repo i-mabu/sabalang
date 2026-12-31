@@ -47,7 +47,8 @@ from .env_config import (
     resolve_owner_ids,
 )
 from .errors import SabaError
-from .numfmt import canonical_json_dumps, canonical_number_text
+from .numfmt import (
+    canonical_json_dumps, canonical_number_text, normalize_number)
 from .media import (
     MAX_ATTACHMENT_SIZE,
     SEND_EXTENSIONS,
@@ -102,7 +103,7 @@ def to_text(value: Any) -> str:
     if value is None:
         return ""
     if isinstance(value, (int, float)):
-        return canonical_number_text(value)
+        return canonical_number_text(normalize_number(value))
     mention = getattr(value, "mention", None)
     if isinstance(mention, str) and mention:
         return mention
@@ -1867,11 +1868,11 @@ class Runtime:
             if isinstance(current, str):
                 return current + to_text(value)
             if self._is_number(current) and self._is_number(value):
-                return current + value
+                return normalize_number(current + value)
             raise self.error(
                 "+= の両側は数値か文字列にしてください。", line)
         if self._is_number(current) and self._is_number(value):
-            return current - value
+            return normalize_number(current - value)
         raise self.error("-= の両側は数値にしてください。", line)
 
     async def _purge_options(self, option_exprs: dict[str, Any],
@@ -2885,7 +2886,12 @@ class Runtime:
         return outcome
 
     # 📌 式の評価
+    # 💡 実行値は倍精度へそろえる（大きな整数は丸める）
     async def eval_expr(self, expr: Any) -> Any:
+        return normalize_number(
+            await self._eval_expr_inner(expr))
+
+    async def _eval_expr_inner(self, expr: Any) -> Any:
         if type(expr) is ast.Literal:
             return expr.value
         filename = getattr(expr, "filename", None)

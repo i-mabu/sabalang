@@ -169,6 +169,38 @@ public static class Program
     // 🧪 制限判定を一通り確かめる
     public static int Main()
     {
+        // 🧪 数値の正準表記（他実行系と同じベクタ）
+        (double, string)[] numVectors =
+        {
+            (1.0, "1"), (-0.0, "0"), (0.5, "0.5"),
+            (0.0001, "0.0001"), (0.00001, "0.00001"),
+            (0.000001, "0.000001"), (1e-7, "1e-7"),
+            (1.5e-7, "1.5e-7"), (-1.5e-7, "-1.5e-7"),
+            (123456789.123, "123456789.123"),
+            (1e15, "1000000000000000"),
+            (1e16, "10000000000000000"),
+            (1e20, "100000000000000000000"),
+            (1e21, "1e+21"), (1.23e21, "1.23e+21"),
+            (5e-324, "5e-324"),
+            (0.1 + 0.2, "0.30000000000000004"),
+            (double.NaN, "NaN"),
+            (double.PositiveInfinity, "Infinity"),
+            (double.NegativeInfinity, "-Infinity"),
+        };
+        foreach ((double value, string expected) in numVectors)
+        {
+            Check(Util.NumberToText(value) == expected,
+                "数値表記: " + value);
+            Check(Util.ToText(Value.FromNumber(value)) == expected,
+                "ToText数値表記: " + value);
+        }
+        Value numRecord = Value.NewRecord();
+        numRecord.Set("rate", Value.FromNumber(1.0));
+        numRecord.Set("tiny", Value.FromNumber(0.000001));
+        numRecord.Set("bad", Value.FromNumber(double.NaN));
+        Check(Util.CanonicalJsonText(Util.ToJson(numRecord)) ==
+            "{\"rate\":1,\"tiny\":0.000001,\"bad\":null}",
+            "JSON数値表記");
         Value ir = Json(
             "{\"bot\":{\"owner_ids\":[\"111111111111111111\"]," +
             "\"owner_env\":\"SABA_TEST_OWNER_IDS\"}}");

@@ -1364,8 +1364,9 @@ fn serve_sidecar_connection(
         }
     }
     if content_length > SIDECAR_MAX_BODY {
+        // 💡 数値は正準表記（1.0は1、指数はJSと同じ形）
         let body = error_body("音声サイドカーへの要求が大きすぎます。")
-            .to_py_text();
+            .to_canonical_py_text();
         let _ = stream.write_all(
             format!(
                 "HTTP/1.1 413 Payload Too Large\r\n\
@@ -1389,7 +1390,7 @@ fn serve_sidecar_connection(
     body.truncate(content_length);
     let (status, payload) =
         service.handle(&method, &target, &authorization, &body);
-    let text = payload.to_py_text();
+    let text = payload.to_canonical_py_text();
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
