@@ -709,6 +709,7 @@ export const VOICE_ACTIONS = [
   "join_voice", "leave_voice", "play", "speak",
   "pause_playback", "resume_playback", "stop_playback",
   "start_recording", "stop_recording",
+  "start_video", "stop_video",
 ];
 export const VOICE_BUILTINS = [
   "tts_speakers", "transcribe_file", "delete_recording",
@@ -725,9 +726,12 @@ const VOICE_OPTION_ORDER = {
     "consent_notice", "notice_channel_id", "max_seconds",
     "language", "transcribe", "keep_recording"],
   stop_recording: ["transcribe", "keep_recording"],
+  start_video: ["loop"],
+  stop_video: [],
 };
 const AUDIO_EXTENSIONS = [
   ".mp3", ".wav", ".ogg", ".opus", ".m4a", ".flac", ".webm"];
+const VIDEO_EXTENSIONS = [".mp4", ".mov", ".webm", ".mkv"];
 const BLOCKED_EXTENSIONS = [
   ".exe", ".dll", ".bat", ".cmd", ".sh", ".ps1", ".msi", ".com",
   ".scr", ".jar", ".app", ".dmg", ".vbs", ".js", ".html", ".htm"];
@@ -793,6 +797,7 @@ export function initialVoiceStatus() {
     connected: false, playing: false, paused: false,
     channel: null, queue_count: 0, current: "",
     recording: false, transcribing: false, listening: false,
+    streaming: false, stream: "",
   };
 }
 
@@ -841,6 +846,12 @@ export function applyVoiceAction(status, queue, action) {
   } else if (name === "stop_recording") {
     status.recording = false;
     status.transcribing = false;
+  } else if (name === "start_video") {
+    status.streaming = true;
+    status.stream = toText((action.args ?? [""])[0] ?? "");
+  } else if (name === "stop_video") {
+    status.streaming = false;
+    status.stream = "";
   }
   status.queue_count = queue.length;
   status.playing = Boolean(status.current) &&
@@ -908,6 +919,29 @@ function checkAudioPath(text, line) {
     throw sabaError(
       "play できるのは mp3、wav、ogg、opus、m4a、flac、" +
       "webm ファイルです。", line);
+  }
+}
+
+// 💡 start_video のパス検査（playと同じ安全側の決め）
+function checkVideoPath(text, line) {
+  if (text.includes("://") ||
+      text.startsWith("http:") || text.startsWith("https:")) {
+    throw sabaError(
+      "start_video ではURLを配信できません。Botフォルダへ置いた" +
+      "動画ファイルの相対パスを指定してください。", line);
+  }
+  if (!text || text.startsWith("/") || text.startsWith("~") ||
+      text.replaceAll("\\", "/").split("/").includes("..")) {
+    throw sabaError(
+      "start_video のパスはBotフォルダ内の相対パスにしてください" +
+      "（例: video/clip.mp4）。", line);
+  }
+  const suffix = text.includes(".")
+    ? "." + text.split(".").at(-1).toLowerCase() : "";
+  if (!VIDEO_EXTENSIONS.includes(suffix)) {
+    throw sabaError(
+      "start_video できるのは mp4、mov、webm、mkv " +
+      "ファイルです。", line);
   }
 }
 
@@ -1016,8 +1050,14 @@ export function normalizeVoiceAction(name, guildId, args, options, {
     return [result];
   }
   if (["leave_voice", "pause_playback", "resume_playback",
-      "stop_playback"].includes(name)) {
+      "stop_playback", "stop_video"].includes(name)) {
     return [action(null, [], {})];
+  }
+  if (name === "start_video") {
+    const text = toText(args?.length ? args[0] : "").trim();
+    checkVideoPath(text, line);
+    return [action(null, [text],
+      {loop: Boolean(opts.loop ?? false)})];
   }
   if (name === "play" || name === "speak") {
     if (queueCount >= VOICE_QUEUE_LIMIT) {

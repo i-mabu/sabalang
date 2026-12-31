@@ -22,6 +22,7 @@ VOICE_ACTIONS = (
     "join_voice", "leave_voice", "play", "speak",
     "pause_playback", "resume_playback", "stop_playback",
     "start_recording", "stop_recording",
+    "start_video", "stop_video",
 )
 # 💡 音声系の組み込み（式として使う）
 VOICE_BUILTINS = ("tts_speakers", "transcribe_file",
@@ -32,6 +33,11 @@ SIDECAR_OPERATIONS = VOICE_ACTIONS + VOICE_BUILTINS + (
 
 AUDIO_EXTENSIONS = {".mp3", ".wav", ".ogg", ".opus", ".m4a",
                     ".flac", ".webm"}
+VIDEO_EXTENSIONS = {".mp4", ".mov", ".webm", ".mkv"}
+# 💡 映像送信を持たないサイドカー・実行系の明示エラー（全実行系共通）
+VIDEO_UNSUPPORTED_ERROR = (
+    "映像配信はこの音声サイドカーでは使えません。"
+    "Rust単体版の saba-rust voice-sidecar を起動してください。")
 VOICE_QUEUE_LIMIT = 20
 SPEECH_LIMIT = 200
 # 💡 speech宣言の上限（checkerと同じ）。サイドカーの絶対上限
@@ -57,6 +63,8 @@ VOICE_OPTION_ORDER: dict[str, tuple[str, ...]] = {
                         "max_seconds", "language", "transcribe",
                         "keep_recording"),
     "stop_recording": ("transcribe", "keep_recording"),
+    "start_video": ("loop",),
+    "stop_video": (),
 }
 
 
@@ -195,6 +203,8 @@ def initial_voice_status() -> dict[str, Any]:
         "recording": False,
         "transcribing": False,
         "listening": False,
+        "streaming": False,
+        "stream": "",
     }
 
 
@@ -254,6 +264,12 @@ def apply_voice_action(status: dict[str, Any],
     elif name == "stop_recording":
         status["recording"] = False
         status["transcribing"] = False
+    elif name == "start_video":
+        status["streaming"] = True
+        status["stream"] = _to_text((action.get("args") or [""])[0])
+    elif name == "stop_video":
+        status["streaming"] = False
+        status["stream"] = ""
     status["queue_count"] = len(queue)
     status["playing"] = bool(status.get("current")) and not bool(
         status.get("paused"))
@@ -294,6 +310,25 @@ def check_audio_path(text: str, line: int) -> None:
         raise SabaError(
             "play できるのは mp3、wav、ogg、opus、m4a、flac、"
             "webm ファイルです。", line)
+
+
+# 💡 start_video のパス検査（playと同じ安全側の決め）
+def check_video_path(text: str, line: int) -> None:
+    if "://" in text or text.startswith(("http:", "https:")):
+        raise SabaError(
+            "start_video ではURLを配信できません。Botフォルダへ"
+            "置いた動画ファイルの相対パスを指定してください。", line)
+    if (not text or text.startswith(("/", "~"))
+            or ".." in text.replace("\\", "/").split("/")):
+        raise SabaError(
+            "start_video のパスはBotフォルダ内の相対パスに"
+            "してください（例: video/clip.mp4）。", line)
+    suffix = "." + text.rsplit(".", 1)[-1].lower() \
+        if "." in text else ""
+    if suffix not in VIDEO_EXTENSIONS:
+        raise SabaError(
+            "start_video できるのは mp4、mov、webm、mkv "
+            "ファイルです。", line)
 
 
 # 💡 speak の上限（bot宣言 speech と SABA_TTS_MAX_CHARS）
@@ -403,8 +438,14 @@ def normalize_voice_action(
         return [result]
 
     if name in {"leave_voice", "pause_playback",
-                "resume_playback", "stop_playback"}:
+                "resume_playback", "stop_playback", "stop_video"}:
         return [action(None, [], {})]
+
+    if name == "start_video":
+        text = _to_text(args[0] if args else "").strip()
+        check_video_path(text, line)
+        return [action(None, [text], {
+            "loop": bool(options.get("loop", False))})]
 
     if name in {"play", "speak"}:
         if queue_count >= VOICE_QUEUE_LIMIT:

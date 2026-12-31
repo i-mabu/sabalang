@@ -3642,7 +3642,8 @@ public class SabaVm {
         new LinkedHashSet<String>(Arrays.asList(
             "join_voice", "leave_voice", "play", "speak",
             "pause_playback", "resume_playback", "stop_playback",
-            "start_recording", "stop_recording"));
+            "start_recording", "stop_recording",
+            "start_video", "stop_video"));
 
     // 💡 音声系のホスト境界組み込み
     private static final Set<String> VOICE_BUILTINS =
@@ -3735,7 +3736,9 @@ public class SabaVm {
             "current", "",
             "recording", Boolean.FALSE,
             "transcribing", Boolean.FALSE,
-            "listening", Boolean.FALSE);
+            "listening", Boolean.FALSE,
+            "streaming", Boolean.FALSE,
+            "stream", "");
     }
 
     // 💡 正規アクションをvoice状態へ反映する
@@ -3785,6 +3788,13 @@ public class SabaVm {
         } else if ("stop_recording".equals(name)) {
             status.put("recording", Boolean.FALSE);
             status.put("transcribing", Boolean.FALSE);
+        } else if ("start_video".equals(name)) {
+            status.put("streaming", Boolean.TRUE);
+            status.put("stream", args.isEmpty() ? ""
+                : toText(args.get(0)));
+        } else if ("stop_video".equals(name)) {
+            status.put("streaming", Boolean.FALSE);
+            status.put("stream", "");
         }
         status.put("queue_count", Double.valueOf(queue.size()));
         status.put("playing", Boolean.valueOf(
@@ -3915,6 +3925,42 @@ public class SabaVm {
         return normalized;
     }
 
+    // 💡 動画ファイルの相対パスを検査する（playと同じ決め）
+    private static String checkVideoPath(String text, int line) {
+        String path = text.trim();
+        if (path.contains("://") || path.startsWith("http:")
+                || path.startsWith("https:")) {
+            throw errorAt("start_video ではURLを配信できません。"
+                + "Botフォルダへ置いた動画ファイルの"
+                + "相対パスを指定してください。", line);
+        }
+        String normalized = path.replace('\\', '/');
+        boolean parent = false;
+        for (String part : normalized.split("/")) {
+            if ("..".equals(part)) {
+                parent = true;
+            }
+        }
+        if (normalized.isEmpty() || normalized.startsWith("/")
+                || normalized.startsWith("~") || parent) {
+            throw errorAt("start_video のパスはBotフォルダ内の"
+                + "相対パスにしてください"
+                + "（例: video/clip.mp4）。", line);
+        }
+        String suffix = "";
+        int dot = normalized.lastIndexOf('.');
+        if (dot >= 0) {
+            suffix = normalized.substring(dot)
+                .toLowerCase(java.util.Locale.ROOT);
+        }
+        if (!Arrays.asList(".mp4", ".mov", ".webm", ".mkv")
+                .contains(suffix)) {
+            throw errorAt("start_video できるのは mp4、mov、"
+                + "webm、mkv ファイルです。", line);
+        }
+        return path;
+    }
+
     // 💡 読み上げ上限と超過時の扱い（宣言なしは既定200文字・error）
     private Object[] speechLimit(Map<String, String> environ) {
         Map<String, Object> bot = bot();
@@ -4020,6 +4066,8 @@ public class SabaVm {
                 "transcribe", "keep_recording");
         } else if ("stop_recording".equals(name)) {
             allowed = Arrays.asList("transcribe", "keep_recording");
+        } else if ("start_video".equals(name)) {
+            allowed = Arrays.asList("loop");
         } else {
             allowed = new ArrayList<String>();
         }
@@ -4070,6 +4118,17 @@ public class SabaVm {
                     "reason", options.containsKey("reason")
                         ? toText(options.get("reason")) : "")),
                 channel});
+            return out;
+        }
+        if ("start_video".equals(name)) {
+            String path = checkVideoPath(toText(arg0), line);
+            List<Object> recordArgs = new ArrayList<Object>();
+            recordArgs.add(path);
+            out.add(new Object[] {voiceRecord(name, guildId,
+                null, recordArgs, voiceMap(
+                    "loop", Boolean.valueOf(
+                        truthy(options.get("loop"))))),
+                null});
             return out;
         }
         if ("play".equals(name) || "speak".equals(name)) {

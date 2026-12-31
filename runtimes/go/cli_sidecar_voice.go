@@ -10,8 +10,9 @@
 // 💡 DAVE（MLSによるE2EE）は未実装。2026-03-01以降の
 // 💡 DiscordはE2EE必須で、DAVE未対応の接続は音声Gatewayに
 // 💡 拒否される（close 4017等）。その場合は黙って成功に
-// 💡 せず、Python版サイドカー（discord.py＋davey）への
-// 💡 案内付き明示エラーにする。到達範囲はREADME参照
+// 💡 せず、Rust単体版 saba-rust voice-sidecar または
+// 💡 Python版サイドカー（discord.py＋davey）への案内付き
+// 💡 明示エラーにする。到達範囲はREADME参照
 package main
 
 import (
@@ -67,6 +68,11 @@ type sidecarGateway struct {
 	ws        *wsConn
 	botID     string
 	connected bool
+	// 💡 本体Gateway resume用のセッション情報
+	sessionID string
+	resumeURL string
+	seq       int64
+	hasSeq    bool
 	// 💡 参加待ち（guild_id→結果チャンネル）
 	waiters map[string]chan voiceServerInfo
 	// 💡 受信済みの参加情報（guild_idごと、片方ずつ届く）
@@ -147,13 +153,17 @@ func (gateway *sidecarGateway) run() {
 				"音声サイドカーのGatewayから切断されました: %v。"+
 					"%s後に再接続します。\n", err, backoff)
 		}
+		// 💡 同時再接続を避けるため最大250msずらす
+		jitter := time.Duration(
+			time.Now().UnixNano()%251) * time.Millisecond
 		select {
 		case <-gateway.done:
 			return
-		case <-time.After(backoff):
+		case <-time.After(backoff + jitter):
 		}
-		if backoff < 60*time.Second {
-			backoff *= 2
+		backoff *= 2
+		if backoff > 60*time.Second {
+			backoff = 60 * time.Second
 		}
 	}
 }
@@ -175,6 +185,17 @@ func (gateway *sidecarGateway) close() {
 
 // 💡 Gatewayへ1回接続し、切断までイベントを受ける
 func (gateway *sidecarGateway) once() (bool, bool, error) {
+	gateway.mu.Lock()
+	resumeURL := gateway.resumeURL
+	resuming := gateway.sessionID != "" && gateway.hasSeq &&
+		resumeURL != ""
+	gateway.mu.Unlock()
+	if resuming {
+		if err := validateGatewayURL(resumeURL); err == nil {
+			return gateway.onceURL(resumeURL)
+		}
+		gateway.clearSession()
+	}
 	rawURL, err := gateway.backend.client.gatewayURL()
 	if err != nil {
 		// 💡 RESTでGateway URLが取れない場合は再試行する
@@ -224,10 +245,16 @@ func (gateway *sidecarGateway) onceURL(
 	if interval <= 0 {
 		interval = 41 * time.Second
 	}
+	gateway.mu.Lock()
 	var seq atomic.Int64
+	seq.Store(gateway.seq)
 	var hasSeq atomic.Bool
+	hasSeq.Store(gateway.hasSeq)
+	sessionID := gateway.sessionID
+	gateway.mu.Unlock()
 	var lastAck atomic.Int64
 	lastAck.Store(time.Now().UnixNano())
+	var awaitingAck atomic.Bool
 	stopHeartbeat := make(chan struct{})
 	defer close(stopHeartbeat)
 	sendHeartbeat := func() {
@@ -237,7 +264,9 @@ func (gateway *sidecarGateway) onceURL(
 		}
 		payload, _ := marshalJSONValue(
 			map[string]interface{}{"op": 1, "d": value})
-		_ = ws.writeText(payload)
+		if ws.writeText(payload) == nil {
+			awaitingAck.Store(true)
+		}
 	}
 	go func() {
 		timer := time.NewTimer(interval / 2)
@@ -249,8 +278,9 @@ func (gateway *sidecarGateway) onceURL(
 			case <-gateway.done:
 				return
 			case <-timer.C:
-				if time.Since(time.Unix(0, lastAck.Load())) >
-					interval*2+10*time.Second {
+				if awaitingAck.Load() ||
+					time.Since(time.Unix(0, lastAck.Load())) >
+						interval*2+10*time.Second {
 					ws.close(1000)
 					return
 				}
@@ -259,19 +289,35 @@ func (gateway *sidecarGateway) onceURL(
 			}
 		}
 	}()
-	identify := map[string]interface{}{
-		"op": 2,
-		"d": map[string]interface{}{
-			"token": gateway.token,
-			// 💡 guilds(1)＋guild_voice_states(128)
-			"intents": 1<<0 | 1<<7,
-			"properties": map[string]interface{}{
-				"os": runtime.GOOS, "browser": "sabalang-go",
-				"device": "sabalang-go",
+	var auth map[string]interface{}
+	if sessionID != "" && hasSeq.Load() {
+		auth = map[string]interface{}{
+			"op": 6,
+			"d": map[string]interface{}{
+				"token":      gateway.token,
+				"session_id": sessionID,
+				"seq":        seq.Load(),
 			},
-		},
+		}
+	} else {
+		// 💡 新規Identifyでは古い参加者・参加待ちを捨てる
+		gateway.clearSession()
+		seq.Store(0)
+		hasSeq.Store(false)
+		auth = map[string]interface{}{
+			"op": 2,
+			"d": map[string]interface{}{
+				"token": gateway.token,
+				// 💡 guilds(1)＋guild_voice_states(128)
+				"intents": 1<<0 | 1<<7,
+				"properties": map[string]interface{}{
+					"os": runtime.GOOS, "browser": "sabalang-go",
+					"device": "sabalang-go",
+				},
+			},
+		}
 	}
-	encoded, _ := marshalJSONValue(identify)
+	encoded, _ := marshalJSONValue(auth)
 	if err := ws.writeText(encoded); err != nil {
 		return false, false, err
 	}
@@ -287,6 +333,10 @@ func (gateway *sidecarGateway) onceURL(
 			default:
 			}
 			if closeErr, ok := err.(*wsCloseError); ok {
+				if closeErr.code == 4007 ||
+					closeErr.code == 4009 {
+					gateway.clearSession()
+				}
 				if msg, fatal := gatewayCloseMessage(
 					closeErr.code); fatal {
 					return connected, true, fmt.Errorf("%s", msg)
@@ -299,15 +349,29 @@ func (gateway *sidecarGateway) onceURL(
 			continue
 		}
 		if packet["s"] != nil {
-			seq.Store(int64(asFloat(packet["s"])))
+			value := int64(asFloat(packet["s"]))
+			if !hasSeq.Load() || value > seq.Load() {
+				seq.Store(value)
+			}
 			hasSeq.Store(true)
+			gateway.mu.Lock()
+			gateway.seq = seq.Load()
+			gateway.hasSeq = true
+			gateway.mu.Unlock()
 		}
 		switch int(asFloat(packet["op"])) {
 		case 11:
 			lastAck.Store(time.Now().UnixNano())
+			awaitingAck.Store(false)
 		case 1:
 			sendHeartbeat()
-		case 7, 9:
+		case 7:
+			return connected, false, fmt.Errorf(
+				"Discordから再接続の指示がありました")
+		case 9:
+			if packet["d"] != true {
+				gateway.clearSession()
+			}
 			return connected, false, fmt.Errorf(
 				"Gatewayのセッションが無効になりました")
 		case 0:
@@ -318,9 +382,22 @@ func (gateway *sidecarGateway) onceURL(
 				connected = true
 				gateway.mu.Lock()
 				gateway.connected = true
+				gateway.sessionID = str(data, "session_id")
+				resumeURL := str(data, "resume_gateway_url")
+				if validateGatewayURL(resumeURL) == nil {
+					gateway.resumeURL = resumeURL
+				} else {
+					gateway.resumeURL = ""
+				}
 				if user := obj(data["user"]); user != nil {
 					gateway.botID = str(user, "id")
 				}
+				gateway.mu.Unlock()
+				gateway.backend.readyFlag.Store(true)
+			case "RESUMED":
+				connected = true
+				gateway.mu.Lock()
+				gateway.connected = true
 				gateway.mu.Unlock()
 				gateway.backend.readyFlag.Store(true)
 			case "VOICE_STATE_UPDATE":
@@ -330,6 +407,28 @@ func (gateway *sidecarGateway) onceURL(
 			case "GUILD_CREATE":
 				gateway.onGuildCreate(data)
 			}
+		}
+	}
+}
+
+// 💡 resumeできないセッションと古い参加状態を捨てる
+func (gateway *sidecarGateway) clearSession() {
+	gateway.mu.Lock()
+	gateway.sessionID = ""
+	gateway.resumeURL = ""
+	gateway.seq = 0
+	gateway.hasSeq = false
+	gateway.pending = map[string]*voiceServerInfo{}
+	gateway.voiceStates =
+		map[string]map[string]map[string]interface{}{}
+	waiters := gateway.waiters
+	gateway.waiters = map[string]chan voiceServerInfo{}
+	gateway.mu.Unlock()
+	for _, waiter := range waiters {
+		select {
+		case waiter <- voiceServerInfo{
+			err: sidecarGatewayUnavailableError()}:
+		default:
 		}
 	}
 }
@@ -552,8 +651,14 @@ type voiceConnection struct {
 	mode      string
 	secretKey []byte
 
-	ws  *wsConn
-	udp *net.UDPConn
+	wsMu sync.Mutex
+	ws   *wsConn
+	udp  *net.UDPConn
+	// 💡 音声Gateway resume用の情報
+	endpoint      string
+	sessionID     string
+	voiceToken    string
+	allowLoopback bool
 
 	mu       sync.Mutex
 	seq      uint16
@@ -575,6 +680,13 @@ type voiceConnection struct {
 	onFrame func(userID string, opus []byte)
 	// 💡 予期しない切断時の通知
 	onDisconnect func()
+}
+
+// 💡 現在の音声Gateway接続を取る（resumeで差し替わる）
+func (conn *voiceConnection) currentWS() *wsConn {
+	conn.wsMu.Lock()
+	defer conn.wsMu.Unlock()
+	return conn.ws
 }
 
 // 💡 音声Gatewayの接続先URLを作る（endpointはホスト名のみ）
@@ -628,6 +740,7 @@ func chooseVoiceMode(modes []interface{}) (string, error) {
 	}
 	return "", fmt.Errorf(
 		"音声サーバーの暗号化方式に対応していません。" +
+			"Rust単体版の saba-rust voice-sidecar、または" +
 			"Python版の saba voice-sidecar を起動してください。")
 }
 
@@ -652,6 +765,9 @@ func dialVoiceConnection(backend *discordSidecarBackend,
 	conn := &voiceConnection{
 		guildID: guildID, channelID: channelID, ws: ws,
 		users: map[uint32]string{}, done: make(chan struct{}),
+		endpoint: info.endpoint, sessionID: info.sessionID,
+		voiceToken:    info.token,
+		allowLoopback: backend.voiceEndpointAllowLoopback,
 	}
 	conn.lastSeq.Store(-1)
 	// 💡 乱数でRTPの初期値を散らす（仕様上の推奨）
@@ -688,7 +804,7 @@ func (conn *voiceConnection) handshake(
 			// 💡 （0・省略＝DAVE未対応の申告）
 		},
 	})
-	if err := conn.ws.writeText(identify); err != nil {
+	if err := conn.currentWS().writeText(identify); err != nil {
 		return voiceConnectFailedError()
 	}
 	deadline := time.Now().Add(voiceJoinTimeout)
@@ -697,7 +813,7 @@ func (conn *voiceConnection) handshake(
 	var modes []interface{}
 	helloSeen := false
 	for {
-		conn.ws.setReadDeadline(deadline)
+		conn.currentWS().setReadDeadline(deadline)
 		op, data, binaryPayload, err := conn.readPacket()
 		if err != nil {
 			return conn.handshakeError(err)
@@ -749,7 +865,7 @@ func (conn *voiceConnection) handshake(
 						},
 					},
 				})
-			if err := conn.ws.writeText(
+			if err := conn.currentWS().writeText(
 				selectProtocol); err != nil {
 				return voiceConnectFailedError()
 			}
@@ -771,7 +887,7 @@ func (conn *voiceConnection) handshake(
 				conn.secretKey[i] = byte(asFloat(value))
 			}
 			_ = helloSeen
-			conn.ws.setReadDeadline(time.Time{})
+			conn.currentWS().setReadDeadline(time.Time{})
 			return nil
 		case 21, 22, 24, 25: // DAVE系（JSONで来る分）
 			conn.daveRequired = true
@@ -806,11 +922,12 @@ func voiceConnectFailedError() error {
 // 💡 DAVE必須で参加できない場合の案内（503）
 func sidecarDaveRequiredError() error {
 	return fmt.Errorf(
-		"単体バイナリ版の音声サイドカーはDAVE" +
+		"Go単体版の音声サイドカーはDAVE" +
 			"（Discordの音声E2EE、MLS）に対応していないため、" +
 			"E2EE必須のこの通話へ参加できません。" +
-			"音声を使う場合はPython版の saba voice-sidecar" +
-			"（discord.py＋davey）を起動してください。" +
+			"音声を使う場合はRust単体版の saba-rust " +
+			"voice-sidecar、またはPython版の saba " +
+			"voice-sidecar（discord.py＋davey）を起動してください。" +
 			"話者一覧・文字起こし・録音削除はこのまま使えます。")
 }
 
@@ -825,7 +942,7 @@ func sidecarGatewayUnavailableError() error {
 // 💡 JSONは {op,d,seq}、バイナリは [seq(2)|op(1)|payload]
 func (conn *voiceConnection) readPacket() (int,
 	map[string]interface{}, []byte, error) {
-	raw, err := conn.ws.readMessage()
+	raw, err := conn.currentWS().readMessage()
 	if err != nil {
 		return 0, nil, nil, err
 	}
@@ -917,21 +1034,31 @@ func (conn *voiceConnection) heartbeatLoop(
 						"seq_ack": conn.lastSeq.Load(),
 					},
 				})
-			if err := conn.ws.writeText(payload); err != nil {
-				return
-			}
+			// 💡 resume中の一時的な失敗では止めない
+			_ = conn.currentWS().writeText(payload)
 		}
 	}
 }
 
-// 💡 接続後の受信ループ（Speaking対応付け・DAVE検出）
+// 💡 接続後の受信ループ（Speaking対応付け・DAVE検出・resume）
 func (conn *voiceConnection) readLoop() {
+	resumeAttempts := 0
 	for {
 		op, data, binaryPayload, err := conn.readPacket()
 		if err != nil {
-			conn.markClosed()
-			return
+			select {
+			case <-conn.done:
+				return
+			default:
+			}
+			resumeAttempts++
+			if resumeAttempts > 3 || !conn.tryResume() {
+				conn.markClosed()
+				return
+			}
+			continue
 		}
+		resumeAttempts = 0
 		if binaryPayload != nil {
 			if op >= 21 && op <= 31 {
 				// 💡 参加後にE2EE化された場合は切断扱いにする
@@ -958,6 +1085,77 @@ func (conn *voiceConnection) readLoop() {
 	}
 }
 
+// 💡 音声Gatewayへresume（op 7）で再接続を試みる
+func (conn *voiceConnection) tryResume() bool {
+	urlText, err := voiceGatewayURL(
+		conn.endpoint, conn.allowLoopback)
+	if err != nil {
+		return false
+	}
+	select {
+	case <-conn.done:
+		return false
+	case <-time.After(time.Second):
+	}
+	ws, err := dialWebSocket(urlText)
+	if err != nil {
+		return false
+	}
+	conn.wsMu.Lock()
+	old := conn.ws
+	conn.ws = ws
+	conn.wsMu.Unlock()
+	if old != nil {
+		old.close(1000)
+	}
+	resume, _ := marshalJSONValue(map[string]interface{}{
+		"op": 7,
+		"d": map[string]interface{}{
+			"server_id":  conn.guildID,
+			"session_id": conn.sessionID,
+			"token":      conn.voiceToken,
+			"seq_ack":    conn.lastSeq.Load(),
+		},
+	})
+	if ws.writeText(resume) != nil {
+		return false
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		ws.setReadDeadline(deadline)
+		op, data, binaryPayload, err := conn.readPacket()
+		if err != nil {
+			return false
+		}
+		if binaryPayload != nil {
+			if op >= 21 && op <= 31 {
+				conn.daveRequired = true
+				return false
+			}
+			continue
+		}
+		switch op {
+		case 9: // Resumed
+			ws.setReadDeadline(time.Time{})
+			return true
+		case 8: // Hello
+			continue
+		case 5:
+			ssrc := uint32(asFloat(data["ssrc"]))
+			userID := str(data, "user_id")
+			if ssrc != 0 && userID != "" {
+				conn.mu.Lock()
+				conn.users[ssrc] = userID
+				conn.mu.Unlock()
+			}
+		case 21, 22, 24, 25:
+			conn.daveRequired = true
+			return false
+		}
+	}
+	return false
+}
+
 // 💡 切断を記録し、通知する
 func (conn *voiceConnection) markClosed() {
 	conn.closeOnce.Do(func() {
@@ -981,7 +1179,7 @@ func (conn *voiceConnection) close() {
 	conn.onDisconnect = nil
 	conn.mu.Unlock()
 	conn.markClosed()
-	conn.ws.close(1000)
+	conn.currentWS().close(1000)
 }
 
 // 💡 接続中かどうか
@@ -1003,7 +1201,7 @@ func (conn *voiceConnection) setSpeaking(speaking bool) error {
 			"speaking": value, "delay": 0, "ssrc": conn.ssrc,
 		},
 	})
-	if err := conn.ws.writeText(payload); err != nil {
+	if err := conn.currentWS().writeText(payload); err != nil {
 		return err
 	}
 	conn.mu.Lock()

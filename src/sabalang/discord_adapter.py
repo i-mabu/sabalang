@@ -4047,6 +4047,14 @@ def run_bot(program: ast.Program, token: str,
                                 options: dict[str, Any]) -> None:
             await voice_manager.stop_playback(guild, options)
 
+        async def start_video(self, guild: Any, source: str,
+                              options: dict[str, Any]) -> None:
+            await voice_manager.start_video(guild, source, options)
+
+        async def stop_video(self, guild: Any,
+                             options: dict[str, Any]) -> None:
+            await voice_manager.stop_video(guild, options)
+
         async def start_recording(self, guild: Any,
                                   options: dict[str, Any]) -> None:
             await voice_manager.start_recording(guild, options)

@@ -4602,10 +4602,11 @@ fn host_summary(value: &Value) -> Value {
 // 💡 dry-run記録はkind,name,guild_id,channel_id,args,optionsの順で、
 // 💡 optionsの省略項目も既定値で必ず出す。実接続の委譲本文は
 // 💡 正規形からkindを除いた形をPOST /v1/voiceへ送る
-const VOICE_ACTIONS: [&str; 9] = [
+const VOICE_ACTIONS: [&str; 11] = [
     "join_voice", "leave_voice", "play", "speak",
     "pause_playback", "resume_playback", "stop_playback",
     "start_recording", "stop_recording",
+    "start_video", "stop_video",
 ];
 
 // 💡 音声系のホスト境界組み込み
@@ -4701,6 +4702,8 @@ fn initial_voice_status() -> Value {
         ("recording".to_string(), Value::Bool(false)),
         ("transcribing".to_string(), Value::Bool(false)),
         ("listening".to_string(), Value::Bool(false)),
+        ("streaming".to_string(), Value::Bool(false)),
+        ("stream".to_string(), Value::Str(String::new())),
     ])
 }
 
@@ -4763,6 +4766,19 @@ fn apply_voice_action(
         "stop_recording" => {
             status.set("recording", Value::Bool(false));
             status.set("transcribing", Value::Bool(false));
+        }
+        "start_video" => {
+            status.set("streaming", Value::Bool(true));
+            status.set(
+                "stream",
+                Value::Str(to_text(
+                    args.first().unwrap_or(&Value::Null),
+                )),
+            );
+        }
+        "stop_video" => {
+            status.set("streaming", Value::Bool(false));
+            status.set("stream", Value::Str(String::new()));
         }
         _ => {}
     }
@@ -4985,6 +5001,52 @@ fn check_audio_path(text: &str, line: usize) -> VmResult<String> {
     Ok(normalized)
 }
 
+// 💡 動画ファイルの相対パスを検査する（playと同じ安全側の決め）
+fn check_video_path(text: &str, line: usize) -> VmResult<String> {
+    let path = text.trim().to_string();
+    if path.contains("://")
+        || path.starts_with("http:")
+        || path.starts_with("https:")
+    {
+        return fail_at(
+            "start_video ではURLを配信できません。\
+             Botフォルダへ置いた動画ファイルの\
+             相対パスを指定してください。"
+                .to_string(),
+            Some(line),
+        );
+    }
+    let normalized = path.replace('\\', "/");
+    if normalized.is_empty()
+        || normalized.starts_with('/')
+        || normalized.starts_with('~')
+        || normalized.split('/').any(|part| part == "..")
+    {
+        return fail_at(
+            "start_video のパスはBotフォルダ内の相対パスに\
+             してください（例: video/clip.mp4）。"
+                .to_string(),
+            Some(line),
+        );
+    }
+    let suffix = match normalized.rsplit_once('.') {
+        Some((_, ext)) => format!(".{}", ext.to_ascii_lowercase()),
+        None => String::new(),
+    };
+    if !matches!(
+        suffix.as_str(),
+        ".mp4" | ".mov" | ".webm" | ".mkv"
+    ) {
+        return fail_at(
+            "start_video できるのは mp4、mov、webm、mkv \
+             ファイルです。"
+                .to_string(),
+            Some(line),
+        );
+    }
+    Ok(path)
+}
+
 // 💡 読み上げ上限と超過時の扱い（宣言なしは既定200文字・error）
 fn speech_limit(
     bot: &Value,
@@ -5132,6 +5194,7 @@ fn normalize_voice_action(
             "language", "transcribe", "keep_recording",
         ],
         "stop_recording" => &["transcribe", "keep_recording"],
+        "start_video" => &["loop"],
         _ => &[],
     };
     for (key, _) in options.entries() {
@@ -5209,6 +5272,25 @@ fn normalize_voice_action(
                     ]),
                 ),
                 channel,
+            )])
+        }
+        "start_video" => {
+            let path = check_video_path(&to_text(&arg0), line)?;
+            let loop_flag = opt("loop")
+                .map(|value| value.truthy())
+                .unwrap_or(false);
+            Ok(vec![(
+                voice_record(
+                    name,
+                    guild_id,
+                    Value::Null,
+                    vec![Value::Str(path)],
+                    Value::object(vec![(
+                        "loop".to_string(),
+                        Value::Bool(loop_flag),
+                    )]),
+                ),
+                Value::Null,
             )])
         }
         "play" | "speak" => {

@@ -119,9 +119,17 @@ ciphersuite 2・TreeKEM・Welcome/Commit処理・フレーム暗号化・
 `aead_xchacha20_poly1305_rtpsize`・DAVE op 21〜31・切断時
 resume）は配線済みで、RFCテストベクタとモックGateway/UDPの
 統合テストで検証しています。実Discordとの相互運用は未確認です。
-映像・画面共有（Go Live）は、DAVEフレームのH264/H265/AV1
-非暗号化範囲と映像フレーム送信APIまでで、SabaLangの音声操作に
-入口がないため未配線です。自前実装のP-256演算は定数時間では
+通常VCの映像は `start_video "video/clip.mp4"` /
+`stop_video` でRust版サイドカーから送れます（音声Gateway
+Identifyの映像申告、Readyの映像SSRC/RTX SSRC、Select
+ProtocolのH264申告、op 12、本体Gateway op 4の
+`self_video`、ffmpeg変換したH264 Annex BのRTP送信まで。
+DAVE必須時はフレーム暗号化も通します）。検証はモック
+Gateway/UDPまでで、実Discordでの表示は未確認です。
+Discord側でBot映像が制限される可能性があります。
+Go Live専用の別ストリーム接続（画面共有）は対象外です。
+Python版・Go版サイドカーでは映像操作は明示エラーです。
+サイドカー本体Gatewayは切断時にresume（op 6）します。自前実装のP-256演算は定数時間では
 なく、通話ごとの使い捨て鍵前提です。
 実接続ではメディア実ファイル生成・加工（PNG・BMP・GIF・JPEG・
 WebPの読み書きを自前コーデックで対応。JPEGはベースライン・
@@ -1273,10 +1281,14 @@ speak text speaker 3 rate 1.1 volume 1
 pause_playback
 resume_playback
 stop_playback
+start_video "video/clip.mp4"
+start_video "video/loop.mp4" loop
+stop_video
 ```
 
 - `join_voice` / `leave_voice` には `permission connect`、
-  `play` / `speak` には `permission speak` の宣言が必要です。
+  `play` / `speak` には `permission speak`、
+  `start_video` には `permission stream` の宣言が必要です。
   どれもサーバー内だけの操作なので `guild_only` も必要です
   （サーバー内イベントでは不要です）。bot 宣言の intents には
   `guild_voice_states` が必要です。
@@ -1292,7 +1304,14 @@ stop_playback
 - `volume` は0〜2（既定1）。`loop` を付けた `play` は
   繰り返し再生します（`stop_playback` / `leave_voice` で止まります）。
 - 状態は `voice.connected`、`voice.playing`、`voice.paused`、
-  `voice.channel`、`voice.queue_count`、`voice.current` で読めます。
+  `voice.channel`、`voice.queue_count`、`voice.current`、
+  `voice.streaming`、`voice.stream` で読めます。
+- `start_video` はBotフォルダ内の動画ファイル
+  （mp4、mov、webm、mkv）だけを通常VCのカメラ映像として
+  送ります。URL・絶対パス・`..` はエラーです。映像送信は
+  Rust単体版サイドカー（`saba-rust voice-sidecar`）だけが
+  実装し、Python版・Go版では明示エラーになります。
+  Go Live専用の画面共有ストリームは対象外です。
 - 1件の再生が終わると `on playback_end` が呼ばれ、
   `track.title` と `track.kind`（`play` / `speak`）が使えます。
   `stop_playback` / `leave_voice` で止めた分では呼ばれません。
@@ -2391,8 +2410,8 @@ on transcription {
   セッションで話者ごとに復号してから処理します。
   構文・告知・イベントの流れは偽Discord
   （`saba test` / dry-run）で検証できます。
-  URL再生と Go Live（画面共有）は
-  対象外のままです。
+  URL再生と Go Live専用の画面共有ストリームは
+  対象外のままです（通常VC映像は `start_video` で対応）。
 
 ### チャンネル権限上書きと権限チェック
 
@@ -3632,7 +3651,9 @@ sendの戻り値・招待追跡・話者一覧・辞書置換・読み上げ上�
 133件が対応済みです。
 任意ファイル読み書き、非同期の直接記述、クラスは
 意図的に対象外です。
-URL再生と Go Live（画面共有）は意図的に対象外です。
+URL再生と Go Live専用の画面共有ストリームは意図的に
+対象外です。通常VCの映像は `start_video` / `stop_video`
+（Rust版サイドカー、モック検証まで）で対応します。
 実接続の音声受信は任意依存 `sabalang[voice-recv]` が
 ある場合に開始でき、discord.py 本体だけでは参加前に
 日本語エラーで案内します。

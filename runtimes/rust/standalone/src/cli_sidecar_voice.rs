@@ -110,7 +110,8 @@ fn choose_voice_mode(modes: &[String]) -> Result<String, String> {
     }
     Err(
         "音声サーバーの暗号化方式に対応していません。\
-         Python版の saba voice-sidecar を起動してください。"
+         実行系を更新するか、Python版の saba voice-sidecar \
+         を起動してください。"
             .to_string(),
     )
 }
@@ -860,6 +861,10 @@ struct SidecarGatewayState {
     outbound: Option<std::sync::mpsc::Sender<WsOut>>,
     bot_id: String,
     connected: bool,
+    // 💡 本体Gateway resume用のセッション情報
+    session_id: String,
+    resume_gateway_url: String,
+    sequence: Option<i64>,
     // 💡 参加待ち（guild_id→結果チャネル）
     waiters:
         HashMap<String, std::sync::mpsc::Sender<VoiceServerInfo>>,
@@ -965,23 +970,48 @@ impl SidecarGateway {
                     error, backoff
                 );
             }
-            let deadline = Instant::now() + backoff;
+            // 💡 同時再接続を避けるため最大250msずらす
+            let jitter = dave::crypto::random_bytes(2)
+                .map(|bytes| {
+                    u16::from_be_bytes([bytes[0], bytes[1]]) as u64
+                        % 251
+                })
+                .unwrap_or(0);
+            let deadline = Instant::now()
+                + backoff
+                + Duration::from_millis(jitter);
             while Instant::now() < deadline
                 && !self.done.load(Ordering::SeqCst)
             {
                 std::thread::sleep(Duration::from_millis(50));
             }
-            if backoff < Duration::from_secs(60) {
-                backoff *= 2;
-            }
+            backoff = (backoff * 2).min(Duration::from_secs(60));
         }
     }
 
     // 💡 Gatewayへ1回接続し、切断までイベントを受ける
     // 💡 戻り値は (接続成立, 再接続不可, 理由)
     fn once(&self) -> (bool, bool, String) {
+        let resume_url = {
+            let state = self.state.lock().unwrap();
+            if !state.session_id.is_empty()
+                && state.sequence.is_some()
+                && valid_gateway_url(&state.resume_gateway_url)
+            {
+                Some(format!(
+                    "{}/?v=10&encoding=json",
+                    state
+                        .resume_gateway_url
+                        .trim_end_matches('/')
+                ))
+            } else {
+                None
+            }
+        };
         let raw_url = if !self.gateway_url_override.is_empty() {
             self.gateway_url_override.clone()
+        } else if let Some(resume_url) = resume_url {
+            resume_url
         } else {
             match self
                 .rest
@@ -1087,20 +1117,38 @@ impl SidecarGateway {
                 }
             }
         };
-        let identify = serde_json::json!({
-            "op": 2,
-            "d": {
-                "token": self.token,
-                // 💡 guilds(1)＋guild_voice_states(128)
-                "intents": (1 << 0) | (1 << 7),
-                "properties": {
-                    "os": std::env::consts::OS,
-                    "browser": "sabalang-rust",
-                    "device": "sabalang-rust",
+        let (session_id, mut sequence) = {
+            let state = self.state.lock().unwrap();
+            (state.session_id.clone(), state.sequence)
+        };
+        let auth = if !session_id.is_empty() && sequence.is_some() {
+            serde_json::json!({
+                "op": 6,
+                "d": {
+                    "token": self.token,
+                    "session_id": session_id,
+                    "seq": sequence,
                 },
-            },
-        });
-        if ws.send_text(identify.to_string()).is_err() {
+            })
+        } else {
+            // 💡 新規Identifyでは古い参加者・参加待ちを捨てる
+            self.clear_gateway_session();
+            sequence = None;
+            serde_json::json!({
+                "op": 2,
+                "d": {
+                    "token": self.token,
+                    // 💡 guilds(1)＋guild_voice_states(128)
+                    "intents": (1 << 0) | (1 << 7),
+                    "properties": {
+                        "os": std::env::consts::OS,
+                        "browser": "sabalang-rust",
+                        "device": "sabalang-rust",
+                    },
+                },
+            })
+        };
+        if ws.send_text(auth.to_string()).is_err() {
             return (
                 false,
                 false,
@@ -1108,15 +1156,17 @@ impl SidecarGateway {
             );
         }
         let mut connected = false;
-        let mut sequence: Option<i64> = None;
         let mut last_ack = Instant::now();
+        let mut awaiting_ack = false;
         let mut next_heartbeat = Instant::now() + interval / 2;
         loop {
             if self.done.load(Ordering::SeqCst) {
                 return (connected, false, String::new());
             }
             if Instant::now() >= next_heartbeat {
-                if last_ack.elapsed() > interval * 2 + Duration::from_secs(10)
+                if awaiting_ack
+                    || last_ack.elapsed()
+                        > interval * 2 + Duration::from_secs(10)
                 {
                     return (
                         connected,
@@ -1136,6 +1186,7 @@ impl SidecarGateway {
                         "Gatewayへ送信できません。".to_string(),
                     );
                 }
+                awaiting_ack = true;
                 next_heartbeat = Instant::now() + interval;
             }
             let message = match ws
@@ -1162,20 +1213,42 @@ impl SidecarGateway {
             if let Some(seq) =
                 packet.get("s").and_then(|seq| seq.as_i64())
             {
-                sequence = Some(seq);
+                sequence = Some(match sequence {
+                    Some(current) => current.max(seq),
+                    None => seq,
+                });
+                self.state.lock().unwrap().sequence = sequence;
             }
             match packet.get("op").and_then(|op| op.as_i64()) {
                 Some(11) => {
                     last_ack = Instant::now();
+                    awaiting_ack = false;
                 }
                 Some(1) => {
                     let payload = serde_json::json!({
                         "op": 1,
                         "d": sequence,
                     });
-                    let _ = ws.send_text(payload.to_string());
+                    if ws.send_text(payload.to_string()).is_ok() {
+                        awaiting_ack = true;
+                    }
                 }
-                Some(7) | Some(9) => {
+                Some(7) => {
+                    return (
+                        connected,
+                        false,
+                        "Discordから再接続の指示がありました"
+                            .to_string(),
+                    );
+                }
+                Some(9) => {
+                    let resumable = packet
+                        .get("d")
+                        .and_then(|value| value.as_bool())
+                        .unwrap_or(false);
+                    if !resumable {
+                        self.clear_gateway_session();
+                    }
                     return (
                         connected,
                         false,
@@ -1199,10 +1272,31 @@ impl SidecarGateway {
                                 let mut state =
                                     self.state.lock().unwrap();
                                 state.connected = true;
+                                state.session_id =
+                                    str_field(&data, "session_id");
+                                let resume_url = str_field(
+                                    &data,
+                                    "resume_gateway_url",
+                                );
+                                if valid_gateway_url(&resume_url) {
+                                    state.resume_gateway_url =
+                                        resume_url;
+                                } else {
+                                    state.resume_gateway_url.clear();
+                                }
                                 let user = field(&data, "user");
                                 state.bot_id =
                                     str_field(&user, "id");
                             }
+                            self.ready_flag
+                                .store(true, Ordering::SeqCst);
+                        }
+                        "RESUMED" => {
+                            connected = true;
+                            self.state
+                                .lock()
+                                .unwrap()
+                                .connected = true;
                             self.ready_flag
                                 .store(true, Ordering::SeqCst);
                         }
@@ -1229,6 +1323,9 @@ impl SidecarGateway {
         connected: bool,
         code: u16,
     ) -> (bool, bool, String) {
+        if matches!(code, 4007 | 4009) {
+            self.clear_gateway_session();
+        }
         match code {
             4004 => (
                 connected,
@@ -1380,12 +1477,47 @@ impl SidecarGateway {
         }
     }
 
+    // 💡 resumeできないセッションと古い参加状態を捨てる
+    fn clear_gateway_session(&self) {
+        let waiters: Vec<_> = {
+            let mut state = self.state.lock().unwrap();
+            state.session_id.clear();
+            state.resume_gateway_url.clear();
+            state.sequence = None;
+            state.pending.clear();
+            state.voice_states.clear();
+            state.waiters.drain().map(|(_, waiter)| waiter).collect()
+        };
+        for waiter in waiters {
+            let _ = waiter.send(VoiceServerInfo {
+                error: Some(sidecar_gateway_unavailable_error()),
+                ..Default::default()
+            });
+        }
+    }
+
     // 💡 op4 Voice State Updateを送る（channel_id空で退出）
     fn send_voice_state(
         &self,
         guild_id: &str,
         channel_id: &str,
         self_deaf: bool,
+    ) -> Result<(), String> {
+        self.send_voice_state_with_video(
+            guild_id,
+            channel_id,
+            self_deaf,
+            false,
+        )
+    }
+
+    // 💡 映像の有無付きでop4を送る（通常VCのカメラ映像用）
+    fn send_voice_state_with_video(
+        &self,
+        guild_id: &str,
+        channel_id: &str,
+        self_deaf: bool,
+        self_video: bool,
     ) -> Result<(), String> {
         let outbound = {
             let state = self.state.lock().unwrap();
@@ -1410,6 +1542,7 @@ impl SidecarGateway {
                 "channel_id": channel,
                 "self_mute": false,
                 "self_deaf": self_deaf,
+                "self_video": self_video,
             },
         });
         outbound
@@ -1536,6 +1669,12 @@ struct VoiceConnInner {
     ts: u32,
     nonce: u32,
     video_seq: u16,
+    video_ssrc: u32,
+    video_rtx_ssrc: u32,
+    video_codec: String,
+    video_payload_type: u8,
+    video_rtx_payload_type: u8,
+    video_timestamp: u32,
     speaking: bool,
     // 💡 SSRC→user_id（Speakingイベントで対応付ける）
     users: HashMap<u32, String>,
@@ -1607,6 +1746,14 @@ impl VoiceConnection {
                 ]),
                 nonce: 0,
                 video_seq: u16::from_be_bytes([seed[0], seed[1]]),
+                video_ssrc: 0,
+                video_rtx_ssrc: 0,
+                video_codec: String::new(),
+                video_payload_type: 103,
+                video_rtx_payload_type: 104,
+                video_timestamp: u32::from_be_bytes([
+                    seed[2], seed[3], seed[4], seed[5],
+                ]),
                 speaking: false,
                 users: HashMap::new(),
                 dave,
@@ -1663,6 +1810,12 @@ impl VoiceConnection {
                 "user_id": self_user_id,
                 "session_id": info.session_id,
                 "token": info.token,
+                "video": true,
+                "streams": [{
+                    "type": "video",
+                    "rid": "100",
+                    "quality": 100,
+                }],
                 "max_dave_protocol_version":
                     dave::session::DAVE_PROTOCOL_VERSION,
             },
@@ -1781,6 +1934,25 @@ impl VoiceConnection {
                                 );
                             }
                             self.ssrc.store(ssrc, Ordering::SeqCst);
+                            // 💡 映像SSRC/RTX SSRC（streamsの先頭）
+                            if let Some(stream) = data
+                                .get("streams")
+                                .and_then(|value| value.as_array())
+                                .and_then(|items| items.first())
+                            {
+                                let mut inner =
+                                    self.inner.lock().unwrap();
+                                inner.video_ssrc = stream
+                                    .get("ssrc")
+                                    .and_then(|value| value.as_u64())
+                                    .unwrap_or(0)
+                                    as u32;
+                                inner.video_rtx_ssrc = stream
+                                    .get("rtx_ssrc")
+                                    .and_then(|value| value.as_u64())
+                                    .unwrap_or(0)
+                                    as u32;
+                            }
                             let mode = choose_voice_mode(&modes)?;
                             self.inner.lock().unwrap().mode = mode.clone();
                             let (address, port) =
@@ -1794,6 +1966,23 @@ impl VoiceConnection {
                                         "port": port,
                                         "mode": mode,
                                     },
+                                    "codecs": [
+                                        {
+                                            "name": "opus",
+                                            "type": "audio",
+                                            "priority": 1000,
+                                            "payload_type": 120,
+                                        },
+                                        {
+                                            "name": "H264",
+                                            "type": "video",
+                                            "priority": 1000,
+                                            "payload_type": 103,
+                                            "rtx_payload_type": 104,
+                                            "encode": true,
+                                            "decode": true,
+                                        },
+                                    ],
                                 },
                             });
                             self.ws
@@ -1845,6 +2034,12 @@ impl VoiceConnection {
             return Err(voice_connect_failed_error());
         }
         let mut inner = self.inner.lock().unwrap();
+        if let Some(codec) = data
+            .get("video_codec")
+            .and_then(|value| value.as_str())
+        {
+            inner.video_codec = codec.to_string();
+        }
         if let Some(mode) =
             data.get("mode").and_then(|value| value.as_str())
         {
@@ -2291,6 +2486,24 @@ impl VoiceConnection {
         timestamp: u32,
         payload: &[u8],
     ) -> Result<Vec<u8>, String> {
+        self.encrypt_packet_ssrc(
+            self.own_ssrc(),
+            payload_type,
+            marker,
+            timestamp,
+            payload,
+        )
+    }
+
+    // 💡 SSRC指定版（映像は音声と別SSRCで送る）
+    fn encrypt_packet_ssrc(
+        &self,
+        ssrc: u32,
+        payload_type: u8,
+        marker: bool,
+        timestamp: u32,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, String> {
         let (seq, nonce, mode, key) = {
             let mut inner = self.inner.lock().unwrap();
             let seq = if payload_type == 0x78 {
@@ -2312,8 +2525,7 @@ impl VoiceConnection {
         header[1] = payload_type | if marker { 0x80 } else { 0 };
         header[2..4].copy_from_slice(&seq.to_be_bytes());
         header[4..8].copy_from_slice(&timestamp.to_be_bytes());
-        header[8..12]
-            .copy_from_slice(&self.own_ssrc().to_be_bytes());
+        header[8..12].copy_from_slice(&ssrc.to_be_bytes());
         let ciphertext =
             voice_transport_encrypt(&mode, &key, nonce, &header, payload)?;
         let mut packet =
@@ -2354,47 +2566,110 @@ impl VoiceConnection {
         Ok(())
     }
 
-    // 💡 映像フレームを1件送る（H264/H265/AV1/VP8/VP9）
-    // 💡 SabaLangの音声操作に映像の入口はないため、現時点では
-    // 💡 トランスポート層のAPIとして用意する。payload_typeは
-    // 💡 呼び出し側がコーデックに合わせて渡す。timestampは
-    // 💡 90kHz刻み、markerはフレーム末尾パケットで立てる。
-    // 💡 大きいフレームのRTP分割は呼び出し側の責務
-    fn send_video_frame(
+    // 💡 映像送信の開始・停止を音声Gatewayへ通知する（op 12）
+    fn set_video_streaming(
         &self,
-        codec: dave::frame::FrameCodec,
-        payload_type: u8,
-        timestamp: u32,
-        marker: bool,
-        frame: &[u8],
+        streaming: bool,
     ) -> Result<(), String> {
-        let payload = {
+        let (video_ssrc, rtx_ssrc, codec) = {
+            let inner = self.inner.lock().unwrap();
+            (
+                inner.video_ssrc,
+                inner.video_rtx_ssrc,
+                inner.video_codec.clone(),
+            )
+        };
+        if streaming {
+            if video_ssrc == 0 {
+                return Err(
+                    "映像用のSSRCが割り当てられていないため映像を送れません。join_voice で参加し直してください。"
+                        .to_string(),
+                );
+            }
+            if !codec.is_empty() && !codec.eq_ignore_ascii_case("H264")
+            {
+                return Err(format!(
+                    "映像コーデック {} には対応していません。H264で交渉できる通話で使ってください。",
+                    codec
+                ));
+            }
+        }
+        let payload = serde_json::json!({
+            "op": 12,
+            "d": {
+                "audio_ssrc": self.own_ssrc(),
+                "video_ssrc": if streaming { video_ssrc } else { 0 },
+                "rtx_ssrc": if streaming { rtx_ssrc } else { 0 },
+                "streams": if streaming {
+                    serde_json::json!([{
+                        "type": "video",
+                        "rid": "100",
+                        "ssrc": video_ssrc,
+                        "rtx_ssrc": rtx_ssrc,
+                        "active": true,
+                        "quality": 100,
+                    }])
+                } else {
+                    serde_json::json!([])
+                },
+            },
+        });
+        self.ws.lock().unwrap().send_text(payload.to_string())
+    }
+
+    // 💡 H264アクセスユニット（Annex BのNAL列）をRTPで送る
+    // 💡 DAVE必須時はアクセスユニット全体を先に暗号化し、
+    // 💡 その結果をNALとして分割する。timestampは90kHz刻みで
+    // 💡 フレームごとに進める
+    fn send_h264_access_unit(
+        &self,
+        access_unit: &[u8],
+        fps: u32,
+    ) -> Result<(), String> {
+        let (video_ssrc, payload_type, timestamp) = {
+            let mut inner = self.inner.lock().unwrap();
+            let timestamp = inner.video_timestamp;
+            let step = 90000 / fps.max(1);
+            inner.video_timestamp =
+                inner.video_timestamp.wrapping_add(step);
+            (inner.video_ssrc, inner.video_payload_type, timestamp)
+        };
+        if video_ssrc == 0 {
+            return Err("映像用のSSRCが割り当てられていないため映像を送れません。".to_string());
+        }
+        let frame = {
             let mut inner = self.inner.lock().unwrap();
             if inner.dave_required {
                 match inner.dave.as_mut() {
-                    Some(dave) => {
-                        dave.encrypt_frame(codec, frame)?
-                    }
+                    Some(dave) => dave.encrypt_frame(
+                        dave::frame::FrameCodec::H264,
+                        access_unit,
+                    )?,
                     None => {
                         return Err(
-                            "DAVEセッションが確立していないため映像を送れません。"
+                            "DAVEセッションが確立していないため映像を送れません。少し待ってから再試行してください。"
                                 .to_string(),
                         );
                     }
                 }
             } else {
-                frame.to_vec()
+                access_unit.to_vec()
             }
         };
-        let packet = self.encrypt_packet(
-            payload_type,
-            marker,
-            timestamp,
-            &payload,
-        )?;
-        self.udp
-            .send(&packet)
-            .map_err(|error| error.to_string())?;
+        let packets = h264_rtp_payloads(&frame, 1100);
+        let last = packets.len().saturating_sub(1);
+        for (index, payload) in packets.iter().enumerate() {
+            let packet = self.encrypt_packet_ssrc(
+                video_ssrc,
+                payload_type,
+                index == last,
+                timestamp,
+                payload,
+            )?;
+            self.udp
+                .send(&packet)
+                .map_err(|error| error.to_string())?;
+        }
         Ok(())
     }
 
@@ -2514,6 +2789,82 @@ impl VoiceConnection {
             ),
         }
     }
+}
+
+// 💡 Annex BのNAL単位へ分ける（開始コードは除く）
+fn split_annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
+    let mut starts: Vec<(usize, usize)> = Vec::new();
+    let mut index = 0usize;
+    while index + 3 <= data.len() {
+        if data[index..].starts_with(&[0, 0, 0, 1]) {
+            starts.push((index, 4));
+            index += 4;
+        } else if data[index..].starts_with(&[0, 0, 1]) {
+            starts.push((index, 3));
+            index += 3;
+        } else {
+            index += 1;
+        }
+    }
+    if starts.is_empty() {
+        return if data.is_empty() {
+            Vec::new()
+        } else {
+            vec![data]
+        };
+    }
+    let mut nals = Vec::new();
+    for (position, (start, prefix)) in starts.iter().enumerate() {
+        let begin = start + prefix;
+        let end = starts
+            .get(position + 1)
+            .map(|(next, _)| *next)
+            .unwrap_or(data.len());
+        if begin < end {
+            nals.push(&data[begin..end]);
+        }
+    }
+    nals
+}
+
+// 💡 H264 NAL列をRTPペイロードへ分ける（単一NAL／FU-A）
+// 💡 小さいNALはそのまま、大きいNALはFU-Aで分割する
+fn h264_rtp_payloads(frame: &[u8], mtu: usize) -> Vec<Vec<u8>> {
+    let mtu = mtu.max(64);
+    let mut payloads = Vec::new();
+    for nal in split_annex_b_nals(frame) {
+        if nal.is_empty() {
+            continue;
+        }
+        if nal.len() <= mtu {
+            payloads.push(nal.to_vec());
+            continue;
+        }
+        // 💡 FU-A: indicator（型28）＋header（S/E/元の型）
+        let header = nal[0];
+        let indicator = (header & 0xe0) | 28;
+        let nal_type = header & 0x1f;
+        let body = &nal[1..];
+        let chunk = mtu - 2;
+        let mut offset = 0usize;
+        while offset < body.len() {
+            let end = (offset + chunk).min(body.len());
+            let mut payload = Vec::with_capacity(2 + end - offset);
+            payload.push(indicator);
+            let mut fu_header = nal_type;
+            if offset == 0 {
+                fu_header |= 0x80;
+            }
+            if end == body.len() {
+                fu_header |= 0x40;
+            }
+            payload.push(fu_header);
+            payload.extend_from_slice(&body[offset..end]);
+            payloads.push(payload);
+            offset = end;
+        }
+    }
+    payloads
 }
 
 // 💡 音声Gatewayの切断コードを明示エラーへ寄せる
@@ -2705,6 +3056,11 @@ mod voice_tests {
         dave_ready: bool,
         resumed: bool,
         stage_patch: bool,
+        select_codecs: Vec<serde_json::Value>,
+        video_ops: Vec<serde_json::Value>,
+        gateway_auth_ops: Vec<i64>,
+        gateway_resume_seq: Option<i64>,
+        gateway_closed_once: bool,
         bob: Option<dave::session::DaveSession>,
     }
 
@@ -2867,6 +3223,7 @@ mod voice_tests {
         dave_enabled: bool,
         stage: bool,
         close_after_join: bool,
+        close_gateway_once: bool,
     ) -> VoiceTestEnv {
         let observed =
             Arc::new(std::sync::Mutex::new(MockObserved::default()));
@@ -2999,6 +3356,14 @@ mod voice_tests {
                                                     VOICE_MODE_XCHACHA,
                                                     VOICE_MODE_AES256_GCM,
                                                 ],
+                                                "streams": [{
+                                                    "type": "video",
+                                                    "rid": "100",
+                                                    "ssrc": 4243,
+                                                    "rtx_ssrc": 4244,
+                                                    "quality": 100,
+                                                    "active": false,
+                                                }],
                                                 "heartbeat_interval": 5000,
                                             },
                                         }),
@@ -3019,6 +3384,16 @@ mod voice_tests {
                                         .lock()
                                         .unwrap()
                                         .select_mode = mode.clone();
+                                    observed
+                                        .lock()
+                                        .unwrap()
+                                        .select_codecs = data
+                                        .get("codecs")
+                                        .and_then(|value| {
+                                            value.as_array()
+                                        })
+                                        .cloned()
+                                        .unwrap_or_default();
                                     mock_send_json(
                                         &mut socket,
                                         serde_json::json!({
@@ -3026,6 +3401,7 @@ mod voice_tests {
                                             "d": {
                                                 "mode": mode,
                                                 "secret_key": secret_key,
+                                                "video_codec": "H264",
                                                 "dave_protocol_version":
                                                     if dave_enabled {
                                                         1
@@ -3103,6 +3479,13 @@ mod voice_tests {
                                             "d": {},
                                         }),
                                     );
+                                }
+                                12 => {
+                                    observed
+                                        .lock()
+                                        .unwrap()
+                                        .video_ops
+                                        .push(data.clone());
                                 }
                                 23 => {}
                                 _ => {}
@@ -3316,7 +3699,23 @@ mod voice_tests {
                                 }),
                             );
                         };
+                    if matches!(op, 2 | 6) {
+                        let mut guard = observed.lock().unwrap();
+                        guard.gateway_auth_ops.push(op);
+                        if op == 6 {
+                            guard.gateway_resume_seq = data
+                                .get("seq")
+                                .and_then(|value| value.as_i64());
+                        }
+                    }
                     match op {
+                        6 => {
+                            send_event(
+                                &mut socket,
+                                "RESUMED",
+                                serde_json::json!({}),
+                            );
+                        }
                         2 => {
                             send_event(
                                 &mut socket,
@@ -3328,6 +3727,8 @@ mod voice_tests {
                                         "bot": true,
                                     },
                                     "session_id": "gateway-session",
+                                    "resume_gateway_url":
+                                        "wss://gateway.discord.gg",
                                 }),
                             );
                             send_event(
@@ -3347,6 +3748,26 @@ mod voice_tests {
                                     }],
                                 }),
                             );
+                            if close_gateway_once {
+                                let should_close = {
+                                    let mut guard =
+                                        observed.lock().unwrap();
+                                    if guard.gateway_closed_once {
+                                        false
+                                    } else {
+                                        guard.gateway_closed_once =
+                                            true;
+                                        true
+                                    }
+                                };
+                                if should_close {
+                                    std::thread::sleep(
+                                        Duration::from_millis(300),
+                                    );
+                                    let _ = socket.close(None);
+                                    return;
+                                }
+                            }
                         }
                         1 => {
                             mock_send_json(
@@ -3648,7 +4069,7 @@ mod voice_tests {
 
     // 💡 参加→状態→再生→録音→退出を通す（平文とDAVE共通）
     fn voice_join_play_record_flow(dave_enabled: bool) {
-        let env = new_voice_test_env(dave_enabled, false, false);
+        let env = new_voice_test_env(dave_enabled, false, false, false);
         // 💡 参加（listen）
         let result = env
             .execute(
@@ -3938,7 +4359,7 @@ mod voice_tests {
     // 🧪 ステージVC（発言者への昇格を試みて参加する）
     #[test]
     fn voice_stage_join_mock() {
-        let env = new_voice_test_env(false, true, false);
+        let env = new_voice_test_env(false, true, false, false);
         let result = env
             .execute(
                 r#"{"name":"join_voice","guild_id":"123","channel_id":"456","args":["456"],"options":{}}"#,
@@ -3964,7 +4385,7 @@ mod voice_tests {
     // 🧪 音声Gateway切断後のresume
     #[test]
     fn voice_resume_mock() {
-        let env = new_voice_test_env(false, false, true);
+        let env = new_voice_test_env(false, false, true, false);
         env.execute(
             r#"{"name":"join_voice","guild_id":"123","channel_id":"456","args":["456"],"options":{}}"#,
         )
@@ -3982,5 +4403,222 @@ mod voice_tests {
             .unwrap();
         env.backend.stop();
         let _ = fs::remove_dir_all(&env.audio_dir);
+    }
+
+    // 🧪 H264 RTP分割（単一NALとFU-A）
+    #[test]
+    fn h264_rtp_payloads_split() {
+        let mut frame = vec![0, 0, 0, 1, 0x67, 1, 2, 3];
+        frame.extend_from_slice(&[0, 0, 1, 0x65]);
+        frame.extend(std::iter::repeat(7u8).take(200));
+        let payloads = h264_rtp_payloads(&frame, 64);
+        assert_eq!(payloads[0], vec![0x67, 1, 2, 3]);
+        assert!(payloads.len() > 2);
+        assert_eq!(payloads[1][0] & 0x1f, 28);
+        assert_eq!(payloads[1][1] & 0x80, 0x80);
+        assert_eq!(payloads.last().unwrap()[1] & 0x40, 0x40);
+        let joined: Vec<u8> = payloads[1..]
+            .iter()
+            .flat_map(|payload| payload[2..].iter().copied())
+            .collect();
+        assert_eq!(joined, vec![7u8; 200]);
+    }
+
+    // 🧪 本体Gateway切断後のresume（op 6・RESUMED）
+    #[test]
+    fn gateway_resume_mock() {
+        let env = new_voice_test_env(false, false, false, true);
+        env.wait_for("gateway resume", |observed| {
+            observed.gateway_auth_ops.contains(&6)
+        });
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            if env.backend.ready() && env.backend.gateway.is_connected()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(env.backend.gateway.is_connected());
+        {
+            let observed = env.observed.lock().unwrap();
+            assert_eq!(observed.gateway_auth_ops, vec![2, 6]);
+            assert!(observed.gateway_resume_seq.unwrap_or(0) >= 2);
+        }
+        env.execute(
+            r#"{"name":"join_voice","guild_id":"123","channel_id":"456","args":["456"],"options":{}}"#,
+        )
+        .unwrap();
+        env.execute(r#"{"name":"leave_voice","guild_id":"123"}"#)
+            .unwrap();
+        env.backend.stop();
+        let _ = fs::remove_dir_all(&env.audio_dir);
+    }
+
+    // 💡 テスト用動画を作る（ffmpegが無ければNone）
+    fn make_test_video(env: &VoiceTestEnv) -> Option<String> {
+        if require_ffmpeg().is_err() {
+            return None;
+        }
+        let path = env.audio_dir.join("clip.mp4");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=2:size=320x240:rate=30",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+            ])
+            .arg(&path)
+            .status()
+            .ok()?;
+        if status.success() && path.is_file() {
+            Some("clip.mp4".to_string())
+        } else {
+            None
+        }
+    }
+
+    // 💡 映像配信の開始→UDP→停止を通す（平文とDAVE共通）
+    fn voice_video_flow(dave_enabled: bool) {
+        let env = new_voice_test_env(dave_enabled, false, false, false);
+        env.execute(
+            r#"{"name":"join_voice","guild_id":"123","channel_id":"456","args":["456"],"options":{}}"#,
+        )
+        .unwrap();
+        if dave_enabled {
+            env.wait_for("dave ready", |observed| observed.dave_ready);
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        let Some(source) = make_test_video(&env) else {
+            env.backend.stop();
+            let _ = fs::remove_dir_all(&env.audio_dir);
+            return;
+        };
+        let payload = format!(
+            r#"{{"name":"start_video","guild_id":"123","args":["{}"],"options":{{"loop":false}}}}"#,
+            source
+        );
+        let result = env.execute(&payload).unwrap();
+        let status = result.get("status").unwrap().clone();
+        assert_eq!(status.get("streaming"), Some(&JVal::Bool(true)));
+        assert_eq!(
+            status.get("stream").and_then(|v| v.as_str()),
+            Some("clip.mp4")
+        );
+        // 💡 Identifyの映像申告とSelect Protocolのcodec申告
+        env.wait_for("video op12", |observed| {
+            observed.video_ops.iter().any(|op| {
+                op.get("video_ssrc").and_then(|value| value.as_u64())
+                    == Some(4243)
+            })
+        });
+        env.wait_for("op4 self_video", |observed| {
+            observed.op4.iter().any(|op| {
+                op.get("self_video")
+                    == Some(&serde_json::Value::Bool(true))
+            })
+        });
+        {
+            let observed = env.observed.lock().unwrap();
+            let identify = observed.voice_identify.clone().unwrap();
+            assert_eq!(
+                identify.get("video"),
+                Some(&serde_json::Value::Bool(true))
+            );
+            assert!(observed.select_codecs.iter().any(|codec| {
+                codec.get("name").and_then(|v| v.as_str())
+                    == Some("H264")
+            }));
+            assert!(observed.op4.iter().any(|op| {
+                op.get("self_video")
+                    == Some(&serde_json::Value::Bool(true))
+            }));
+        }
+        // 💡 映像SSRC・payload type 103のUDPパケットが届く
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut checked = false;
+        while Instant::now() < deadline && !checked {
+            let packets = env.udp_packets.lock().unwrap().clone();
+            for packet in &packets {
+                if packet.len() < 12 + 4 || packet[1] & 0x7f != 103 {
+                    continue;
+                }
+                assert_eq!(
+                    u32::from_be_bytes([
+                        packet[8], packet[9], packet[10], packet[11],
+                    ]),
+                    4243
+                );
+                let nonce = u32::from_be_bytes([
+                    packet[packet.len() - 4],
+                    packet[packet.len() - 3],
+                    packet[packet.len() - 2],
+                    packet[packet.len() - 1],
+                ]);
+                let payload = voice_transport_decrypt(
+                    VOICE_MODE_AES256_GCM,
+                    &env.secret_key,
+                    nonce,
+                    &packet[..12],
+                    &packet[12..packet.len() - 4],
+                )
+                .unwrap();
+                assert!(!payload.is_empty());
+                if dave_enabled {
+                    // 💡 アクセスユニット全体がDAVEフレーム化
+                    // 💡 されているため、分割片でも末尾マーカーは
+                    // 💡 最終片にだけ現れる。ここでは空でないこと
+                    // 💡 とSSRC・型の一致までを確認する
+                }
+                checked = true;
+            }
+            if !checked {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        assert!(checked, "映像RTPパケットが届きません");
+        let result = env
+            .execute(r#"{"name":"stop_video","guild_id":"123"}"#)
+            .unwrap();
+        assert_eq!(
+            result.get("status").unwrap().get("streaming"),
+            Some(&JVal::Bool(false))
+        );
+        env.wait_for("video op12 stop", |observed| {
+            observed.video_ops.iter().any(|op| {
+                op.get("video_ssrc").and_then(|value| value.as_u64())
+                    == Some(0)
+            }) && observed.op4.iter().any(|op| {
+                op.get("self_video")
+                    == Some(&serde_json::Value::Bool(false))
+                    && op
+                        .get("channel_id")
+                        .and_then(|value| value.as_str())
+                        == Some("456")
+            })
+        });
+        env.execute(r#"{"name":"leave_voice","guild_id":"123"}"#)
+            .unwrap();
+        env.backend.stop();
+        let _ = fs::remove_dir_all(&env.audio_dir);
+    }
+
+    // 🧪 映像配信（E2EEなしの通話）
+    #[test]
+    fn voice_video_mock() {
+        voice_video_flow(false);
+    }
+
+    // 🧪 映像配信（DAVE必須の通話）
+    #[test]
+    fn voice_dave_video_mock() {
+        voice_video_flow(true);
     }
 }

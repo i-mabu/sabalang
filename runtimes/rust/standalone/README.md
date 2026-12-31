@@ -35,9 +35,11 @@ Go単体版とバイト一致します。音声サイドカーは転送層・話
 （本体Gateway・音声Gateway v8・UDP/RTP・転送暗号化・DAVE
 op 21〜31・切断時resume）は配線済みで、RFCテストベクタと
 モックGateway/UDPの統合テストで検証しています。実Discordとの
-相互運用は未確認です。映像・画面共有（Go Live）はDAVE
-フレームのH264/H265/AV1対応と映像フレーム送信APIまでで、
-音声操作の入口がないため未配線です。自前実装のP-256
+相互運用は未確認です。通常VCの映像は
+`start_video` / `stop_video` で送れます（H264 RTP送信、
+DAVE必須時はフレーム暗号化、モック検証まで。実Discord
+表示は未確認）。Go Live専用の画面共有ストリームは
+対象外です。本体Gatewayは切断時にresumeします。自前実装のP-256
 演算は定数時間ではなく通話ごとの使い捨て鍵前提です。`test` はGo版・
 Python版と同じ偽Discordの
 ケース単位テスト（check・ready・message・各コマンド等）で、

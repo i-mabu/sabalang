@@ -425,6 +425,14 @@ class VoiceView:
     def listening(self) -> bool:
         return bool(self._status().get("listening"))
 
+    @property
+    def streaming(self) -> bool:
+        return bool(self._status().get("streaming"))
+
+    @property
+    def stream(self) -> str:
+        return str(self._status().get("stream", "") or "")
+
 
 class _StopSignal(Exception):
     """stop 文による正常終了。"""
@@ -2811,7 +2819,22 @@ class Runtime:
             await self._call_adapter(
                 stmt.kind, guild, text, options, line=stmt.line)
             return
-        # 💡 leave_voice / pause_playback / resume_playback / stop_playback
+        if stmt.kind == "start_video":
+            if not view.connected:
+                raise self.error(
+                    "まだVCに参加していません。"
+                    "先に join_voice で参加してください。", stmt.line)
+            text = to_text(args[0]).strip()
+            self._check_video_path(text, stmt.line)
+            options["loop"] = bool(options.get("loop", False))
+            self.result.actions.append(Action(
+                kind=stmt.kind, text=text, target=target,
+                details={**options, "guild": guild}))
+            await self._call_adapter(
+                stmt.kind, guild, text, options, line=stmt.line)
+            return
+        # 💡 leave_voice / pause_playback / resume_playback /
+        # 💡 stop_playback / stop_video
         self.result.actions.append(Action(
             kind=stmt.kind, text=text, target=target,
             details={**options, "guild": guild}))
@@ -3023,6 +3046,24 @@ class Runtime:
             self.env = saved_env
 
     # 📌 組み込みの補助
+
+    def _check_video_path(self, text: str, line: int) -> None:
+        # 💡 安全側として、Botフォルダ内の相対パスだけを許可する
+        if "://" in text or text.startswith(("http:", "https:")):
+            raise self.error(
+                "start_video ではURLを配信できません。Botフォルダへ"
+                "置いた動画ファイルの相対パスを指定してください。", line)
+        if (not text or text.startswith(("/", "~"))
+                or ".." in text.replace("\\", "/").split("/")):
+            raise self.error(
+                "start_video のパスはBotフォルダ内の相対パスに"
+                "してください（例: video/clip.mp4）。", line)
+        suffix = "." + text.rsplit(".", 1)[-1].lower() \
+            if "." in text else ""
+        if suffix not in {".mp4", ".mov", ".webm", ".mkv"}:
+            raise self.error(
+                "start_video できるのは mp4、mov、webm、mkv "
+                "ファイルです。", line)
     def _require_args(self, name: str, args: list[Any],
                       counts: set[int], line: int) -> None:
         if len(args) not in counts:

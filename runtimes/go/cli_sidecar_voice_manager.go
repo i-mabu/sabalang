@@ -136,7 +136,9 @@ func (backend *discordSidecarBackend) voiceStatus(
 		"current", current,
 		"recording", state.recording != nil,
 		"transcribing", state.transcribe,
-		"listening", connected && state.listening)
+		"listening", connected && state.listening,
+		"streaming", false,
+		"stream", "")
 }
 
 // 💡 音声操作の成功応答（{name,guild_id,channel_id,status}）

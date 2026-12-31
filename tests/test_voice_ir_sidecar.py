@@ -168,6 +168,39 @@ class VoiceIrTest(unittest.TestCase):
         self.assertIn("voice_recording enabled",
                       str(caught.exception))
 
+    def test_video_actions_compile_dry_run_and_validate(self):
+        source = VOICE_BOT.replace(
+            'command speakers {',
+            'command video {\n'
+            '  description "映像"\n'
+            '  guild_only\n'
+            '  permission stream\n'
+            '  start_video "video/clip.mp4" loop\n'
+            '  reply "{voice.streaming} {voice.stream}"\n'
+            '  stop_video\n'
+            '}\n'
+            'command speakers {')
+        ir = _compile(source)
+        actions = IrVm(ir).run_dry_run()
+        video = [a for a in actions
+                 if a.get("name") in ("start_video", "stop_video")]
+        self.assertEqual(video[0]["args"], ["video/clip.mp4"])
+        self.assertEqual(video[0]["options"], {"loop": True})
+        self.assertEqual(video[1]["args"], [])
+        self.assertEqual(video[1]["options"], {})
+        request = validate_sidecar_request({
+            "name": "start_video", "guild_id": "123",
+            "channel_id": None, "args": ["video/clip.mp4"],
+            "options": {"loop": True}})
+        self.assertEqual(request["options"], {"loop": True})
+        for bad in ("https://example.com/a.mp4", "/tmp/a.mp4",
+                    "../a.mp4", "video/a.txt"):
+            with self.assertRaises(SabaError):
+                validate_sidecar_request({
+                    "name": "start_video", "guild_id": "123",
+                    "channel_id": None, "args": [bad],
+                    "options": {"loop": False}})
+
     def test_play_path_and_volume_validation(self):
         source = VOICE_BOT.replace(
             'speak "こんにちは。世界です" speaker 3 rate 1.5 '
