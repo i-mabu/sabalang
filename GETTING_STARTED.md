@@ -14,10 +14,10 @@ SabaLangは、安全機構の上でDiscordbotを書くための初心者向け�
 
 ## 1. Pythonを確認する
 
-この手順はPython版（最新リリースv0.37.1）の導入で、
+この手順はPython版（最新リリースv0.38.0）の導入で、
 Python 3.11以上が必要です。READMEにあるGo／Rust単体
-バイナリはUnreleasedで、v0.37.1のリリース資産には
-含まれません（次回リリースで配布予定です）。まず版を確認します。
+バイナリもv0.38.0のリリース資産に含まれます。
+まず版を確認します。
 
 Windows（PowerShell／コマンドプロンプト）:
 
@@ -89,7 +89,7 @@ GitHub Releaseからwheel（`.whl`）をダウンロードした場合は、
 ダウンロードしたフォルダで次を実行しても導入できます。
 
 ```bash
-python -m pip install "./sabalang-0.37.1-py3-none-any.whl[discord]"
+python -m pip install "./sabalang-0.38.0-py3-none-any.whl[discord]"
 ```
 
 導入できたか確認します。
@@ -120,7 +120,7 @@ Windows（PowerShell）では、表示されたハッシュと `SHA256SUMS` の
 wheelの行を見比べてください。
 
 ```powershell
-Get-FileHash .\sabalang-0.37.1-py3-none-any.whl -Algorithm SHA256
+Get-FileHash .\sabalang-0.38.0-py3-none-any.whl -Algorithm SHA256
 ```
 
 削除は、導入に使った道具で行います。`pipx uninstall sabalang`、

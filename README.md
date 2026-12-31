@@ -13,16 +13,17 @@ Discordbot専用言語。拡張子は `.saba`、コマンドは `saba` です。
 この日本語版と [ARCHITECTURE.md](ARCHITECTURE.md) を優先してください。
 
 > 下記の単体バイナリとRust版のDAVE・映像・メディア対応は
-> **Unreleased** です。v0.37.1のリリース資産とPyPIの0.37.1には
-> 含まれず、次回リリースで配布予定です
-> （[CHANGELOG.md](CHANGELOG.md) のUnreleased節参照）。
-> それまでは下記のPython版を導入してください。
+> **v0.38.0** で配布しています。GitHub Releaseの単体バイナリ
+> （Go版 `saba-<os>-<arch>`・Rust版 `saba-rust-<os>-<arch>`）か、
+> PyPIのPython版（`pipx install "sabalang[discord]"`）を
+> 導入してください。変更点は
+> [CHANGELOG.md](CHANGELOG.md) の0.38.0節を参照してください。
 
 | 項目 | 内容 |
 |---|---|
-| バージョン | v0.37.1（最新リリース） |
+| バージョン | v0.38.0（最新リリース） |
 | 状態 | ベータ版 |
-| 実装 | Python 3.11+、Go／Rust単体バイナリ（Unreleased） |
+| 実装 | Python 3.11+、Go／Rust単体バイナリ |
 | ライセンス | MIT |
 
 ## 概要
@@ -209,7 +210,7 @@ python -m pip install "sabalang[discord]"
 
 > PyPIではなく開発版をgitから入れたい場合は
 > `pipx install "sabalang[discord] @ git+https://github.com/sabalang/sabalang.git@main"`
-> を使ってください（`main` を `v0.37.1` のようなタグに変えると版を固定できます）。
+> を使ってください（`main` を `v0.38.0` のようなタグに変えると版を固定できます）。
 
 リポジトリを手元に置いて開発する場合は、仮想環境の中で次を使います。
 
@@ -3659,7 +3660,7 @@ python -m unittest discover -s tests -v
 実接続、永続部品の再起動後動作、Components V2と
 モーダル内ファイルアップロードの実接続です。これらは
 偽Discord・dry-run・単体テストまでの検証です。
-UnreleasedのRust単体バイナリ側も実Discord未確認で、
+v0.38.0のRust単体バイナリ側も実Discord未確認で、
 DAVE必須の通話・通常VC映像・メディア実ファイル生成／加工・
 run_external・Components V2送信は、RFCテストベクタと
 モックGateway/UDP/HTTP・生成ファイル確認までの検証です。

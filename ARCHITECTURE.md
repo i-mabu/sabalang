@@ -500,4 +500,4 @@ src/sabalang/
 
 ## 中間表現（IR）
 
-Java方式で、`.saba` を中間表現（IR v5）へコンパイルし各言語の実行系が読む。store・schedule・modal・command_group・context_menu・prefix_command・reminder・history・Embed／ボタンpayloadまで対応し、Python・Node.js・TypeScript・Go・C#・Java・Rustの各実行系でdry-run実行できる。実接続はPython本体・Node.js実行系に加え、UnreleasedのGo／Rust単体バイナリ（コンパイラと実行系を1バイナリに統合。v0.37.1には含まれず次回リリースで配布予定）が担う。音声は共通サイドカー（Python／Go／Rust実装）へ委譲し、DAVEはPython版（discord.py＋davey）とRust単体版（自前コア＋トランスポート、実Discord未確認）が処理する。Go版サイドカーのDAVE・映像とPython版サイドカーの映像は明示エラーで、通常VC映像はRust単体版だけが送る。設計は [IR.md](IR.md) と [VOICE_SIDECAR.md](VOICE_SIDECAR.md) を参照。
+Java方式で、`.saba` を中間表現（IR v5）へコンパイルし各言語の実行系が読む。store・schedule・modal・command_group・context_menu・prefix_command・reminder・history・Embed／ボタンpayloadまで対応し、Python・Node.js・TypeScript・Go・C#・Java・Rustの各実行系でdry-run実行できる。実接続はPython本体・Node.js実行系に加え、v0.38.0のGo／Rust単体バイナリ（コンパイラと実行系を1バイナリに統合）が担う。音声は共通サイドカー（Python／Go／Rust実装）へ委譲し、DAVEはPython版（discord.py＋davey）とRust単体版（自前コア＋トランスポート、実Discord未確認）が処理する。Go版サイドカーのDAVE・映像とPython版サイドカーの映像は明示エラーで、通常VC映像はRust単体版だけが送る。設計は [IR.md](IR.md) と [VOICE_SIDECAR.md](VOICE_SIDECAR.md) を参照。
