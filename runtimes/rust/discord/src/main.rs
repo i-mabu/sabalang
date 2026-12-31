@@ -8853,95 +8853,98 @@ mod tests {
             assert_eq!(anim_decoded.frames[0].delay_ms, 120);
             assert_eq!(anim_decoded.width, 10);
 
-            // 💡 run_external: 許可リスト・入出力・上限・環境
-            env::set_var("SABA_TEST_SECRET", "漏れてはいけない");
-            let bot = obj(vec![(
-                "external_commands",
-                Value::list(vec![
-                    obj(vec![
-                        ("name", text_value("cat")),
-                        ("command", text_value("/bin/cat")),
-                        ("timeout_seconds", Value::Num(5.0)),
-                        ("max_output_bytes", Value::Num(8.0)),
-                        ("max_input_bytes", Value::Num(1024.0)),
-                    ]),
-                    obj(vec![
-                        ("name", text_value("sh")),
-                        ("command", text_value("/bin/sh")),
-                        ("timeout_seconds", Value::Num(5.0)),
-                        ("max_output_bytes", Value::Num(65536.0)),
-                        ("max_input_bytes", Value::Num(1024.0)),
-                    ]),
-                    obj(vec![
-                        ("name", text_value("missing")),
-                        (
-                            "command",
-                            text_value("/no/such/saba-command"),
-                        ),
-                        ("timeout_seconds", Value::Num(5.0)),
-                        ("max_output_bytes", Value::Num(65536.0)),
-                        ("max_input_bytes", Value::Num(1024.0)),
-                    ]),
-                ]),
-            )]);
-            let echoed = run_external_live(
-                &bot,
-                &[
-                    text_value("cat"),
-                    Value::list(Vec::new()),
-                    obj(vec![("input", text_value("123456789"))]),
-                ],
-            )
-            .expect("cat");
-            assert_eq!(field(&echoed, "exit_code").as_num(), Some(0.0));
-            assert!(bool_field(&echoed, "truncated"));
-            assert_eq!(field_text(&echoed, "stdout"), "12345678");
-            let env_check = run_external_live(
-                &bot,
-                &[
-                    text_value("sh"),
+            // 💡 /bin/cat・/bin/sh前提のためUnix以外では省く
+            if cfg!(unix) {
+                // 💡 run_external: 許可リスト・入出力・上限・環境
+                env::set_var("SABA_TEST_SECRET", "漏れてはいけない");
+                let bot = obj(vec![(
+                    "external_commands",
                     Value::list(vec![
-                        text_value("-c"),
-                        text_value(
-                            "printf '%s|%s' \"$SABA_TEST_SECRET\" \"$PATH\"; exit 3",
-                        ),
+                        obj(vec![
+                            ("name", text_value("cat")),
+                            ("command", text_value("/bin/cat")),
+                            ("timeout_seconds", Value::Num(5.0)),
+                            ("max_output_bytes", Value::Num(8.0)),
+                            ("max_input_bytes", Value::Num(1024.0)),
+                        ]),
+                        obj(vec![
+                            ("name", text_value("sh")),
+                            ("command", text_value("/bin/sh")),
+                            ("timeout_seconds", Value::Num(5.0)),
+                            ("max_output_bytes", Value::Num(65536.0)),
+                            ("max_input_bytes", Value::Num(1024.0)),
+                        ]),
+                        obj(vec![
+                            ("name", text_value("missing")),
+                            (
+                                "command",
+                                text_value("/no/such/saba-command"),
+                            ),
+                            ("timeout_seconds", Value::Num(5.0)),
+                            ("max_output_bytes", Value::Num(65536.0)),
+                            ("max_input_bytes", Value::Num(1024.0)),
+                        ]),
                     ]),
-                ],
-            )
-            .expect("sh");
-            assert_eq!(
-                field(&env_check, "exit_code").as_num(),
-                Some(3.0)
-            );
-            let stdout = field_text(&env_check, "stdout");
-            assert!(stdout.starts_with('|'), "{}", stdout);
-            assert!(!stdout.contains("漏れてはいけない"));
-            assert!(run_external_live(
-                &bot,
-                &[text_value("rm"), Value::list(Vec::new())],
-            )
-            .expect_err("未許可")
-            .contains("許可されていません"));
-            assert!(run_external_live(
-                &bot,
-                &[text_value("missing"), Value::list(Vec::new())],
-            )
-            .expect_err("不在")
-            .contains("見つかりません"));
-            assert!(run_external_live(
-                &bot,
-                &[
-                    text_value("sh"),
-                    Value::list(vec![
-                        text_value("-c"),
-                        text_value("sleep 2"),
-                    ]),
-                    obj(vec![("timeout_seconds", Value::Num(0.2))]),
-                ],
-            )
-            .expect_err("timeout")
-            .contains("時間内"));
-            env::remove_var("SABA_TEST_SECRET");
+                )]);
+                let echoed = run_external_live(
+                    &bot,
+                    &[
+                        text_value("cat"),
+                        Value::list(Vec::new()),
+                        obj(vec![("input", text_value("123456789"))]),
+                    ],
+                )
+                .expect("cat");
+                assert_eq!(field(&echoed, "exit_code").as_num(), Some(0.0));
+                assert!(bool_field(&echoed, "truncated"));
+                assert_eq!(field_text(&echoed, "stdout"), "12345678");
+                let env_check = run_external_live(
+                    &bot,
+                    &[
+                        text_value("sh"),
+                        Value::list(vec![
+                            text_value("-c"),
+                            text_value(
+                                "printf '%s|%s' \"$SABA_TEST_SECRET\" \"$PATH\"; exit 3",
+                            ),
+                        ]),
+                    ],
+                )
+                .expect("sh");
+                assert_eq!(
+                    field(&env_check, "exit_code").as_num(),
+                    Some(3.0)
+                );
+                let stdout = field_text(&env_check, "stdout");
+                assert!(stdout.starts_with('|'), "{}", stdout);
+                assert!(!stdout.contains("漏れてはいけない"));
+                assert!(run_external_live(
+                    &bot,
+                    &[text_value("rm"), Value::list(Vec::new())],
+                )
+                .expect_err("未許可")
+                .contains("許可されていません"));
+                assert!(run_external_live(
+                    &bot,
+                    &[text_value("missing"), Value::list(Vec::new())],
+                )
+                .expect_err("不在")
+                .contains("見つかりません"));
+                assert!(run_external_live(
+                    &bot,
+                    &[
+                        text_value("sh"),
+                        Value::list(vec![
+                            text_value("-c"),
+                            text_value("sleep 2"),
+                        ]),
+                        obj(vec![("timeout_seconds", Value::Num(0.2))]),
+                    ],
+                )
+                .expect_err("timeout")
+                .contains("時間内"));
+                env::remove_var("SABA_TEST_SECRET");
+            }
 
             // 💡 モックHTTPへComponents V2＋添付を実送信する
             use std::io::{Read as _, Write as _};

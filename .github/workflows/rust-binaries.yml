@@ -80,6 +80,25 @@ jobs:
           restore-keys: |
             rust-registry-${{ matrix.target }}-
 
+      # 💡 音声テスト（再生・録音・映像）はffmpegが要る。
+      # 💡 ランナー標準では入っていないため、テスト前に用意する
+      # 💡 （無い環境ではテスト側が該当区間を省略する）
+      - name: Install ffmpeg
+        if: inputs.run-tests
+        shell: bash
+        run: |
+          if command -v ffmpeg >/dev/null 2>&1; then
+            ffmpeg -version | head -1
+          elif [ "$RUNNER_OS" = "Linux" ]; then
+            sudo apt-get update
+            sudo apt-get install -y ffmpeg
+          elif [ "$RUNNER_OS" = "macOS" ]; then
+            brew install ffmpeg
+          elif [ "$RUNNER_OS" = "Windows" ]; then
+            choco install ffmpeg -y --no-progress
+          fi
+          ffmpeg -version | head -1
+
       # 💡 警告ゼロを維持する（生成コード含む）
       - name: Test Rust standalone binary
         if: inputs.run-tests

@@ -4225,98 +4225,105 @@ mod voice_tests {
             env.wait_event("playback_end");
         }
 
-        // 💡 録音（受信フレーム→WAV、文字起こし付き）
-        let result = env
-            .execute(
-                r#"{"name":"start_recording","guild_id":"123","options":{"consent_notice":"録音します","notice_channel_id":"789","max_seconds":60,"transcribe":true,"keep_recording":true}}"#,
-            )
-            .unwrap();
-        assert_eq!(
-            result.get("status").unwrap().get("recording"),
-            Some(&JVal::Bool(true))
-        );
-        // 💡 Bob（888）から10フレーム送る
-        let remote = env
-            .udp_remote
-            .lock()
-            .unwrap()
-            .expect("UDPの相手が分かりません");
-        for index in 0..10u16 {
-            let opus: Vec<u8> = if dave_enabled {
-                let mut observed = env.observed.lock().unwrap();
-                let bob = observed
-                    .bob
-                    .as_mut()
-                    .expect("BobのDAVEセッションがありません");
-                bob.encrypt_frame(
-                    dave::frame::FrameCodec::Opus,
-                    &[0xfc, 0xff, 0xfe, index as u8],
+        // 💡 録音はffmpegが要るため、無い環境ではこの区間だけ省く
+        // 💡 （再生・映像と同じ扱い。CIではffmpegを入れて回す）
+        if require_ffmpeg().is_ok() {
+            // 💡 録音（受信フレーム→WAV、文字起こし付き）
+            let result = env
+                .execute(
+                    r#"{"name":"start_recording","guild_id":"123","options":{"consent_notice":"録音します","notice_channel_id":"789","max_seconds":60,"transcribe":true,"keep_recording":true}}"#,
                 )
-                .unwrap()
-            } else {
-                vec![0xfc, 0xff, 0xfe, index as u8]
-            };
-            let mut header = vec![0u8; 12];
-            header[0] = 0x80;
-            header[1] = 0x78;
-            header[2..4].copy_from_slice(&index.to_be_bytes());
-            header[4..8].copy_from_slice(
-                &(index as u32 * VOICE_FRAME_SAMPLES).to_be_bytes(),
+                .unwrap();
+            assert_eq!(
+                result.get("status").unwrap().get("recording"),
+                Some(&JVal::Bool(true))
             );
-            header[8..12].copy_from_slice(&999u32.to_be_bytes());
-            let nonce = 1000 + index as u32;
-            let ciphertext = voice_transport_encrypt(
-                VOICE_MODE_AES256_GCM,
-                &env.secret_key,
-                nonce,
-                &header,
-                &opus,
-            )
-            .unwrap();
-            let mut packet = header;
-            packet.extend_from_slice(&ciphertext);
-            packet.extend_from_slice(&nonce.to_be_bytes());
-            let _ = remote;
-            env.udp_socket.send(&packet).unwrap();
-            std::thread::sleep(Duration::from_millis(10));
+            // 💡 Bob（888）から10フレーム送る
+            let remote = env
+                .udp_remote
+                .lock()
+                .unwrap()
+                .expect("UDPの相手が分かりません");
+            for index in 0..10u16 {
+                let opus: Vec<u8> = if dave_enabled {
+                    let mut observed = env.observed.lock().unwrap();
+                    let bob = observed
+                        .bob
+                        .as_mut()
+                        .expect("BobのDAVEセッションがありません");
+                    bob.encrypt_frame(
+                        dave::frame::FrameCodec::Opus,
+                        &[0xfc, 0xff, 0xfe, index as u8],
+                    )
+                    .unwrap()
+                } else {
+                    vec![0xfc, 0xff, 0xfe, index as u8]
+                };
+                let mut header = vec![0u8; 12];
+                header[0] = 0x80;
+                header[1] = 0x78;
+                header[2..4].copy_from_slice(&index.to_be_bytes());
+                header[4..8].copy_from_slice(
+                    &(index as u32 * VOICE_FRAME_SAMPLES).to_be_bytes(),
+                );
+                header[8..12].copy_from_slice(&999u32.to_be_bytes());
+                let nonce = 1000 + index as u32;
+                let ciphertext = voice_transport_encrypt(
+                    VOICE_MODE_AES256_GCM,
+                    &env.secret_key,
+                    nonce,
+                    &header,
+                    &opus,
+                )
+                .unwrap();
+                let mut packet = header;
+                packet.extend_from_slice(&ciphertext);
+                packet.extend_from_slice(&nonce.to_be_bytes());
+                let _ = remote;
+                env.udp_socket.send(&packet).unwrap();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            let result = env
+                .execute(
+                    r#"{"name":"stop_recording","guild_id":"123","options":{}}"#,
+                )
+                .unwrap();
+            let recording = result.get("recording").unwrap().clone();
+            assert_eq!(
+                recording.get("member_count").and_then(|v| v.as_f64()),
+                Some(1.0)
+            );
+            assert_eq!(
+                recording.get("transcribed"),
+                Some(&JVal::Bool(true))
+            );
+            let relative = recording
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap()
+                .to_string();
+            assert!(env.audio_dir.join(&relative).is_file());
+            env.wait_event("recording_end");
+            let event = env.wait_event("transcription");
+            let text = event
+                .get("transcript")
+                .and_then(|t| t.get("text"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            assert!(text.contains("テスト文字起こし"), "{}", text);
+            // 💡 録音削除
+            let payload = format!(
+                r#"{{"name":"delete_recording","guild_id":"123","args":["{}"]}}"#,
+                relative
+            );
+            let result = env.execute(&payload).unwrap();
+            assert_eq!(result.get("deleted"), Some(&JVal::Bool(true)));
+
+        } else {
+            eprintln!("ffmpegが無いため録音区間を省略します");
         }
-        std::thread::sleep(Duration::from_millis(300));
-        let result = env
-            .execute(
-                r#"{"name":"stop_recording","guild_id":"123","options":{}}"#,
-            )
-            .unwrap();
-        let recording = result.get("recording").unwrap().clone();
-        assert_eq!(
-            recording.get("member_count").and_then(|v| v.as_f64()),
-            Some(1.0)
-        );
-        assert_eq!(
-            recording.get("transcribed"),
-            Some(&JVal::Bool(true))
-        );
-        let relative = recording
-            .get("path")
-            .and_then(|v| v.as_str())
-            .unwrap()
-            .to_string();
-        assert!(env.audio_dir.join(&relative).is_file());
-        env.wait_event("recording_end");
-        let event = env.wait_event("transcription");
-        let text = event
-            .get("transcript")
-            .and_then(|t| t.get("text"))
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-        assert!(text.contains("テスト文字起こし"), "{}", text);
-        // 💡 録音削除
-        let payload = format!(
-            r#"{{"name":"delete_recording","guild_id":"123","args":["{}"]}}"#,
-            relative
-        );
-        let result = env.execute(&payload).unwrap();
-        assert_eq!(result.get("deleted"), Some(&JVal::Bool(true)));
 
         // 💡 移動（別VCへ入り直す）
         let result = env
