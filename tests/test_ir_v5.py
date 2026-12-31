@@ -129,6 +129,53 @@ class IrV5Test(unittest.TestCase):
             self.assertEqual(actions[0]["channel_id"],
                              "dry-run-voice-channel")
 
+    def test_dry_run_typed_dummy_values(self):
+        # 💡 型付きdummy options・selected_*・モーダル値が
+        # 💡 Rust単体版のdry-runと同じ値になること
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "typed.saba"
+            src.write_text(
+                'bot "x" {\n  intents guilds\n}\n'
+                'command demo {\n  description "型付き"\n'
+                '  option amount: number {\n'
+                '    description "量"\n    required\n  }\n'
+                '  option fruit: string {\n'
+                '    description "果物"\n    required\n'
+                '    choices {\n      choice "Apple" "apple"\n    }\n  }\n'
+                '  option target: member {\n'
+                '    description "対象"\n    required\n  }\n'
+                '  option file: attachment {\n'
+                '    description "添付"\n    required\n  }\n'
+                '  reply "{amount} {fruit} {target.mention} '
+                '{file.filename} {join(target.role_names, \\\",\\\")}"\n'
+                '}\n'
+                'on select picker {\n'
+                '  reply "{selected} {selected_count} '
+                '{join(selected_items, \\\",\\\")} '
+                '{join(selected_ids, \\\",\\\")}"\n'
+                '}\n'
+                'modal form {\n  title "申請"\n'
+                '  field category {\n    label "分類"\n'
+                '    type select\n    required\n'
+                '    option "bug" "不具合"\n  }\n'
+                '  field assignee {\n    label "担当"\n'
+                '    type user_select\n    required\n  }\n'
+                '}\n'
+                'on modal form {\n'
+                '  reply "{category} {join(category_values, \\\",\\\")} '
+                '{assignee.mention}"\n'
+                '}\n',
+                encoding="utf-8")
+            ir = compile_program(load_program(str(src)))
+            actions = IrVm(ir).run_dry_run()
+            texts = [a.get("text") for a in actions
+                     if a["kind"] == "reply"]
+            self.assertEqual(texts, [
+                "1 apple @テスト test.png ",
+                "テスト 1 テスト テスト",
+                "bug bug @テスト",
+            ])
+
 
 if __name__ == "__main__":
     unittest.main()

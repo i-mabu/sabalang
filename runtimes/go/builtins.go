@@ -695,8 +695,10 @@ func (vm *VM) pureBuiltin(name string,
 		}
 	case "join":
 		if argc >= 1 && argc <= 2 {
+			// 💡 欠けた一覧プロパティ（nil）は空として扱う
+			// 💡 （他実行系のdry-run出力とそろえる）
 			items, ok := listItems(args[0])
-			if !ok {
+			if !ok && args[0] != nil {
 				return nil, true, builtinArgError(name)
 			}
 			parts := make([]string, len(items))

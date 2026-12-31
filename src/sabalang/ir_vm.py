@@ -69,6 +69,12 @@ def to_text(value: Any) -> str:
     # 💡 整数値の浮動小数は他実行系と同じく整数表記にする
     if isinstance(value, float) and value.is_integer():
         return str(int(value))
+    # 💡 リスト・レコードは他実行系（JSのString()）と同じ表記にする
+    if isinstance(value, list):
+        return ",".join(
+            "" if item is None else to_text(item) for item in value)
+    if isinstance(value, dict):
+        return "[object Object]"
     return str(value)
 
 
@@ -534,6 +540,124 @@ class IrVm:
             f"reminderがありません: {name}。"
             + suggestion_suffix(name, names), 1)
 
+    # 💡 dry-runの添付ダミー（他実行系と同じ形）
+    @staticmethod
+    def _dry_run_attachment(extensions: list, size: Any = 1024) -> dict:
+        ext = next((str(e) for e in extensions if str(e)), "png")
+        filename = f"test.{ext}"
+        return {"id": "dry-run-attachment", "name": filename,
+                "filename": filename, "url": "", "size": size,
+                "spoiler": False}
+
+    # 💡 dry-runのmentionableダミー（文脈のメンバーを指す）
+    @staticmethod
+    def _dry_run_mentionable(member: dict) -> dict:
+        return {"id": member.get("id"), "name": member.get("name"),
+                "mention": member.get("mention"), "kind": "member",
+                "target": member}
+
+    # 💡 必須オプションへdry-run用の値を入れる
+    # 💡 宣言した型どおりのダミー値にする（偽Discordの
+    # 💡 _dummy_optionsと同じ。数値へ文字列を渡して落ちないように）
+    def _dry_run_options(self, command: dict,
+                         ctx: dict[str, Any]) -> dict[str, Any]:
+        options: dict[str, Any] = {}
+        member = ctx["member"]
+        for option in command.get("options", []):
+            if not option.get("required"):
+                continue
+            choices = option.get("choices") or []
+            if choices:
+                options[option["name"]] = choices[0].get("value")
+                continue
+            type_name = option.get("type")
+            if type_name == "string":
+                value = "テスト"
+                minimum = option.get("min_length")
+                if minimum is not None:
+                    while len(value) < minimum:
+                        value += "あ"
+                maximum = option.get("max_length")
+                if maximum is not None:
+                    value = value[:max(int(maximum), 0)]
+                options[option["name"]] = value
+            elif type_name in {"number", "integer"}:
+                value = option.get("minimum")
+                if value is None:
+                    value = 1
+                maximum = option.get("maximum")
+                if maximum is not None and value > maximum:
+                    value = maximum
+                if type_name == "integer":
+                    value = int(value)
+                options[option["name"]] = value
+            elif type_name == "boolean":
+                options[option["name"]] = False
+            elif type_name in {"channel", "text_channel"}:
+                options[option["name"]] = ctx["channel"]
+            elif type_name == "voice_channel":
+                options[option["name"]] = member["voice_channel"]
+            elif type_name == "role":
+                roles = ctx["guild"].get("roles") or []
+                options[option["name"]] = roles[0] if roles else None
+            elif type_name == "mentionable":
+                options[option["name"]] = self._dry_run_mentionable(
+                    member)
+            elif type_name == "attachment":
+                size = 1024
+                maximum = option.get("max_size")
+                if maximum is not None and size > maximum:
+                    size = maximum
+                options[option["name"]] = self._dry_run_attachment(
+                    option.get("extensions") or [], size)
+            else:  # 💡 member / user は文脈のメンバーを渡す
+                options[option["name"]] = member
+        return options
+
+    # 💡 モーダル送信のdry-run値を項目の種類どおりに作る
+    # 💡 選択・ファイル系は偽Discordと同じく
+    # 💡 <名前>_values の一覧と単体値の両方を渡す
+    def _dry_run_modal_values(self, modal: dict,
+                              ctx: dict[str, Any]) -> dict[str, Any]:
+        values: dict[str, Any] = {}
+        member = ctx["member"]
+        for field_decl in modal.get("fields", []):
+            name = field_decl["name"]
+            kind = field_decl.get("kind") or ""
+            if kind in {"", "text"}:
+                values[name] = (
+                    "1" if name.endswith(
+                        ("capacity", "count", "number", "amount"))
+                    else "テスト")
+                continue
+            if kind == "select":
+                item: Any = "テスト"
+                options = field_decl.get("options") or []
+                if options:
+                    raw = (options[0].get("value") or {}).get("value")
+                    if raw is not None:
+                        item = raw
+            elif kind == "user_select":
+                item = member
+            elif kind == "role_select":
+                roles = ctx["guild"].get("roles") or []
+                item = roles[0] if roles else None
+            elif kind == "channel_select":
+                item = ctx["channel"]
+            elif kind == "mentionable_select":
+                item = self._dry_run_mentionable(member)
+            elif kind == "file_upload":
+                item = self._dry_run_attachment(
+                    field_decl.get("extensions") or [])
+            else:
+                item = "テスト"
+            values[f"{name}_values"] = [item]
+            max_values = field_decl.get("max_values")
+            if max_values is None:
+                max_values = 1
+            values[name] = item if max_values == 1 else [item]
+        return values
+
     # 💡 dry-run: 他実行系と同じ順序・文脈で一通り実行する
     def run_dry_run(self) -> list[dict]:
         self._dry_run = True
@@ -629,41 +753,31 @@ class IrVm:
                     **voice_state, "channel": voice_channel}
             self.run_handler(event, event_ctx)
         for cmd in self.ir.get("commands", []):
-            options = {o["name"]: (
-                           voice_channel
-                           if o.get("type") == "voice_channel"
-                           else "テスト")
-                       for o in cmd.get("options", [])
-                       if o.get("required")}
             self.run_command(
                 " ".join(cmd.get("path") or [cmd["name"]]),
-                options, ctx)
+                self._dry_run_options(cmd, ctx), ctx)
         for cmd in self.ir.get("context_menus", []):
             self.run_context_menu(cmd["name"], ctx, cmd.get("kind"))
         for cmd in self.ir.get("prefix_commands", []):
-            options = {o["name"]: (
-                           voice_channel
-                           if o.get("type") == "voice_channel"
-                           else "テスト")
-                       for o in cmd.get("options", [])
-                       if o.get("required")}
-            self.run_prefix_command(cmd["name"], options, ctx)
+            self.run_prefix_command(
+                cmd["name"], self._dry_run_options(cmd, ctx), ctx)
         for handler in self.ir.get("handlers", []):
             if handler["event"] in {"button", "select"}:
                 component_ctx = dict(ctx)
                 component_ctx["selected"] = "テスト"
+                # 💡 選択件数・一覧・IDも偽Discordと同じ形で渡す
+                component_ctx["selected_count"] = 1
+                component_ctx["selected_items"] = ["テスト"]
+                component_ctx["selected_ids"] = ["テスト"]
                 component_ctx["values"] = ["テスト"]
                 component_ctx["component"] = {
                     "id": handler.get("target_id")}
                 self.run_handler(handler["event"], component_ctx,
                                  target_id=handler.get("target_id"))
         for modal in self.ir.get("modals", []):
-            values = {f["name"]: (
-                "1" if f["name"].endswith(
-                    ("capacity", "count", "number", "amount"))
-                else "テスト")
-                for f in modal.get("fields", [])}
-            self.run_modal(modal["id"], values, ctx)
+            self.run_modal(
+                modal["id"], self._dry_run_modal_values(modal, ctx),
+                ctx)
         for sc in self.ir.get("schedules", []):
             self.run_schedule(sc["name"], ctx)
         for decl in self.ir.get("reminders", []):
@@ -2500,7 +2614,14 @@ class IrVm:
                 return result
             if name == "join" and len(args) in (1, 2):
                 separator = text(args[1]) if len(args) > 1 else "、"
-                return separator.join(to_text(v) for v in args[0])
+                # 💡 欠けた一覧プロパティ（None）は空として扱う
+                # 💡 （他実行系のdry-run出力とそろえる）
+                items = args[0] if isinstance(args[0], list) else []
+                if args[0] is not None and not isinstance(
+                        args[0], list):
+                    raise SabaError(
+                        "join の引数が正しくありません。", line)
+                return separator.join(to_text(v) for v in items)
             if name in ("first", "last") and len(args) == 1:
                 if not args[0]:
                     return None

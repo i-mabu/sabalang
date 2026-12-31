@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+- 🔧 Python版・Go単体版のIR dry-runをRust単体版へそろえた。
+  必須オプションは宣言した型どおりのダミー値（choices・
+  数値・真偽・チャンネル・ロール・メンバー・添付等）になり、
+  ボタン／選択ハンドラへ `selected_count`・`selected_items`・
+  `selected_ids` も渡る。モーダル送信値は項目の種類どおり
+  （選択・ユーザー／ロール／チャンネル／mentionable選択・
+  ファイル、`_values` 一覧付き）になる。欠けた一覧
+  プロパティの `join` は空文字、レコードの文字列化は
+  他実行系と同じ `[object Object]` にした。examples全25件で
+  Python／Go／Rustのdry-runアクション列が一致することを
+  `scripts/dry_run_parity.py` で確認できる
+
 - 📦 Rust単体バイナリを追加した。コンパイラ
   （lexer・parser・checker・IR生成）をRustへ移植し、既存の
   Rust実行系（dry-run＋Discord実接続）と同一バイナリ
