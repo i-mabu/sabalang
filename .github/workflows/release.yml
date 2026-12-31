@@ -33,7 +33,7 @@ jobs:
       - uses: actions/checkout@v7
 
       # 📦 マトリクスで作ったRust単体バイナリ4種を集める
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: saba-rust-*
           path: dist
