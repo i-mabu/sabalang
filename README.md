@@ -1,3 +1,5 @@
+![SabaLang バナー：紺色の波を泳ぐ鯖とチャット吹き出し](assets/sabalang-banner.jpg)
+
 # 🐟 SabaLang
 
 [日本語](README.md) | [English](README.en.md)

@@ -1,3 +1,5 @@
+![SabaLang banner: a mackerel swimming through navy digital waves with chat bubbles](assets/sabalang-banner.jpg)
+
 # 🐟 SabaLang
 
 [日本語](README.md) | [English](README.en.md)
