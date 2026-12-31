@@ -455,5 +455,5 @@ saba test examples
   4プラットフォーム（linux/amd64・linux/arm64・windows/amd64・
   darwin/arm64）ビルドと実機smokeも確認します
 - 変更の進め方（イシュー・PR・コミット規約・バージョン管理）は
-  [CONTRIBUTING.ja.md](../CONTRIBUTING.ja.md) を参照してください
+  [CONTRIBUTING.ja.md](../CONTRIBUTING.md) を参照してください
 - 更新履歴は [CHANGELOG.md](../CHANGELOG.md) です
