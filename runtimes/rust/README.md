@@ -151,13 +151,18 @@ SQLite指定時に明示エラーとなり、JSONへ黙って切り替えませ�
   voice_recording enabled がIRに無いとエラーです。
 - Rust単体バイナリ（`standalone/`）にはDAVE（Discord音声
   E2EE）のコア（MLS・フレーム暗号化・セッション状態機械、
-  `standalone/src/dave/`）を実装済みで、RFCテストベクタと
-  モックゲートウェイのテストで検証しています。ただし音声
-  トランスポート（音声ゲートウェイWebSocket・UDP/RTP・Opus・
-  転送暗号化）は未配線・実Discord未検証のため、単体版
-  サイドカーの `join_voice` は明示エラーでPython版
-  サイドカー（discord.py＋davey）を案内します。自前実装の
-  P-256演算は定数時間ではなく通話ごとの使い捨て鍵前提です。
+  `standalone/src/dave/`）と音声トランスポート（本体Gateway・
+  音声ゲートウェイWebSocket v8・UDP/RTP・Opus・転送暗号化・
+  DAVE op 21〜31・切断時resume）を配線済みで、単体版
+  サイドカーの `join_voice` はDAVE必須の通話へも参加できます。
+  VC参加・退出・移動、再生キュー・一時停止・ループ・音量、
+  読み上げ、録音・文字起こし、ステージVCにも対応します。
+  RFCテストベクタとモックGateway/UDPの統合テストで検証して
+  いますが、実Discordとの相互運用は未確認です。映像・画面
+  共有（Go Live）はDAVEフレームのH264/H265/AV1対応と映像
+  フレーム送信APIまでで、音声操作の入口がないため未配線です。
+  自前実装のP-256演算は定数時間ではなく通話ごとの使い捨て
+  鍵前提です。
 - action文（leave_guildはguild_leave必須、その他は実接続で
   RESTへ）、message_effect（send戻り値はdry-runでは
   dry-run-message-N）、payloadのattachments /

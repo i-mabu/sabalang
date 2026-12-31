@@ -1,21 +1,13 @@
 // 📌 音声サイドカー（Go単体版 cli_sidecar.go の転送層の移植）
 // 💡 localhost限定・ベアラートークン必須のHTTPで、Python版
-// 💡 サイドカーと同じ要求を受け付ける。DAVEコア（MLS・フレーム
-// 💡 暗号化・セッション状態機械）は実装済みだが、音声トランスポート
-// 💡 への配線と実Discord検証が未完了のため、join_voice は明示エラーで
-// 💡 Python版の起動を案内する。
-// 💡 話者一覧・文字起こし・録音削除・状態確認はそのまま使える
+// 💡 サイドカーと同じ要求を受け付ける。VC参加・再生・読み上げ・
+// 💡 録音・文字起こしは cli_sidecar_voice.rs（本体Gateway・
+// 💡 音声Gateway v8・UDP/RTP・転送暗号化・DAVE配線）と
+// 💡 cli_sidecar_voice_manager.rs（状態・再生キュー・録音）が
+// 💡 担い、DAVE必須の通話へも参加できる。実Discord検証は未実施
 
 const SIDECAR_MAX_BODY: usize = 65536;
 const SIDECAR_EXECUTE_TIMEOUT: u64 = 660;
-const SIDECAR_DAVE_MESSAGE: &str =
-    "単体バイナリ版の音声サイドカーはDAVE（Discordの音声E2EE、MLS）\
-     のコアを実装済みですが、音声トランスポートへの配線と\
-     実Discord検証が未完了のため、E2EE必須のこの通話へは\
-     まだ参加できません。\
-     音声を使う場合はPython版の saba voice-sidecar\
-     （discord.py＋davey）を起動してください。\
-     話者一覧・文字起こし・録音削除はこのまま使えます。";
 
 // 📌 正規化済みの要求
 #[derive(Debug)]
@@ -470,30 +462,66 @@ trait SidecarBackend: Send + Sync {
         -> Result<JVal, String>;
 }
 
-// 📌 実バックエンド（REST確認＋エンジン。VC参加はDAVE案内）
+// 📌 実バックエンド
+// 💡 Discord RESTでトークンとサーバー・チャンネルを確かめ、
+// 💡 本体Gateway＋音声GatewayでVC参加・再生・録音を担う
 struct DiscordSidecarBackend {
     rest: std::sync::Mutex<Rest>,
-    ready_flag: std::sync::atomic::AtomicBool,
+    ready_flag: Arc<AtomicBool>,
     environ: HashMap<String, String>,
     audio_base: PathBuf,
+    gateway: Arc<SidecarGateway>,
+    voice_states:
+        std::sync::Mutex<HashMap<String, Arc<GuildVoiceState>>>,
+    events: Arc<SidecarEvents>,
+    // 🔐 テスト専用: 音声endpointのループバック許可。
+    // 🔐 本番では常にfalseで、Discordのホストだけへ繋ぐ
+    voice_endpoint_allow_loopback: bool,
+    // 💡 切断通知・再生終了・録音タイマー用の自己参照
+    self_ref:
+        std::sync::Mutex<Option<std::sync::Weak<DiscordSidecarBackend>>>,
 }
 
 impl DiscordSidecarBackend {
-    // 💡 トークンを確かめて ready にする（別スレッドで呼ぶ）
-    fn verify(&self) {
+    // 💡 自己参照を取り出す（後片付けスレッド用）
+    fn self_weak(
+        &self,
+    ) -> Option<std::sync::Weak<DiscordSidecarBackend>> {
+        self.self_ref.lock().unwrap().clone()
+    }
+
+    // 💡 Discord接続（トークン確認＋Gateway）を別スレッドで
+    // 💡 始める。readyはGatewayのREADY受信で立つ（Python版と同じ）
+    fn start(&self) {
         let rest = self.rest.lock().unwrap().clone_client();
         match verify_token(&rest) {
             Ok(_) => {
-                self.ready_flag
-                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                self.gateway.run();
             }
             Err(error) => {
                 eprintln!(
                     "音声サイドカーのDiscord接続に失敗しました: {}",
                     error
                 );
+                self.ready_flag.store(false, Ordering::SeqCst);
             }
         }
+    }
+
+    // 💡 終了する（全ギルド退出＋Gateway切断）
+    fn stop(&self) {
+        self.ready_flag.store(false, Ordering::SeqCst);
+        let guild_ids: Vec<String> = self
+            .voice_states
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        for guild_id in guild_ids {
+            self.leave_voice(&guild_id);
+        }
+        self.gateway.close();
     }
 
     // 💡 サーバーの存在を確かめる
@@ -514,6 +542,51 @@ impl DiscordSidecarBackend {
         Ok(guild)
     }
 
+    // 💡 チャンネルを解決し、所属と種類を確かめる
+    fn checked_channel(
+        &self,
+        guild_id: &str,
+        channel_id: &str,
+        voice: bool,
+    ) -> Result<Value, String> {
+        let not_found = if voice {
+            "ボイスチャンネルが見つかりません。             Botがそのサーバーに参加しているか確認してください。"
+        } else {
+            "録音の告知先チャンネルが見つかりません。"
+        };
+        let channel = self.channel(channel_id);
+        if !channel.is_object()
+            || str_field(&channel, "id").is_empty()
+        {
+            return Err(not_found.to_string());
+        }
+        if str_field(&channel, "guild_id") != guild_id {
+            if voice {
+                return Err(
+                    "指定されたチャンネルはこのサーバーの                     ボイスチャンネルではありません。"
+                        .to_string(),
+                );
+            }
+            return Err(not_found.to_string());
+        }
+        let kind = channel
+            .get("type")
+            .and_then(|value| value.as_num())
+            .unwrap_or(-1.0);
+        if voice && kind != 2.0 && kind != 13.0 {
+            return Err(
+                "指定されたチャンネルはこのサーバーの                 ボイスチャンネルではありません。"
+                    .to_string(),
+            );
+        }
+        // 💡 告知先は送信可能チャンネルだけ（voice/stage/
+        // 💡 category/forum/media は除く）
+        if !voice && matches!(kind, 2.0 | 13.0 | 4.0 | 15.0 | 16.0) {
+            return Err(not_found.to_string());
+        }
+        Ok(channel)
+    }
+
     // 💡 チャンネルを読む
     fn channel(&self, channel_id: &str) -> Value {
         let rest = self.rest.lock().unwrap().clone_client();
@@ -528,8 +601,7 @@ impl DiscordSidecarBackend {
 
 impl SidecarBackend for DiscordSidecarBackend {
     fn ready(&self) -> bool {
-        self.ready_flag
-            .load(std::sync::atomic::Ordering::SeqCst)
+        self.ready_flag.load(Ordering::SeqCst)
     }
 
     fn execute(
@@ -557,10 +629,7 @@ impl SidecarBackend for DiscordSidecarBackend {
             "voice_status" => Ok(JVal::obj(vec![
                 ("name", JVal::text("voice_status")),
                 ("guild_id", JVal::Str(request.guild_id.clone())),
-                (
-                    "status",
-                    JVal::from_value(&initial_voice_status()),
-                ),
+                ("status", self.voice_status(&request.guild_id)),
             ])),
             "transcribe_file" => {
                 let relative = request
@@ -648,6 +717,13 @@ impl SidecarBackend for DiscordSidecarBackend {
                     .and_then(|value| value.as_str())
                     .unwrap_or_default()
                     .to_string();
+                if !relative.starts_with("recordings/") {
+                    return Err(
+                        "delete_recording できるのは recordings/ \
+                         配下の録音だけです。"
+                            .to_string(),
+                    );
+                }
                 let path = resolve_sidecar_path(
                     &self.audio_base,
                     &relative,
@@ -676,36 +752,20 @@ impl SidecarBackend for DiscordSidecarBackend {
                     .as_str()
                     .unwrap_or_default()
                     .to_string();
-                let channel = self.channel(&channel_id);
-                if !channel.is_object()
-                    || str_field(&channel, "id").is_empty()
-                {
-                    return Err(
-                        "ボイスチャンネルが見つかりません。\
-                         Botがそのサーバーに参加しているか\
-                         確認してください。"
-                            .to_string(),
-                    );
-                }
-                let kind = channel
-                    .get("type")
-                    .and_then(|value| value.as_num())
-                    .unwrap_or(-1.0);
-                if str_field(&channel, "guild_id")
-                    != request.guild_id
-                    || (kind != 2.0 && kind != 13.0)
-                {
-                    return Err(
-                        "指定されたチャンネルはこのサーバーの\
-                         ボイスチャンネルではありません。"
-                            .to_string(),
-                    );
-                }
-                Err(SIDECAR_DAVE_MESSAGE.to_string())
+                let channel = self.checked_channel(
+                    &request.guild_id,
+                    &channel_id,
+                    true,
+                )?;
+                self.join_voice(request, &channel)?;
+                Ok(self.voice_result(request))
             }
-            "leave_voice" | "pause_playback" | "resume_playback"
-            | "stop_playback" => Ok(voice_result(request)),
+            "leave_voice" => {
+                self.leave_voice(&request.guild_id);
+                Ok(self.voice_result(request))
+            }
             "play" => {
+                // 💡 Python版と同じ順序（ffmpeg→ファイル→参加確認）
                 require_ffmpeg()?;
                 let source = request
                     .args
@@ -726,11 +786,104 @@ impl SidecarBackend for DiscordSidecarBackend {
                         source
                     ));
                 }
-                Err(not_joined_message())
+                let volume = request
+                    .options
+                    .get("volume")
+                    .and_then(|value| value.as_f64())
+                    .unwrap_or(1.0);
+                let loop_playback = request
+                    .options
+                    .get("loop")
+                    .map(|value| value.truthy())
+                    .unwrap_or(false);
+                self.enqueue_track(
+                    &request.guild_id,
+                    Arc::new(VoiceTrack {
+                        kind: "play".to_string(),
+                        title: source,
+                        path,
+                        volume,
+                        loop_playback,
+                        cleanup: false,
+                    }),
+                )?;
+                Ok(self.voice_result(request))
             }
             "speak" => {
                 require_ffmpeg()?;
-                Err(not_joined_message())
+                let text = request
+                    .args
+                    .first()
+                    .and_then(|value| value.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                // 💡 未接続・キュー満杯では合成を走らせない
+                let state = self.voice_state(&request.guild_id);
+                let (connected, queue_full) = {
+                    let inner = state.inner.lock().unwrap();
+                    (
+                        inner
+                            .conn
+                            .as_ref()
+                            .map(|conn| conn.is_connected())
+                            .unwrap_or(false),
+                        inner.queue.len() >= VOICE_QUEUE_LIMIT,
+                    )
+                };
+                if !connected {
+                    return Err(not_joined_message());
+                }
+                if queue_full {
+                    return Err(format!(
+                        "再生キューがいっぱいです（{}件まで）。",
+                        VOICE_QUEUE_LIMIT
+                    ));
+                }
+                let speaker = request
+                    .options
+                    .get("speaker")
+                    .and_then(|value| value.as_f64())
+                    .map(|value| value as i64);
+                let rate = request
+                    .options
+                    .get("rate")
+                    .and_then(|value| value.as_f64())
+                    .filter(|value| *value != 0.0)
+                    .unwrap_or(1.0);
+                let volume = request
+                    .options
+                    .get("volume")
+                    .and_then(|value| value.as_f64())
+                    .unwrap_or(1.0);
+                let path = TextToSpeech::from_env(&self.environ)
+                    .synthesize(&text, speaker, rate)?;
+                let track = Arc::new(VoiceTrack {
+                    kind: "speak".to_string(),
+                    title: text,
+                    path: path.clone(),
+                    volume,
+                    loop_playback: false,
+                    cleanup: true,
+                });
+                if let Err(error) =
+                    self.enqueue_track(&request.guild_id, track)
+                {
+                    let _ = fs::remove_file(&path);
+                    return Err(error);
+                }
+                Ok(self.voice_result(request))
+            }
+            "pause_playback" => {
+                self.pause_playback(&request.guild_id);
+                Ok(self.voice_result(request))
+            }
+            "resume_playback" => {
+                self.resume_playback(&request.guild_id);
+                Ok(self.voice_result(request))
+            }
+            "stop_playback" => {
+                self.stop_playback(&request.guild_id);
+                Ok(self.voice_result(request))
             }
             "start_recording" => {
                 let notice = request
@@ -739,28 +892,26 @@ impl SidecarBackend for DiscordSidecarBackend {
                     .and_then(|value| value.as_str())
                     .unwrap_or_default()
                     .to_string();
-                let channel = self.channel(&notice);
-                let kind = channel
-                    .get("type")
-                    .and_then(|value| value.as_num())
-                    .unwrap_or(-1.0);
-                if !channel.is_object()
-                    || str_field(&channel, "id").is_empty()
-                    || matches!(kind, 2.0 | 13.0 | 4.0 | 15.0 | 16.0)
-                {
-                    return Err(
-                        "録音の告知先チャンネルが見つかりません。"
-                            .to_string(),
-                    );
-                }
-                Err(
-                    "まだVCに参加していません。先に join_voice \
-                     listen で参加してください。"
-                        .to_string(),
-                )
+                self.checked_channel(
+                    &request.guild_id,
+                    &notice,
+                    false,
+                )?;
+                self.start_recording(
+                    request,
+                    &str_field(&guild, "name"),
+                )?;
+                Ok(self.voice_result(request))
             }
             "stop_recording" => {
-                Err("録音中ではありません。".to_string())
+                let record = self.stop_recording(
+                    &request.guild_id,
+                    &str_field(&guild, "name"),
+                    &request.options,
+                )?;
+                let mut result = self.voice_result(request);
+                result.set("recording", record);
+                Ok(result)
             }
             _ => Err(format!(
                 "音声サイドカーで使えない操作です: {}。",
@@ -774,16 +925,6 @@ impl SidecarBackend for DiscordSidecarBackend {
 fn not_joined_message() -> String {
     "まだVCに参加していません。先に join_voice で参加してください。"
         .to_string()
-}
-
-// 💡 音声結果の形
-fn voice_result(request: &SidecarRequest) -> JVal {
-    JVal::obj(vec![
-        ("name", JVal::Str(request.name.clone())),
-        ("guild_id", JVal::Str(request.guild_id.clone())),
-        ("channel_id", request.channel_id.clone()),
-        ("status", JVal::from_value(&initial_voice_status())),
-    ])
 }
 
 // 💡 ffmpeg の有無を確かめる
@@ -1092,7 +1233,6 @@ fn sidecar_error_status(message: &str) -> u16 {
         "接続できていません",
         "入っていません",
         "有効化されていません",
-        "単体バイナリ版の音声サイドカーは",
     ]
     .iter()
     .any(|part| message.contains(part))
@@ -1255,23 +1395,37 @@ fn cli_voice_sidecar(args: &[String]) -> i32 {
         fs::canonicalize(&absolute)
             .unwrap_or(absolute)
     };
+    let events = std::sync::Arc::new(SidecarEvents::new());
+    let ready_flag = Arc::new(AtomicBool::new(false));
+    let gateway = Arc::new(SidecarGateway::new(
+        discord_token.trim().to_string(),
+        Rest::new(discord_token.trim().to_string()),
+        ready_flag.clone(),
+    ));
     let backend = std::sync::Arc::new(DiscordSidecarBackend {
         rest: std::sync::Mutex::new(Rest::new(
             discord_token.trim().to_string(),
         )),
-        ready_flag: std::sync::atomic::AtomicBool::new(false),
+        ready_flag,
         environ,
         audio_base,
+        gateway,
+        voice_states: std::sync::Mutex::new(HashMap::new()),
+        events: events.clone(),
+        voice_endpoint_allow_loopback: false,
+        self_ref: std::sync::Mutex::new(None),
     });
+    *backend.self_ref.lock().unwrap() =
+        Some(Arc::downgrade(&backend));
     {
         let backend = backend.clone();
-        std::thread::spawn(move || backend.verify());
+        std::thread::spawn(move || backend.start());
     }
     let service = std::sync::Arc::new(SidecarService {
         token,
         backend: backend
             as std::sync::Arc<dyn SidecarBackend>,
-        events: std::sync::Arc::new(SidecarEvents::new()),
+        events,
         recording_enabled,
         allowed_guilds,
         execute_timeout: std::time::Duration::from_secs(

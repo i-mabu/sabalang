@@ -2,6 +2,29 @@
 
 ## [Unreleased]
 
+- 🔊 Rust単体バイナリの音声サイドカーへ音声トランスポートを
+  配線し、DAVE必須の通話へも参加できるようにした。本体
+  Gateway（op4・VOICE_STATE/SERVER_UPDATE・再接続）、音声
+  Gateway v8（Identifyで `max_dave_protocol_version=1` 申告・
+  Ready・Select Protocol・Session Description・Heartbeat・
+  Speaking・DAVE op 21〜31・切断時resume）、UDP IP
+  discovery、RTP＋転送暗号化（`aead_aes256_gcm_rtpsize`
+  優先、`aead_xchacha20_poly1305_rtpsize` は自前実装で公式
+  テストベクタ検証）、DAVEフレーム暗号化との配線（送信・
+  受信とも。無音パケット素通し、平文フレームは録音へ混ぜ
+  ない）までを担う。VC参加・退出・移動・受信有無切替、
+  再生キュー・一時停止・再開・停止・ループ・音量、読み上げ
+  （TTS）、録音（WAV）・文字起こし・録音削除、ステージVC
+  （発言者への昇格を試み、権限不足は明示エラー）、状態確認
+  （参加者一覧付き）と playback_end / recording_end /
+  transcription イベントもPython版・Go版と同じ形で使える。
+  DAVEフレームはOpus/VP8/VP9に加えH264/H265（Annex Bの
+  NAL単位）・AV1（OBU列）の非暗号化範囲にも対応し、映像
+  フレーム送信APIを用意した。ただしSabaLangの音声操作に
+  映像・画面共有（Go Live）の入口がないため、そちらは
+  トランスポート層までで未配線。検証はモックGateway/UDPの
+  統合テスト（平文・DAVE・ステージ・resume）と公式暗号
+  テストベクタで行い、実Discord確認は未実施
 - 🧪 Rust単体バイナリの4プラットフォーム
   （linux/amd64・linux/arm64・windows/amd64・darwin/arm64）
   確認を、タグpush時だけでなくCI（push/PR）でも回すようにした。
@@ -43,9 +66,7 @@
   自前実装で定数時間ではなく、通話ごとの使い捨て鍵前提。
   検証はRFC 9180/9420系テストベクタとモックゲートウェイの
   単体テストで行い、実Discord確認は未実施。音声トランスポート
-  （音声ゲートウェイWebSocket・UDP/RTP・Opus・転送暗号化）は
-  未配線のため、`join_voice` は従来どおり明示エラー（503）で
-  Python版サイドカー（discord.py＋davey）を案内する。
+  への配線は上記のとおり別途実施した。
   KeyRatchet導出式・送信nonce開始値・GroupInfo暗号化のAAD・
   full nonceのバイト順・ProposalRef revoke形式は実相互運用で
   要確認
@@ -72,9 +93,8 @@
   `reference`・`import-store`・`--watch` も単体化した。
   examples全25件とnightcalm 5体で生成IRがPython版と
   バイト一致する。音声サイドカーは転送層・話者一覧・
-  文字起こし・録音削除・状態確認までで、VC参加はDAVEコア
-  実装済みでも音声トランスポート未配線のため明示エラーで
-  Python版サイドカーを案内する。リリース時はGo版と同じ
+  文字起こし・録音削除・状態確認に加え、上記のとおり
+  音声トランスポート配線でVC参加・再生・録音も担う。リリース時はGo版と同じ
   4プラットフォーム（linux/amd64・linux/arm64・
   windows/amd64・darwin/arm64）分の
   `saba-rust-<os>-<arch>` を各OSランナーでビルドして

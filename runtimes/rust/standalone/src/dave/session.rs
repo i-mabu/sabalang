@@ -1,8 +1,8 @@
 // 📌 DAVEセッション状態機械（音声ゲートウェイop 21〜31）
 // 💡 MLSグループ・提案キャッシュ・pending commit・transition・
 // 💡 フレーム用ratchetを保持し、送信すべきJSON/バイナリを返す
-// 💡 音声トランスポート（WebSocket・UDP/RTP・Opus）自体は未配線で、
-// 💡 実Discordとの相互運用は未確認
+// 💡 音声トランスポート（WebSocket・UDP/RTP・Opus）への配線は
+// 💡 cli_sidecar_voice.rs が担う。実Discordとの相互運用は未確認
 
 use super::crypto::p256_public_key;
 use super::frame::{
@@ -172,11 +172,11 @@ impl DaveSession {
         json!({ "max_dave_protocol_version": DAVE_PROTOCOL_VERSION })
     }
 
-    // 💡 sidecar統合用の状態（transport未配線を明示する）
+    // 💡 sidecar統合用の状態（transport配線済みを明示する）
     pub(crate) fn status(&self) -> Value {
         json!({
             "dave_core_implemented": true,
-            "dave_transport_wired": false,
+            "dave_transport_wired": true,
             "dave_protocol_version": self.protocol_version,
             "epoch": self.group.as_ref().map(|group| group.epoch),
             "members": self.members(),
