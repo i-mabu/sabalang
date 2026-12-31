@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+- ドキュメントを日本語正本へ統一した: `CONTRIBUTING.md`・`GETTING_STARTED.md`・`TROUBLESHOOTING.md`・`SECURITY.md`・`SUPPORT.md` は日本語版を正本ファイル名、英語版を `.en.md` とし、言語切替・参照リンクを更新した（旧 `.ja.md` は廃止）。英日併記だった `SECURITY.md`・`SUPPORT.md` は日本語正本と英語版へ分割した
+
+### Changed
+
+- 📌 READMEを日本語正本に統一した（日本語を `README.md`、英語を `README.en.md` とし、相互リンクと参照を更新）。
+
 - 📦 リリース時にGo実行系の単体バイナリ
   （`saba-vm-go-<os>-<arch>`、静的リンク・Python不要のIR実行系、
   4プラットフォーム）をGitHub Releaseへ添付し、SHA256SUMSへ含める
@@ -545,7 +551,6 @@ CIのGoジョブとPythonテストが落ちていた。意味論は変えてい�
 - 安全機構（命令数上限・メンション無効化・逃げ道なし）は
   維持した。バージョン表記を v0.25.0 へ追随した
 - 本番・テスト配置へは未反映
-
 
 - Windows CIの導入実体検査を直した（#22）。ランナー同梱の
   道具類（pipx等）が「ロックに無いパッケージ」として
