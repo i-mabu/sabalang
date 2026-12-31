@@ -133,7 +133,6 @@ public class SabaVmRestrictionsTest {
         throw new AssertionError("音声操作がエラーにならなかった");
     }
 
-
     private static String callExpr(String name, String... args) {
         return "{\"kind\":\"call\",\"name\":\"" + name
             + "\",\"line\":3,\"args\":["
