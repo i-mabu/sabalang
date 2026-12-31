@@ -25,7 +25,9 @@ Go単体版とバイト一致します。
 ください）。`test` はGo版・Python版と同じ偽Discordの
 ケース単位テスト（check・ready・message・各コマンド等）で、
 `.test.json` の期待文字列もケースごとに確認します
-（examples全208件成功）。
+（examples全208件成功）。実接続ではメディア実ファイル
+生成・加工、run_external実実行、Components V2送信にも
+対応します（形式の制限は `../README.md` の残件参照）。
 
 ## 💡 構成
 

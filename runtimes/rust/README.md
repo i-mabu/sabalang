@@ -67,6 +67,23 @@ SQLite指定時に明示エラーとなり、JSONへ黙って切り替えませ�
 - Embed・ボタン・選択メニュー（string / user / role /
   channel / mentionable）・投票・返信参照・メディアURL・
   ステッカー。pagesは最初のページ表示までです。
+- Components V2レイアウト（container / text / separator /
+  section / thumbnail / gallery / action row）のREST送信。
+  `IS_COMPONENTS_V2` フラグを付け、content・Embed・投票・
+  ステッカーとは併用せず、編集時は旧content・Embedを
+  消します。Webhook送信は `with_components=true` を付け、
+  添付（`attachment://` 参照含む）はmultipartで送ります。
+- メディア実ファイル生成・加工（make_image /
+  process_image / overlay_image / frame_image /
+  image_info）。Botフォルダ配下の相対パスだけに書き、
+  既存ファイルは `overwrite: true` が必要です。依存を
+  増やさない自前コーデックでPNG・BMP・GIFを読み書き
+  します（制限は残件参照）。
+- run_externalの実実行。bot宣言 `external_commands` の
+  許可リストだけをシェルなしで実行し、引数・入力・出力
+  上限、宣言以下のタイムアウト、最小環境変数
+  （PATH・LANG・LC_ALL・TZ等だけ）を効かせます。
+  非ゼロ終了は例外にせず exit_code で返します。
 - scheduleの周期実行（interval / daily、ゾーン指定）、
   reminderの遅延実行（再起動時に残っていた分も仕掛け直し）、
   prefixコマンド、store保存（`SABA_IR_STORE_PATH`）。
@@ -189,6 +206,18 @@ Rust実行系でもこの前提は変わりません。
   までは確認済みです。
 - pagesのページ送り操作（ボタンでの遷移）は未対応で、
   最初のページだけ表示します。
+- メディアの制限: JPEG・WebPは寸法取得（image_info）
+  だけ対応し、画素の復号・加工とJPEG・WebP形式への
+  出力は明示エラーです（PNG・GIF・BMPへ変換するか
+  Python版Pillow・Go単体版を使ってください）。GIFは
+  先頭フレームだけ読み、書き出しは256色・二値透明へ
+  減色します。BMPは無圧縮（1 / 4 / 8 / 24 / 32bit）だけ
+  読み、書き出しは24bitで透明度を落とします。
+  make_imageのtextとframe_imageのtitle・authorは
+  フォントを持たないため文字描画せず、模様の種・
+  空のプレートとして扱います。
+- run_externalのタイムアウト時は直接の子プロセスだけ
+  止めるため、孫プロセスが残る場合があります。
 - オートコンプリートは関数を評価して候補を返します。
   実Discord表示の目視確認は残件です。
 - reminderの再起動時挙動は、残っていた分を起動時点から
