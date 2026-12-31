@@ -8,7 +8,8 @@ SabaLangは、安全機構の上でDiscordbotを書くための初心者向け�
 招待して確認する順番がおすすめです。
 
 困ったときは [つまずき対処](TROUBLESHOOTING.ja.md) を見てください。
-詳しい文法は [README.ja.md](README.ja.md) が正本です。
+詳しい文法は `docs/` の日本語マニュアル（正本、入口は
+[README.ja.md](README.ja.md)）を見てください。
 
 ## 1. Pythonを確認する
 
@@ -252,7 +253,7 @@ saba sync bot.saba
 
 1. [サンプル索引](examples/README.md) の「読む順番」で
    `ping.saba`、`greeting.saba`、`panel.saba` の順に読む
-2. [README.ja.md](README.ja.md) の「構文」から、使いたい機能だけ読む
+2. [構文とコマンド](docs/syntax.ja.md) から、使いたい機能だけ読む
 3. 動かないときは [つまずき対処](TROUBLESHOOTING.ja.md) と
    `saba doctor bot.saba` の結果を見る
 
