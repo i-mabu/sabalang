@@ -101,12 +101,12 @@ SQLite storeは単体バイナリでも読み取りと
 
 Rust単体バイナリ（`saba-rust-<os>-<arch>`）もあります。
 コンパイラとRust実行系（dry-run＋Discord実接続）を1バイナリに
-まとめたもので、`check` / `compile` / `run` / `new` / `format` /
-`test` / `doctor` に対応します。生成IRはPython版・Go版と
-バイト一致します。`sync` / `lsp` / `recompile` /
+まとめたもので、`sync` / `lsp` / `recompile` /
 `voice-sidecar` / `migrate-store` / `reference` /
-`import-store` / `--watch` は未対応で、明示エラーになります
-（Go単体版かPython版を使ってください）。
+`import-store` / `--watch` を含むCLIに対応します。生成IRは
+Python版・Go版とバイト一致します。Rust版音声サイドカーは
+転送層・話者一覧・文字起こし・録音削除・状態確認に対応し、
+VC参加はDAVE未対応の明示エラーでPython版サイドカーを案内します。
 
 ### Python版
 

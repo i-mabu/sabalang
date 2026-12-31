@@ -1,7 +1,6 @@
 // 📌 単体バイナリのCLI
-// 💡 check / compile / run / new / format / test / doctor を
-// 💡 Python版・Go単体版と同じ表示・文面へ寄せる
-// 💡 未対応コマンドは明示エラーで案内する（黙って成功しない）
+// 💡 全サブコマンドをPython版・Go単体版と同じ表示・文面へ寄せる
+// 💡 対応できない操作は明示エラーで案内する（黙って成功しない）
 
 use compiler::PyValue;
 
@@ -528,14 +527,12 @@ fn cli_compile(args: &[String]) -> i32 {
 fn cli_run(args: &[String]) -> i32 {
     let mut file = String::new();
     let mut dry_run = false;
+    let mut watch = false;
     for arg in args {
         if arg == "--dry-run" {
             dry_run = true;
         } else if arg == "--watch" {
-            return cli_error(
-                "Rust単体版では --watch は未対応です。\
-                 Go単体版かPython版を使ってください。",
-            );
+            watch = true;
         } else if !arg.starts_with('-') && file.is_empty() {
             file = arg.clone();
         } else {
@@ -543,9 +540,21 @@ fn cli_run(args: &[String]) -> i32 {
             return 2;
         }
     }
+    if watch && dry_run {
+        return cli_error(
+            "--watch は実接続のときだけ使えます。\
+             dry-run では使えません。",
+        );
+    }
     if file.is_empty() {
-        eprintln!("使い方: saba run <file.saba> [--dry-run]");
+        eprintln!("使い方: saba run <file.saba> [--dry-run] [--watch]");
         return 2;
+    }
+    if watch && !file.ends_with(".saba") {
+        return cli_error(
+            "--watch は.saba ファイルの実接続のときだけ使えます。\
+             IRファイルでは使えません。",
+        );
     }
     if !file.ends_with(".saba") {
         // 💡 IRファイルは従来どおり実行する
@@ -584,14 +593,24 @@ fn cli_run(args: &[String]) -> i32 {
         env::remove_var("SABA_IR_STORE_PATH");
         env::remove_var("SABA_SHARED_STORE_PATH");
     } else if env::var_os("SABA_IR_STORE_PATH").is_none()
-        && node_count(&program, "stores") > 0
+        && (node_count(&program, "stores") > 0
+            || (watch && needs_private_store(&program, &text)))
     {
         env::set_var(
             "SABA_IR_STORE_PATH",
-            format!("{}.store.db", file.trim_end_matches(".saba")),
+            watch_default_store_path(&file),
         );
     }
-    run_ir_text(&text, dry_run);
+    if watch {
+        run_ir_text_watch(
+            &text,
+            &file,
+            program,
+            watch_default_store_path(&file),
+        );
+    } else {
+        run_ir_text(&text, dry_run);
+    }
     0
 }
 
@@ -935,6 +954,14 @@ fn project_files(
 }
 
 include!("templates.rs");
+include!("cli_json.rs");
+include!("cli_reference_lsp.rs");
+include!("cli_sqlite.rs");
+include!("cli_import_store.rs");
+include!("cli_sync_watch.rs");
+include!("cli_recompile.rs");
+include!("cli_sidecar_engines.rs");
+include!("cli_sidecar.rs");
 
 // 📌 test サブコマンド
 // 💡 Python版 ops.py run_tests と同じく、ready・message・
@@ -3389,15 +3416,6 @@ fn cli_doctor(args: &[String]) -> i32 {
     }
 }
 
-// 💡 未対応コマンドの明示エラー
-fn cli_unsupported(command: &str) -> i32 {
-    cli_error(&format!(
-        "Rust単体版では {} は未対応です。\
-         Go単体版かPython版を使ってください。",
-        command
-    ))
-}
-
 // 💡 使い方の表示
 fn print_help() {
     println!("使い方: saba <コマンド> [引数]");
@@ -3408,7 +3426,10 @@ fn print_help() {
     println!("  check <file.saba>            接続せずに構文と定義を検査する");
     println!("  compile <file.saba> [--out <file.json>]");
     println!("                               中間表現（IR）へコンパイルする");
-    println!("  run <file.saba> [--dry-run]  Botを実行する");
+    println!("  recompile <file.saba> --to <言語> --out <フォルダ>");
+    println!("                               他言語のプロジェクトへ再コンパイルする");
+    println!("  run <file.saba> [--dry-run] [--watch]");
+    println!("                               Botを実行する");
     println!("  run <file.ir.json> [--dry-run]");
     println!("                               IRを実行する");
     println!("  new <name> [--template minimal|greeting|points]");
@@ -3417,11 +3438,17 @@ fn print_help() {
     println!("                               .saba ファイルを整形する");
     println!("  test [file.saba|フォルダ]    dry-runで動作確認する（接続しない）");
     println!("  doctor [file.saba]           環境と設定を診断する（接続しない）");
+    println!("  sync <file.saba> [--dry-run] コマンドだけをDiscordへ同期する");
+    println!("  import-store <file.saba> --from <移行元>");
+    println!("                               既存データをstoreへ取り込む");
+    println!("  reference [名前] [--kind <分類>]");
+    println!("                               言語リファレンスを表示する");
+    println!("  lsp                          言語サーバーを起動する");
+    println!("  voice-sidecar [--host <host>] [--port <port>]");
+    println!("                               音声サイドカーを起動する");
+    println!("  migrate-store <store.db> --out <store.json> [--force]");
+    println!("                               SQLite storeをJSONへ移行する");
     println!("  --version                    版番号を表示する");
-    println!();
-    println!("sync / lsp / recompile / voice-sidecar / migrate-store /");
-    println!("reference / import-store はRust単体版では未対応です。");
-    println!("Go単体版かPython版を使ってください。");
     println!();
     println!("実接続では環境変数DISCORD_TOKENにBotトークンを");
     println!("設定してください。");
@@ -3455,10 +3482,13 @@ fn main() {
         "format" => cli_format(&args[1..]),
         "test" => cli_test(&args[1..]),
         "doctor" => cli_doctor(&args[1..]),
-        "sync" | "lsp" | "recompile" | "voice-sidecar"
-        | "migrate-store" | "reference" | "import-store" => {
-            cli_unsupported(&args[0])
-        }
+        "sync" => cli_sync(&args[1..]),
+        "lsp" => cli_lsp(&args[1..]),
+        "recompile" => cli_recompile(&args[1..]),
+        "voice-sidecar" => cli_voice_sidecar(&args[1..]),
+        "migrate-store" => cli_migrate_store(&args[1..]),
+        "reference" => cli_reference(&args[1..]),
+        "import-store" => cli_import_store(&args[1..]),
         other => {
             // 💡 パスらしくない裸の単語は打ち間違いとして案内する
             if !other.contains(['/', '\\', '.'])
@@ -3466,14 +3496,18 @@ fn main() {
             {
                 eprintln!(
                     "知らないコマンド {} です。{}使えるコマンドは \
-                     check、compile、new、test、doctor、format、run \
-                     です。saba --help で使い方を見られます。",
+                     check、compile、recompile、new、test、doctor、\
+                     sync、import-store、reference、format、lsp、run、\
+                     voice-sidecar、migrate-store です。\
+                     saba --help で使い方を見られます。",
                     other,
                     suggestion_suffix(
                         other,
                         &[
-                            "check", "compile", "new", "test",
-                            "doctor", "format", "run"
+                            "check", "compile", "recompile", "new",
+                            "test", "doctor", "sync", "import-store",
+                            "reference", "format", "lsp", "run",
+                            "voice-sidecar", "migrate-store"
                         ]
                     )
                 );

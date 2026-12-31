@@ -2012,6 +2012,8 @@ struct Bot {
     voice_used: Option<bool>,
     // 💡 コマンド全体登録が済んだか（プロセスに1回だけ）
     commands_registered: bool,
+    // 💡 サーバー限定コマンドを登録済みのサーバー（watchで外れた分を消す）
+    registered_guilds: Vec<String>,
     // 💡 定時実行の初期化が済んだか（プロセスに1回だけ）
     schedules_initialized: bool,
     // 💡 一時障害で利用できないギルド（guild_leaveは走らせない）
@@ -3520,6 +3522,10 @@ impl Bot {
                     )
                 }
             }
+            self.registered_guilds = guild_commands
+                .iter()
+                .map(|(guild_id, _)| guild_id.clone())
+                .collect();
             // 💡 サーバー限定コマンドは指定サーバーへだけ登録する
             for (guild_id, commands) in guild_commands {
                 match self.state.borrow().rest.request(
@@ -3558,6 +3564,8 @@ impl Bot {
         let context = self.base_context(Vec::new());
         let target = Target::none(context);
         self.arm_reminders(&target);
+        // 💡 --watch の監視開始（単体バイナリ側が実装する）
+        watch_ready(self);
     }
 
     // 💡 チャンネル名を覚える（sendの名前解決用）
@@ -5478,6 +5486,7 @@ fn gateway_once(
         bot.fire_schedules();
         bot.fire_reminders();
         bot.drain_voice_events();
+        watch_tick(bot);
         let inbound = match inbound_rx
             .recv_timeout(Duration::from_millis(200))
         {
@@ -5763,6 +5772,13 @@ fn main() {
     run_ir_text(&ir_text, dry_run);
 }
 
+// 💡 --watch の受け口（単体バイナリ以外では何もしない）
+#[cfg(not(feature = "standalone"))]
+fn watch_tick(_bot: &mut Bot) {}
+
+#[cfg(not(feature = "standalone"))]
+fn watch_ready(_bot: &mut Bot) {}
+
 // 📌 IR文字列の実行（dry-run／実接続）
 // 💡 単体バイナリが .saba をコンパイルした結果もここへ渡す
 fn run_ir_text(ir_text: &str, dry_run: bool) {
@@ -5850,6 +5866,7 @@ fn run_ir_text(ir_text: &str, dry_run: bool) {
         voice_rx: None,
         voice_used: None,
         commands_registered: false,
+        registered_guilds: Vec::new(),
         schedules_initialized: false,
         unavailable_guilds: std::collections::HashSet::new(),
         chunk_requested: std::collections::HashSet::new(),
@@ -5883,6 +5900,7 @@ fn run_ir_text(ir_text: &str, dry_run: bool) {
                     bot.fire_schedules();
                     bot.fire_reminders();
                     bot.drain_voice_events();
+                    watch_tick(&mut bot);
                     let remaining =
                         deadline.saturating_duration_since(
                             Instant::now(),
