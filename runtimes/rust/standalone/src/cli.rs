@@ -961,6 +961,8 @@ include!("cli_import_store.rs");
 include!("cli_sync_watch.rs");
 include!("cli_recompile.rs");
 include!("cli_sidecar_engines.rs");
+include!("cli_sidecar_voice.rs");
+include!("cli_sidecar_voice_manager.rs");
 include!("cli_sidecar.rs");
 
 // 📌 test サブコマンド

@@ -16,37 +16,216 @@ const SUPPLEMENTAL_MAGIC: [u8; 2] = [0xfa, 0xfa];
 // 💡 切り詰めタグ長
 const TRUNCATED_TAG_LEN: usize = 8;
 
-// 📌 対応コーデック（H264/H265/AV1の固有処理は未対応）
+// 📌 対応コーデック
+// 💡 H264/H265はAnnex B（start code区切り）、AV1はOBU列を
+// 💡 前提に、パラメータセット等の非暗号化範囲を切り出す。
+// 💡 範囲の切り方はlibdaveの方式に倣った候補で、実Discord・
+// 💡 libdaveとの相互運用で要確認
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FrameCodec {
     Opus,
     Vp8Keyframe,
     Vp8Delta,
     Vp9,
+    H264,
+    H265,
+    Av1,
 }
 
 impl FrameCodec {
-    // 💡 非暗号化範囲（offset・length）
+    // 💡 非暗号化範囲（offset・length、昇順・重なりなし）
     fn unencrypted_ranges(
         &self,
-        frame_len: usize,
+        frame: &[u8],
     ) -> Result<Vec<(usize, usize)>, String> {
-        let prefix = match self {
-            FrameCodec::Opus | FrameCodec::Vp9 => 0,
-            FrameCodec::Vp8Keyframe => 10,
-            FrameCodec::Vp8Delta => 1,
-        };
-        if prefix == 0 {
-            return Ok(vec![]);
+        match self {
+            FrameCodec::Opus | FrameCodec::Vp9 => Ok(vec![]),
+            FrameCodec::Vp8Keyframe | FrameCodec::Vp8Delta => {
+                let prefix = if *self == FrameCodec::Vp8Keyframe {
+                    10
+                } else {
+                    1
+                };
+                if frame.len() <= prefix {
+                    return Err(
+                        "VP8フレームが非暗号化prefix以下しかありません。"
+                            .to_string(),
+                    );
+                }
+                Ok(vec![(0, prefix)])
+            }
+            FrameCodec::H264 => annex_b_ranges(frame, false),
+            FrameCodec::H265 => annex_b_ranges(frame, true),
+            FrameCodec::Av1 => av1_ranges(frame),
         }
-        if frame_len <= prefix {
+    }
+}
+
+// 💡 Annex BのNAL単位を走査し、非暗号化範囲を切り出す
+// 💡 start code＋NALヘッダ（H264は1バイト、H265は2バイト）は
+// 💡 常に非暗号化。パラメータセット・SEI・AUDは全体を
+// 💡 非暗号化にする（中継側が読める必要があるため）
+fn annex_b_ranges(
+    frame: &[u8],
+    h265: bool,
+) -> Result<Vec<(usize, usize)>, String> {
+    // 💡 start codeの位置と長さを集める
+    let mut starts: Vec<(usize, usize)> = Vec::new();
+    let mut index = 0usize;
+    while index + 3 <= frame.len() {
+        if frame[index] == 0
+            && frame[index + 1] == 0
+            && frame[index + 2] == 1
+        {
+            // 💡 直前の0は4バイトstart codeの一部として含める
+            let (start, len) = if index > 0
+                && frame[index - 1] == 0
+                && starts
+                    .last()
+                    .map(|(prev, prev_len)| {
+                        prev + prev_len < index
+                    })
+                    .unwrap_or(true)
+            {
+                (index - 1, 4)
+            } else {
+                (index, 3)
+            };
+            starts.push((start, len));
+            index += 3;
+        } else {
+            index += 1;
+        }
+    }
+    if starts.is_empty() || starts[0].0 != 0 {
+        return Err(
+            "H264/H265フレームがAnnex B形式ではありません。"
+                .to_string(),
+        );
+    }
+    let header_len = if h265 { 2 } else { 1 };
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for (position, (start, code_len)) in starts.iter().enumerate() {
+        let nal_start = start + code_len;
+        let nal_end = starts
+            .get(position + 1)
+            .map(|(next, _)| *next)
+            .unwrap_or(frame.len());
+        if nal_end <= nal_start + header_len {
             return Err(
-                "VP8フレームが非暗号化prefix以下しかありません。"
+                "H264/H265のNAL単位が短すぎます。".to_string()
+            );
+        }
+        let nal_type = if h265 {
+            (frame[nal_start] >> 1) & 0x3f
+        } else {
+            frame[nal_start] & 0x1f
+        };
+        // 💡 全体を非暗号化にするNAL種別
+        let whole = if h265 {
+            // 💡 VPS・SPS・PPS・AUD・SEI（prefix/suffix）
+            matches!(nal_type, 32 | 33 | 34 | 35 | 39 | 40)
+        } else {
+            // 💡 SEI・SPS・PPS・AUD
+            matches!(nal_type, 6 | 7 | 8 | 9)
+        };
+        if whole {
+            ranges.push((*start, nal_end - start));
+        } else {
+            ranges.push((*start, code_len + header_len));
+        }
+    }
+    Ok(merge_ranges(ranges))
+}
+
+// 💡 AV1のOBU列を走査し、非暗号化範囲を切り出す
+// 💡 OBUヘッダ＋拡張＋leb128サイズは常に非暗号化。
+// 💡 temporal delimiter・sequence headerは全体を非暗号化にする
+fn av1_ranges(frame: &[u8]) -> Result<Vec<(usize, usize)>, String> {
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut offset = 0usize;
+    while offset < frame.len() {
+        let header = frame[offset];
+        if header & 0x80 != 0 {
+            return Err(
+                "AV1 OBUヘッダの禁止ビットが立っています。"
                     .to_string(),
             );
         }
-        Ok(vec![(0, prefix)])
+        let obu_type = (header >> 3) & 0x0f;
+        let extension = header & 0x04 != 0;
+        let has_size = header & 0x02 != 0;
+        let mut cursor = offset + 1;
+        if extension {
+            cursor += 1;
+        }
+        if !has_size {
+            // 💡 サイズなしOBUはフレーム末尾までとみなす。
+            // 💡 ヘッダだけ非暗号化にし、残りは暗号化する
+            if cursor >= frame.len() {
+                return Err(
+                    "AV1 OBUが短すぎます。".to_string()
+                );
+            }
+            ranges.push((offset, cursor - offset));
+            break;
+        }
+        // 💡 leb128サイズを読む（最大8バイト）
+        let mut size = 0u64;
+        let mut shift = 0u32;
+        loop {
+            if cursor >= frame.len() || shift >= 56 {
+                return Err(
+                    "AV1 OBUのサイズが不正です。".to_string()
+                );
+            }
+            let byte = frame[cursor];
+            cursor += 1;
+            size |= ((byte & 0x7f) as u64) << shift;
+            shift += 7;
+            if byte & 0x80 == 0 {
+                break;
+            }
+        }
+        let payload_end = cursor
+            .checked_add(size as usize)
+            .filter(|end| *end <= frame.len())
+            .ok_or_else(|| {
+                "AV1 OBUのサイズがフレームを超えています。"
+                    .to_string()
+            })?;
+        // 💡 temporal delimiter(2)・sequence header(1)は全体
+        if matches!(obu_type, 1 | 2) {
+            ranges.push((offset, payload_end - offset));
+        } else {
+            ranges.push((offset, cursor - offset));
+        }
+        offset = payload_end;
     }
+    if ranges.is_empty() {
+        return Err("AV1フレームが空です。".to_string());
+    }
+    Ok(merge_ranges(ranges))
+}
+
+// 💡 隣接・重なる範囲を1件へまとめる
+fn merge_ranges(
+    ranges: Vec<(usize, usize)>,
+) -> Vec<(usize, usize)> {
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (offset, length) in ranges {
+        if let Some((last_offset, last_length)) = merged.last_mut()
+        {
+            if *last_offset + *last_length >= offset {
+                let end = (*last_offset + *last_length)
+                    .max(offset + length);
+                *last_length = end - *last_offset;
+                continue;
+            }
+        }
+        merged.push((offset, length));
+    }
+    merged
 }
 
 // 📌 世代ごとの鍵を導くKeyRatchet
@@ -274,7 +453,7 @@ impl FrameEncryptor {
         if frame.is_empty() {
             return Err("空のDAVEフレームは暗号化できません。".to_string());
         }
-        let ranges = codec.unencrypted_ranges(frame.len())?;
+        let ranges = codec.unencrypted_ranges(frame)?;
         let (aad, plaintext) = split_ranges(frame, &ranges)?;
         let truncated_nonce = self.next_nonce;
         let generation = truncated_nonce >> 24;
@@ -582,5 +761,51 @@ mod tests {
         );
         assert!(displayable_code(&zeros, 30, 8).is_err());
         assert!(displayable_code(&zeros[..10], 30, 5).is_err());
+    }
+
+    // 🧪 H264/H265/AV1の非暗号化範囲が保たれて往復する
+    #[test]
+    fn video_codec_ranges_preserved() {
+        let mut encryptor =
+            FrameEncryptor::new(&base_secret()).unwrap();
+        let mut decryptor =
+            FrameDecryptor::new(&base_secret()).unwrap();
+        // 💡 H264: SPS(7)全体＋IDR(5)はstart codeとヘッダだけ
+        let mut h264 = vec![0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e];
+        h264.extend_from_slice(&[0, 0, 1, 0x65]);
+        h264.extend_from_slice(b"idr-slice-payload-bytes");
+        let encrypted =
+            encryptor.encrypt(FrameCodec::H264, &h264).unwrap();
+        assert_eq!(&encrypted[..8], &h264[..8]);
+        assert_eq!(&encrypted[8..12], &h264[8..12]);
+        assert_ne!(&encrypted[12..h264.len()], &h264[12..]);
+        assert_eq!(decryptor.decrypt(&encrypted).unwrap(), h264);
+        // 💡 H265: VPS(32)全体＋IDR(19)はstart codeと2バイトヘッダ
+        let mut h265 = vec![0, 0, 0, 1, 0x40, 0x01, 0x0c, 0x01];
+        h265.extend_from_slice(&[0, 0, 1, 0x26, 0x01]);
+        h265.extend_from_slice(b"h265-slice-payload-bytes");
+        let encrypted =
+            encryptor.encrypt(FrameCodec::H265, &h265).unwrap();
+        assert_eq!(&encrypted[..8], &h265[..8]);
+        assert_eq!(&encrypted[8..13], &h265[8..13]);
+        assert_ne!(&encrypted[13..h265.len()], &h265[13..]);
+        assert_eq!(decryptor.decrypt(&encrypted).unwrap(), h265);
+        // 💡 AV1: sequence header(1)全体＋frame(6)はヘッダとサイズ
+        let mut av1 = vec![0x0a, 0x03, 0xaa, 0xbb, 0xcc];
+        av1.extend_from_slice(&[0x32, 0x05]);
+        av1.extend_from_slice(b"av1fr");
+        let encrypted =
+            encryptor.encrypt(FrameCodec::Av1, &av1).unwrap();
+        assert_eq!(&encrypted[..5], &av1[..5]);
+        assert_eq!(&encrypted[5..7], &av1[5..7]);
+        assert_ne!(&encrypted[7..av1.len()], &av1[7..]);
+        assert_eq!(decryptor.decrypt(&encrypted).unwrap(), av1);
+        // 💡 形式が違うフレームは明示エラー
+        assert!(encryptor
+            .encrypt(FrameCodec::H264, b"not-annex-b")
+            .is_err());
+        assert!(encryptor
+            .encrypt(FrameCodec::Av1, &[0x32, 0xff])
+            .is_err());
     }
 }
