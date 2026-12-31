@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.38.0] - 2026-12-31
+
 - 🧪 Rust単体バイナリのCI（4プラットフォーム）で、ffmpegが無い
   ランナーでは録音テストが、Windowsでは`/bin/cat`・`/bin/sh`前提の
   `run_external`テストが落ちていた問題を直した。ffmpegが無い環境では
@@ -301,13 +303,12 @@
 
 ### 追加
 
-- 📦 リリース時にGo実行系の単体バイナリ
-  （`saba-vm-go-<os>-<arch>`、静的リンク・Python不要のIR実行系、
-  4プラットフォーム）をGitHub Releaseへ添付し、SHA256SUMSへ含める
-  ようにした。`.saba` からIRへのコンパイルは引き続きPython版が担う
-- 📝 次版リリースノートの下書きと公開前チェックを
-  `docs/release-notes-next.md` に追加した（次版の版番号・公開日は
-  未確定で、タグ付け・公開は未実施）
+- 📦 リリース時に単体バイナリ8種（Go版 `saba-<os>-<arch>` と
+  Rust版 `saba-rust-<os>-<arch>`、各4プラットフォーム、Python不要で
+  check/compile/run可能）をGitHub Releaseへ添付し、SHA256SUMSへ
+  含めるようにした
+- 📝 リリースノートと公開前チェックを
+  `docs/release-notes-next.md` にまとめた
 - 🔧 Markdownの相対リンク切れ検査
   （`scripts/check_markdown_links.py`）をCIへ追加した
 
@@ -320,11 +321,6 @@
   PR／イシューテンプレートを更新した（旧 `.ja.md` は廃止）。
   英日併記だった `SECURITY.md`・`SUPPORT.md` は日本語正本と
   英語版へ分割した
-- 📦 PUBLISHING.mdのVS Codeマーケットプレイス節を、PAT前提から
-  Trusted Publishing（OIDC）方式へ整合させた
-- 📦 PyPI公開（0.37.1）に伴い、README・GETTING_STARTED（英日）の
-  導入案内を `pipx install "sabalang[discord]"` 形式へ切り替えた
-  （git URL形式は開発版向けの注記として残した）
 - 🔧 依存関係を更新した: Rust実行系の `ureq` 3.6.0→3.6.1
   （`ureq-proto` 0.7.2→0.7.3）、TypeScript実行系の
   `@types/node` 24.19.5→25.9.13、Python推移的依存の

@@ -11,9 +11,9 @@ the `.saba` extension and the command is `saba`.
 
 | Item | Detail |
 |---|---|
-| Version | v0.37.1 (latest release) |
+| Version | v0.38.0 (latest release) |
 | Status | Beta |
-| Implementation | Python 3.11+; Go/Rust standalone binaries (Unreleased) |
+| Implementation | Python 3.11+; Go/Rust standalone binaries |
 | License | MIT |
 
 The Japanese README ([README.md](README.md)) is the full
@@ -25,11 +25,11 @@ differ in detail, the Japanese manual and
 from `saba` itself are in Japanese, with line numbers.
 
 > The standalone binaries and the Rust DAVE/video/media work
-> described below are **Unreleased**: they are not included in
-> the v0.37.1 release assets or the PyPI 0.37.1 package, and are
-> planned for the next release. See the Unreleased section of
-> [CHANGELOG.md](CHANGELOG.md). Until then, install the Python
-> package below.
+> described below ship in **v0.38.0**: use the standalone
+> binaries from the GitHub Release (Go `saba-<os>-<arch>` /
+> Rust `saba-rust-<os>-<arch>`), or install the Python package
+> from PyPI (`pipx install "sabalang[discord]"`). See the
+> 0.38.0 section of [CHANGELOG.md](CHANGELOG.md).
 
 ## Overview
 
@@ -247,7 +247,7 @@ python -m pip install "sabalang[discord]"
 
 > To install a development build from git instead of PyPI, use
 > `pipx install "sabalang[discord] @ git+https://github.com/sabalang/sabalang.git@main"`
-> (replace `main` with a tag such as `v0.37.1` to pin a version).
+> (replace `main` with a tag such as `v0.38.0` to pin a version).
 
 When developing from a local checkout, install inside a virtual
 environment:
@@ -1288,7 +1288,7 @@ issues found there. Not yet verified on a real connection: another
 prototype's connection, voice playback / text-to-speech /
 recording, persistent components after a restart, Components V2,
 and modal file uploads. Those are verified up to the fake Discord
-environment, dry-run, and unit tests. The Unreleased Rust
+environment, dry-run, and unit tests. The v0.38.0 Rust
 standalone work is likewise unverified against real Discord:
 DAVE-required calls, normal voice-channel video, media file
 generation/processing, `run_external`, and Components V2

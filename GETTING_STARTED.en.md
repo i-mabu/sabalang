@@ -17,10 +17,9 @@ where details differ.
 ## 1. Check Python
 
 This guide installs the Python package (latest release
-v0.37.1), which requires Python 3.11 or later. The Go/Rust
-standalone binaries described in the README are Unreleased
-and are not included in the v0.37.1 release assets; they are
-planned for the next release.
+v0.38.0), which requires Python 3.11 or later. The Go/Rust
+standalone binaries described in the README also ship in the
+v0.38.0 release assets.
 
 Windows (PowerShell or Command Prompt):
 
@@ -90,7 +89,7 @@ If you downloaded the wheel (`.whl`) from a GitHub Release, you can
 also install it from the download folder:
 
 ```bash
-python -m pip install "./sabalang-0.37.1-py3-none-any.whl[discord]"
+python -m pip install "./sabalang-0.38.0-py3-none-any.whl[discord]"
 ```
 
 Check the installation:
@@ -121,7 +120,7 @@ On Windows (PowerShell), compare the printed hash with the line
 for the wheel in `SHA256SUMS`:
 
 ```powershell
-Get-FileHash .\sabalang-0.37.1-py3-none-any.whl -Algorithm SHA256
+Get-FileHash .\sabalang-0.38.0-py3-none-any.whl -Algorithm SHA256
 ```
 
 To uninstall, use the tool you installed with:
