@@ -762,7 +762,7 @@ fn open_import_backend(
     if dry_run {
         return Ok(backend);
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         // 💡 既存行はlibsqlite3で読む（WALの未反映分も含める）
         let loaded = (|| -> Result<Vec<(String, String, String)>, String> {
@@ -809,7 +809,7 @@ fn open_import_backend(
             }
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         // 💡 既存行は読み取り専用パーサで数える（元DBを壊さない）
         if let Ok(info) = fs::metadata(path) {
@@ -855,7 +855,7 @@ fn open_import_backend(
         })?;
         return Ok(backend);
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         unreachable!()
     }
@@ -885,7 +885,7 @@ impl ImportBackend {
 }
 
 // 💡 1行をSQLiteへ書く（値はJSON文字列のまま）
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn import_write_row(
     path: &str,
     row: &SqliteStoreRow,
@@ -909,8 +909,8 @@ fn import_write_row(
     Ok(())
 }
 
-// 💡 非Unixでは明示エラー（黙って切り替えない）
-#[cfg(not(unix))]
+// 💡 SQLiteが使えない環境では明示エラー（黙って切り替えない）
+#[cfg(not(any(unix, windows)))]
 fn import_write_row(
     _path: &str,
     _row: &SqliteStoreRow,

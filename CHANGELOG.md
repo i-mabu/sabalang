@@ -7,7 +7,10 @@
   `run_external`テストが落ちていた問題を直した。ffmpegが無い環境では
   録音区間だけを省略し（再生・映像と同じ扱い）、`run_external`区間は
   Unix以外で省略する。CIとReleaseの共通定義ではテスト前にffmpegを
-  用意し、録音区間も実際に検証する
+  用意し、録音区間も実際に検証する。あわせて、Windowsでも
+  SQLite書き込みに対応したのに `import-store` だけUnix限定の
+  まま残っていたため、Windowsでもコンパイル・書き込みできる
+  ようにした
 
 - docs・CONTRIBUTING・SECURITY等へ説明画像と流れ図を追加しました。
 - READMEへ生成バナー画像を追加しました。
