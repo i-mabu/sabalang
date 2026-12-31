@@ -1,5 +1,7 @@
 // 📌 Java実行系のコマンド制限テスト
 // 🧪 Discordへ接続せず、制限判定と登録計画だけを確かめる
+import java.io.File;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -129,6 +131,43 @@ public class SabaVmRestrictionsTest {
             return e.getMessage();
         }
         throw new AssertionError("音声操作がエラーにならなかった");
+    }
+
+
+    private static String callExpr(String name, String... args) {
+        return "{\"kind\":\"call\",\"name\":\"" + name
+            + "\",\"line\":3,\"args\":["
+            + String.join(",", args) + "]}";
+    }
+
+    private static String varExpr(String name) {
+        return "{\"kind\":\"var\",\"name\":\"" + name
+            + "\",\"line\":3}";
+    }
+
+    private static String propExpr(String target, String name) {
+        return "{\"kind\":\"property\",\"name\":\"" + name
+            + "\",\"line\":3,\"target\":" + target + "}";
+    }
+
+    private static final class StubHost implements SabaVm.Host {
+        public Object hostCall(String name, List<Object> args,
+                Map<String, Object> context, int line) {
+            return null;
+        }
+
+        public void hostAction(String name, List<Object> args,
+                Map<String, Object> options,
+                Map<String, Object> payload,
+                Map<String, Object> context, int line) {
+            throw new AssertionError("ホストへ来てはいけない: " + name);
+        }
+
+        public Map<String, Object> hostMessage(
+                Map<String, Object> action,
+                Map<String, Object> context) {
+            return null;
+        }
     }
 
     public static void main(String[] args) throws Exception {
@@ -526,6 +565,116 @@ public class SabaVmRestrictionsTest {
                     .sessionInvalidatedByClose(code),
                 code + "でセッションを捨ててしまう");
         }
+
+        // 🧪 監査: 新IR残差（辞書・join・文字化・スコープ・絵文字）
+        SabaVm auditVm = voiceVm("\"name\":\"test\"");
+        Map<String, Object> auditVars = runBody(auditVm,
+            "[" + letStmt("replaced", callExpr("replace_dict",
+                lit("\"abcab\""),
+                "{\"kind\":\"record\",\"line\":3,\"items\":["
+                + "[\"ab\"," + lit("\"X\"") + "],[\"a\","
+                + lit("\"Y\"") + "],[\"X\"," + lit("\"Z\"")
+                + "]]}"))
+            + "," + letStmt("joined", callExpr("join",
+                lit("null"), lit("\",\"")))
+            + "," + letStmt("listed", callExpr("to_text",
+                listExpr(lit("1"), lit("null"), lit("true"),
+                    recordExpr("a", lit("1")))))
+            + "," + letStmt("x", lit("\"外\""))
+            + ",{\"op\":\"if\",\"line\":3,\"condition\":"
+            + lit("true") + ",\"then\":["
+            + letStmt("x", lit("\"内\"")) + ","
+            + letStmt("y", lit("\"新規\"")) + "],\"else\":[]}"
+            + "," + letStmt("emoji", callExpr("emoji_mention",
+                "{\"kind\":\"record\",\"line\":3,\"items\":["
+                + "[\"name\"," + lit("\"saba\"") + "],[\"id\","
+                + lit("\"2\"") + "],[\"animated\"," + lit("true")
+                + "]]}"))
+            + "," + letStmt("made", callExpr("make_image",
+                lit("\"out/card.png\""),
+                recordExpr("width", lit("64"))))
+            + "," + letStmt("made_name",
+                propExpr(varExpr("made"), "filename")) + "]");
+        check("XcX".equals(auditVars.get("replaced")),
+            "replace_dictの最長一致・再走査なしが違う");
+        check("".equals(auditVars.get("joined")),
+            "join(null)が空でない");
+        check("1,,true,[object Object]".equals(
+            auditVars.get("listed")),
+            "to_textのリスト・レコード表記が違う");
+        check("外".equals(auditVars.get("x"))
+            && "新規".equals(auditVars.get("y")),
+            "ブロックスコープが違う");
+        check("<a:saba:2>".equals(auditVars.get("emoji")),
+            "emoji_mentionが違う");
+        check("card.png".equals(auditVars.get("made_name")),
+            "make_image dry-run記述子が違う");
+        check(SabaVm.Json.write("🎋").contains("🎋"),
+            "正準JSONで非BMP絵文字が逃がされた");
+        check(SabaVm.Json.write("\ud83c").contains("\\ud83c"),
+            "正準JSONで孤立サロゲートが逃がされない");
+        // 🧪 監査: layout評価をactionへ残す
+        SabaVm layoutVm = voiceVm("\"name\":\"test\"");
+        runBody(layoutVm,
+            "[{\"op\":\"reply\",\"line\":3,\"value\":null,"
+            + "\"ephemeral\":false,\"payload\":{\"content\":"
+            + lit("\"本文\"")
+            + ",\"embeds\":[],\"buttons\":[],\"selects\":[],"
+            + "\"poll\":null,\"reference\":null,\"stickers\":[],"
+            + "\"media_urls\":[],\"pages\":[],\"layout\":{\"kind\":"
+            + "\"layout\",\"line\":3,\"items\":[{\"kind\":\"container\","
+            + "\"line\":3,\"options\":{\"color\":"
+            + lit("\"#112233\"")
+            + "},\"children\":[{\"kind\":\"text\",\"line\":3,"
+            + "\"value\":" + lit("\"見出し\"") + "}]}]},"
+            + "\"timeout\":null,\"owner_only\":false,\"silent\":true,"
+            + "\"allow_mentions\":[],\"allow_targets\":[],"
+            + "\"attachments\":[],\"clear_attachments\":false}}]");
+        check(SabaVm.Json.write(layoutVm.drainActions())
+            .contains("\"color\":1122867"),
+            "layout評価がactionへ残らない");
+        // 🧪 監査: メディア実処理とrun_external
+        File auditDir = Files.createTempDirectory(
+            "saba-audit-").toFile();
+        SabaVm liveVm = voiceVm(
+            "\"name\":\"test\",\"external_commands\":[{"
+            + "\"name\":\"echo\",\"command\":\"printf\","
+            + "\"timeout_seconds\":5,\"max_output_bytes\":1024,"
+            + "\"max_input_bytes\":1024,\"line\":3}]");
+        liveVm.host = new StubHost();
+        liveVm.dryRun = false;
+        liveVm.baseDir = auditDir.getAbsolutePath();
+        Map<String, Object> liveVars = runBody(liveVm,
+            "[" + letStmt("made", callExpr("make_image",
+                lit("\"a.png\""),
+                "{\"kind\":\"record\",\"line\":3,\"items\":["
+                + "[\"width\"," + lit("64") + "],[\"height\","
+                + lit("32") + "]]}"))
+            + "," + letStmt("info", callExpr("image_info",
+                lit("\"a.png\"")))
+            + "," + letStmt("info_width",
+                propExpr(varExpr("info"), "width"))
+            + "," + letStmt("echo", callExpr("run_external",
+                lit("\"echo\""), listExpr(lit("\"hi\""))))
+            + "," + letStmt("echo_out",
+                propExpr(varExpr("echo"), "stdout")) + "]");
+        check(new File(auditDir, "a.png").isFile(),
+            "make_image実処理でファイルができない");
+        check(Double.valueOf(64.0).equals(
+            liveVars.get("info_width")),
+            "image_info実処理の幅が違う");
+        check("hi".equals(liveVars.get("echo_out")),
+            "run_external実処理のstdoutが違う");
+        String externalError = "";
+        try {
+            runBody(liveVm, "[" + letStmt("x",
+                callExpr("run_external", lit("\"undeclared\"")))
+                + "]");
+        } catch (SabaVm.SabaError e) {
+            externalError = e.getMessage();
+        }
+        check(externalError.contains("external_commands"),
+            "未宣言外部コマンドが明示エラーにならない");
         System.out.println("Java restrictions: " + checks + " checks");
     }
 }

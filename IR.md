@@ -114,8 +114,18 @@ READMEとリリース文に明記します。
   （許可リストと上限のみ）へ保持する。メディア組み込み
   （make_image・process_image・overlay_image・frame_image・
   image_info）と run_external はホスト境界で扱う。
-  Python版IR VM・Go単体バイナリ・Rust単体バイナリは対応済みで、
-  他言語実行系（Node/TypeScript/C#/Java）は未対応（残件）。
+  Python版IR VM、Go/Rust単体バイナリ、Node/TypeScript/
+  C#/Java実行系は対応済み。Components V2は実送信・編集で
+  IS_COMPONENTS_V2（32768）を付け、content/embedsと併用
+  しない。メディアはdry-run記述子を全実行系でそろえ、
+  実処理はNode/TypeScript/C#がPNG中心（他形式は明示
+  エラー、image_infoは主要形式のヘッダ判定）、Javaが
+  ImageIO対応形式（WebP出力は明示エラー）で簡易描画する。
+  run_externalは宣言済みコマンドだけをシェルなし・最小
+  環境・入出力上限・timeout付きで実行し、dry-run/テスト
+  では実行せず明示エラーにする。型付きdry-runダミー、
+  selected_count/items/ids、モーダル型別値も全実行系で
+  そろえる。
   Rust版メディアの算術符号・階層型JPEGは明示エラー
 
 ## IR仕様

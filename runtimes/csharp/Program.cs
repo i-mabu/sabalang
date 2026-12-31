@@ -323,21 +323,18 @@ internal static class Util
             case ValueKind.Text:
                 return value.Text;
             case ValueKind.List:
+                // 💡 リスト・レコードはPython参照実装
+                // 💡 （JSのString()）と同じ表記
                 List<string> parts = new List<string>();
                 foreach (Value item in value.Items)
                 {
-                    parts.Add(QuoteForText(item, depth + 1));
+                    parts.Add(item.Kind == ValueKind.Null
+                        ? ""
+                        : ToText(item, depth + 1));
                 }
-                return "[" + string.Join(", ", parts) + "]";
+                return string.Join(",", parts);
             case ValueKind.Record:
-                List<string> pairs = new List<string>();
-                foreach (KeyValuePair<string, Value> field in
-                    value.Fields)
-                {
-                    pairs.Add("'" + field.Key + "': " +
-                        QuoteForText(field.Value, depth + 1));
-                }
-                return "{" + string.Join(", ", pairs) + "}";
+                return "[object Object]";
             default:
                 return "";
         }
@@ -466,8 +463,7 @@ internal static class Util
                         builder.Append(',');
                     }
                     firstField = false;
-                    builder.Append(JsonSerializer.Serialize(
-                        field.Key, Vm.JsonOptions()));
+                    WriteCanonicalJsonString(builder, field.Key);
                     builder.Append(':');
                     WriteCanonicalJson(builder, field.Value);
                 }
@@ -493,6 +489,106 @@ internal static class Util
             default:
                 builder.Append("null");
                 return;
+        }
+    }
+
+    // 💡 JSON文字列を正準表記で書き出す
+    // 💡 非BMP文字は生のまま、孤立サロゲートだけ逃がす
+    private static void WriteCanonicalJsonString(
+        StringBuilder builder, string text)
+    {
+        builder.Append('"');
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = text[i];
+            switch (c)
+            {
+                case '"':
+                    builder.Append("\\\"");
+                    break;
+                case '\\':
+                    builder.Append("\\\\");
+                    break;
+                case '\b':
+                    builder.Append("\\b");
+                    break;
+                case '\f':
+                    builder.Append("\\f");
+                    break;
+                case '\n':
+                    builder.Append("\\n");
+                    break;
+                case '\r':
+                    builder.Append("\\r");
+                    break;
+                case '\t':
+                    builder.Append("\\t");
+                    break;
+                default:
+                    if (c < 0x20 ||
+                        (char.IsHighSurrogate(c) &&
+                            (i + 1 >= text.Length ||
+                                !char.IsLowSurrogate(text[i + 1]))) ||
+                        (char.IsLowSurrogate(c) &&
+                            (i == 0 ||
+                                !char.IsHighSurrogate(text[i - 1]))))
+                    {
+                        builder.Append("\\u");
+                        builder.Append(((int)c).ToString("x4",
+                            CultureInfo.InvariantCulture));
+                    }
+                    else
+                    {
+                        builder.Append(c);
+                    }
+                    break;
+            }
+        }
+        builder.Append('"');
+    }
+
+
+    // 💡 JSON文字列を読む（孤立サロゲートも落とさない）
+    private static string JsonElementString(JsonElement element)
+    {
+        try
+        {
+            return element.GetString() ?? "";
+        }
+        catch (InvalidOperationException)
+        {
+            string raw = element.GetRawText();
+            StringBuilder builder = new StringBuilder();
+            for (int i = 1; i < raw.Length - 1; i++)
+            {
+                char c = raw[i];
+                if (c != '\\' || i + 1 >= raw.Length - 1)
+                {
+                    builder.Append(c);
+                    continue;
+                }
+                char escaped = raw[++i];
+                switch (escaped)
+                {
+                    case '"': builder.Append('"'); break;
+                    case '\\': builder.Append('\\'); break;
+                    case '/': builder.Append('/'); break;
+                    case 'b': builder.Append('\b'); break;
+                    case 'f': builder.Append('\f'); break;
+                    case 'n': builder.Append('\n'); break;
+                    case 'r': builder.Append('\r'); break;
+                    case 't': builder.Append('\t'); break;
+                    case 'u':
+                        builder.Append((char)int.Parse(
+                            raw.Substring(i + 1, 4),
+                            NumberStyles.HexNumber,
+                            CultureInfo.InvariantCulture));
+                        i += 4;
+                        break;
+                    default: builder.Append(escaped); break;
+                }
+            }
+            return builder.ToString();
         }
     }
 
@@ -523,8 +619,8 @@ internal static class Util
                     }
                     return;
                 case JsonValueKind.String:
-                    builder.Append(JsonSerializer.Serialize(
-                        element.GetString(), Vm.JsonOptions()));
+                    WriteCanonicalJsonString(builder,
+                        JsonElementString(element));
                     return;
                 case JsonValueKind.True:
                     builder.Append("true");
@@ -539,8 +635,7 @@ internal static class Util
         }
         if (value.TryGetValue<string>(out string? text))
         {
-            builder.Append(JsonSerializer.Serialize(
-                text, Vm.JsonOptions()));
+            WriteCanonicalJsonString(builder, text);
         }
         else if (value.TryGetValue<bool>(out bool flag))
         {
@@ -911,6 +1006,8 @@ internal sealed partial class Vm
     // 💡 IR v5: dry-run・ホスト境界・乱数・現在時刻
     internal bool DryRun { get; set; }
     internal IHost? Host { get; set; }
+    // 💡 Botフォルダ。メディア・外部コマンドの相対パス基準
+    internal string? BaseDir { get; set; }
     internal Dictionary<string, string> Environ { get; set; } =
         new Dictionary<string, string>();
     internal long RngState { get; set; } =
@@ -1679,6 +1776,347 @@ internal sealed partial class Vm
             : Value.FromNumber(fallback);
     }
 
+    // 💡 layout内のボタンをPython参照実装と同じ形にする
+    private Value LayoutButton(Value button, Scope scope,
+        List<string> allow)
+    {
+        Value entry = Value.NewRecord();
+        entry.Set("kind", Value.FromText("button"));
+        entry.Set("id", Value.FromText(Util.StrField(button, "id")));
+        entry.Set("label", Value.FromText(
+            Util.NeutralizeMentions(Util.ToText(
+                ExprOrNull(Util.Field(button, "label"), scope)),
+                allow)));
+        string style = Util.StrField(button, "style", "primary");
+        entry.Set("style", Value.FromText(
+            style.Length > 0 ? style : "primary"));
+        entry.Set("url",
+            ExprOrNull(Util.Field(button, "url"), scope));
+        entry.Set("emoji",
+            ExprOrNull(Util.Field(button, "emoji"), scope));
+        entry.Set("disabled", Value.FromBool(
+            Util.BoolField(button, "disabled")));
+        entry.Set("persistent", Value.FromBool(
+            Util.BoolField(button, "persistent")));
+        return entry;
+    }
+
+    // 💡 layout内の選択メニューをPython参照実装と同じ形にする
+    private Value LayoutSelect(Value select, Scope scope,
+        List<string> allow)
+    {
+        Value options = Value.NewList();
+        foreach (Value option in Util.ArrField(select, "options"))
+        {
+            Value entry = Value.NewRecord();
+            entry.Set("value", Value.FromText(Util.ToText(
+                ExprOrNull(Util.Field(option, "value"), scope))));
+            entry.Set("label", Value.FromText(
+                Util.NeutralizeMentions(Util.ToText(
+                    ExprOrNull(Util.Field(option, "label"), scope)),
+                    allow)));
+            entry.Set("description", NeutralizedOrNull(
+                Util.Field(option, "description"), scope, allow));
+            entry.Set("emoji",
+                ExprOrNull(Util.Field(option, "emoji"), scope));
+            entry.Set("default", Value.FromBool(
+                Util.BoolField(option, "default")));
+            options.Items.Add(entry);
+        }
+        string kind = Util.StrField(select, "kind", "string");
+        if (kind.Length == 0)
+        {
+            kind = "string";
+        }
+        Value defaultValues = Value.NewList();
+        Value? defaultExpr = Util.Field(select, "default");
+        if (defaultExpr != null &&
+            defaultExpr.Kind != ValueKind.Null)
+        {
+            Value raw = Expr(defaultExpr, scope);
+            if (raw.Kind == ValueKind.List)
+            {
+                defaultValues.Items.AddRange(raw.Items);
+            }
+            else
+            {
+                defaultValues.Items.Add(raw);
+            }
+            if (kind == "string")
+            {
+                List<string> texts = new List<string>();
+                Value converted = Value.NewList();
+                foreach (Value item in defaultValues.Items)
+                {
+                    string text = Util.ToText(item);
+                    texts.Add(text);
+                    converted.Items.Add(Value.FromText(text));
+                }
+                defaultValues = converted;
+                foreach (Value option in options.Items)
+                {
+                    option.Set("default", Value.FromBool(
+                        texts.Contains(Util.ToText(
+                            option.Get("value")))));
+                }
+            }
+        }
+        Value channelTypes = Value.NewList();
+        foreach (Value channelType in
+            Util.ArrField(select, "channel_types"))
+        {
+            channelTypes.Items.Add(channelType.DeepClone());
+        }
+        Value entry2 = Value.NewRecord();
+        entry2.Set("kind", Value.FromText("select"));
+        entry2.Set("select_kind", Value.FromText(kind));
+        entry2.Set("id", Value.FromText(Util.StrField(select, "id")));
+        entry2.Set("placeholder", NeutralizedOrNull(
+            Util.Field(select, "placeholder"), scope, allow));
+        entry2.Set("options", options);
+        entry2.Set("channel_types", channelTypes);
+        entry2.Set("default_values", defaultValues);
+        entry2.Set("min_values", NumberOrDefault(
+            Util.Field(select, "min_values"), 1));
+        entry2.Set("max_values", NumberOrDefault(
+            Util.Field(select, "max_values"), 1));
+        entry2.Set("disabled", Value.FromBool(
+            Util.BoolField(select, "disabled")));
+        entry2.Set("persistent", Value.FromBool(
+            Util.BoolField(select, "persistent")));
+        return entry2;
+    }
+
+    // 💡 Components V2レイアウトをPython参照実装と同じ形で評価する
+    private Value LayoutEval(Value layout, Scope scope,
+        List<string> allow)
+    {
+        int count = 0;
+        int textTotal = 0;
+        Value Option(Value item, string key)
+        {
+            Value? options = Util.Field(item, "options");
+            Value? raw = Util.Field(options, key);
+            return raw == null || raw.Kind == ValueKind.Null
+                ? Value.Null
+                : Expr(raw, scope);
+        }
+        void CheckUrl(string url, Value item, string what)
+        {
+            bool ok = url.StartsWith("https://",
+                    StringComparison.Ordinal) ||
+                url.StartsWith("http://",
+                    StringComparison.Ordinal) ||
+                url.StartsWith("attachment://",
+                    StringComparison.Ordinal);
+            if (!ok || Util.RuneCount(url) > 2048)
+            {
+                throw Util.ErrorAt(
+                    what + " は https:// か http:// で始まるURLに" +
+                    "してください。", item);
+            }
+        }
+        Value Walk(Value item)
+        {
+            count++;
+            string kind = Util.StrField(item, "kind");
+            if (kind == "container")
+            {
+                Value rawColor = Option(item, "color");
+                Value color = Value.Null;
+                if (rawColor.Kind != ValueKind.Null)
+                {
+                    string text = Util.ToText(rawColor);
+                    bool valid = text.Length == 7 && text[0] == '#';
+                    if (valid)
+                    {
+                        foreach (char c in text.Substring(1))
+                        {
+                            if (!Uri.IsHexDigit(c))
+                            {
+                                valid = false;
+                            }
+                        }
+                    }
+                    if (!valid)
+                    {
+                        throw Util.ErrorAt(
+                            "color は #RRGGBB の形で書いてください。",
+                            item);
+                    }
+                    color = Value.FromNumber(Convert.ToInt32(
+                        text.Substring(1), 16));
+                }
+                Value children = Value.NewList();
+                foreach (Value child in
+                    Util.ArrField(item, "children"))
+                {
+                    children.Items.Add(Walk(child));
+                }
+                Value entry = Value.NewRecord();
+                entry.Set("kind", Value.FromText("container"));
+                entry.Set("color", color);
+                entry.Set("spoiler", Value.FromBool(
+                    Util.Truthy(Option(item, "spoiler"))));
+                entry.Set("children", children);
+                return entry;
+            }
+            if (kind == "text")
+            {
+                string text = Util.NeutralizeMentions(
+                    Util.ToText(ExprOrNull(
+                        Util.Field(item, "value"), scope)), allow);
+                textTotal += Util.RuneCount(text);
+                if (text.Length == 0)
+                {
+                    throw Util.ErrorAt(
+                        "layout の text が空です。", item);
+                }
+                Value entry = Value.NewRecord();
+                entry.Set("kind", Value.FromText("text"));
+                entry.Set("content", Value.FromText(text));
+                return entry;
+            }
+            if (kind == "separator")
+            {
+                Value visible = Option(item, "visible");
+                Value spacing = Option(item, "spacing");
+                Value entry = Value.NewRecord();
+                entry.Set("kind", Value.FromText("separator"));
+                entry.Set("visible", Value.FromBool(
+                    visible.Kind == ValueKind.Null ||
+                    Util.Truthy(visible)));
+                entry.Set("spacing", Value.FromText(
+                    Util.Truthy(spacing)
+                        ? Util.ToText(spacing)
+                        : "small"));
+                return entry;
+            }
+            if (kind == "section")
+            {
+                Value children = Value.NewList();
+                foreach (Value child in
+                    Util.ArrField(item, "children"))
+                {
+                    children.Items.Add(Walk(child));
+                }
+                Value? accessory = Util.Field(item, "accessory");
+                Value? button = Util.Field(accessory, "button");
+                Value? accessoryItem = Util.Field(accessory, "item");
+                Value accessoryData;
+                if (button != null &&
+                    button.Kind == ValueKind.Record)
+                {
+                    count++;
+                    accessoryData = LayoutButton(button, scope, allow);
+                }
+                else if (accessoryItem != null &&
+                    accessoryItem.Kind == ValueKind.Record)
+                {
+                    accessoryData = Walk(accessoryItem);
+                }
+                else
+                {
+                    throw Util.ErrorAt(
+                        "section のアクセサリがありません。", item);
+                }
+                Value entry = Value.NewRecord();
+                entry.Set("kind", Value.FromText("section"));
+                entry.Set("children", children);
+                entry.Set("accessory", accessoryData);
+                return entry;
+            }
+            if (kind == "thumbnail" || kind == "image")
+            {
+                string what = kind == "thumbnail"
+                    ? "thumbnail"
+                    : "gallery の image";
+                string url = Util.ToText(ExprOrNull(
+                    Util.Field(item, "value"), scope));
+                CheckUrl(url, item, what);
+                Value rawDescription = Option(item, "description");
+                Value description = Value.Null;
+                if (rawDescription.Kind != ValueKind.Null)
+                {
+                    string text = Util.NeutralizeMentions(
+                        Util.ToText(rawDescription), allow);
+                    if (Util.RuneCount(text) > 1024)
+                    {
+                        throw Util.ErrorAt(
+                            kind + " の description は1024文字以内に" +
+                            "してください。", item);
+                    }
+                    description = Value.FromText(text);
+                }
+                Value entry = Value.NewRecord();
+                entry.Set("kind", Value.FromText(kind));
+                entry.Set("url", Value.FromText(url));
+                entry.Set("description", description);
+                entry.Set("spoiler", Value.FromBool(
+                    Util.Truthy(Option(item, "spoiler"))));
+                return entry;
+            }
+            if (kind == "gallery")
+            {
+                Value children = Value.NewList();
+                foreach (Value child in
+                    Util.ArrField(item, "children"))
+                {
+                    children.Items.Add(Walk(child));
+                }
+                Value entry = Value.NewRecord();
+                entry.Set("kind", Value.FromText("gallery"));
+                entry.Set("children", children);
+                return entry;
+            }
+            if (kind == "action_row")
+            {
+                Value buttons = Value.NewList();
+                foreach (Value button in
+                    Util.ArrField(item, "buttons"))
+                {
+                    count++;
+                    buttons.Items.Add(
+                        LayoutButton(button, scope, allow));
+                }
+                Value selects = Value.NewList();
+                foreach (Value select in
+                    Util.ArrField(item, "selects"))
+                {
+                    count++;
+                    selects.Items.Add(
+                        LayoutSelect(select, scope, allow));
+                }
+                Value entry = Value.NewRecord();
+                entry.Set("kind", Value.FromText("action_row"));
+                entry.Set("buttons", buttons);
+                entry.Set("selects", selects);
+                return entry;
+            }
+            throw Util.ErrorAt("知らない layout 部品です。", item);
+        }
+        Value items = Value.NewList();
+        foreach (Value item in Util.ArrField(layout, "items"))
+        {
+            items.Items.Add(Walk(item));
+        }
+        if (count > 40)
+        {
+            throw Util.ErrorAt(
+                "layout の部品は合計40件までです。", layout);
+        }
+        if (textTotal > 4000)
+        {
+            throw Util.ErrorAt(
+                "layout の text は合計4000文字以内にしてください。",
+                layout);
+        }
+        Value result = Value.NewRecord();
+        result.Set("kind", Value.FromText("layout"));
+        result.Set("items", items);
+        return result;
+    }
+
     // 💡 payloadを評価してアクションへ載せる形にする
     private Value? Payload(Value? raw, Scope scope)
     {
@@ -1910,6 +2348,12 @@ internal sealed partial class Vm
         payload.Set("stickers", stickers);
         payload.Set("media_urls", mediaUrls);
         payload.Set("pages", pages);
+        // 💡 layoutが無いときはキー自体を出さない
+        Value? rawLayout = Util.Field(raw, "layout");
+        if (rawLayout != null && rawLayout.Kind == ValueKind.Record)
+        {
+            payload.Set("layout", LayoutEval(rawLayout, scope, allow));
+        }
         payload.Set("timeout", timeout == null
             ? Value.Null
             : timeout.DeepClone());
@@ -1998,6 +2442,11 @@ internal sealed partial class Vm
             action.Set("pages", pages == null
                 ? Value.NewList()
                 : pages.DeepClone());
+            Value? layout = Util.Field(payload, "layout");
+            if (layout != null)
+            {
+                action.Set("layout", layout.DeepClone());
+            }
         }
         return action;
     }
@@ -2106,6 +2555,58 @@ internal sealed partial class Vm
                 "実行が長すぎるため止めました" +
                 "（命令数上限 " + MaxSteps + "）。" +
                 "ループの条件を確認してください。", stmt);
+        }
+    }
+
+    // 💡 ブロックスコープ（Python参照実装と同じ）。
+    // 💡 ブロック内でletし直した既存の名前は外側の値へ戻し、
+    // 💡 初めてletした名前は外でも使える。代入はそのまま残る
+    private void ExecBlock(List<Value> body, Scope scope)
+    {
+        HashSet<string> names = new HashSet<string>();
+        List<Value> stack = new List<Value>(body);
+        while (stack.Count > 0)
+        {
+            Value stmt = stack[stack.Count - 1];
+            stack.RemoveAt(stack.Count - 1);
+            if (stmt.Kind != ValueKind.Record)
+            {
+                continue;
+            }
+            if (Util.StrField(stmt, "op") == "let")
+            {
+                names.Add(Util.StrField(stmt, "name"));
+            }
+            foreach (string attr in new[]
+                { "then", "else", "body", "catch_body",
+                  "finally_body" })
+            {
+                stack.AddRange(Util.ArrField(stmt, attr));
+            }
+        }
+        Dictionary<string, Value> shadowed =
+            new Dictionary<string, Value>();
+        foreach (string name in names)
+        {
+            Value existing;
+            if (scope.Vars.TryGetValue(name, out existing))
+            {
+                shadowed[name] = existing;
+            }
+        }
+        try
+        {
+            foreach (Value stmt in body)
+            {
+                Stmt(stmt, scope);
+            }
+        }
+        finally
+        {
+            foreach (KeyValuePair<string, Value> pair in shadowed)
+            {
+                scope.Vars[pair.Key] = pair.Value;
+            }
         }
     }
 
@@ -2250,10 +2751,7 @@ internal sealed partial class Vm
                     Expr(conditionExpr, scope))
                     ? Util.ArrField(stmt, "then")
                     : Util.ArrField(stmt, "else");
-                foreach (Value inner in branch)
-                {
-                    Stmt(inner, scope);
-                }
+                ExecBlock(branch, scope);
                 break;
             }
             case "let":
@@ -2372,10 +2870,7 @@ internal sealed partial class Vm
                     }
                     try
                     {
-                        foreach (Value inner in body)
-                        {
-                            Stmt(inner, scope);
-                        }
+                        ExecBlock(body, scope);
                     }
                     catch (FlowException flow) when (
                         flow.Kind == FlowKind.Break)
@@ -2539,10 +3034,7 @@ internal sealed partial class Vm
         Exception? pending = null;
         try
         {
-            foreach (Value inner in Util.ArrField(stmt, "body"))
-            {
-                Stmt(inner, scope);
-            }
+            ExecBlock(Util.ArrField(stmt, "body"), scope);
         }
         catch (Exception ex)
         {
@@ -2562,11 +3054,8 @@ internal sealed partial class Vm
                 }
                 try
                 {
-                    foreach (Value inner in
-                        Util.ArrField(stmt, "catch_body"))
-                    {
-                        Stmt(inner, scope);
-                    }
+                    ExecBlock(Util.ArrField(stmt, "catch_body"),
+                        scope);
                 }
                 catch (Exception catchEx)
                 {
@@ -2574,10 +3063,7 @@ internal sealed partial class Vm
                 }
             }
         }
-        foreach (Value inner in Util.ArrField(stmt, "finally_body"))
-        {
-            Stmt(inner, scope);
-        }
+        ExecBlock(Util.ArrField(stmt, "finally_body"), scope);
         if (pending != null)
         {
             ExceptionDispatchInfo.Capture(pending).Throw();
@@ -2629,29 +3115,58 @@ internal sealed partial class Vm
         string name = Util.StrField(stmt, "name");
         string valueName = Util.StrField(stmt, "value_name");
         List<Value> body = Util.ArrField(stmt, "body");
-        foreach (KeyValuePair<Value, Value?> entry in entries)
+        Value previous;
+        bool hadPrevious = scope.Vars.TryGetValue(name,
+            out previous);
+        Value previousValue = Value.Null;
+        bool hadPreviousValue = valueName.Length > 0 &&
+            scope.Vars.TryGetValue(valueName, out previousValue);
+        try
         {
-            scope.Vars[name] = entry.Key;
-            if (isRecord && valueName.Length > 0)
+            foreach (KeyValuePair<Value, Value?> entry in entries)
             {
-                scope.Vars[valueName] = entry.Value ?? Value.Null;
-            }
-            try
-            {
-                foreach (Value inner in body)
+                scope.Vars[name] = entry.Key;
+                if (isRecord && valueName.Length > 0)
                 {
-                    Stmt(inner, scope);
+                    scope.Vars[valueName] =
+                        entry.Value ?? Value.Null;
+                }
+                try
+                {
+                    ExecBlock(body, scope);
+                }
+                catch (FlowException flow) when (
+                    flow.Kind == FlowKind.Break)
+                {
+                    break;
+                }
+                catch (FlowException flow) when (
+                    flow.Kind == FlowKind.Continue)
+                {
+                    // 💡 次の反復へ進む
                 }
             }
-            catch (FlowException flow) when (
-                flow.Kind == FlowKind.Break)
+        }
+        finally
+        {
+            if (hadPrevious)
             {
-                break;
+                scope.Vars[name] = previous;
             }
-            catch (FlowException flow) when (
-                flow.Kind == FlowKind.Continue)
+            else
             {
-                // 💡 次の反復へ進む
+                scope.Vars.Remove(name);
+            }
+            if (valueName.Length > 0)
+            {
+                if (hadPreviousValue)
+                {
+                    scope.Vars[valueName] = previousValue;
+                }
+                else
+                {
+                    scope.Vars.Remove(valueName);
+                }
             }
         }
     }
@@ -3793,6 +4308,15 @@ internal static partial class Program
             Value values = Value.NewList();
             values.Items.Add(Value.FromText("テスト"));
             componentContext["selected"] = selected;
+            // 💡 選択件数・一覧・IDも偽Discordと同じ形で渡す
+            componentContext["selected_count"] =
+                Value.FromNumber(1);
+            Value selectedItems = Value.NewList();
+            selectedItems.Items.Add(Value.FromText("テスト"));
+            componentContext["selected_items"] = selectedItems;
+            Value selectedIds = Value.NewList();
+            selectedIds.Items.Add(Value.FromText("テスト"));
+            componentContext["selected_ids"] = selectedIds;
             componentContext["values"] = values;
             Value component = Value.NewRecord();
             component.Set("id", Value.FromText(
@@ -3802,23 +4326,8 @@ internal static partial class Program
         }
         foreach (Value modal in Util.ArrField(vm.Ir, "modals"))
         {
-            Dictionary<string, Value> values =
-                new Dictionary<string, Value>();
-            foreach (Value field in Util.ArrField(modal, "fields"))
-            {
-                string fieldName = Util.StrField(field, "name");
-                bool numeric = fieldName.EndsWith("capacity",
-                        StringComparison.Ordinal) ||
-                    fieldName.EndsWith("count",
-                        StringComparison.Ordinal) ||
-                    fieldName.EndsWith("number",
-                        StringComparison.Ordinal) ||
-                    fieldName.EndsWith("amount",
-                        StringComparison.Ordinal);
-                values[fieldName] = Value.FromText(
-                    numeric ? "1" : "テスト");
-            }
-            vm.RunModal(Util.StrField(modal, "id"), values, context);
+            vm.RunModal(Util.StrField(modal, "id"),
+                DryRunModalValues(modal, context), context);
         }
         foreach (Value schedule in Util.ArrField(vm.Ir, "schedules"))
         {
@@ -3837,25 +4346,250 @@ internal static partial class Program
         }
     }
 
-    // 💡 dry-runで必須オプションへ渡す値
+    // 💡 dry-runの添付ダミー（Python参照実装と同じ形）
+    private static Value DryRunAttachment(Value? extensions,
+        double size = 1024)
+    {
+        string ext = "png";
+        if (extensions != null && extensions.Kind == ValueKind.List)
+        {
+            foreach (Value item in extensions.Items)
+            {
+                string text = Util.ToText(item);
+                if (text.Length > 0)
+                {
+                    ext = text;
+                    break;
+                }
+            }
+        }
+        string filename = "test." + ext;
+        return RecordOf(
+            "id", Value.FromText("dry-run-attachment"),
+            "name", Value.FromText(filename),
+            "filename", Value.FromText(filename),
+            "url", Value.FromText(""),
+            "size", Value.FromNumber(size),
+            "spoiler", Value.FromBool(false));
+    }
+
+    // 💡 dry-runのmentionableダミー（文脈のメンバーを指す）
+    private static Value DryRunMentionable(Value member)
+    {
+        return RecordOf(
+            "id", member.Get("id") ?? Value.Null,
+            "name", member.Get("name") ?? Value.Null,
+            "mention", member.Get("mention") ?? Value.Null,
+            "kind", Value.FromText("member"),
+            "target", member);
+    }
+
+    // 💡 dry-runで必須オプションへ宣言した型どおりのダミーを渡す
     private static Dictionary<string, Value> RequiredOptions(
         Value command, Dictionary<string, Value> context)
     {
         Dictionary<string, Value> options =
             new Dictionary<string, Value>();
+        Value member = context["member"];
         foreach (Value option in Util.ArrField(command, "options"))
         {
-            if (Util.BoolField(option, "required"))
+            if (!Util.BoolField(option, "required"))
             {
-                options[Util.StrField(option, "name")] =
-                    Util.StrField(option, "type")
-                            == "voice_channel"
-                        ? Util.Field(context["member"],
-                            "voice_channel") ?? Value.Null
-                        : Value.FromText("テスト");
+                continue;
+            }
+            string name = Util.StrField(option, "name");
+            List<Value> choices = Util.ArrField(option, "choices");
+            if (choices.Count > 0)
+            {
+                options[name] =
+                    choices[0].Get("value") ?? Value.Null;
+                continue;
+            }
+            string type = Util.StrField(option, "type");
+            if (type == "string")
+            {
+                string value = "テスト";
+                Value? minLength = Util.Field(option, "min_length");
+                if (minLength != null &&
+                    minLength.Kind == ValueKind.Number)
+                {
+                    while (Util.RuneCount(value) < minLength.Number)
+                    {
+                        value += "あ";
+                    }
+                }
+                Value? maxLength = Util.Field(option, "max_length");
+                if (maxLength != null &&
+                    maxLength.Kind == ValueKind.Number)
+                {
+                    int limit = Math.Max(
+                        (int)Math.Truncate(maxLength.Number), 0);
+                    List<string> chars = new List<string>();
+                    foreach (Rune rune in value.EnumerateRunes())
+                    {
+                        chars.Add(rune.ToString());
+                    }
+                    value = string.Join("",
+                        chars.GetRange(0,
+                            Math.Min(limit, chars.Count)));
+                }
+                options[name] = Value.FromText(value);
+            }
+            else if (type == "number" || type == "integer")
+            {
+                Value? minimum = Util.Field(option, "minimum");
+                double value = minimum != null &&
+                    minimum.Kind == ValueKind.Number
+                    ? minimum.Number
+                    : 1;
+                Value? maximum = Util.Field(option, "maximum");
+                if (maximum != null &&
+                    maximum.Kind == ValueKind.Number &&
+                    value > maximum.Number)
+                {
+                    value = maximum.Number;
+                }
+                options[name] = Value.FromNumber(
+                    type == "integer"
+                        ? Math.Truncate(value)
+                        : value);
+            }
+            else if (type == "boolean")
+            {
+                options[name] = Value.FromBool(false);
+            }
+            else if (type == "channel" || type == "text_channel")
+            {
+                options[name] = context["channel"];
+            }
+            else if (type == "voice_channel")
+            {
+                options[name] = Util.Field(member, "voice_channel")
+                    ?? Value.Null;
+            }
+            else if (type == "role")
+            {
+                List<Value> roles =
+                    Util.ArrField(context["guild"], "roles");
+                options[name] = roles.Count > 0
+                    ? roles[0]
+                    : Value.Null;
+            }
+            else if (type == "mentionable")
+            {
+                options[name] = DryRunMentionable(member);
+            }
+            else if (type == "attachment")
+            {
+                double size = 1024;
+                Value? maxSize = Util.Field(option, "max_size");
+                if (maxSize != null &&
+                    maxSize.Kind == ValueKind.Number &&
+                    size > maxSize.Number)
+                {
+                    size = maxSize.Number;
+                }
+                options[name] = DryRunAttachment(
+                    Util.Field(option, "extensions"), size);
+            }
+            else
+            {
+                // 💡 member / user は文脈のメンバーを渡す
+                options[name] = member;
             }
         }
         return options;
+    }
+
+    // 💡 モーダル送信のdry-run値を項目の種類どおりに作る
+    private static Dictionary<string, Value> DryRunModalValues(
+        Value modal, Dictionary<string, Value> context)
+    {
+        Dictionary<string, Value> values =
+            new Dictionary<string, Value>();
+        Value member = context["member"];
+        foreach (Value field in Util.ArrField(modal, "fields"))
+        {
+            string fieldName = Util.StrField(field, "name");
+            string kind = Util.StrField(field, "kind");
+            if (kind.Length == 0 || kind == "text")
+            {
+                bool numeric = fieldName.EndsWith("capacity",
+                        StringComparison.Ordinal) ||
+                    fieldName.EndsWith("count",
+                        StringComparison.Ordinal) ||
+                    fieldName.EndsWith("number",
+                        StringComparison.Ordinal) ||
+                    fieldName.EndsWith("amount",
+                        StringComparison.Ordinal);
+                values[fieldName] = Value.FromText(
+                    numeric ? "1" : "テスト");
+                continue;
+            }
+            Value item;
+            if (kind == "select")
+            {
+                item = Value.FromText("テスト");
+                List<Value> fieldOptions =
+                    Util.ArrField(field, "options");
+                if (fieldOptions.Count > 0)
+                {
+                    Value? valueExpr =
+                        Util.Field(fieldOptions[0], "value");
+                    Value? raw = Util.Field(valueExpr, "value");
+                    if (raw != null && raw.Kind != ValueKind.Null)
+                    {
+                        item = raw.DeepClone();
+                    }
+                }
+            }
+            else if (kind == "user_select")
+            {
+                item = member;
+            }
+            else if (kind == "role_select")
+            {
+                List<Value> roles =
+                    Util.ArrField(context["guild"], "roles");
+                item = roles.Count > 0 ? roles[0] : Value.Null;
+            }
+            else if (kind == "channel_select")
+            {
+                item = context["channel"];
+            }
+            else if (kind == "mentionable_select")
+            {
+                item = DryRunMentionable(member);
+            }
+            else if (kind == "file_upload")
+            {
+                item = DryRunAttachment(
+                    Util.Field(field, "extensions"));
+            }
+            else
+            {
+                item = Value.FromText("テスト");
+            }
+            Value itemList = Value.NewList();
+            itemList.Items.Add(item);
+            values[fieldName + "_values"] = itemList;
+            Value? maxValues = Util.Field(field, "max_values");
+            double max = maxValues != null &&
+                maxValues.Kind == ValueKind.Number
+                ? maxValues.Number
+                : 1;
+            if (max == 1)
+            {
+                values[fieldName] = item;
+            }
+            else
+            {
+                Value single = Value.NewList();
+                single.Items.Add(item);
+                values[fieldName] = single;
+            }
+        }
+        return values;
     }
 
     private static Value RecordOf(params object?[] pairs)

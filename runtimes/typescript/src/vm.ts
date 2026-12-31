@@ -10,9 +10,11 @@ import {
   chmodSync, existsSync, mkdirSync, readFileSync, renameSync,
   statSync, writeFileSync,
 } from 'node:fs';
+import {spawnSync} from 'node:child_process';
 import {createRequire} from 'node:module';
 import {dirname, resolve, sep} from 'node:path';
 import {Worker} from 'node:worker_threads';
+import {deflateSync, inflateSync} from 'node:zlib';
 import {IR_FORMAT, MAX_STEPS, SUPPORTED_IR_VERSIONS}
   from './types.js';
 import {isSecretEnvName} from './restrictions.js';
@@ -46,6 +48,8 @@ export interface IrVmOptions {
   host?: HostCallback | null;
   /** 実環境。ホストが明示した場合だけ読む。 */
   environ?: Record<string, string | undefined>;
+  /** Botフォルダ。メディア・外部コマンドの相対パス基準。 */
+  baseDir?: string | null;
 }
 
 /**
@@ -207,7 +211,13 @@ export function toText(value) {
   if (value === null || value === undefined) return "";
   if (value === true) return "true";
   if (value === false) return "false";
-  if (typeof value === "object") return pyRepr(value);
+  // 💡 リスト・レコードはPython参照実装（JSのString()）と同じ表記
+  if (Array.isArray(value)) {
+    return value.map((item) =>
+      item === null || item === undefined ? "" : toText(item))
+      .join(",");
+  }
+  if (typeof value === "object") return "[object Object]";
   return String(value);
 }
 
@@ -401,6 +411,9 @@ export const HOST_BUILTINS = new Set([
   "invite_stats_for", "store_entries", "store_sum",
   "store_count", "top_members",
   "tts_speakers", "transcribe_file", "delete_recording",
+  // 💡 メディア生成・加工と外部コマンド（ホスト境界）
+  "make_image", "process_image", "overlay_image", "frame_image",
+  "image_info", "run_external",
 ]);
 
 // 💡 アクションへ載せる安全な要約（秘密値の垂れ流し防止）
@@ -418,6 +431,822 @@ function hostSummary(value) {
   if (value === null || ["string", "number", "boolean"]
       .includes(typeof value)) return value;
   return toText(value);
+}
+
+// 📌 メディア組み込み（make_image等）と外部コマンド
+// 💡 dry-runではPython参照実装と同じ決定的な記述子を返し、
+// 💡 実接続ではBotフォルダ内のPNGを実際に生成・加工する。
+// 💡 PNG以外の加工は明示エラーにする（黙って落とさない）
+const MEDIA_BUILTINS = new Set([
+  "make_image", "process_image", "overlay_image", "frame_image",
+  "image_info",
+]);
+const IMAGE_EXTENSIONS = new Set([
+  "png", "jpg", "jpeg", "gif", "webp", "bmp",
+]);
+const MAX_IMAGE_PIXELS = 16000000;
+
+function mediaOptions(args, index) {
+  const value = args.length > index ? args[index] : null;
+  return value && typeof value === "object" &&
+      !Array.isArray(value) ? value : {};
+}
+function mediaInt(value, fallback = 0) {
+  const number = Number(value);
+  return Number.isFinite(number) ? Math.trunc(number) : fallback;
+}
+// 💡 Pythonのround（偶数丸め）にそろえる
+function mediaRound(value) {
+  const floor = Math.floor(value);
+  const diff = value - floor;
+  if (diff > 0.5) return floor + 1;
+  if (diff < 0.5) return floor;
+  return floor % 2 === 0 ? floor : floor + 1;
+}
+function mediaSourceDims(source) {
+  let label = "";
+  if (source && typeof source === "object" &&
+      !Array.isArray(source)) {
+    const width = mediaInt(source.width);
+    const height = mediaInt(source.height);
+    if (width && height) return [width, height];
+    label = toText(source.filename || source.path || "");
+  } else {
+    label = toText(source);
+  }
+  // 💡 偽Discordの合成PNGは64x64
+  return label.toLowerCase().endsWith(".png") ? [64, 64] : [0, 0];
+}
+function mediaDescriptorRecord(path, width, height, options) {
+  const filename0 = path.replaceAll("\\", "/")
+    .replace(/\/+$/, "").split("/").pop() || "file";
+  const spoiler = Boolean(options.spoiler);
+  const filename = spoiler && !filename0.startsWith("SPOILER_")
+    ? `SPOILER_${filename0}` : filename0;
+  const extension = filename.includes(".")
+    ? filename.split(".").pop().toLowerCase() : "";
+  const contentTypes = {
+    png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg",
+    gif: "image/gif", webp: "image/webp", bmp: "image/bmp",
+  };
+  return {
+    id: "dry-run-attachment", name: filename, filename,
+    url: path, size: 0, spoiler, path, width, height,
+    content_type: contentTypes[extension] ??
+      "application/octet-stream",
+  };
+}
+// 💡 frame_imageの寸法計算（Python参照実装と同じ）
+function frameDims(innerW, innerH, options, line) {
+  const style = toText(options.style || "gold").toLowerCase();
+  if (!["gold", "wood", "black", "white", "silver",
+        "金", "木", "黒", "白", "銀"].includes(style)) {
+    throw sabaError(
+      "frame_image の style は gold（金）、wood（木）、" +
+      "black（黒）、white（白）、silver（銀）の" +
+      "どれかです。", line);
+  }
+  let width = innerW;
+  let height = innerH;
+  const targetW = mediaInt(options.width);
+  if (targetW && width && targetW !== width) {
+    height = Math.max(1, mediaRound(height * targetW / width));
+    width = targetW;
+  }
+  let frameW = mediaInt(options.frame_width);
+  if (!frameW) {
+    frameW = Math.max(20, Math.min(76, mediaRound(width * 0.062)));
+  }
+  const mat = Math.max(10, mediaRound(frameW * 0.55));
+  const scale = Math.max(0.5, width / 800);
+  const plateLines = [options.title, options.author]
+    .filter((value) => value);
+  let bottomW = frameW;
+  if (plateLines.length) {
+    bottomW = Math.max(frameW, mediaRound(
+      (plateLines.length > 1 ? 64 : 52) * scale));
+  }
+  const shadow = options.shadow ?? true;
+  const pad = shadow ? mediaRound(frameW * 0.95) : 0;
+  return {
+    style, innerW: width, innerH: height,
+    totalW: pad * 2 + frameW * 2 + mat * 2 + width,
+    totalH: pad * 2 + frameW + bottomW + mat * 2 + height,
+  };
+}
+// 💡 dry-runの決定的な記述子（Python参照実装と同じ）
+function mediaDescriptor(name, args, line) {
+  if (name === "make_image") {
+    const options = mediaOptions(args, 1);
+    const width = mediaInt(options.width, 800) || 800;
+    const height = mediaInt(options.height, 450) || 450;
+    if (width < 16 || width > 4000 ||
+        height < 16 || height > 4000) {
+      throw sabaError(
+        "画像の幅と高さは16〜4000にしてください。", line);
+    }
+    return mediaDescriptorRecord(
+      toText(args[0] ?? ""), width, height, options);
+  }
+  if (name === "image_info") {
+    const source = args.length ? args[0] : "";
+    const [width, height] = mediaSourceDims(source);
+    const label = source && typeof source === "object" &&
+        !Array.isArray(source)
+      ? toText(source.filename || source.path || "")
+      : toText(source);
+    const record = mediaDescriptorRecord(label, width, height, {});
+    const extension = record.filename.includes(".")
+      ? record.filename.split(".").pop().toLowerCase() : "";
+    return {
+      filename: record.filename, extension, format: extension,
+      size: 0, width, height,
+      content_type: record.content_type,
+    };
+  }
+  if (name === "process_image") {
+    const options = mediaOptions(args, 2);
+    let [width, height] = mediaSourceDims(args[0]);
+    const cropW = mediaInt(options.crop_width);
+    const cropH = mediaInt(options.crop_height);
+    if (cropW || cropH) {
+      width = cropW || width - mediaInt(options.crop_x);
+      height = cropH || height - mediaInt(options.crop_y);
+    }
+    const rotate = ((mediaInt(options.rotate) % 360) + 360) % 360;
+    if (rotate === 90 || rotate === 270) {
+      [width, height] = [height, width];
+    }
+    let targetW = mediaInt(options.width);
+    let targetH = mediaInt(options.height);
+    if (targetW || targetH) {
+      if (!targetW) {
+        targetW = height
+          ? Math.max(1, mediaRound(width * targetH / height)) : 1;
+      }
+      if (!targetH) {
+        targetH = width
+          ? Math.max(1, mediaRound(height * targetW / width)) : 1;
+      }
+      width = targetW;
+      height = targetH;
+    }
+    return mediaDescriptorRecord(
+      toText(args[1] ?? ""), width, height, options);
+  }
+  if (name === "overlay_image") {
+    const options = mediaOptions(args, 3);
+    const [width, height] = mediaSourceDims(args[0]);
+    return mediaDescriptorRecord(
+      toText(args[2] ?? ""), width, height, options);
+  }
+  // 💡 frame_image
+  const options = mediaOptions(args, 2);
+  const [innerW, innerH] = mediaSourceDims(args[0]);
+  const dims = frameDims(innerW, innerH, options, line);
+  return mediaDescriptorRecord(
+    toText(args[1] ?? ""), dims.totalW, dims.totalH, options);
+}
+
+// 🔐 メディアのパスはBotフォルダ内の相対パスだけ許可する
+function resolveMediaPath(label, baseDir, line) {
+  const text = toText(label ?? "");
+  if (!text || /^[a-z][a-z0-9+.-]*:/i.test(text) ||
+      text.startsWith("/") || text.startsWith("\\")) {
+    throw sabaError(
+      "メディアのパスはBotフォルダ内の相対パスで" +
+      "指定してください。", line);
+  }
+  const parts = text.replaceAll("\\", "/").split("/")
+    .filter((part) => part && part !== ".");
+  if (!parts.length || parts.includes("..")) {
+    throw sabaError(
+      "メディアのパスはBotフォルダの外を指せません。", line);
+  }
+  const root = resolve(baseDir ?? process.cwd());
+  const full = resolve(root, ...parts);
+  if (full !== root && !full.startsWith(root + sep)) {
+    throw sabaError(
+      "メディアのパスはBotフォルダの外を指せません。", line);
+  }
+  return {path: full, clean: parts.join("/"),
+    filename: parts[parts.length - 1]};
+}
+function mediaExtension(label) {
+  const name = toText(label ?? "").replaceAll("\\", "/")
+    .split("/").pop() ?? "";
+  return name.includes(".")
+    ? name.split(".").pop().toLowerCase() : "";
+}
+function mediaSourceLabel(source) {
+  if (source && typeof source === "object" &&
+      !Array.isArray(source)) {
+    return toText(source.path || source.local_path ||
+      source.filename || source.name || "");
+  }
+  return toText(source ?? "");
+}
+// 💡 #RRGGBBを色にする（不正なら既定色、Go実行系と同じ）
+function mediaParseColor(text, fallback) {
+  let value = toText(text ?? "");
+  if (!/^#[0-9A-Fa-f]{6}$/.test(value)) value = fallback;
+  const parsed = Number.parseInt(value.slice(1), 16);
+  return [(parsed >> 16) & 255, (parsed >> 8) & 255,
+    parsed & 255, 255];
+}
+// 💡 PNGのCRC32
+const CRC_TABLE = (() => {
+  const table = new Int32Array(256);
+  for (let n = 0; n < 256; n += 1) {
+    let c = n;
+    for (let k = 0; k < 8; k += 1) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[n] = c;
+  }
+  return table;
+})();
+function crc32(buffer) {
+  let crc = -1;
+  for (const byte of buffer) {
+    crc = (crc >>> 8) ^ CRC_TABLE[(crc ^ byte) & 255];
+  }
+  return (crc ^ -1) >>> 0;
+}
+// 💡 RGBA画素列をPNGへ符号化する
+function encodePng(width, height, pixels) {
+  const raw = Buffer.alloc(height * (1 + width * 4));
+  for (let y = 0; y < height; y += 1) {
+    const rowStart = y * (1 + width * 4);
+    raw[rowStart] = 0;
+    pixels.copy(raw, rowStart + 1, y * width * 4,
+      (y + 1) * width * 4);
+  }
+  const chunk = (kind, data) => {
+    const head = Buffer.alloc(8);
+    head.writeUInt32BE(data.length, 0);
+    head.write(kind, 4, "ascii");
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(
+      crc32(Buffer.concat([head.subarray(4), data])), 0);
+    return Buffer.concat([head, data, crc]);
+  };
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width, 0);
+  header.writeUInt32BE(height, 4);
+  header[8] = 8;
+  header[9] = 6;
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    chunk("IHDR", header),
+    chunk("IDAT", deflateSync(raw, {level: 6})),
+    chunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+// 💡 8/16ビット・非インタレースPNGをRGBAへ復号する
+function decodePng(data, line) {
+  const signature = [137, 80, 78, 71, 13, 10, 26, 10];
+  if (data.length < 8 ||
+      signature.some((byte, i) => data[i] !== byte)) {
+    throw sabaError("PNG ファイルではありません。", line);
+  }
+  let pos = 8;
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = 0;
+  let palette = [];
+  let transparency = Buffer.alloc(0);
+  const compressed = [];
+  while (pos + 8 <= data.length) {
+    const length = data.readUInt32BE(pos);
+    const kind = data.toString("ascii", pos + 4, pos + 8);
+    const body = data.subarray(pos + 8, pos + 8 + length);
+    pos += 12 + length;
+    if (kind === "IHDR") {
+      width = body.readUInt32BE(0);
+      height = body.readUInt32BE(4);
+      bitDepth = body[8];
+      colorType = body[9];
+      if (body[12]) {
+        throw sabaError(
+          "インタレースPNGは加工できません。" +
+          "別の画像を使ってください。", line);
+      }
+      if (![8, 16].includes(bitDepth)) {
+        throw sabaError(
+          "このPNGは加工できません（ビット深度）。" +
+          "別の画像を使ってください。", line);
+      }
+    } else if (kind === "PLTE") {
+      palette = [];
+      for (let i = 0; i + 2 < body.length; i += 3) {
+        palette.push([body[i], body[i + 1], body[i + 2]]);
+      }
+    } else if (kind === "tRNS") {
+      transparency = Buffer.from(body);
+    } else if (kind === "IDAT") {
+      compressed.push(body);
+    } else if (kind === "IEND") {
+      break;
+    }
+  }
+  if (!width || !height || width * height > MAX_IMAGE_PIXELS) {
+    throw sabaError("画像の大きさが上限を超えています。", line);
+  }
+  const channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[colorType];
+  if (!channels) {
+    throw sabaError("このPNGは加工できません（色形式）。", line);
+  }
+  const step = bitDepth === 16 ? 2 : 1;
+  const stride = width * channels * step;
+  const expected = height * (1 + stride);
+  let raw;
+  try {
+    raw = inflateSync(Buffer.concat(compressed),
+      {maxOutputLength: expected + 1});
+  } catch {
+    throw sabaError("PNG ファイルが壊れています。", line);
+  }
+  if (raw.length > expected) {
+    throw sabaError("画像の大きさが上限を超えています。", line);
+  }
+  const bytesPerPixel = channels * step;
+  const pixels = Buffer.alloc(width * height * 4);
+  let previous = Buffer.alloc(stride);
+  let offset = 0;
+  for (let y = 0; y < height; y += 1) {
+    if (offset + 1 + stride > raw.length) {
+      throw sabaError("PNG ファイルが壊れています。", line);
+    }
+    const filterKind = raw[offset];
+    const row = Buffer.from(
+      raw.subarray(offset + 1, offset + 1 + stride));
+    offset += 1 + stride;
+    for (let i = 0; i < stride; i += 1) {
+      const left = i >= bytesPerPixel ? row[i - bytesPerPixel] : 0;
+      const up = previous[i];
+      const upLeft = i >= bytesPerPixel
+        ? previous[i - bytesPerPixel] : 0;
+      if (filterKind === 1) {
+        row[i] = (row[i] + left) & 255;
+      } else if (filterKind === 2) {
+        row[i] = (row[i] + up) & 255;
+      } else if (filterKind === 3) {
+        row[i] = (row[i] + Math.floor((left + up) / 2)) & 255;
+      } else if (filterKind === 4) {
+        const guess = left + up - upLeft;
+        const distances = [Math.abs(guess - left),
+          Math.abs(guess - up), Math.abs(guess - upLeft)];
+        const predictor = [left, up, upLeft][
+          distances.indexOf(Math.min(...distances))];
+        row[i] = (row[i] + predictor) & 255;
+      } else if (filterKind !== 0) {
+        throw sabaError("PNG ファイルが壊れています。", line);
+      }
+    }
+    for (let x = 0; x < width; x += 1) {
+      const base = x * channels * step;
+      const values = [];
+      for (let c = 0; c < channels; c += 1) {
+        values.push(row[base + c * step]);
+      }
+      const out = (y * width + x) * 4;
+      if (colorType === 0) {
+        pixels.set([values[0], values[0], values[0], 255], out);
+      } else if (colorType === 2) {
+        pixels.set([values[0], values[1], values[2], 255], out);
+      } else if (colorType === 3) {
+        const rgb = palette[values[0]] ?? [0, 0, 0];
+        const alpha = values[0] < transparency.length
+          ? transparency[values[0]] : 255;
+        pixels.set([rgb[0], rgb[1], rgb[2], alpha], out);
+      } else if (colorType === 4) {
+        pixels.set([values[0], values[0], values[0], values[1]],
+          out);
+      } else {
+        pixels.set(values, out);
+      }
+    }
+    previous = row;
+  }
+  return {width, height, pixels};
+}
+// 💡 画像ヘッダから寸法だけ読む（image_info用）
+function imageHeaderDims(data) {
+  if (data.length >= 24 &&
+      data.toString("ascii", 1, 4) === "PNG") {
+    return [data.readUInt32BE(16), data.readUInt32BE(20)];
+  }
+  if (data.length >= 10 &&
+      ["GIF87a", "GIF89a"].includes(
+        data.toString("ascii", 0, 6))) {
+    return [data.readUInt16LE(6), data.readUInt16LE(8)];
+  }
+  if (data.length >= 26 && data[0] === 0x42 && data[1] === 0x4d) {
+    return [Math.abs(data.readInt32LE(18)),
+      Math.abs(data.readInt32LE(22))];
+  }
+  if (data.length >= 4 && data[0] === 0xff && data[1] === 0xd8) {
+    let pos = 2;
+    while (pos + 9 < data.length) {
+      if (data[pos] !== 0xff) break;
+      const marker = data[pos + 1];
+      const length = data.readUInt16BE(pos + 2);
+      if ([0xc0, 0xc1, 0xc2].includes(marker)) {
+        return [data.readUInt16BE(pos + 7),
+          data.readUInt16BE(pos + 5)];
+      }
+      pos += 2 + length;
+    }
+  }
+  if (data.length >= 30 &&
+      data.toString("ascii", 0, 4) === "RIFF" &&
+      data.toString("ascii", 8, 12) === "WEBP") {
+    const kind = data.toString("ascii", 12, 16);
+    if (kind === "VP8X") {
+      return [1 + (data[24] | (data[25] << 8) | (data[26] << 16)),
+        1 + (data[27] | (data[28] << 8) | (data[29] << 16))];
+    }
+    if (kind === "VP8L" && data.length >= 25) {
+      const bits = data.readUInt32LE(21);
+      return [1 + (bits & 0x3fff), 1 + ((bits >> 14) & 0x3fff)];
+    }
+    if (kind === "VP8 " && data.length >= 30) {
+      return [data.readUInt16LE(26) & 0x3fff,
+        data.readUInt16LE(28) & 0x3fff];
+    }
+  }
+  return [0, 0];
+}
+function mediaLoadPng(source, baseDir, line) {
+  const label = mediaSourceLabel(source);
+  const extension = mediaExtension(label);
+  if (!IMAGE_EXTENSIONS.has(extension)) {
+    throw sabaError("加工できるのは画像ファイルです。", line);
+  }
+  if (extension !== "png") {
+    throw sabaError(
+      "この実行系ではPNG以外の画像加工はできません。" +
+      "PNGに変換してから使ってください。", line);
+  }
+  const resolved = resolveMediaPath(label, baseDir, line);
+  let data;
+  try {
+    data = readFileSync(resolved.path);
+  } catch {
+    throw sabaError(`ファイルが見つかりません: ${label}`, line);
+  }
+  return decodePng(data, line);
+}
+function mediaSavePng(image, dest, options, baseDir, line) {
+  const extension = mediaExtension(dest);
+  if (!IMAGE_EXTENSIONS.has(extension)) {
+    throw sabaError("出力先は画像ファイルにしてください。", line);
+  }
+  if (extension !== "png") {
+    throw sabaError(
+      "この実行系ではPNG以外の画像出力はできません。" +
+      "出力先を .png にしてください。", line);
+  }
+  const resolved = resolveMediaPath(dest, baseDir, line);
+  if (existsSync(resolved.path) && !options.overwrite) {
+    throw sabaError(
+      `${dest} はすでにあります。overwrite: true で` +
+      "上書きできます。", line);
+  }
+  mkdirSync(dirname(resolved.path),
+    {recursive: true, mode: 0o700});
+  const data = encodePng(image.width, image.height, image.pixels);
+  writeFileSync(resolved.path, data);
+  const record = mediaDescriptorRecord(
+    resolved.clean, image.width, image.height, options);
+  record.id = resolved.clean;
+  record.size = data.length;
+  record.local_path = resolved.clean;
+  return record;
+}
+function mediaResize(image, width, height) {
+  const out = Buffer.alloc(width * height * 4);
+  for (let y = 0; y < height; y += 1) {
+    const sy = Math.min(image.height - 1,
+      Math.floor(y * image.height / height));
+    for (let x = 0; x < width; x += 1) {
+      const sx = Math.min(image.width - 1,
+        Math.floor(x * image.width / width));
+      image.pixels.copy(out, (y * width + x) * 4,
+        (sy * image.width + sx) * 4,
+        (sy * image.width + sx) * 4 + 4);
+    }
+  }
+  return {width, height, pixels: out};
+}
+// 💡 実接続のメディア処理（Go実行系と同じ簡易描画）
+function mediaLive(name, args, baseDir, line) {
+  if (name === "make_image") {
+    if (!args.length) {
+      throw sabaError(
+        "make_image には出力先のパスが必要です。", line);
+    }
+    const options = mediaOptions(args, 1);
+    const width = mediaInt(options.width) || 800;
+    const height = mediaInt(options.height) || 450;
+    if (width < 16 || width > 4000 ||
+        height < 16 || height > 4000) {
+      throw sabaError(
+        "画像の幅と高さは16〜4000にしてください。", line);
+    }
+    if (width * height > MAX_IMAGE_PIXELS) {
+      throw sabaError("画像の大きさが上限を超えています。", line);
+    }
+    const base = mediaParseColor(options.color, "#5865F2");
+    const accent = toText(options.accent ?? "")
+      ? mediaParseColor(options.accent, "#5865F2")
+      : [255 - Math.floor(base[0] / 2),
+         255 - Math.floor(base[1] / 2),
+         255 - Math.floor(base[2] / 2), 255];
+    const pixels = Buffer.alloc(width * height * 4);
+    const band = Math.max(8, Math.floor(height / 8));
+    const top = Math.max(4, Math.floor(height / 40));
+    for (let y = 0; y < height; y += 1) {
+      const color = y >= height - band || y < top ? accent : base;
+      for (let x = 0; x < width; x += 1) {
+        pixels.set(color, (y * width + x) * 4);
+      }
+    }
+    return mediaSavePng({width, height, pixels},
+      toText(args[0]), options, baseDir, line);
+  }
+  if (name === "image_info") {
+    const source = args.length ? args[0] : "";
+    const label = mediaSourceLabel(source);
+    try {
+      const resolved = resolveMediaPath(label, baseDir, line);
+      const data = readFileSync(resolved.path);
+      const [width, height] = imageHeaderDims(data);
+      if (!width || !height) {
+        return mediaDescriptor(name, args, line);
+      }
+      const record = mediaDescriptorRecord(
+        label, width, height, {});
+      const extension = mediaExtension(record.filename);
+      return {
+        filename: record.filename, extension,
+        format: extension, size: data.length, width, height,
+        content_type: record.content_type,
+      };
+    } catch (error) {
+      if (error.saba && /相対パス|外を指/.test(error.message)) {
+        throw error;
+      }
+      // 💡 読めない対象は記述子の寸法で返す（Go実行系と同じ）
+      return mediaDescriptor(name, args, line);
+    }
+  }
+  if (name === "process_image") {
+    if (args.length < 2) {
+      throw sabaError(
+        "process_image には対象と出力先が必要です。", line);
+    }
+    const options = mediaOptions(args, 2);
+    let image = mediaLoadPng(args[0], baseDir, line);
+    let {width, height} = image;
+    const cropX = mediaInt(options.crop_x);
+    const cropY = mediaInt(options.crop_y);
+    let cropW = mediaInt(options.crop_width);
+    let cropH = mediaInt(options.crop_height);
+    if (cropW || cropH) {
+      cropW = cropW || width - cropX;
+      cropH = cropH || height - cropY;
+      if (cropX < 0 || cropY < 0 || cropW <= 0 || cropH <= 0 ||
+          cropX + cropW > width || cropY + cropH > height) {
+        throw sabaError("切り抜き範囲が画像の外です。", line);
+      }
+      const pixels = Buffer.alloc(cropW * cropH * 4);
+      for (let y = 0; y < cropH; y += 1) {
+        image.pixels.copy(pixels, y * cropW * 4,
+          ((cropY + y) * width + cropX) * 4,
+          ((cropY + y) * width + cropX + cropW) * 4);
+      }
+      image = {width: cropW, height: cropH, pixels};
+      width = cropW;
+      height = cropH;
+    }
+    if (options.grayscale) {
+      const pixels = Buffer.from(image.pixels);
+      for (let i = 0; i < pixels.length; i += 4) {
+        const gray = Math.trunc(
+          (299 * pixels[i] + 587 * pixels[i + 1] +
+           114 * pixels[i + 2]) / 1000);
+        pixels[i] = gray;
+        pixels[i + 1] = gray;
+        pixels[i + 2] = gray;
+      }
+      image = {...image, pixels};
+    }
+    const flip = toText(options.flip ?? "");
+    if (flip === "horizontal" || flip === "vertical") {
+      const pixels = Buffer.alloc(width * height * 4);
+      for (let y = 0; y < height; y += 1) {
+        for (let x = 0; x < width; x += 1) {
+          const sx = flip === "horizontal" ? width - 1 - x : x;
+          const sy = flip === "vertical" ? height - 1 - y : y;
+          image.pixels.copy(pixels, (y * width + x) * 4,
+            (sy * width + sx) * 4, (sy * width + sx) * 4 + 4);
+        }
+      }
+      image = {...image, pixels};
+    } else if (flip) {
+      throw sabaError(
+        "flip は horizontal か vertical です。", line);
+    }
+    const rotate = ((mediaInt(options.rotate) % 360) + 360) % 360;
+    if (![0, 90, 180, 270].includes(rotate)) {
+      throw sabaError(
+        "rotate は0、90、180、270のどれかです。", line);
+    }
+    for (let turn = 0; turn < rotate / 90; turn += 1) {
+      const pixels = Buffer.alloc(width * height * 4);
+      for (let y = 0; y < width; y += 1) {
+        for (let x = 0; x < height; x += 1) {
+          image.pixels.copy(pixels, (y * height + x) * 4,
+            ((height - 1 - x) * width + y) * 4,
+            ((height - 1 - x) * width + y) * 4 + 4);
+        }
+      }
+      image = {width: height, height: width, pixels};
+      [width, height] = [height, width];
+    }
+    let targetW = mediaInt(options.width);
+    let targetH = mediaInt(options.height);
+    if (targetW || targetH) {
+      if (!targetW) {
+        targetW = Math.max(1,
+          mediaRound(width * targetH / height));
+      }
+      if (!targetH) {
+        targetH = Math.max(1,
+          mediaRound(height * targetW / width));
+      }
+      if (targetW < 1 || targetW > 4000 ||
+          targetH < 1 || targetH > 4000) {
+        throw sabaError(
+          "画像の幅と高さは1〜4000にしてください。", line);
+      }
+      image = mediaResize(image, targetW, targetH);
+    }
+    return mediaSavePng(image, toText(args[1]), options,
+      baseDir, line);
+  }
+  if (name === "overlay_image") {
+    if (args.length < 3) {
+      throw sabaError(
+        "overlay_image には対象・重ね画像・出力先が必要です。",
+        line);
+    }
+    const options = mediaOptions(args, 3);
+    const base = mediaLoadPng(args[0], baseDir, line);
+    let over = mediaLoadPng(args[1], baseDir, line);
+    const targetW = mediaInt(options.width);
+    const targetH = mediaInt(options.height);
+    if (targetW || targetH) {
+      over = mediaResize(over, targetW || base.width,
+        targetH || base.height);
+    }
+    const pixels = Buffer.from(base.pixels);
+    const posX = mediaInt(options.x);
+    const posY = mediaInt(options.y);
+    for (let y = 0; y < over.height; y += 1) {
+      for (let x = 0; x < over.width; x += 1) {
+        const dx = posX + x;
+        const dy = posY + y;
+        if (dx < 0 || dy < 0 || dx >= base.width ||
+            dy >= base.height) continue;
+        const src = (y * over.width + x) * 4;
+        const alpha = over.pixels[src + 3];
+        if (!alpha) continue;
+        const dst = (dy * base.width + dx) * 4;
+        if (alpha === 255) {
+          over.pixels.copy(pixels, dst, src, src + 4);
+          continue;
+        }
+        const ratio = alpha / 255;
+        for (let c = 0; c < 3; c += 1) {
+          pixels[dst + c] = Math.trunc(
+            over.pixels[src + c] * ratio +
+            pixels[dst + c] * (1 - ratio));
+        }
+        pixels[dst + 3] = 255;
+      }
+    }
+    return mediaSavePng(
+      {width: base.width, height: base.height, pixels},
+      toText(args[2]), options, baseDir, line);
+  }
+  // 💡 frame_image
+  if (args.length < 2) {
+    throw sabaError(
+      "frame_image には対象と出力先が必要です。", line);
+  }
+  const options = mediaOptions(args, 2);
+  let image = mediaLoadPng(args[0], baseDir, line);
+  const dims = frameDims(image.width, image.height, options, line);
+  if (dims.innerW !== image.width ||
+      dims.innerH !== image.height) {
+    image = mediaResize(image, dims.innerW, dims.innerH);
+  }
+  const palettes = {
+    gold: [[146, 110, 32, 255], [212, 175, 55, 255],
+      [250, 230, 150, 255]],
+    wood: [[90, 60, 35, 255], [139, 94, 60, 255],
+      [190, 145, 100, 255]],
+    black: [[10, 10, 10, 255], [35, 35, 35, 255],
+      [90, 90, 90, 255]],
+    white: [[200, 200, 200, 255], [245, 245, 245, 255],
+      [255, 255, 255, 255]],
+    silver: [[130, 135, 145, 255], [192, 192, 192, 255],
+      [240, 242, 245, 255]],
+  };
+  const aliases = {"金": "gold", "木": "wood", "黒": "black",
+    "白": "white", "銀": "silver"};
+  const palette = palettes[aliases[dims.style] ?? dims.style] ??
+    palettes.gold;
+  const {totalW, totalH} = dims;
+  const pixels = Buffer.alloc(totalW * totalH * 4);
+  const offsetX = Math.floor((totalW - dims.innerW) / 2);
+  const offsetY = Math.floor((totalH - dims.innerH) / 2);
+  for (let y = 0; y < totalH; y += 1) {
+    for (let x = 0; x < totalW; x += 1) {
+      const out = (y * totalW + x) * 4;
+      if (x >= offsetX && x < offsetX + dims.innerW &&
+          y >= offsetY && y < offsetY + dims.innerH) {
+        image.pixels.copy(pixels, out,
+          ((y - offsetY) * dims.innerW + (x - offsetX)) * 4,
+          ((y - offsetY) * dims.innerW + (x - offsetX)) * 4 + 4);
+        continue;
+      }
+      const edge = Math.min(x, y, totalW - 1 - x, totalH - 1 - y);
+      const color = edge < 3 ? palette[0]
+        : edge < offsetX - 8 ? palette[1] : palette[2];
+      pixels.set(color, out);
+    }
+  }
+  return mediaSavePng({width: totalW, height: totalH, pixels},
+    toText(args[1]), options, baseDir, line);
+}
+
+// 🔐 外部コマンド実行（run_external）
+// 🔐 bot宣言のexternal_commands許可リストだけを、シェルなし・
+// 🔐 入出力上限・タイムアウト・最小環境変数で実行する
+function runExternalLive(decl, name, argv, inputText, options, line) {
+  let timeout = Number(decl.timeout_seconds) || 10;
+  if (options.timeout_seconds !== null &&
+      options.timeout_seconds !== undefined) {
+    const requested = Number(options.timeout_seconds);
+    if (requested < timeout) timeout = requested;
+  }
+  if (!(timeout > 0)) {
+    throw sabaError(
+      "run_external の timeout が正しくありません。", line);
+  }
+  const maxOutput = mediaInt(decl.max_output_bytes) || 65536;
+  const env = {};
+  for (const key of ["PATH", "LANG", "LC_ALL", "TZ", "SYSTEMROOT",
+                     "WINDIR", "TEMP", "TMP"]) {
+    if (key in process.env) env[key] = process.env[key];
+  }
+  const result = spawnSync(toText(decl.command), argv, {
+    shell: false,
+    input: Buffer.from(inputText, "utf-8"),
+    timeout: Math.max(1, Math.round(timeout * 1000)),
+    // 💡 宣言上限（最大1MiB）までは受けて切り詰める
+    maxBuffer: 1048576 + 1,
+    env,
+  });
+  if (result.error?.code === "ETIMEDOUT") {
+    throw sabaError(
+      `外部コマンド ${name} が時間内に終わりませんでした。`,
+      line);
+  }
+  if (result.error?.code === "ENOENT") {
+    throw sabaError(
+      `外部コマンド ${name} の実行ファイルが見つかりません。` +
+      "bot 宣言の command の場所を確認してください。", line);
+  }
+  const stdout = result.stdout ?? Buffer.alloc(0);
+  const stderr = result.stderr ?? Buffer.alloc(0);
+  const truncated = result.error?.code === "ENOBUFS" ||
+    stdout.length > maxOutput || stderr.length > maxOutput;
+  if (result.error && result.error.code !== "ENOBUFS") {
+    throw sabaError(
+      `外部コマンド ${name} を実行できませんでした。`, line);
+  }
+  return {
+    exit_code: result.status ?? -1,
+    stdout: stdout.subarray(0, maxOutput).toString("utf-8"),
+    stderr: stderr.subarray(0, maxOutput).toString("utf-8"),
+    truncated,
+  };
 }
 
 // 📌 音声操作（共通音声サイドカーへ委譲する）
@@ -2074,6 +2903,35 @@ function pureBuiltin(name, args, state) {
         minimumFractionDigits: d, maximumFractionDigits: d,
         roundingMode: "halfEven"}).format(n(args[0]));
     }
+    case "replace_dict": case "apply_dictionary": {
+      if (args.length !== 2) return PURE_MISSING;
+      // 💡 最長一致で置換し、置換結果は再置換しない
+      const source = t(args[0]);
+      const mapping = args[1] && typeof args[1] === "object" &&
+          !Array.isArray(args[1]) ? args[1] : {};
+      const entries = Object.entries(mapping)
+        .filter(([key]) => key)
+        .map(([key, value]) => [key, toText(value)]);
+      if (entries.length > 1000) {
+        throw sabaError("replace_dict の辞書は1000件までです。");
+      }
+      entries.sort((a, b) => [...b[0]].length - [...a[0]].length);
+      let result = "";
+      let index = 0;
+      const chars = [...source];
+      while (index < chars.length) {
+        const rest = chars.slice(index).join("");
+        const hit = entries.find(([key]) => rest.startsWith(key));
+        if (hit) {
+          result += hit[1];
+          index += [...hit[0]].length;
+        } else {
+          result += chars[index];
+          index += 1;
+        }
+      }
+      return result;
+    }
     case "abs_number": return args.length === 1 ? Math.abs(n(args[0])) : PURE_MISSING;
     case "floor_number": return args.length === 1 ? Math.floor(n(args[0])) : PURE_MISSING;
     case "ceil_number": return args.length === 1 ? Math.ceil(n(args[0])) : PURE_MISSING;
@@ -2182,11 +3040,16 @@ function pureBuiltin(name, args, state) {
       }
       return result;
     }
-    case "join":
-      return args.length >= 1 && args.length <= 2
-        ? seq(args[0]).map((v) => toText(v))
-            .join(args.length > 1 ? t(args[1]) : "、")
-        : PURE_MISSING;
+    case "join": {
+      if (args.length < 1 || args.length > 2) return PURE_MISSING;
+      // 💡 欠けた一覧プロパティ（null）は空として扱う
+      if (args[0] !== null && args[0] !== undefined &&
+          !Array.isArray(args[0])) {
+        throw sabaError("join の引数が正しくありません。");
+      }
+      return (args[0] ?? []).map((v) => toText(v))
+        .join(args.length > 1 ? t(args[1]) : "、");
+    }
     case "first": case "last":
       if (args.length !== 1) return PURE_MISSING;
       const items = seq(args[0]);
@@ -2625,6 +3488,7 @@ export class IrVm {
     this.storePath = opts.storePath ?? null;
     this.sharedStorePath = opts.sharedStorePath ?? null;
     this.host = opts.host ?? null;
+    this.baseDir = opts.baseDir ?? null;
     // 💡 dry-runの既定は空。実環境はホストが明示した場合だけ読む
     this.environ = {...(opts.environ ?? {})};
     this.hostCounter = 0;
@@ -2959,6 +3823,177 @@ export class IrVm {
     return this.actions;
   }
 
+  // 💡 layout内のボタンをPython参照実装と同じ形にする
+  layoutButton(button, scope, allow) {
+    return {
+      kind: "button", id: button.id,
+      label: neutralizeMentions(
+        toText(this.expr(button.label, scope)), allow),
+      style: button.style ?? "primary",
+      url: button.url ? this.expr(button.url, scope) : null,
+      emoji: button.emoji ? this.expr(button.emoji, scope) : null,
+      disabled: Boolean(button.disabled),
+      persistent: Boolean(button.persistent),
+    };
+  }
+
+  // 💡 layout内の選択メニューをPython参照実装と同じ形にする
+  layoutSelect(sel, scope, allow) {
+    const options = (sel.options ?? []).map((o) => ({
+      value: toText(this.expr(o.value, scope)),
+      label: neutralizeMentions(
+        toText(this.expr(o.label, scope)), allow),
+      description: o.description ? neutralizeMentions(
+        toText(this.expr(o.description, scope)), allow) : null,
+      emoji: o.emoji ? this.expr(o.emoji, scope) : null,
+      default: Boolean(o.default),
+    }));
+    let defaultValues = [];
+    if (sel.default) {
+      const raw = this.expr(sel.default, scope);
+      defaultValues = Array.isArray(raw) ? [...raw] : [raw];
+      if ((sel.kind ?? "string") === "string") {
+        defaultValues = defaultValues.map(toText);
+        for (const option of options) {
+          option.default = defaultValues.includes(option.value);
+        }
+      }
+    }
+    return {
+      kind: "select",
+      select_kind: sel.kind ?? "string",
+      id: sel.id,
+      placeholder: sel.placeholder ? neutralizeMentions(
+        toText(this.expr(sel.placeholder, scope)), allow) : null,
+      options,
+      channel_types: sel.channel_types ?? [],
+      default_values: defaultValues,
+      min_values: sel.min_values ?? 1,
+      max_values: sel.max_values ?? 1,
+      disabled: Boolean(sel.disabled),
+      persistent: Boolean(sel.persistent),
+    };
+  }
+
+  // 💡 Components V2レイアウトをPython参照実装と同じ形で評価する
+  layoutEval(layout, scope, allow) {
+    if (!layout) return null;
+    let count = 0;
+    let textTotal = 0;
+    const option = (item, key) => {
+      const raw = item.options?.[key];
+      return raw ? this.expr(raw, scope) : null;
+    };
+    const checkUrl = (url, line, what) => {
+      if (!(/^(https?:\/\/|attachment:\/\/)/.test(url)) ||
+          [...url].length > 2048) {
+        throw sabaError(
+          `${what} は https:// か http:// で始まるURLに` +
+          "してください。", line);
+      }
+    };
+    const walk = (item) => {
+      count += 1;
+      const kind = item.kind;
+      const line = item.line ?? 1;
+      if (kind === "container") {
+        let color = null;
+        const rawColor = option(item, "color");
+        if (rawColor !== null && rawColor !== undefined) {
+          const text = toText(rawColor);
+          if (!/^#[0-9A-Fa-f]{6}$/.test(text)) {
+            throw sabaError(
+              "color は #RRGGBB の形で書いてください。", line);
+          }
+          color = Number.parseInt(text.slice(1), 16);
+        }
+        return {kind: "container", color,
+          spoiler: Boolean(option(item, "spoiler")),
+          children: (item.children ?? []).map(walk)};
+      }
+      if (kind === "text") {
+        const text = neutralizeMentions(
+          toText(this.expr(item.value, scope)), allow);
+        textTotal += [...text].length;
+        if (!text) {
+          throw sabaError("layout の text が空です。", line);
+        }
+        return {kind: "text", content: text};
+      }
+      if (kind === "separator") {
+        const visible = option(item, "visible");
+        return {kind: "separator",
+          visible: visible === null || visible === undefined
+            ? true : Boolean(visible),
+          spacing: option(item, "spacing") || "small"};
+      }
+      if (kind === "section") {
+        const children = (item.children ?? []).map(walk);
+        const accessory = item.accessory ?? {};
+        let accessoryData;
+        if (accessory.button) {
+          count += 1;
+          accessoryData = this.layoutButton(
+            accessory.button, scope, allow);
+        } else if (accessory.item) {
+          accessoryData = walk(accessory.item);
+        } else {
+          throw sabaError(
+            "section のアクセサリがありません。", line);
+        }
+        return {kind: "section", children,
+          accessory: accessoryData};
+      }
+      if (kind === "thumbnail" || kind === "image") {
+        const what = kind === "thumbnail"
+          ? "thumbnail" : "gallery の image";
+        const url = toText(this.expr(item.value, scope));
+        checkUrl(url, line, what);
+        let description = null;
+        const rawDescription = option(item, "description");
+        if (rawDescription !== null &&
+            rawDescription !== undefined) {
+          description = neutralizeMentions(
+            toText(rawDescription), allow);
+          if ([...description].length > 1024) {
+            throw sabaError(
+              `${kind} の description は1024文字以内に` +
+              "してください。", line);
+          }
+        }
+        return {kind, url, description,
+          spoiler: Boolean(option(item, "spoiler"))};
+      }
+      if (kind === "gallery") {
+        return {kind: "gallery",
+          children: (item.children ?? []).map(walk)};
+      }
+      if (kind === "action_row") {
+        const buttons = (item.buttons ?? []).map((button) => {
+          count += 1;
+          return this.layoutButton(button, scope, allow);
+        });
+        const selects = (item.selects ?? []).map((sel) => {
+          count += 1;
+          return this.layoutSelect(sel, scope, allow);
+        });
+        return {kind: "action_row", buttons, selects};
+      }
+      throw sabaError("知らない layout 部品です。", line);
+    };
+    const items = (layout.items ?? []).map(walk);
+    if (count > 40) {
+      throw sabaError(
+        "layout の部品は合計40件までです。", layout.line ?? 1);
+    }
+    if (textTotal > 4000) {
+      throw sabaError(
+        "layout の text は合計4000文字以内にしてください。",
+        layout.line ?? 1);
+    }
+    return {kind: "layout", items};
+  }
+
   payload(payload, scope) {
     if (!payload) return null;
     const allow = payload.allow_mentions ?? [];
@@ -3043,6 +4078,10 @@ export class IrVm {
           {embeds: page.embeds ?? [], allow_mentions: allow},
           scope).embeds,
       })),
+      // 💡 layoutが無いときはキー自体を出さない
+      ...(payload.layout
+        ? {layout: this.layoutEval(payload.layout, scope, allow)}
+        : {}),
       timeout: payload.timeout ?? null,
       owner_only: Boolean(payload.owner_only),
       silent: Boolean(payload.silent),
@@ -3070,6 +4109,7 @@ export class IrVm {
       action.selects = payload.selects;
       action.poll = payload.poll;
       action.pages = payload.pages;
+      if (payload.layout) action.layout = payload.layout;
     }
     return action;
   }
@@ -3079,6 +4119,36 @@ export class IrVm {
       for (const stmt of body) this.stmt(stmt, scope);
     } catch (e) {
       if (!(e instanceof Stop)) throw e;
+    }
+  }
+
+  // 💡 ブロックスコープ（Python参照実装と同じ）。
+  // 💡 ブロック内でletし直した既存の名前は外側の値へ戻し、
+  // 💡 初めてletした名前は外でも使える。代入はそのまま残る
+  execBlock(body, scope) {
+    const names = new Set();
+    const stack = [...(body ?? [])];
+    while (stack.length) {
+      const stmt = stack.pop();
+      if (!stmt || typeof stmt !== "object") continue;
+      if (stmt.op === "let") names.add(stmt.name);
+      for (const attr of ["then", "else", "body",
+                          "catch_body", "finally_body"]) {
+        if (Array.isArray(stmt[attr])) stack.push(...stmt[attr]);
+      }
+    }
+    const shadowed = new Map();
+    for (const name of names) {
+      if (Object.hasOwn(scope, name)) {
+        shadowed.set(name, scope[name]);
+      }
+    }
+    try {
+      for (const stmt of body ?? []) this.stmt(stmt, scope);
+    } finally {
+      for (const [name, value] of shadowed) {
+        setKey(scope, name, value);
+      }
     }
   }
 
@@ -3107,7 +4177,7 @@ export class IrVm {
       case "if": {
         const branch = pyTruthy(this.expr(stmt.condition, scope))
           ? stmt.then : stmt.else;
-        for (const s of branch) this.stmt(s, scope);
+        this.execBlock(branch, scope);
         break;
       }
       case "let":
@@ -3212,7 +4282,7 @@ export class IrVm {
           this.expr(stmt.value, scope), stmt.line ?? null);
       case "try":
         try {
-          for (const st of stmt.body) this.stmt(st, scope);
+          this.execBlock(stmt.body, scope);
         } catch (e) {
           if (e instanceof Stop || e instanceof ReturnValue ||
               e instanceof Break || e instanceof Continue ||
@@ -3221,11 +4291,9 @@ export class IrVm {
             setKey(scope, stmt.catch_name,
               catchRecord(e, stmt.line ?? null));
           }
-          for (const st of stmt.catch_body) this.stmt(st, scope);
+          this.execBlock(stmt.catch_body, scope);
         } finally {
-          for (const st of stmt.finally_body ?? []) {
-            this.stmt(st, scope);
-          }
+          this.execBlock(stmt.finally_body ?? [], scope);
         }
         break;
       case "stop": throw new Stop();
@@ -3243,24 +4311,42 @@ export class IrVm {
               throw new Error(
                 `'${pyType(iterable)}' object is not iterable`);
             })();
-        for (const item of entries) {
-          if (isDict) {
-            setKey(scope, stmt.name, item[0]);
-            if (stmt.value_name) {
-              setKey(scope, stmt.value_name, item[1]);
+        const hadPrevious = Object.hasOwn(scope, stmt.name);
+        const previous = scope[stmt.name];
+        const hadPreviousValue = stmt.value_name
+          ? Object.hasOwn(scope, stmt.value_name) : false;
+        const previousValue = stmt.value_name
+          ? scope[stmt.value_name] : undefined;
+        try {
+          for (const item of entries) {
+            if (isDict) {
+              setKey(scope, stmt.name, item[0]);
+              if (stmt.value_name) {
+                setKey(scope, stmt.value_name, item[1]);
+              }
+            } else {
+              setKey(scope, stmt.name, item);
             }
-          } else {
-            setKey(scope, stmt.name, item);
+            // 💡 空の本体でも命令数上限で止まるように数える
+            if ((stmt.body ?? []).length === 0) {
+              this.countStep(stmt.line);
+            }
+            try {
+              this.execBlock(stmt.body, scope);
+            } catch (e) {
+              if (e instanceof Break) break;
+              if (!(e instanceof Continue)) throw e;
+            }
           }
-          // 💡 空の本体でも命令数上限で止まるように数える
-          if ((stmt.body ?? []).length === 0) {
-            this.countStep(stmt.line);
-          }
-          try {
-            for (const st of stmt.body) this.stmt(st, scope);
-          } catch (e) {
-            if (e instanceof Break) break;
-            if (!(e instanceof Continue)) throw e;
+        } finally {
+          if (hadPrevious) setKey(scope, stmt.name, previous);
+          else delete scope[stmt.name];
+          if (stmt.value_name) {
+            if (hadPreviousValue) {
+              setKey(scope, stmt.value_name, previousValue);
+            } else {
+              delete scope[stmt.value_name];
+            }
           }
         }
         break;
@@ -3271,7 +4357,7 @@ export class IrVm {
             this.countStep(stmt.line);
           }
           try {
-            for (const st of stmt.body) this.stmt(st, scope);
+            this.execBlock(stmt.body, scope);
           } catch (e) {
             if (e instanceof Break) break;
             if (!(e instanceof Continue)) throw e;
@@ -3814,7 +4900,7 @@ export class IrVm {
         "number", "integer", "member_store_for",
         "guild_store_for", "append_record", "recent_records",
         "count_records", "reminder_count", "schedule_reminder",
-        "cancel_reminder", "list_reminders", "trim", "strip", "lower", "upper", "title_case", "capitalize", "reverse_text", "lines", "words", "is_blank", "starts_with", "ends_with", "index_of", "find_text", "last_index_of", "remove_prefix", "remove_suffix", "count_text", "replace", "split", "substring", "slice_text", "repeat_text", "pad_left", "pad_right", "truncate_text", "parse_number", "to_number", "to_text", "to_string", "format_number", "round_number", "floor_number", "ceil_number", "abs_number", "percent", "format_percent", "clamp_number", "min_number", "max_number", "keys", "values", "dict_values", "entries", "dict_entries", "dict_get", "get_value", "dict_set", "set_value", "dict_remove", "remove_key", "delete_key", "dict_has", "has_key", "dict_merge", "merge_records", "merge", "dict_from_entries", "range", "enumerate", "sort_list", "sorted_list", "reverse_list", "reversed_list", "unique_list", "unique", "join", "first", "last", "sum",
+        "cancel_reminder", "list_reminders", "trim", "strip", "lower", "upper", "title_case", "capitalize", "reverse_text", "lines", "words", "is_blank", "starts_with", "ends_with", "index_of", "find_text", "last_index_of", "remove_prefix", "remove_suffix", "count_text", "replace", "split", "substring", "slice_text", "repeat_text", "pad_left", "pad_right", "truncate_text", "parse_number", "to_number", "to_text", "to_string", "format_number", "replace_dict", "apply_dictionary", "round_number", "floor_number", "ceil_number", "abs_number", "percent", "format_percent", "clamp_number", "min_number", "max_number", "keys", "values", "dict_values", "entries", "dict_entries", "dict_get", "get_value", "dict_set", "set_value", "dict_remove", "remove_key", "delete_key", "dict_has", "has_key", "dict_merge", "merge_records", "merge", "dict_from_entries", "range", "enumerate", "sort_list", "sorted_list", "reverse_list", "reversed_list", "unique_list", "unique", "join", "first", "last", "sum",
         "random_int", "random_number", "chance", "choice",
         "random_choice", "shuffle",
         ...HOST_BUILTINS, ...this.functions.keys()]) +
@@ -4008,6 +5094,82 @@ export class IrVm {
   hostBuiltin(name, args, scope, line) {
     const bot = this.ir.bot ?? {};
     const ctx = scope.__context__ ?? {};
+    if (name === "emoji_mention") {
+      if (!args.length) return "";
+      const target = args[0];
+      if (target && typeof target === "object" &&
+          !Array.isArray(target)) {
+        if (target.mention) return toText(target.mention);
+        const animated = target.animated ? "a" : "";
+        return `<${animated}:${toText(target.name)}:` +
+          `${toText(target.id)}>`;
+      }
+      return toText(target);
+    }
+    if (MEDIA_BUILTINS.has(name)) {
+      // 💡 実接続（ホストあり）だけ実際に生成・加工し、
+      // 💡 dry-run / テストでは決定的な記述子を返す
+      if (this.host !== null && !this.dryRun) {
+        return mediaLive(name, args, this.baseDir, line);
+      }
+      return mediaDescriptor(name, args, line);
+    }
+    if (name === "run_external") {
+      const declName = args.length ? toText(args[0]) : "";
+      const decl = (bot.external_commands ?? [])
+        .find((entry) => entry?.name === declName);
+      if (!decl) {
+        throw sabaError(
+          `外部コマンド ${declName} は bot 宣言の ` +
+          "external_commands で許可されていません。" +
+          "明示opt-inが必要です。", line);
+      }
+      let argv = [];
+      if (args.length > 1 && args[1] !== null &&
+          args[1] !== undefined) {
+        if (!Array.isArray(args[1])) {
+          throw sabaError(
+            "run_external の2番目は引数のリストに" +
+            "してください。", line);
+        }
+        if (args[1].length > 32) {
+          throw sabaError(
+            "run_external の引数は32件までです。", line);
+        }
+        argv = args[1].map((item) => {
+          if (typeof item !== "string" &&
+              typeof item !== "number") {
+            throw sabaError(
+              "run_external の引数は文字列か数値の" +
+              "リストにしてください。", line);
+          }
+          const text = toText(item);
+          if ([...text].length > 4000 || text.includes("\0")) {
+            throw sabaError(
+              "run_external の引数が長すぎるか、" +
+              "使えない文字が入っています。", line);
+          }
+          return text;
+        });
+      }
+      const options = mediaOptions(args, 2);
+      const inputText = toText(options.input ?? "");
+      const maxInput = mediaInt(decl.max_input_bytes) || 65536;
+      if (Buffer.byteLength(inputText, "utf-8") > maxInput) {
+        throw sabaError(
+          `run_external の入力は${maxInput}バイト以内に` +
+          "してください。", line);
+      }
+      if (this.host === null || this.dryRun) {
+        // 💡 偽Discordと同じくdry-run / テストでは実実行しない
+        throw sabaError(
+          `外部コマンド ${declName} は dry-run / テストでは` +
+          "実行しません。偽Discordの external_stubs へ" +
+          "結果を用意してください。", line);
+      }
+      return runExternalLive(
+        decl, declName, argv, inputText, options, line);
+    }
     if (VOICE_BUILTINS.includes(name)) {
       const normalized = normalizeVoiceBuiltin(
         name, args, {bot, line});
@@ -4105,9 +5267,43 @@ export class IrVm {
         if (handled !== undefined) return handled;
       }
       if (!this.dryRun) {
+        // 💡 POST/PUT/PATCHの2番目は本体の略記も受ける
+        // 💡 （Python本体runtimeと同じ。dry-run記録は元の形）
+        let effective = options;
+        if (["POST", "PUT", "PATCH"].includes(method) &&
+            name !== "http_request" && args.length > 1 &&
+            args[1] !== null && args[1] !== undefined) {
+          const optionKeys = new Set([
+            "headers", "body", "json", "timeout", "max_bytes",
+            "follow_redirects", "bearer_env", "header_env",
+            "query"]);
+          const payload = args[1];
+          if (payload && typeof payload === "object" &&
+              !Array.isArray(payload) &&
+              Object.keys(payload).length &&
+              Object.keys(payload).every(
+                (key) => optionKeys.has(key))) {
+            effective = {...payload};
+          } else if (payload && typeof payload === "object") {
+            effective = {json: payload};
+          } else {
+            effective = {body: toText(payload)};
+          }
+          if (args.length > 2 && args[2] !== null &&
+              args[2] !== undefined) {
+            if (!args[2] || typeof args[2] !== "object" ||
+                Array.isArray(args[2])) {
+              throw sabaError(
+                `${name} のオプションはレコードに` +
+                "してください。", line);
+            }
+            effective = {...effective, ...args[2]};
+          }
+        }
         return performHttpRequest(
-          method, url, options, bot, this.environ, line);
+          method, url, effective, bot, this.environ, line);
       }
+
       this.actions.push({
         kind: "host_call", name,
         args: [url, hostSummary(options)],
@@ -4362,6 +5558,120 @@ export class IrVm {
     return this.actions;
   }
 
+  // 💡 dry-runの添付ダミー（Python参照実装と同じ形）
+  dryRunAttachment(extensions, size = 1024) {
+    const ext = (extensions ?? []).map(toText).find(Boolean) ??
+      "png";
+    const filename = `test.${ext}`;
+    return {id: "dry-run-attachment", name: filename,
+      filename, url: "", size, spoiler: false};
+  }
+
+  // 💡 dry-runのmentionableダミー（文脈のメンバーを指す）
+  dryRunMentionable(member) {
+    return {id: member.id, name: member.name,
+      mention: member.mention, kind: "member", target: member};
+  }
+
+  // 💡 必須オプションへ宣言した型どおりのダミー値を入れる
+  dryRunOptions(command, ctx) {
+    const options = {};
+    const member = ctx.member;
+    for (const option of command.options ?? []) {
+      if (!option.required) continue;
+      const choices = option.choices ?? [];
+      if (choices.length) {
+        options[option.name] = choices[0].value ?? null;
+        continue;
+      }
+      const type = option.type;
+      if (type === "string") {
+        let value = "テスト";
+        if (option.min_length !== null &&
+            option.min_length !== undefined) {
+          while ([...value].length < option.min_length) {
+            value += "あ";
+          }
+        }
+        if (option.max_length !== null &&
+            option.max_length !== undefined) {
+          value = [...value]
+            .slice(0, Math.max(Math.trunc(option.max_length), 0))
+            .join("");
+        }
+        options[option.name] = value;
+      } else if (type === "number" || type === "integer") {
+        let value = option.minimum ?? 1;
+        if (option.maximum !== null &&
+            option.maximum !== undefined &&
+            value > option.maximum) {
+          value = option.maximum;
+        }
+        options[option.name] = type === "integer"
+          ? Math.trunc(value) : value;
+      } else if (type === "boolean") {
+        options[option.name] = false;
+      } else if (type === "channel" || type === "text_channel") {
+        options[option.name] = ctx.channel;
+      } else if (type === "voice_channel") {
+        options[option.name] = member.voice_channel;
+      } else if (type === "role") {
+        options[option.name] = ctx.guild.roles?.[0] ?? null;
+      } else if (type === "mentionable") {
+        options[option.name] = this.dryRunMentionable(member);
+      } else if (type === "attachment") {
+        let size = 1024;
+        if (option.max_size !== null &&
+            option.max_size !== undefined && size > option.max_size) {
+          size = option.max_size;
+        }
+        options[option.name] = this.dryRunAttachment(
+          option.extensions ?? [], size);
+      } else {
+        // 💡 member / user は文脈のメンバーを渡す
+        options[option.name] = member;
+      }
+    }
+    return options;
+  }
+
+  // 💡 モーダル送信のdry-run値を項目の種類どおりに作る
+  dryRunModalValues(modal, ctx) {
+    const values = {};
+    const member = ctx.member;
+    for (const field of modal.fields ?? []) {
+      const kind = field.kind ?? "";
+      if (kind === "" || kind === "text") {
+        values[field.name] = ["capacity", "count", "number",
+          "amount"].some((suffix) => field.name.endsWith(suffix))
+          ? "1" : "テスト";
+        continue;
+      }
+      let item;
+      if (kind === "select") {
+        item = "テスト";
+        const raw = field.options?.[0]?.value?.value;
+        if (raw !== null && raw !== undefined) item = raw;
+      } else if (kind === "user_select") {
+        item = member;
+      } else if (kind === "role_select") {
+        item = ctx.guild.roles?.[0] ?? null;
+      } else if (kind === "channel_select") {
+        item = ctx.channel;
+      } else if (kind === "mentionable_select") {
+        item = this.dryRunMentionable(member);
+      } else if (kind === "file_upload") {
+        item = this.dryRunAttachment(field.extensions ?? []);
+      } else {
+        item = "テスト";
+      }
+      values[`${field.name}_values`] = [item];
+      const maxValues = field.max_values ?? 1;
+      values[field.name] = maxValues === 1 ? item : [item];
+    }
+    return values;
+  }
+
   // 💡 dry-run: 他実行系と同じ順序・文脈で一通り実行する
   runDryRun() {
     this.dryRun = true;
@@ -4394,28 +5704,15 @@ export class IrVm {
       this.runHandler(event, eventCtx);
     }
     for (const cmd of this.ir.commands ?? []) {
-      const options = {};
-      for (const o of cmd.options ?? []) {
-        if (o.required) {
-          options[o.name] = o.type === "voice_channel"
-            ? ctx.voice_channel : "テスト";
-        }
-      }
       this.runCommand((cmd.path ?? [cmd.name]).join(" "),
-        options, ctx);
+        this.dryRunOptions(cmd, ctx), ctx);
     }
     for (const cmd of this.ir.context_menus ?? []) {
       this.runContextMenu(cmd.name, ctx, cmd.kind ?? null);
     }
     for (const cmd of this.ir.prefix_commands ?? []) {
-      const options = {};
-      for (const o of cmd.options ?? []) {
-        if (o.required) {
-          options[o.name] = o.type === "voice_channel"
-            ? ctx.voice_channel : "テスト";
-        }
-      }
-      this.runPrefixCommand(cmd.name, options, ctx);
+      this.runPrefixCommand(cmd.name,
+        this.dryRunOptions(cmd, ctx), ctx);
     }
     for (const handler of this.ir.handlers ?? []) {
       if (handler.event === "button" ||
@@ -4423,6 +5720,10 @@ export class IrVm {
         const componentCtx = {
           ...ctx,
           selected: "テスト",
+          // 💡 選択件数・一覧・IDも偽Discordと同じ形で渡す
+          selected_count: 1,
+          selected_items: ["テスト"],
+          selected_ids: ["テスト"],
           values: ["テスト"],
           component: {id: handler.target_id ?? null},
         };
@@ -4431,13 +5732,8 @@ export class IrVm {
       }
     }
     for (const modal of this.ir.modals ?? []) {
-      const values = {};
-      for (const f of modal.fields ?? []) {
-        values[f.name] = ["capacity", "count", "number", "amount"]
-          .some((suffix) => f.name.endsWith(suffix))
-          ? "1" : "テスト";
-      }
-      this.runModal(modal.id, values, ctx);
+      this.runModal(modal.id,
+        this.dryRunModalValues(modal, ctx), ctx);
     }
     for (const sc of this.ir.schedules ?? []) {
       this.runSchedule(sc.name, ctx);

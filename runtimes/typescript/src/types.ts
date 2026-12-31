@@ -168,6 +168,24 @@ export interface IrPoll {
   line?: number;
 }
 
+/** Components V2レイアウトの部品（IR側）。 */
+export interface IrLayoutItem {
+  kind: string;
+  line?: number;
+  value?: IrExpr | null;
+  options?: Record<string, IrExpr>;
+  children?: IrLayoutItem[];
+  accessory?: {button?: IrButton; item?: IrLayoutItem};
+  buttons?: IrButton[];
+  selects?: IrSelect[];
+}
+
+/** Components V2レイアウト（IR側）。 */
+export interface IrLayout {
+  line?: number;
+  items?: IrLayoutItem[];
+}
+
 export interface IrPayload {
   line?: number;
   content?: IrExpr | null;
@@ -179,6 +197,7 @@ export interface IrPayload {
   stickers?: IrExpr[];
   media_urls?: Array<[string, IrExpr]>;
   pages?: Array<{content?: IrExpr | null; embeds?: IrEmbed[]; line?: number}>;
+  layout?: IrLayout | null;
   timeout?: number | null;
   owner_only?: boolean;
   silent?: boolean;
@@ -639,6 +658,18 @@ export interface PollPayload {
   multiple: boolean;
 }
 
+/** 評価済みComponents V2レイアウトの部品。 */
+export interface LayoutItemPayload {
+  kind: string;
+  [key: string]: Value;
+}
+
+/** 評価済みComponents V2レイアウト。 */
+export interface LayoutPayload {
+  kind: 'layout';
+  items: LayoutItemPayload[];
+}
+
 export interface MessagePayload {
   content: string | null;
   embeds: EmbedPayload[];
@@ -649,6 +680,7 @@ export interface MessagePayload {
   stickers: Value[];
   media_urls: Array<[string, string]>;
   pages: Array<{content: string | null; embeds: EmbedPayload[]}>;
+  layout?: LayoutPayload;
   timeout: number | null;
   owner_only: boolean;
   silent: boolean;
@@ -668,6 +700,7 @@ export interface MessageAction {
   selects?: SelectPayload[];
   poll?: PollPayload | null;
   pages?: Array<{content: string | null; embeds: EmbedPayload[]}>;
+  layout?: LayoutPayload;
   ephemeral?: boolean;
   channel?: Value;
   target?: Value;

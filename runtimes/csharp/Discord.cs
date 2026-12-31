@@ -2187,6 +2187,14 @@ internal sealed partial class DiscordBot : IHost
         JsonObject payload = DiscordMessageJson(action, context);
         // 🔕 更新は編集なので通知抑制フラグは付けない
         RemoveFlags(payload, 4096);
+        if (Util.Field(action, "layout") != null ||
+            Util.Field(Util.Field(action, "payload"),
+                "layout") != null)
+        {
+            // 💡 Components V2はcontent / embedsと併用できない
+            payload["content"] = null;
+            payload["embeds"] = new JsonArray();
+        }
         InteractionInfo? interaction = context.Interaction;
         if (interaction == null)
         {
@@ -2269,6 +2277,13 @@ internal sealed partial class DiscordBot : IHost
         JsonObject payload = DiscordMessageJson(action, context);
         // 🔕 編集では通知抑制フラグは付けない
         RemoveFlags(payload, 4096);
+        if (Util.Field(action, "layout") != null ||
+            Util.Field(Util.Field(action, "payload"),
+                "layout") != null)
+        {
+            payload["content"] = null;
+            payload["embeds"] = new JsonArray();
+        }
         await RestMessageAsync(new HttpMethod("PATCH"),
             "/channels/" + context.ChannelId + "/messages/" +
             target, action, context, payload,
@@ -2410,11 +2425,16 @@ internal sealed partial class DiscordBot : IHost
         EventContext context)
     {
         Value? payload = Util.Field(action, "payload");
-        string content = Util.StrField(action, "text");
+        Value? layout = Util.Field(action, "layout") ??
+            Util.Field(payload, "layout");
+        string content = layout != null
+            ? ""
+            : Util.StrField(action, "text");
         List<Value> embeds = Util.ArrField(action, "embeds");
         // 💡 pagesは最初のページ表示まで（落ちない形）
         List<Value> pages = Util.ArrField(action, "pages");
-        if (pages.Count > 0 && content.Length == 0 &&
+        if (layout == null && pages.Count > 0 &&
+            content.Length == 0 &&
             embeds.Count == 0)
         {
             Value first = pages[0];
@@ -2427,8 +2447,9 @@ internal sealed partial class DiscordBot : IHost
             embeds = Util.ArrField(first, "embeds");
         }
         List<string> mediaUrls = new List<string>();
-        foreach (Value media in Util.ArrField(payload,
-            "media_urls"))
+        foreach (Value media in layout != null
+            ? new List<Value>()
+            : Util.ArrField(payload, "media_urls"))
         {
             if (media.Kind == ValueKind.List &&
                 media.Items.Count >= 2)
@@ -2444,11 +2465,15 @@ internal sealed partial class DiscordBot : IHost
         }
         JsonObject message = new JsonObject();
         JsonArray embedArray = new JsonArray();
-        foreach (Value embed in embeds)
+        foreach (Value embed in layout != null
+            ? new List<Value>()
+            : embeds)
         {
             embedArray.Add(EmbedJson(embed));
         }
-        JsonArray components = ComponentsJson(action);
+        JsonArray components = layout != null
+            ? LayoutComponentsJson(layout)
+            : ComponentsJson(action);
         Value? poll = Util.Field(action, "poll");
         JsonObject? pollJson = poll != null &&
             poll.Kind == ValueKind.Record
@@ -2527,6 +2552,11 @@ internal sealed partial class DiscordBot : IHost
         if (Util.BoolField(payload, "silent"))
         {
             AddFlags(message, 4096);
+        }
+        if (layout != null)
+        {
+            // 💡 Components V2（IS_COMPONENTS_V2）
+            AddFlags(message, 32768);
         }
         return message;
     }
@@ -2759,6 +2789,160 @@ internal sealed partial class DiscordBot : IHost
             : (int?)null;
     }
 
+
+    // 💡 Components V2レイアウトをDiscordのcomponents JSONにする
+    // 💡 種別番号: section 9 / text 10 / thumbnail 11 /
+    // 💡 gallery 12 / separator 14 / container 17
+    private static JsonArray LayoutComponentsJson(Value layout)
+    {
+        JsonArray result = new JsonArray();
+        foreach (Value item in Util.ArrField(layout, "items"))
+        {
+            result.Add(LayoutItemJson(item));
+        }
+        return result;
+    }
+
+    private static JsonObject LayoutItemJson(Value item)
+    {
+        string kind = Util.StrField(item, "kind");
+        if (kind == "container")
+        {
+            JsonArray children = new JsonArray();
+            foreach (Value child in Util.ArrField(item, "children"))
+            {
+                children.Add(LayoutItemJson(child));
+            }
+            JsonObject result = new JsonObject
+            {
+                ["type"] = 17,
+                ["components"] = children,
+                ["spoiler"] = Util.BoolField(item, "spoiler"),
+            };
+            Value? color = Util.Field(item, "color");
+            if (color != null && color.Kind == ValueKind.Number)
+            {
+                result["accent_color"] = (int)color.Number;
+            }
+            return result;
+        }
+        if (kind == "text")
+        {
+            return new JsonObject
+            {
+                ["type"] = 10,
+                ["content"] = Util.ToText(
+                    Util.Field(item, "content")),
+            };
+        }
+        if (kind == "separator")
+        {
+            Value? visible = Util.Field(item, "visible");
+            return new JsonObject
+            {
+                ["type"] = 14,
+                ["divider"] = visible == null ||
+                    visible.Kind != ValueKind.Bool || visible.Bool,
+                ["spacing"] =
+                    Util.StrField(item, "spacing") == "large"
+                        ? 2
+                        : 1,
+            };
+        }
+        if (kind == "section")
+        {
+            JsonArray children = new JsonArray();
+            foreach (Value child in Util.ArrField(item, "children"))
+            {
+                children.Add(LayoutItemJson(child));
+            }
+            Value? accessory = Util.Field(item, "accessory");
+            JsonObject accessoryJson =
+                accessory != null &&
+                Util.StrField(accessory, "kind") == "button"
+                    ? ButtonJson(accessory)
+                    : accessory != null
+                        ? LayoutItemJson(accessory)
+                        : new JsonObject();
+            return new JsonObject
+            {
+                ["type"] = 9,
+                ["components"] = children,
+                ["accessory"] = accessoryJson,
+            };
+        }
+        if (kind == "thumbnail")
+        {
+            JsonObject result = new JsonObject
+            {
+                ["type"] = 11,
+                ["media"] = new JsonObject
+                {
+                    ["url"] = Util.ToText(
+                        Util.Field(item, "url")),
+                },
+                ["spoiler"] = Util.BoolField(item, "spoiler"),
+            };
+            Value? description = Util.Field(item, "description");
+            if (description != null &&
+                description.Kind != ValueKind.Null)
+            {
+                result["description"] = Util.ToText(description);
+            }
+            return result;
+        }
+        if (kind == "gallery")
+        {
+            JsonArray items = new JsonArray();
+            foreach (Value image in Util.ArrField(item, "children"))
+            {
+                JsonObject entry = new JsonObject
+                {
+                    ["media"] = new JsonObject
+                    {
+                        ["url"] = Util.ToText(
+                            Util.Field(image, "url")),
+                    },
+                    ["spoiler"] =
+                        Util.BoolField(image, "spoiler"),
+                };
+                Value? description =
+                    Util.Field(image, "description");
+                if (description != null &&
+                    description.Kind != ValueKind.Null)
+                {
+                    entry["description"] =
+                        Util.ToText(description);
+                }
+                items.Add(entry);
+            }
+            return new JsonObject
+            {
+                ["type"] = 12,
+                ["items"] = items,
+            };
+        }
+        if (kind == "action_row")
+        {
+            JsonArray components = new JsonArray();
+            foreach (Value button in Util.ArrField(item, "buttons"))
+            {
+                components.Add(ButtonJson(button));
+            }
+            foreach (Value select in Util.ArrField(item, "selects"))
+            {
+                components.Add(SelectJson(select));
+            }
+            return new JsonObject
+            {
+                ["type"] = 1,
+                ["components"] = components,
+            };
+        }
+        throw new SabaException(
+            "知らない layout 部品 " + kind + " です。");
+    }
+
     // 💡 ボタン・選択メニューを部品JSONへ変える
     private static JsonArray ComponentsJson(Value action)
     {
@@ -2840,7 +3024,11 @@ internal sealed partial class DiscordBot : IHost
     // 💡 選択メニューをJSONへ変える
     private static JsonObject SelectJson(Value select)
     {
-        string kind = Util.StrField(select, "kind", "string");
+        string kind = Util.StrField(select, "select_kind");
+        if (kind.Length == 0)
+        {
+            kind = Util.StrField(select, "kind", "string");
+        }
         int type = kind == "user"
             ? 5
             : kind == "role"
@@ -2923,7 +3111,9 @@ internal sealed partial class DiscordBot : IHost
                 result["channel_types"] = channelTypes;
             }
         }
-        Value? defaultValue = Util.Field(select, "default");
+        Value? defaultValue =
+            Util.Field(select, "default_values") ??
+            Util.Field(select, "default");
         if (type != 3 && defaultValue != null &&
             defaultValue.Kind != ValueKind.Null)
         {
