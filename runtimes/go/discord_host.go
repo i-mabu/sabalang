@@ -3,7 +3,6 @@ package main
 
 import (
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -671,8 +670,7 @@ func imageDataURI(arg interface{}) (string, error) {
 
 // 💡 JSON値をそのまま返す補助
 func jsonValue(raw []byte) interface{} {
-	var value interface{}
-	if json.Unmarshal(raw, &value) == nil {
+	if value, err := decodeOrderedJSON(raw); err == nil {
 		return wrapLists(value)
 	}
 	return nil

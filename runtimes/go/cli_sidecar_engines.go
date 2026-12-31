@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -245,36 +246,78 @@ func readOrderedJSONValue(
 	return nil, fmt.Errorf("JSONの形が正しくありません")
 }
 
-// 💡 順序付き値をPython版json.dumpsの形で書き出す
+// 💡 順序付き値をPython版json.dumpsの区切りで書き出す
+// 💡 数値だけ正準表記（1.0は1、指数はJSと同じ形）にする
+// 💡 整数トークン（json.Number）は原文のまま保つ
 func sidecarJSONText(value interface{}) string {
-	return pyJSONText(sidecarPyValue(value))
+	var out strings.Builder
+	writeCanonicalPyJSON(&out, value)
+	return out.String()
 }
 
-// 💡 Goの値をpyJSONTextが扱える形へ寄せる
-func sidecarPyValue(value interface{}) interface{} {
+// 💡 正準表記の数値でJSONを書き出す（区切りは ", " と ": "）
+func writeCanonicalPyJSON(out *strings.Builder, value interface{}) {
 	switch v := value.(type) {
-	case *ordered:
-		dict := newPyDict()
-		for _, key := range v.keys {
-			dict.set(key, sidecarPyValue(v.vals[key]))
+	case nil:
+		out.WriteString("null")
+	case bool:
+		if v {
+			out.WriteString("true")
+		} else {
+			out.WriteString("false")
 		}
-		return dict
-	case []interface{}:
-		list := &pyList{}
-		for _, item := range v {
-			list.items = append(list.items, sidecarPyValue(item))
-		}
-		return list
 	case int:
-		return int64(v)
+		out.WriteString(strconv.Itoa(v))
+	case int64:
+		out.WriteString(strconv.FormatInt(v, 10))
+	case uint64:
+		out.WriteString(strconv.FormatUint(v, 10))
+	case float64:
+		out.WriteString(jsJSONNumberText(v))
 	case json.Number:
-		if integer, err := v.Int64(); err == nil {
-			return integer
+		out.WriteString(canonicalJSONNumberText(string(v)))
+	case string:
+		out.WriteString(pyJSONString(v))
+	case *ordered:
+		out.WriteByte('{')
+		for i, key := range v.keys {
+			if i > 0 {
+				out.WriteString(", ")
+			}
+			out.WriteString(pyJSONString(key))
+			out.WriteString(": ")
+			writeCanonicalPyJSON(out, v.vals[key])
 		}
-		number, _ := v.Float64()
-		return number
+		out.WriteByte('}')
+	case map[string]interface{}:
+		keys := make([]string, 0, len(v))
+		for key := range v {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		out.WriteByte('{')
+		for i, key := range keys {
+			if i > 0 {
+				out.WriteString(", ")
+			}
+			out.WriteString(pyJSONString(key))
+			out.WriteString(": ")
+			writeCanonicalPyJSON(out, v[key])
+		}
+		out.WriteByte('}')
+	case []interface{}:
+		out.WriteByte('[')
+		for i, item := range v {
+			if i > 0 {
+				out.WriteString(", ")
+			}
+			writeCanonicalPyJSON(out, item)
+		}
+		out.WriteByte(']')
+	case *listValue:
+		writeCanonicalPyJSON(out, v.items)
 	default:
-		return value
+		out.WriteString(pyJSONString(toText(value)))
 	}
 }
 
@@ -599,7 +642,7 @@ func (tts *textToSpeech) synthesizeCommand(text string,
 		{"{text}", text},
 		{"{output}", output},
 		{"{speaker}", strconv.Itoa(speaker)},
-		{"{rate}", pyFloatStr(rate)},
+		{"{rate}", jsNumberText(rate)},
 	}
 	command := make([]string, len(argv))
 	for i, part := range argv {

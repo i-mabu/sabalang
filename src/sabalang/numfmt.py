@@ -12,20 +12,71 @@
   （``0.00001`` / ``100000000000000000000``）
 - 数字列は最短往復形（Pythonの ``repr`` と同じ数字列）
 
-Python版が整数（``int``）として保持している値は、そのまま
-整数として書く（大きな整数の精度を落とさない）。Go/Rust/JS
-実行系は数値を倍精度浮動小数点で保持するため、2^53を超える
-整数の値そのものは実行系で一致しない場合がある。
+SabaLangの数値は全実行系で倍精度浮動小数点（IEEE 754
+binary64）として扱う。絶対値が ``2^53 - 1`` を超える整数は
+実行値になった時点で最も近い倍精度値へ丸まる
+（``9007199254740993`` は ``9007199254740992``）。Discordの
+IDのような大きな整数は数値でなく文字列で持つこと。
+Python版は内部で ``int`` を使うため、リテラル・演算結果・
+JSON／storeから読んだ実行値を ``normalize_number`` で
+そろえる。一方、import-store／migrate-storeのような
+ファイル間の移行では、保存済みの整数表記そのものを
+保つ（実行値として読んだ時点で丸まる）。
 
 IR（``saba compile`` の出力）は対象外で、従来どおりPythonの
 ``json.dumps`` 表記（``1.0`` 等）を保ち、生成IRのバイト一致を
 壊さない。音声サイドカー・LSP・JSONログ等の内部プロトコルも
-従来表記のままにする。
+数値表記は正準表記にそろえる（JSONとして読む側の意味は
+変わらない）。
 """
 
 import json
 import math
 from typing import Any
+
+# 💡 倍精度で整数を一意に表せる上限（JSのNumber.MAX_SAFE_INTEGER）
+MAX_SAFE_INTEGER = 9007199254740991
+
+
+# 💡 実行値を倍精度の数値へそろえる（大きな整数は丸める）
+def normalize_number(value: Any) -> Any:
+    """数値なら倍精度で表せる値へ、数値でなければそのまま返す。
+
+    安全整数の範囲内は ``int`` のまま保ち、範囲外の整数は
+    最も近い ``float`` へ丸める（他実行系と同じ）。
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        return value
+    if -MAX_SAFE_INTEGER <= value <= MAX_SAFE_INTEGER:
+        return value
+    try:
+        return float(value)
+    except OverflowError:
+        return math.inf if value > 0 else -math.inf
+
+
+# 💡 入れ子の中の数値も実行値へそろえる（複製して返す）
+def normalize_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {key: normalize_value(item)
+                for key, item in value.items()}
+    if isinstance(value, list):
+        return [normalize_value(item) for item in value]
+    return normalize_number(value)
+
+
+# 💡 JSONの整数トークンを実行値として読む（大きな整数は丸める）
+def parse_json_int(text: str) -> int | float:
+    try:
+        return normalize_number(int(text))
+    except ValueError:
+        # 💡 桁数が多すぎてint化できない場合は倍精度で読む
+        return float(text)
+
+
+# 💡 実行値としてJSONを読む（大きな整数は倍精度へ丸める）
+def canonical_json_loads(text: str) -> Any:
+    return json.loads(text, parse_int=parse_json_int)
 
 
 # 💡 倍精度浮動小数点の正準表記（JSのString(number)と同じ）
@@ -71,6 +122,7 @@ def canonical_float_text(value: float) -> str:
 
 
 # 💡 数値（int / float）の正準表記。真偽値は数値として扱わない
+# 💡 intは移行用にそのまま書く。実行値はnormalize_number済み前提
 def canonical_number_text(value: int | float) -> str:
     if isinstance(value, bool):
         raise TypeError("真偽値は数値ではありません")

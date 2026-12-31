@@ -108,8 +108,8 @@ func decodeStoreJSON(raw []byte) (map[string]interface{}, []string, error) {
 			return nil, nil, err
 		}
 		key, _ := keyToken.(string)
-		var value interface{}
-		if err := decoder.Decode(&value); err != nil {
+		value, err := readOrderedValue(decoder)
+		if err != nil {
 			return nil, nil, err
 		}
 		data[key] = value
@@ -268,9 +268,9 @@ func (vm *VM) loadSQLiteStore(path string,
 					data[key] = bucket
 					track(key)
 				}
-				var value interface{}
-				if err := json.Unmarshal(
-					[]byte(row.value), &value); err != nil {
+				value, err := decodeOrderedJSON(
+					[]byte(row.value))
+				if err != nil {
 					return nil, nil, fmt.Errorf(
 						"SQLite storeの値を読めません: %s/%s",
 						scopeName, field)
@@ -284,9 +284,9 @@ func (vm *VM) loadSQLiteStore(path string,
 		for _, row := range rows {
 			if row.scope == "env_override" &&
 				row.scopeID == name && row.field == "state" {
-				var value interface{}
-				if err := json.Unmarshal(
-					[]byte(row.value), &value); err != nil {
+				value, err := decodeOrderedJSON(
+					[]byte(row.value))
+				if err != nil {
 					return nil, nil, fmt.Errorf(
 						"SQLite storeのenv上書きを読めません: %s", name)
 				}

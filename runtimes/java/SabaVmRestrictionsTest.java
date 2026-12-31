@@ -132,6 +132,38 @@ public class SabaVmRestrictionsTest {
     }
 
     public static void main(String[] args) throws Exception {
+        // 🧪 数値の正準表記（他実行系と同じベクタ）
+        double[] numValues = {
+            1.0, -0.0, 0.5, 0.0001, 0.00001, 0.000001,
+            1e-7, 1.5e-7, -1.5e-7, 123456789.123,
+            1e15, 1e16, 1e20, 1e21, 1.23e21, 5e-324,
+            0.1 + 0.2, Double.NaN, Double.POSITIVE_INFINITY,
+            Double.NEGATIVE_INFINITY,
+        };
+        String[] numExpected = {
+            "1", "0", "0.5", "0.0001", "0.00001", "0.000001",
+            "1e-7", "1.5e-7", "-1.5e-7", "123456789.123",
+            "1000000000000000", "10000000000000000",
+            "100000000000000000000", "1e+21", "1.23e+21",
+            "5e-324", "0.30000000000000004", "NaN",
+            "Infinity", "-Infinity",
+        };
+        for (int i = 0; i < numValues.length; i++) {
+            check(numExpected[i].equals(
+                SabaVm.canonicalNumberText(numValues[i])),
+                "数値表記が違う: " + numValues[i]);
+            check(numExpected[i].equals(
+                SabaVm.toText(numValues[i])),
+                "toTextの数値表記が違う: " + numValues[i]);
+        }
+        Map<String, Object> numJson =
+            new LinkedHashMap<String, Object>();
+        numJson.put("rate", 1.0);
+        numJson.put("tiny", 0.000001);
+        numJson.put("bad", Double.NaN);
+        check("{\"rate\":1,\"tiny\":0.000001,\"bad\":null}"
+            .equals(SabaVm.Json.write(numJson)),
+            "JSONの数値表記が違う");
         String raw = "{"
             + "\"format\":\"sabalang-ir\",\"version\":5,"
             + "\"bot\":{\"name\":\"test\",\"intents\":[],"

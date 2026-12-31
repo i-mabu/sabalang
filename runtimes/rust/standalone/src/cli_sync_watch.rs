@@ -685,7 +685,7 @@ fn apply_declared_presence(bot: &mut Bot) {
             ]),
         ),
     ]);
-    if sender.send(to_serde(&payload).to_string()).is_err() {
+    if sender.send(canonical_json_text(&payload)).is_err() {
         eprintln!("presenceの更新に失敗しました: Gateway送信口が閉じています");
     }
 }

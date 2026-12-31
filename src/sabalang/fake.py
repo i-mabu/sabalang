@@ -46,7 +46,7 @@ from .media import (
 )
 from .loader import ProgramReloader, load_program
 from .logbook import redact
-from .numfmt import canonical_json_dumps
+from .numfmt import canonical_json_dumps, canonical_json_loads
 from .stt import Recording, Transcript
 from .parser import parse_source
 from .runtime import (
@@ -1171,7 +1171,6 @@ class _RecordingAdapter:
 
     def http_request(self, prepared: dict[str, Any]) -> dict[str, Any]:
         """外部HTTPのスタブ応答を返す。実通信はしない。"""
-        import json as _json
 
         headers = {
             str(k): ("***" if str(k).lower() in {
@@ -1202,13 +1201,14 @@ class _RecordingAdapter:
             response_text = canonical_json_dumps(stub["json"])
             response_headers.setdefault(
                 "content-type", "application/json")
-            parsed = stub["json"]
+            # 💡 大きな整数は実行値として倍精度へ丸める
+            parsed = canonical_json_loads(response_text)
         else:
             response_text = str(stub.get("text", ""))
             parsed = None
             if response_text.lstrip()[:1] in {"{", "["}:
                 try:
-                    parsed = _json.loads(response_text)
+                    parsed = canonical_json_loads(response_text)
                 except ValueError:
                     parsed = None
         size = len(response_text.encode("utf-8"))

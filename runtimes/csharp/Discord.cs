@@ -916,7 +916,7 @@ internal sealed partial class DiscordBot : IHost
             ["d"] = data,
         };
         byte[] bytes = Encoding.UTF8.GetBytes(
-            payload.ToJsonString(Vm.JsonOptions()));
+            Util.CanonicalJsonText(payload));
         await _sendLock.WaitAsync(connection.Stop.Token);
         try
         {
@@ -3605,7 +3605,7 @@ internal sealed partial class DiscordBot : IHost
             if (body != null)
             {
                 request.Content = new StringContent(
-                    body.ToJsonString(Vm.JsonOptions()),
+                    Util.CanonicalJsonText(body),
                     Encoding.UTF8, "application/json");
             }
             using HttpResponseMessage response =
@@ -3686,7 +3686,7 @@ internal sealed partial class DiscordBot : IHost
             using MultipartFormDataContent form =
                 new MultipartFormDataContent();
             form.Add(new StringContent(
-                payload.ToJsonString(Vm.JsonOptions()),
+                Util.CanonicalJsonText(payload),
                 Encoding.UTF8, "application/json"),
                 "payload_json");
             for (int i = 0; i < files.Count; i++)

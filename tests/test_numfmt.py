@@ -1,12 +1,18 @@
 # 🧪 数値の正準表記（実行系間一致）の回帰テスト
+import io
 import json
+import logging
 import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 
 from sabalang.ir_vm import IrVm, to_text as ir_to_text
-from sabalang.numfmt import canonical_json_dumps, canonical_number_text
+from sabalang.logbook import _JsonFormatter
+from sabalang.lsp import LanguageServer
+from sabalang.numfmt import (
+    MAX_SAFE_INTEGER, canonical_json_dumps, canonical_json_loads,
+    canonical_number_text, normalize_number, normalize_value)
 from sabalang.runtime import to_text as runtime_to_text
 from sabalang.store import SqliteStore
 
@@ -113,6 +119,56 @@ class CanonicalNumberTest(unittest.TestCase):
             text = path.read_text(encoding="utf-8")
             self.assertIn('"ratio": 1', text)
             self.assertNotIn("1.0", text)
+
+    # 🧪 安全な整数を超えたら倍精度へ丸める（全実行系共通）
+    def test_normalize_big_int(self):
+        self.assertEqual(
+            normalize_number(MAX_SAFE_INTEGER), MAX_SAFE_INTEGER)
+        self.assertIsInstance(
+            normalize_number(MAX_SAFE_INTEGER), int)
+        rounded = normalize_number(MAX_SAFE_INTEGER + 2)
+        self.assertEqual(rounded, 9007199254740992.0)
+        self.assertEqual(
+            canonical_number_text(rounded), "9007199254740992")
+        self.assertEqual(
+            ir_to_text(MAX_SAFE_INTEGER + 2), "9007199254740992")
+        self.assertEqual(
+            runtime_to_text(12345678901234567890),
+            "12345678901234567000")
+        self.assertEqual(normalize_number(10 ** 400), float("inf"))
+        self.assertEqual(
+            normalize_number(-(10 ** 400)), float("-inf"))
+        self.assertIs(normalize_number(True), True)
+        self.assertEqual(
+            normalize_value({"a": [MAX_SAFE_INTEGER + 2]}),
+            {"a": [9007199254740992.0]})
+
+    # 🧪 JSON読込でも大きな整数は実行値として丸める
+    def test_canonical_json_loads(self):
+        value = canonical_json_loads(
+            '{"a": 9007199254740993, "b": [1.0, 1e-7]}')
+        self.assertEqual(value["a"], 9007199254740992.0)
+        self.assertEqual(value["b"], [1.0, 1e-7])
+        huge = canonical_json_loads("1" + "0" * 400)
+        self.assertEqual(huge, float("inf"))
+
+    # 🧪 JSONログとLSP送信も数値は正準表記になる
+    def test_internal_protocol_text(self):
+        record = logging.LogRecord(
+            "sabalang", logging.INFO, "x", 1, "hi", (), None)
+        record.saba_extra = {"rate": 1.0, "tiny": 1e-7}
+        text = _JsonFormatter().format(record)
+        self.assertIn('"rate": 1', text)
+        self.assertIn('"tiny": 1e-7', text)
+        writer = io.BytesIO()
+        server = LanguageServer(io.BytesIO(), writer)
+        server._send({"id": MAX_SAFE_INTEGER + 2,
+                      "result": {"rate": 1.0, "tiny": 1e-7}})
+        body = writer.getvalue().split(b"\r\n\r\n", 1)[1]
+        self.assertEqual(
+            body.decode("utf-8"),
+            '{"id": 9007199254740993, "result": '
+            '{"rate": 1, "tiny": 1e-7}}')
 
 
 if __name__ == "__main__":

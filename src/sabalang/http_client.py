@@ -16,7 +16,6 @@
 """
 
 import ipaddress
-import json
 import os
 import re
 import socket
@@ -25,7 +24,9 @@ from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from .errors import SabaError
-from .numfmt import canonical_json_dumps
+from .numfmt import (
+    canonical_json_dumps, canonical_json_loads,
+    canonical_number_text, normalize_number)
 
 # 📌 上限
 DEFAULT_TIMEOUT = 5.0
@@ -293,6 +294,14 @@ def _resolve_local(host: str, port: int,
     return found
 
 
+# 💡 ヘッダー・クエリの数値は正準表記にする（1.0は1）
+def _value_text(value: Any) -> str:
+    if isinstance(value, (int, float)) and not isinstance(
+            value, bool):
+        return canonical_number_text(normalize_number(value))
+    return str(value)
+
+
 def _clean_headers(raw: Any, line: int | None,
                    filename: str | None) -> dict[str, str]:
     headers: dict[str, str] = {}
@@ -307,7 +316,7 @@ def _clean_headers(raw: Any, line: int | None,
             "http の headers は20件までです。", line, filename)
     for key, value in raw.items():
         name = str(key).strip()
-        text = str(value)
+        text = _value_text(value)
         if not re.fullmatch(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+", name):
             raise SabaError(
                 f"http のヘッダー名 {name} が正しくありません。",
@@ -448,7 +457,7 @@ def prepare_request(method: str, url: str,
                 line, filename)
         from urllib.parse import urlencode
         extra = urlencode({
-            str(k): str(v) for k, v in query.items()
+            str(k): _value_text(v) for k, v in query.items()
             if v is not None})
         query_text = "&".join(
             part for part in (query_text, extra) if part)
@@ -478,7 +487,8 @@ def _response_record(status: int, headers: dict[str, str],
     content_type = headers.get("content-type", "")
     if "json" in content_type or text.lstrip()[:1] in {"{", "["}:
         try:
-            parsed = json.loads(text) if text.strip() else None
+            parsed = (canonical_json_loads(text)
+                      if text.strip() else None)
         except ValueError:
             parsed = None
     return {

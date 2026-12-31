@@ -84,6 +84,66 @@ func (o *ordered) setAfter(after, key string,
 	o.vals[key] = value
 }
 
+// 💡 JSONをキー順付きで読む（数値は倍精度、他実行系と同じ）
+func decodeOrderedJSON(data []byte) (interface{}, error) {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	value, err := readOrderedValue(decoder)
+	if err != nil {
+		return nil, err
+	}
+	if decoder.More() {
+		return nil, fmt.Errorf("JSONの後ろに余分な内容があります")
+	}
+	return value, nil
+}
+
+// 💡 JSON値をキー順付きで1件読む
+func readOrderedValue(
+	decoder *json.Decoder) (interface{}, error) {
+	token, err := decoder.Token()
+	if err != nil {
+		return nil, err
+	}
+	delim, isDelim := token.(json.Delim)
+	if !isDelim {
+		return token, nil
+	}
+	switch delim {
+	case '{':
+		record := newOrdered()
+		for decoder.More() {
+			keyToken, err := decoder.Token()
+			if err != nil {
+				return nil, err
+			}
+			key, _ := keyToken.(string)
+			value, err := readOrderedValue(decoder)
+			if err != nil {
+				return nil, err
+			}
+			record.set(key, value)
+		}
+		if _, err := decoder.Token(); err != nil {
+			return nil, err
+		}
+		return record, nil
+	case '[':
+		items := []interface{}{}
+		for decoder.More() {
+			value, err := readOrderedValue(decoder)
+			if err != nil {
+				return nil, err
+			}
+			items = append(items, value)
+		}
+		if _, err := decoder.Token(); err != nil {
+			return nil, err
+		}
+		return items, nil
+	}
+	return nil, fmt.Errorf("JSONの形が正しくありません")
+}
+
 // 💡 無いキーはnilを返す
 func (o *ordered) get(key string) interface{} {
 	if o == nil {
@@ -455,6 +515,28 @@ func jsNumberText(t float64) string {
 		return fmt.Sprintf("%s%se%s%d",
 			sign, mantissa, expSign, exponent)
 	}
+}
+
+// 💡 JSONへ書く数値（有限でなければnull）
+func jsJSONNumberText(value float64) string {
+	if math.IsNaN(value) || math.IsInf(value, 0) {
+		return "null"
+	}
+	return jsNumberText(value)
+}
+
+// 💡 JSON数値トークンを正準表記へ（整数は原文のまま保つ）
+func canonicalJSONNumberText(text string) string {
+	trimmed := strings.TrimPrefix(text, "-")
+	if trimmed != "" &&
+		strings.Trim(trimmed, "0123456789") == "" {
+		return text
+	}
+	value, err := strconv.ParseFloat(text, 64)
+	if err != nil {
+		return text
+	}
+	return jsJSONNumberText(value)
 }
 
 // 📌 参照型のリスト（append・添字代入が元の変数へ効くようにする）
@@ -2678,11 +2760,66 @@ func loadIR(path string) (*IR, error) {
 }
 
 // 💡 IRのJSONを読み、形式と版を検査する
+// 💡 options等のキー順を保つため順序付きで読む（dry-runの
+// 💡 アクションJSONをPython/Rustとキー順までそろえる）
 func parseIR(data []byte) (*IR, error) {
-	var ir IR
-	if err := json.Unmarshal(data, &ir); err != nil {
+	decoded, err := decodeOrderedJSON(data)
+	root, isObject := decoded.(*ordered)
+	if err != nil || !isObject {
 		return nil, fmt.Errorf(
 			"中間表現を読めません。saba compile で作り直してください。")
+	}
+	ir := IR{Bot: obj(root.get("bot"))}
+	format, formatOK := root.get("format").(string)
+	version, versionOK := root.get("version").(float64)
+	if !formatOK || !versionOK ||
+		version != float64(int(version)) {
+		return nil, fmt.Errorf(
+			"中間表現を読めません。saba compile で作り直してください。")
+	}
+	ir.Format = format
+	ir.Version = int(version)
+	decls := func(key string) ([]map[string]interface{}, error) {
+		raw := root.get(key)
+		if raw == nil {
+			return nil, nil
+		}
+		items, isList := raw.([]interface{})
+		if !isList {
+			return nil, fmt.Errorf("中間表現を読めません")
+		}
+		out := make([]map[string]interface{}, 0, len(items))
+		for _, item := range items {
+			decl := obj(item)
+			if decl == nil {
+				return nil, fmt.Errorf("中間表現を読めません")
+			}
+			out = append(out, decl)
+		}
+		return out, nil
+	}
+	for _, entry := range []struct {
+		key  string
+		dest *[]map[string]interface{}
+	}{
+		{"handlers", &ir.Handlers},
+		{"commands", &ir.Commands},
+		{"command_groups", &ir.CommandGroups},
+		{"stores", &ir.Stores},
+		{"schedules", &ir.Schedules},
+		{"modals", &ir.Modals},
+		{"context_menus", &ir.ContextMenus},
+		{"prefix_commands", &ir.PrefixCommands},
+		{"reminders", &ir.Reminders},
+		{"histories", &ir.Histories},
+		{"functions", &ir.Functions},
+	} {
+		value, declErr := decls(entry.key)
+		if declErr != nil {
+			return nil, fmt.Errorf(
+				"中間表現を読めません。saba compile で作り直してください。")
+		}
+		*entry.dest = value
 	}
 	if ir.Format != "sabalang-ir" {
 		return nil, fmt.Errorf(

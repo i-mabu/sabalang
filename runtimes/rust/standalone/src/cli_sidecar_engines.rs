@@ -467,7 +467,8 @@ impl TextToSpeech {
         audio_query.set("speedScale", JVal::float(rate));
         let audio = self.request_bytes(
             &format!("{}/synthesis?speaker={}", self.url, speaker),
-            audio_query.to_py_text().as_bytes(),
+            // 💡 数値は正準表記（audio_queryの再送でも意味は同じ）
+            audio_query.to_canonical_py_text().as_bytes(),
             "application/json",
         )?;
         write_tts_temp(&audio)
@@ -502,7 +503,7 @@ impl TextToSpeech {
                 part.replace("{text}", text)
                     .replace("{output}", &output.to_string_lossy())
                     .replace("{speaker}", &speaker.to_string())
-                    .replace("{rate}", &jval_float_text(rate))
+                    .replace("{rate}", &format_number(rate))
             })
             .collect();
         let result = run_engine_command(

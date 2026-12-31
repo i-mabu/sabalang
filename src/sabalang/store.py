@@ -1,7 +1,6 @@
 # 📌 保存領域
 """store の保存先（メモリ / SQLite）と範囲ビュー。"""
 
-import json
 import math
 from datetime import datetime, timezone
 import os
@@ -14,7 +13,9 @@ from typing import Any, Callable
 from . import ast_nodes as ast
 from .env_config import normalize_env_override
 from .errors import SabaError
-from .numfmt import canonical_json_dumps, canonical_number_text
+from .numfmt import (
+    canonical_json_dumps, canonical_json_loads,
+    canonical_number_text, normalize_number, normalize_value)
 
 # 📌 上限
 MAX_STRING_LENGTH = 4000
@@ -306,7 +307,8 @@ class MemoryStore:
             current = validate_store_value(
                 field_decl, current, line, filename)
             value = validate_store_value(
-                field_decl, current + delta, line, filename)
+                field_decl, normalize_number(current + delta),
+                line, filename)
             self._data[key] = value
             return value
 
@@ -709,7 +711,7 @@ class SqliteStore:
                          canonical_json_dumps(history.limit)))
                     continue
                 try:
-                    registered_limit = json.loads(row[1])
+                    registered_limit = canonical_json_loads(row[1])
                 except (ValueError, TypeError) as exc:
                     raise SabaError(
                         "共有履歴の登録済み定義が壊れています。"
@@ -738,7 +740,7 @@ class SqliteStore:
                              canonical_json_dumps(field_decl.default)))
                         continue
                     try:
-                        registered_default = json.loads(row[1])
+                        registered_default = canonical_json_loads(row[1])
                     except (ValueError, TypeError) as exc:
                         raise SabaError(
                             "共有storeの登録済み定義が壊れています。"
@@ -746,7 +748,8 @@ class SqliteStore:
                             field_decl.line, filename) from exc
                     if (row[0] != field_decl.type_name
                             or registered_default
-                            != field_decl.default):
+                            != normalize_value(
+                                field_decl.default)):
                         raise _schema_mismatch(
                             decl.scope, field_decl, row[0],
                             registered_default, filename)
@@ -771,7 +774,7 @@ class SqliteStore:
                 current = field_decl.default
             else:
                 try:
-                    current = json.loads(row[0])
+                    current = canonical_json_loads(row[0])
                 except (ValueError, TypeError) as exc:
                     raise SabaError(
                         "store の保存内容が壊れています。"
@@ -780,7 +783,8 @@ class SqliteStore:
             current = validate_store_value(
                 field_decl, current, line, filename)
             value = validate_store_value(
-                field_decl, current + delta, line, filename)
+                field_decl, normalize_number(current + delta),
+                line, filename)
             conn.execute(
                 "INSERT INTO sabalang_store "
                 "(scope, scope_id, field, value) VALUES (?, ?, ?, ?) "
@@ -800,7 +804,7 @@ class SqliteStore:
         if row is None:
             return None
         try:
-            return json.loads(row[0])
+            return canonical_json_loads(row[0])
         except (ValueError, TypeError) as exc:
             raise SabaError(
                 "store の保存内容が壊れています。"
@@ -840,7 +844,7 @@ class SqliteStore:
         result: list[tuple[str, Any]] = []
         for scope_id, raw in rows:
             try:
-                result.append((scope_id, json.loads(raw)))
+                result.append((scope_id, canonical_json_loads(raw)))
             except (ValueError, TypeError) as exc:
                 raise SabaError(
                     "store の保存内容が壊れています。"
@@ -859,7 +863,7 @@ class SqliteStore:
             assert state is not None
             return state
         try:
-            raw = json.loads(row[0])
+            raw = canonical_json_loads(row[0])
         except (ValueError, TypeError) as exc:
             raise _env_override_corrupt(name) from exc
         state = normalize_env_override(raw)
@@ -887,7 +891,7 @@ class SqliteStore:
             else:
                 try:
                     state = normalize_env_override(
-                        json.loads(row[0]))
+                        canonical_json_loads(row[0]))
                 except (ValueError, TypeError) as exc:
                     raise _env_override_corrupt(name) from exc
             if state is None:
@@ -948,7 +952,7 @@ class SqliteStore:
         result: list[dict[str, Any]] = []
         for record_id, saved_guild, saved_member, raw, created_at in rows:
             try:
-                data = json.loads(raw)
+                data = canonical_json_loads(raw)
             except (ValueError, TypeError) as exc:
                 raise SabaError(
                     f"履歴 {name} の保存内容が壊れています。") from exc
@@ -978,7 +982,7 @@ class SqliteStore:
     @staticmethod
     def _reminder_record(row: Any) -> dict[str, Any]:
         try:
-            payload = json.loads(row[9])
+            payload = canonical_json_loads(row[9])
         except (ValueError, TypeError) as exc:
             raise SabaError(
                 "リマインダーの保存内容が壊れています。") from exc
@@ -1172,8 +1176,10 @@ class StoreScopeView:
         if backend.has(self._decl.scope, self._scope_id, name):
             value = backend.get(
                 self._decl.scope, self._scope_id, name)
-            return validate_store_value(field_decl, value, line, filename)
-        return copy_store_value(field_decl.default)
+            return normalize_value(validate_store_value(
+                field_decl, value, line, filename))
+        return normalize_value(
+            copy_store_value(field_decl.default))
 
     def set_field(self, name: str, value: Any, line: int | None = None,
                   filename: str | None = None) -> Any:
@@ -1196,7 +1202,8 @@ class StoreScopeView:
         field_decl = self._require_field(name, line, filename)
         backend = self._backend_for(field_decl, line, filename)
         backend.delete(self._decl.scope, self._scope_id, name)
-        return copy_store_value(field_decl.default)
+        return normalize_value(
+            copy_store_value(field_decl.default))
 
     def __getattr__(self, name: str) -> Any:
         # 💡 宣言された項目だけを属性として読める
