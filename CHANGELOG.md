@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+- 📦 Rust単体バイナリを追加した。コンパイラ
+  （lexer・parser・checker・IR生成）をRustへ移植し、既存の
+  Rust実行系（dry-run＋Discord実接続）と同一バイナリ
+  （`runtimes/rust/standalone/`）に統合したため、Pythonなしで
+  `saba check` / `saba compile` / `saba run` ができる。
+  `new`・`format`・`test`・`doctor` も単体化した。
+  examples全25件とnightcalm 5体で生成IRがPython版と
+  バイト一致する。`sync`・`lsp`・`recompile`・
+  `voice-sidecar`・`migrate-store`・`reference`・
+  `import-store`・`--watch` は未対応で明示エラーになる
+  （Go単体版かPython版を使う）。リリース時は
+  `saba-rust-<os>-<arch>` をGitHub Releaseへ添付する
+
 - ⚡ 単体バイナリのコンパイラ（`saba check` / `saba compile`）を
   高速化した。字句解析がソース全文へ1文字ずつ触るたびに全文を
   変換していた二乗の処理を文字位置表の使い回しへ変え、生成コードの

@@ -456,6 +456,19 @@ jobs:
       - name: Build Rust Discord runtime
         working-directory: runtimes/rust/discord
         run: cargo build --locked
+      # 💡 Rust単体バイナリはcheck/compile/runが1つで完結すること
+      - name: Build Rust standalone binary
+        working-directory: runtimes/rust/standalone
+        run: cargo build --locked --release
+      - name: Check Rust standalone compiler output
+        run: |
+          saba=runtimes/rust/standalone/target/release/saba
+          $saba --version
+          $saba check examples/ir-bot.saba
+          $saba compile examples/ir-bot.saba --out /tmp/ir-bot-rust.ir.json
+          diff /tmp/ir-bot.ir.json /tmp/ir-bot-rust.ir.json
+          $saba run examples/ir-bot.saba --dry-run > /tmp/rust-standalone.json
+          diff /tmp/node.json /tmp/rust-standalone.json
       # 💡 再コンパイル生成物のdry-runが一致すること
       - name: Run recompiled Rust project
         run: |

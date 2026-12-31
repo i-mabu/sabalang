@@ -73,6 +73,18 @@ jobs:
               -o "../../dist/saba-$os-$arch$ext" .
           done
 
+      - uses: dtolnay/rust-toolchain@stable
+
+      # 📦 Rust単体バイナリ（コンパイラ＋実行系、check/compile/run統合）
+      # 💡 クロスビルドはリンカが要るため、現状はホスト
+      # 💡 （linux/amd64）のみ。他プラットフォームはマトリクス化が残件
+      - name: Build Rust standalone binary
+        run: |
+          cd runtimes/rust/standalone
+          cargo test --locked --release
+          cargo build --locked --release
+          cp target/release/saba ../../dist/saba-rust-linux-amd64
+
       # 📦 wheelとsdistを作り、チェックサムを添える
       # 💡 編集可能インストールが作るbuild/がモジュールを隠すため-Iで実行する
       - name: Build wheel and sdist

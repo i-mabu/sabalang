@@ -1,0 +1,54 @@
+# 📌 SabaLang Rust単体バイナリ
+
+コンパイラ（`.saba` → IR）とRust実行系（dry-run＋Discord実接続）を
+1バイナリにまとめた単体版です。Pythonは要りません。
+
+## 💡 使い方
+
+```bash
+cd runtimes/rust/standalone
+cargo build --locked --release
+./target/release/saba --version
+./target/release/saba check bot.saba
+./target/release/saba compile bot.saba --out bot.ir.json
+./target/release/saba run bot.saba --dry-run
+DISCORD_TOKEN=<redacted>
+```
+
+対応コマンドは `check` / `compile` / `run`（dry-run＋実接続）/
+`new` / `format` / `test` / `doctor` です。生成IRはPython版・
+Go単体版とバイト一致します。
+
+`sync` / `lsp` / `recompile` / `voice-sidecar` /
+`migrate-store` / `reference` / `import-store` / `--watch` は
+未対応で、明示エラーになります（Go単体版かPython版を使って
+ください）。`test` は検査＋コンパイル＋dry-runと
+`.test.json` 期待文字列の確認で、Go版・Python版の偽Discord
+ケース単位テストとは範囲が違います。
+
+## 💡 構成
+
+- `src/main.rs`: 入口。実接続側（`../discord/src/main.rs`、VM本体
+  `../main.rs` を含む）を取り込み、コンパイラとCLIを足す
+- `src/compiler_runtime.rs` / `src/compiler_builtins.rs`:
+  Python版コンパイラ移植の動的値基盤（Go版
+  `compiler_runtime.go` 等の移植、正規表現も自前実装）
+- `src/compiler_gen_*.rs`: Python版コンパイラ
+  （errors・lexer・env_config・commands・parser・checker・ir）の
+  生成変換。手で直さず `gen/compiler_gen.py` で再生成する
+- `src/cli.rs`: loader（import解決）とサブコマンド
+- 依存は実接続側と同じ最小構成（tungstenite・ureq・serde_json・
+  rustls ring）で、`Cargo.lock` で固定する
+
+Python版コンパイラを変更したら再生成して差分を確認します。
+
+```bash
+python3 runtimes/rust/standalone/gen/compiler_gen.py
+```
+
+## 🔐 安全機構
+
+- トークンは環境変数 `DISCORD_TOKEN` を実接続ランタイムだけが
+  読み、check/compile/dry-runでは読みません
+- importは入口ファイルのあるフォルダ配下の相対パスだけです
+- 命令数上限・メンション無効化などは他実行系と共通です

@@ -9,7 +9,7 @@
 // 🔐 命令数上限10000はイベント単位でVM側が維持する
 // 🔐 コマンド制限（サーバー・チャンネル・権限・Botオーナー・
 // 🔐 クールダウン・文脈）は実行前に判定し、案内文で拒否する
-#![allow(dead_code)]
+// 💡 dead_code許可は各crateの入口側で付ける
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
 use std::sync::Arc;
@@ -5707,6 +5707,8 @@ fn gateway_once(
 }
 
 // 📌 入口
+// 💡 単体バイナリ（standalone）側が入口を持つ場合は止める
+#[cfg(not(feature = "standalone"))]
 fn main() {
     let mut args = env::args_os();
     let _program = args.next();
@@ -5758,6 +5760,12 @@ fn main() {
              saba compile で作り直してください。",
         ),
     };
+    run_ir_text(&ir_text, dry_run);
+}
+
+// 📌 IR文字列の実行（dry-run／実接続）
+// 💡 単体バイナリが .saba をコンパイルした結果もここへ渡す
+fn run_ir_text(ir_text: &str, dry_run: bool) {
     let ir = match JsonParser::parse(
         ir_text.trim_start_matches('\u{feff}'),
     ) {
