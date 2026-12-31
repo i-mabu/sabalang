@@ -1007,7 +1007,7 @@ func (vm *VM) botOwnerIDs() []interface{} {
 }
 
 // 💡 store列挙・集計。Python実接続と同じ意味論で、範囲・項目・
-// shared振り分け・現在サーバー絞り込みを行う
+// 💡 shared振り分け・現在サーバー絞り込みを行う
 func (vm *VM) storeAggregate(name string, args []interface{},
 	context map[string]interface{}) (interface{}, error) {
 	scopeName := ""
