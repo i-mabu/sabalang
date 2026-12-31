@@ -1,26 +1,25 @@
-## Summary / 概要
+## 概要 / Summary
 
-<!-- What this PR changes and why. / 何を変更したか、なぜ変更したか -->
+<!-- 何を変更したか、なぜ変更したか / What this PR changes and why. -->
 
-## Related issue / 関連イシュー
+## 関連イシュー / Related issue
 
 Closes #
 
-<!-- One issue per small topic; keep this PR to that topic.
-     イシューは小さい話題ごとに一つ。このPRもその話題に絞ってください。 -->
+<!-- イシューは小さい話題ごとに一つ。このPRもその話題に絞ってください。
+     One issue per small topic; keep this PR to that topic. -->
 
-## Changes / 変更点
+## 変更点 / Changes
 
 -
 
-## Verification / 検証
+## 検証 / Verification
 
-<!-- Tests and checks run, and their results. / 実行したテスト・確認と結果 -->
+<!-- 実行したテスト・確認と結果 / Tests and checks run, and their results. -->
 
-## Checklist
+## チェックリスト / Checklist
 
-- [ ] Tests/checks pass, and results are written above
-- [ ] Progress, decisions, verification results, and remaining work are
-      recorded as memo comments on the issue
-- [ ] Documentation updated (README / CHANGELOG) if needed
-- [ ] No secrets or personal information included
+- [ ] テスト・確認が通り、結果を上に書いた
+- [ ] 進捗・判断・検証結果・残件をイシューへメモコメントで記録した
+- [ ] 必要なドキュメント（README / CHANGELOG）を更新した
+- [ ] 秘密情報・個人情報を含めていない

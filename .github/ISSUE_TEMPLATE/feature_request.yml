@@ -1,5 +1,5 @@
-name: Feature request / 機能要望
-description: Suggest an improvement / 改善を提案する（1イシュー1話題。小さい話題ごとに分けてください）
+name: 機能要望 / Feature request
+description: 改善を提案する（1イシュー1話題。小さい話題ごとに分けてください） / Suggest an improvement
 labels: [enhancement]
 body:
   - type: markdown
@@ -10,12 +10,12 @@ body:
   - type: textarea
     id: problem
     attributes:
-      label: Problem / 課題
-      description: What are you trying to do, and what gets in the way? / 何をしたいか、何が妨げになっているか
+      label: 課題 / Problem
+      description: 何をしたいか、何が妨げになっているか / What are you trying to do, and what gets in the way?
     validations:
       required: true
   - type: textarea
     id: proposal
     attributes:
-      label: Proposed solution / 提案
-      description: Note any impact on safe defaults or compatibility. / 安全な既定値や互換性への影響があれば書いてください
+      label: 提案 / Proposed solution
+      description: 安全な既定値や互換性への影響があれば書いてください / Note any impact on safe defaults or compatibility.

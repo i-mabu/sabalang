@@ -2,17 +2,46 @@
 
 ## [Unreleased]
 
+- docs・CONTRIBUTING・SECURITY等へ説明画像と流れ図を追加しました。
+- READMEへ生成バナー画像を追加しました。
+
+### 追加
+
 - 📦 リリース時にGo実行系の単体バイナリ
   （`saba-vm-go-<os>-<arch>`、静的リンク・Python不要のIR実行系、
   4プラットフォーム）をGitHub Releaseへ添付し、SHA256SUMSへ含める
   ようにした。`.saba` からIRへのコンパイルは引き続きPython版が担う
+- 📝 次版リリースノートの下書きと公開前チェックを
+  `docs/release-notes-next.md` に追加した（次版の版番号・公開日は
+  未確定で、タグ付け・公開は未実施）
+- 🔧 Markdownの相対リンク切れ検査
+  （`scripts/check_markdown_links.py`）をCIへ追加した
 
+### 変更
+
+- 📌 ドキュメントを日本語正本へ統一した: `README.md`・
+  `CONTRIBUTING.md`・`GETTING_STARTED.md`・`TROUBLESHOOTING.md`・
+  `SECURITY.md`・`SUPPORT.md` は日本語版を正本ファイル名、英語版を
+  `.en.md` とし、言語切替（日本語を先に表示）・参照リンク・
+  PR／イシューテンプレートを更新した（旧 `.ja.md` は廃止）。
+  英日併記だった `SECURITY.md`・`SUPPORT.md` は日本語正本と
+  英語版へ分割した
 - 📦 PUBLISHING.mdのVS Codeマーケットプレイス節を、PAT前提から
   Trusted Publishing（OIDC）方式へ整合させた
-
 - 📦 PyPI公開（0.37.1）に伴い、README・GETTING_STARTED（英日）の
   導入案内を `pipx install "sabalang[discord]"` 形式へ切り替えた
   （git URL形式は開発版向けの注記として残した）
+- 🔧 依存関係を更新した: Rust実行系の `ureq` 3.6.0→3.6.1
+  （`ureq-proto` 0.7.2→0.7.3）、TypeScript実行系の
+  `@types/node` 24.19.5→25.9.13、Python推移的依存の
+  `audioop-lts` 0.3.0→0.3.1。CIはNode.js 24へ上げ、
+  リリース用 `actions/setup-go` を v7 へ統一した
+- 🔧 意図的に固定している依存（PyNaCl 1.5.0、davey 0.1.7、
+  `@types/node` 25系まで）は、理由を明記したうえでDependabotの
+  更新提案を止めた。PyNaCl 1.5.0の脆弱性2件
+  （PYSEC-2026-1448 / PYSEC-2026-3002）は、
+  `discord.py[voice]` のPyNaCl<1.6上限のため修正版1.6.2と
+  両立せず未解消で、CI監査でも理由付きで除外している
 
 ## [0.37.1] - 2026-12-30
 
@@ -545,7 +574,6 @@ CIのGoジョブとPythonテストが落ちていた。意味論は変えてい�
 - 安全機構（命令数上限・メンション無効化・逃げ道なし）は
   維持した。バージョン表記を v0.25.0 へ追随した
 - 本番・テスト配置へは未反映
-
 
 - Windows CIの導入実体検査を直した（#22）。ランナー同梱の
   道具類（pipx等）が「ロックに無いパッケージ」として
