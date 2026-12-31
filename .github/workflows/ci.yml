@@ -248,6 +248,17 @@ jobs:
           (cd runtimes/go && go run . /tmp/voice.ir.json --dry-run) > /tmp/go-voice.json
           node runtimes/node/saba-vm.mjs /tmp/voice.ir.json --dry-run > /tmp/node-voice.json
           diff /tmp/node-voice.json /tmp/go-voice.json
+      # 💡 共通テストデータ全ケースのdry-runが期待値と一致すること
+      - name: Run common testdata (Go and Node.js)
+        run: |
+          for f in runtimes/testdata/*.ir.json; do
+            n=$(basename "$f" .ir.json)
+            /tmp/saba run "$f" --dry-run > /tmp/testdata-actions.json
+            diff "runtimes/testdata/$n.actions.json" /tmp/testdata-actions.json
+            node runtimes/node/saba-vm.mjs "$f" --dry-run > /tmp/testdata-node.json
+            diff "runtimes/testdata/$n.actions.json" /tmp/testdata-node.json
+            echo "testdata ok: $n"
+          done
       # 💡 再コンパイル生成物のdry-runが一致すること
       - name: Run recompiled Go project
         run: |
@@ -298,6 +309,15 @@ jobs:
           node dist/cli.js /tmp/voice.ir.json --dry-run > /tmp/ts-voice.json
           node ../node/saba-vm.mjs /tmp/voice.ir.json --dry-run > /tmp/node-voice.json
           diff /tmp/node-voice.json /tmp/ts-voice.json
+      # 💡 共通テストデータ全ケースのdry-runが期待値と一致すること
+      - name: Run common testdata (TypeScript)
+        run: |
+          for f in runtimes/testdata/*.ir.json; do
+            n=$(basename "$f" .ir.json)
+            node runtimes/typescript/dist/cli.js "$f" --dry-run > /tmp/testdata-actions.json
+            diff "runtimes/testdata/$n.actions.json" /tmp/testdata-actions.json
+            echo "testdata ok: $n"
+          done
       # 💡 再コンパイル生成物のdry-runが一致すること
       - name: Run recompiled TypeScript project
         run: |
@@ -349,6 +369,15 @@ jobs:
           dotnet run --project runtimes/csharp -c Release --no-build -- /tmp/voice.ir.json --dry-run > /tmp/csharp-voice.json
           node runtimes/node/saba-vm.mjs /tmp/voice.ir.json --dry-run > /tmp/node-voice.json
           diff /tmp/node-voice.json /tmp/csharp-voice.json
+      # 💡 共通テストデータ全ケースのdry-runが期待値と一致すること
+      - name: Run common testdata (C#)
+        run: |
+          for f in runtimes/testdata/*.ir.json; do
+            n=$(basename "$f" .ir.json)
+            dotnet run --project runtimes/csharp -c Release --no-build -- "$f" --dry-run > /tmp/testdata-actions.json
+            diff "runtimes/testdata/$n.actions.json" /tmp/testdata-actions.json
+            echo "testdata ok: $n"
+          done
       # 💡 再コンパイル生成物のdry-runが一致すること
       - name: Run recompiled C# project
         run: |
@@ -408,6 +437,15 @@ jobs:
           java -cp /tmp/saba-java SabaVm /tmp/voice.ir.json --dry-run > /tmp/java-voice.json
           node runtimes/node/saba-vm.mjs /tmp/voice.ir.json --dry-run > /tmp/node-voice.json
           diff /tmp/node-voice.json /tmp/java-voice.json
+      # 💡 共通テストデータ全ケースのdry-runが期待値と一致すること
+      - name: Run common testdata (Java)
+        run: |
+          for f in runtimes/testdata/*.ir.json; do
+            n=$(basename "$f" .ir.json)
+            java -cp /tmp/saba-java SabaVm "$f" --dry-run > /tmp/testdata-actions.json
+            diff "runtimes/testdata/$n.actions.json" /tmp/testdata-actions.json
+            echo "testdata ok: $n"
+          done
       # 💡 再コンパイル生成物のdry-runが一致すること
       - name: Run recompiled Java project
         run: |
@@ -461,6 +499,15 @@ jobs:
           /tmp/saba-vm-rust /tmp/voice.ir.json --dry-run > /tmp/rust-voice.json
           node runtimes/node/saba-vm.mjs /tmp/voice.ir.json --dry-run > /tmp/node-voice.json
           diff /tmp/node-voice.json /tmp/rust-voice.json
+      # 💡 共通テストデータ全ケースのdry-runが期待値と一致すること
+      - name: Run common testdata (Rust)
+        run: |
+          for f in runtimes/testdata/*.ir.json; do
+            n=$(basename "$f" .ir.json)
+            /tmp/saba-vm-rust "$f" --dry-run > /tmp/testdata-actions.json
+            diff "runtimes/testdata/$n.actions.json" /tmp/testdata-actions.json
+            echo "testdata ok: $n"
+          done
       # 💡 実接続Cargoプロジェクトは依存固定のままビルドできること
       - name: Build Rust Discord runtime
         working-directory: runtimes/rust/discord

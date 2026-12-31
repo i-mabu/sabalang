@@ -1,0 +1,392 @@
+{
+  "format": "sabalang-ir",
+  "version": 5,
+  "bot": {
+    "name": "exprbot",
+    "intents": [
+      "guilds"
+    ],
+    "presence_status": "",
+    "presence_activity": "",
+    "presence_text": "",
+    "prefix": null,
+    "timezone": "Asia/Tokyo",
+    "reminder_restart": "fire",
+    "owner_ids": [],
+    "owner_env": "",
+    "sync_mode": "global",
+    "sync_guild_ids": [],
+    "presence_url": "",
+    "voice_recording": false,
+    "shard_mode": "",
+    "shard_count": null,
+    "shard_ids": [],
+    "log_level": "info",
+    "log_format": "text",
+    "http_allow_hosts": [],
+    "http_allow_local": [],
+    "http_allow_http": false,
+    "http_timeout": 5.0,
+    "http_max_bytes": 262144,
+    "env_allow": [],
+    "env_override": [],
+    "guild_leave": false,
+    "speech_max_chars": 200,
+    "speech_on_exceed": "error",
+    "execution_log": false,
+    "external_commands": []
+  },
+  "handlers": [],
+  "commands": [
+    {
+      "name": "calc",
+      "path": [
+        "calc"
+      ],
+      "description": "計算結果を返します",
+      "line": 14,
+      "permissions": [],
+      "bot_permissions": [],
+      "bot_owner_only": false,
+      "guild_only": false,
+      "kind": "slash",
+      "aliases": [],
+      "prefix": null,
+      "contexts": null,
+      "installs": null,
+      "guild_ids": [],
+      "cooldown_seconds": null,
+      "cooldown_scope": "user",
+      "cooldown_rate": 1,
+      "name_localizations": {},
+      "description_localizations": {},
+      "channel_ids": [],
+      "channel_env": "",
+      "options": [],
+      "body": [
+        {
+          "op": "let",
+          "name": "values",
+          "value": {
+            "kind": "list",
+            "line": 16,
+            "items": [
+              {
+                "kind": "literal",
+                "value": 1,
+                "line": 16
+              },
+              {
+                "kind": "literal",
+                "value": 2,
+                "line": 16
+              },
+              {
+                "kind": "literal",
+                "value": 3,
+                "line": 16
+              }
+            ]
+          },
+          "line": 16
+        },
+        {
+          "op": "let",
+          "name": "ratio",
+          "value": {
+            "kind": "binary",
+            "op": "/",
+            "left": {
+              "kind": "literal",
+              "value": 1,
+              "line": 17
+            },
+            "right": {
+              "kind": "literal",
+              "value": 3,
+              "line": 17
+            },
+            "line": 17
+          },
+          "line": 17
+        },
+        {
+          "op": "let",
+          "name": "data",
+          "value": {
+            "kind": "record",
+            "line": 18,
+            "items": [
+              [
+                "name",
+                {
+                  "kind": "literal",
+                  "value": "saba",
+                  "line": 18
+                }
+              ],
+              [
+                "n",
+                {
+                  "kind": "call",
+                  "name": "count",
+                  "args": [
+                    {
+                      "kind": "var",
+                      "name": "values",
+                      "line": 18
+                    }
+                  ],
+                  "line": 18
+                }
+              ]
+            ]
+          },
+          "line": 18
+        },
+        {
+          "op": "reply",
+          "value": {
+            "kind": "template",
+            "line": 19,
+            "parts": [
+              "合計 ",
+              {
+                "kind": "call",
+                "name": "total",
+                "args": [
+                  {
+                    "kind": "var",
+                    "name": "values",
+                    "line": 19
+                  }
+                ],
+                "line": 19
+              },
+              "、割合 ",
+              {
+                "kind": "var",
+                "name": "ratio",
+                "line": 19
+              },
+              "、",
+              {
+                "kind": "property",
+                "name": "name",
+                "target": {
+                  "kind": "var",
+                  "name": "data",
+                  "line": 19
+                },
+                "line": 19
+              },
+              " は ",
+              {
+                "kind": "property",
+                "name": "n",
+                "target": {
+                  "kind": "var",
+                  "name": "data",
+                  "line": 19
+                },
+                "line": 19
+              },
+              " 件"
+            ]
+          },
+          "payload": null,
+          "ephemeral": false,
+          "line": 19
+        },
+        {
+          "op": "reply",
+          "value": {
+            "kind": "template",
+            "line": 20,
+            "parts": [
+              "大きな数 ",
+              {
+                "kind": "binary",
+                "op": "*",
+                "left": {
+                  "kind": "literal",
+                  "value": 1000000,
+                  "line": 20
+                },
+                "right": {
+                  "kind": "literal",
+                  "value": 1000000,
+                  "line": 20
+                },
+                "line": 20
+              },
+              "、小さい数 ",
+              {
+                "kind": "binary",
+                "op": "/",
+                "left": {
+                  "kind": "literal",
+                  "value": 1,
+                  "line": 20
+                },
+                "right": {
+                  "kind": "literal",
+                  "value": 10000000,
+                  "line": 20
+                },
+                "line": 20
+              }
+            ]
+          },
+          "payload": null,
+          "ephemeral": false,
+          "line": 20
+        },
+        {
+          "op": "let",
+          "name": "word",
+          "value": {
+            "kind": "call",
+            "name": "upper",
+            "args": [
+              {
+                "kind": "literal",
+                "value": "saba",
+                "line": 21
+              }
+            ],
+            "line": 21
+          },
+          "line": 21
+        },
+        {
+          "op": "let",
+          "name": "joined",
+          "value": {
+            "kind": "call",
+            "name": "join",
+            "args": [
+              {
+                "kind": "var",
+                "name": "values",
+                "line": 22
+              },
+              {
+                "kind": "literal",
+                "value": "-",
+                "line": 22
+              }
+            ],
+            "line": 22
+          },
+          "line": 22
+        },
+        {
+          "op": "reply",
+          "value": {
+            "kind": "template",
+            "line": 23,
+            "parts": [
+              {
+                "kind": "var",
+                "name": "word",
+                "line": 23
+              },
+              " / ",
+              {
+                "kind": "var",
+                "name": "joined",
+                "line": 23
+              },
+              " / ",
+              {
+                "kind": "call",
+                "name": "round_number",
+                "args": [
+                  {
+                    "kind": "literal",
+                    "value": 2.5,
+                    "line": 23
+                  }
+                ],
+                "line": 23
+              }
+            ]
+          },
+          "payload": null,
+          "ephemeral": false,
+          "line": 23
+        }
+      ]
+    }
+  ],
+  "command_groups": [],
+  "stores": [],
+  "schedules": [],
+  "modals": [],
+  "context_menus": [],
+  "prefix_commands": [],
+  "reminders": [],
+  "histories": [],
+  "functions": [
+    {
+      "name": "total",
+      "params": [
+        "items"
+      ],
+      "param_types": [
+        "list"
+      ],
+      "permissions": [],
+      "bot_permissions": [],
+      "bot_owner_only": false,
+      "guild_only": false,
+      "line": 6,
+      "body": [
+        {
+          "op": "let",
+          "name": "sum",
+          "value": {
+            "kind": "literal",
+            "value": 0,
+            "line": 7
+          },
+          "line": 7
+        },
+        {
+          "op": "for",
+          "name": "item",
+          "value_name": null,
+          "iterable": {
+            "kind": "var",
+            "name": "items",
+            "line": 8
+          },
+          "body": [
+            {
+              "op": "assign",
+              "name": "sum",
+              "assign_op": "+=",
+              "value": {
+                "kind": "var",
+                "name": "item",
+                "line": 9
+              },
+              "line": 9
+            }
+          ],
+          "line": 8
+        },
+        {
+          "op": "return",
+          "line": 11,
+          "value": {
+            "kind": "var",
+            "name": "sum",
+            "line": 11
+          }
+        }
+      ]
+    }
+  ]
+}

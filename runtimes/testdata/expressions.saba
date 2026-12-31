@@ -1,0 +1,24 @@
+# 📌 共通テストデータ: 式・組み込み・数値表記
+bot "exprbot" {
+  intents guilds
+}
+
+fn total(items: list) {
+  let sum = 0
+  for item in items {
+    sum += item
+  }
+  return sum
+}
+
+command calc {
+  description "計算結果を返します"
+  let values = [1, 2, 3]
+  let ratio = 1 / 3
+  let data = {name: "saba", n: count(values)}
+  reply "合計 {total(values)}、割合 {ratio}、{data.name} は {data.n} 件"
+  reply "大きな数 {1000000 * 1000000}、小さい数 {1 / 10000000}"
+  let word = upper("saba")
+  let joined = join(values, "-")
+  reply "{word} / {joined} / {round_number(2.5)}"
+}

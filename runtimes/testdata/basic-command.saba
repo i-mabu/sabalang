@@ -1,0 +1,34 @@
+# 📌 共通テストデータ: 基本のイベントとコマンド
+bot "basicbot" {
+  intents guilds, guild_messages, message_content
+}
+
+on ready {
+  log "起動しました"
+}
+
+on message {
+  if message.content contains "おはよう" {
+    reply "おはようございます、{member.name} さん"
+  }
+}
+
+command echo {
+  description "入力をそのまま返します"
+
+  option text: string {
+    description "返す文章"
+    required
+  }
+
+  option quiet: boolean {
+    description "自分だけに見える形で返す"
+    default false
+  }
+
+  if quiet {
+    reply ephemeral text
+  } else {
+    reply text
+  }
+}

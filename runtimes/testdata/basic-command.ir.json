@@ -1,0 +1,237 @@
+{
+  "format": "sabalang-ir",
+  "version": 5,
+  "bot": {
+    "name": "basicbot",
+    "intents": [
+      "guilds",
+      "guild_messages",
+      "message_content"
+    ],
+    "presence_status": "",
+    "presence_activity": "",
+    "presence_text": "",
+    "prefix": null,
+    "timezone": "Asia/Tokyo",
+    "reminder_restart": "fire",
+    "owner_ids": [],
+    "owner_env": "",
+    "sync_mode": "global",
+    "sync_guild_ids": [],
+    "presence_url": "",
+    "voice_recording": false,
+    "shard_mode": "",
+    "shard_count": null,
+    "shard_ids": [],
+    "log_level": "info",
+    "log_format": "text",
+    "http_allow_hosts": [],
+    "http_allow_local": [],
+    "http_allow_http": false,
+    "http_timeout": 5.0,
+    "http_max_bytes": 262144,
+    "env_allow": [],
+    "env_override": [],
+    "guild_leave": false,
+    "speech_max_chars": 200,
+    "speech_on_exceed": "error",
+    "execution_log": false,
+    "external_commands": []
+  },
+  "handlers": [
+    {
+      "event": "ready",
+      "target_id": null,
+      "line": 6,
+      "permissions": [],
+      "bot_permissions": [],
+      "bot_owner_only": false,
+      "guild_only": false,
+      "body": [
+        {
+          "op": "log",
+          "value": {
+            "kind": "literal",
+            "value": "起動しました",
+            "line": 7
+          },
+          "level": "info",
+          "line": 7
+        }
+      ]
+    },
+    {
+      "event": "message",
+      "target_id": null,
+      "line": 10,
+      "permissions": [],
+      "bot_permissions": [],
+      "bot_owner_only": false,
+      "guild_only": false,
+      "body": [
+        {
+          "op": "if",
+          "condition": {
+            "kind": "binary",
+            "op": "contains",
+            "left": {
+              "kind": "property",
+              "name": "content",
+              "target": {
+                "kind": "var",
+                "name": "message",
+                "line": 11
+              },
+              "line": 11
+            },
+            "right": {
+              "kind": "literal",
+              "value": "おはよう",
+              "line": 11
+            },
+            "line": 11
+          },
+          "then": [
+            {
+              "op": "reply",
+              "value": {
+                "kind": "template",
+                "line": 12,
+                "parts": [
+                  "おはようございます、",
+                  {
+                    "kind": "property",
+                    "name": "name",
+                    "target": {
+                      "kind": "var",
+                      "name": "member",
+                      "line": 12
+                    },
+                    "line": 12
+                  },
+                  " さん"
+                ]
+              },
+              "payload": null,
+              "ephemeral": false,
+              "line": 12
+            }
+          ],
+          "else": [],
+          "line": 11
+        }
+      ]
+    }
+  ],
+  "commands": [
+    {
+      "name": "echo",
+      "path": [
+        "echo"
+      ],
+      "description": "入力をそのまま返します",
+      "line": 16,
+      "permissions": [],
+      "bot_permissions": [],
+      "bot_owner_only": false,
+      "guild_only": false,
+      "kind": "slash",
+      "aliases": [],
+      "prefix": null,
+      "contexts": null,
+      "installs": null,
+      "guild_ids": [],
+      "cooldown_seconds": null,
+      "cooldown_scope": "user",
+      "cooldown_rate": 1,
+      "name_localizations": {},
+      "description_localizations": {},
+      "channel_ids": [],
+      "channel_env": "",
+      "options": [
+        {
+          "name": "text",
+          "type": "string",
+          "description": "返す文章",
+          "required": true,
+          "default": null,
+          "has_default": false,
+          "minimum": null,
+          "maximum": null,
+          "min_length": null,
+          "max_length": null,
+          "choices": [],
+          "autocomplete": null,
+          "max_size": null,
+          "extensions": [],
+          "name_localizations": {},
+          "description_localizations": {}
+        },
+        {
+          "name": "quiet",
+          "type": "boolean",
+          "description": "自分だけに見える形で返す",
+          "required": false,
+          "default": false,
+          "has_default": true,
+          "minimum": null,
+          "maximum": null,
+          "min_length": null,
+          "max_length": null,
+          "choices": [],
+          "autocomplete": null,
+          "max_size": null,
+          "extensions": [],
+          "name_localizations": {},
+          "description_localizations": {}
+        }
+      ],
+      "body": [
+        {
+          "op": "if",
+          "condition": {
+            "kind": "var",
+            "name": "quiet",
+            "line": 29
+          },
+          "then": [
+            {
+              "op": "reply",
+              "value": {
+                "kind": "var",
+                "name": "text",
+                "line": 30
+              },
+              "payload": null,
+              "ephemeral": true,
+              "line": 30
+            }
+          ],
+          "else": [
+            {
+              "op": "reply",
+              "value": {
+                "kind": "var",
+                "name": "text",
+                "line": 32
+              },
+              "payload": null,
+              "ephemeral": false,
+              "line": 32
+            }
+          ],
+          "line": 29
+        }
+      ]
+    }
+  ],
+  "command_groups": [],
+  "stores": [],
+  "schedules": [],
+  "modals": [],
+  "context_menus": [],
+  "prefix_commands": [],
+  "reminders": [],
+  "histories": [],
+  "functions": []
+}
