@@ -114,9 +114,10 @@ TEMPLATE_NAMES = tuple(_TEMPLATES)
 def _project_files(name: str, template: str) -> dict[str, str]:
     # 💡 生成するDockerfileは実行中本体と同じ版へ固定する
     try:
-        from importlib.metadata import version as _pkg_version
+        from importlib.metadata import (
+            PackageNotFoundError, version as _pkg_version)
         saba_version = _pkg_version("sabalang")
-    except Exception:
+    except (ImportError, PackageNotFoundError):
         saba_version = "0.37.1"
     return {
         "bot.saba": _TEMPLATES[template].format(name=name),

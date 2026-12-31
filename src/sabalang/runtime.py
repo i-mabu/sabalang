@@ -3,6 +3,7 @@
 
 import fnmatch
 import inspect
+import logging
 import math
 import os
 import random
@@ -385,7 +386,11 @@ class VoiceView:
             return {}
         try:
             status = func(self._guild)
-        except Exception:
+        except Exception as exc:
+            # 💡 音声状態が取れないときは未接続として扱う
+            logging.getLogger("sabalang.runtime").debug(
+                "voice_status を取得できませんでした: %s",
+                type(exc).__name__)
             return {}
         return status if isinstance(status, dict) else {}
 
@@ -2189,7 +2194,7 @@ class Runtime:
                 try:
                     bot.status = status
                     bot.activity = text if activity != "none" else ""
-                except Exception:
+                except (AttributeError, TypeError):
                     pass
             return
         if stmt.kind == "timeout":
@@ -4088,7 +4093,11 @@ class Runtime:
         try:
             entries = await self._store_call(self.store, "entries",
                 self._SESSION_SCOPE, self._SESSION_FIELD)
-        except Exception:
+        except Exception as exc:
+            # 💡 期限切れ掃除の失敗で本処理を止めない
+            logging.getLogger("sabalang.runtime").debug(
+                "セッション掃除に失敗しました: %s",
+                type(exc).__name__)
             return
         for key, record in entries:
             if isinstance(record, dict):
@@ -5201,8 +5210,10 @@ class Runtime:
                     outcome = await outcome
                 if outcome is not None:
                     return outcome
-            except Exception:
-                pass
+            except Exception as exc:
+                logging.getLogger("sabalang.runtime").debug(
+                    "resolve_member に失敗しました: %s",
+                    type(exc).__name__)
         finder = getattr(self.adapter, "find_member", None)
         if finder is not None:
             try:
@@ -5210,7 +5221,10 @@ class Runtime:
                 if _awaitable(outcome):
                     outcome = await outcome
                 return outcome
-            except Exception:
+            except Exception as exc:
+                logging.getLogger("sabalang.runtime").debug(
+                    "find_member に失敗しました: %s",
+                    type(exc).__name__)
                 return None
         # 💡 実行者本人は文脈から名前を引ける
         for key in ("member", "author"):

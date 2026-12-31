@@ -112,7 +112,10 @@ def _install_dave_decrypt_shim(voice_recv: Any) -> bool:
         import davey
         from discord.ext.voice_recv import opus as vr_opus
         from discord.ext.voice_recv.rtp import OPUS_SILENCE
-    except Exception:
+    except ImportError as exc:
+        log_message(
+            "debug",
+            f"DAVE復号を組み込めませんでした（{type(exc).__name__}）。")
         return False
     decoder = getattr(vr_opus, "PacketDecoder", None)
     original = getattr(decoder, "_decode_packet", None)
@@ -425,7 +428,11 @@ class _ChannelView:
                 allow, deny = overwrite.pair()
                 allow_names = _permission_names(allow)
                 deny_names = _permission_names(deny)
-            except Exception:
+            except Exception as exc:
+                log_message(
+                    "debug",
+                    "権限上書きを読めませんでした"
+                    f"（{type(exc).__name__}）。")
                 allow_names, deny_names = [], []
             entries.append({
                 "target_id": str(getattr(target, "id", "") or ""),
@@ -1573,8 +1580,9 @@ def run_bot(program: ast.Program, token: str,
             try:
                 channel = await client.fetch_channel(
                     int(notifier.channel_id))
-            except Exception:
-                print("エラー通知先チャンネルへ送れませんでした。"
+            except Exception as exc:
+                print("エラー通知先チャンネルへ送れませんでした"
+                      f"（{type(exc).__name__}）。"
                       "SABA_ERROR_CHANNEL_ID と、Botの閲覧・送信"
                       "権限を確認してください。", file=sys.stderr)
                 return
@@ -1582,8 +1590,9 @@ def run_bot(program: ast.Program, token: str,
             await channel.send(
                 text[:1900],
                 allowed_mentions=discord.AllowedMentions.none())
-        except Exception:
-            print("エラー通知先チャンネルへ送れませんでした。"
+        except Exception as exc:
+            print("エラー通知先チャンネルへ送れませんでした"
+                  f"（{type(exc).__name__}）。"
                   "Botの送信権限を確認してください。", file=sys.stderr)
 
     async def report_error(label: str, exc: BaseException) -> None:
@@ -1985,7 +1994,7 @@ def run_bot(program: ast.Program, token: str,
                 if hasattr(item, "disabled"):
                     try:
                         item.disabled = True
-                    except Exception:
+                    except (AttributeError, TypeError):
                         pass
                 stack.extend(getattr(item, "children", []) or [])
                 accessory = getattr(item, "accessory", None)
@@ -1997,8 +2006,11 @@ def run_bot(program: ast.Program, token: str,
             if self.message is not None:
                 try:
                     await self.message.edit(view=self)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log_message(
+                        "debug",
+                        "時間切れ部品の無効化表示に失敗しました"
+                        f"（{type(exc).__name__}）。")
 
         def _init_common(self, payload: dict[str, Any],
                          owner_id: int | None) -> None:
@@ -4185,9 +4197,12 @@ def run_bot(program: ast.Program, token: str,
                         self._responding = False
             except asyncio.CancelledError:
                 raise
-            except Exception:
+            except Exception as exc:
                 # 💡 自動defer失敗時は通常の応答経路に任せる
-                pass
+                log_message(
+                    "debug",
+                    "自動deferに失敗しました"
+                    f"（{type(exc).__name__}）。")
 
         async def _fallback_send(self, payload: dict[str, Any],
                                  view: Any, ephemeral: bool) -> Any:
@@ -4210,8 +4225,11 @@ def run_bot(program: ast.Program, token: str,
             self._auto_deferred = False
             try:
                 await self.interaction.delete_original_response()
-            except Exception:
-                pass
+            except Exception as exc:
+                log_message(
+                    "debug",
+                    "自動deferの後始末に失敗しました"
+                    f"（{type(exc).__name__}）。")
 
         async def defer(self, ephemeral: bool = False,
                         thinking: bool = False) -> None:
@@ -4281,9 +4299,13 @@ def run_bot(program: ast.Program, token: str,
                         try:
                             sent = await (
                                 self.interaction.original_response())
-                        except Exception:
+                        except Exception as exc:
                             # 💡 送信自体は済んでいるため、IDだけの
                             # 表示で続行する
+                            log_message(
+                                "debug",
+                                "送信済みメッセージを取得できません"
+                                f"でした（{type(exc).__name__}）。")
                             sent = SimpleNamespace(
                                 id=getattr(response, "message_id", 0),
                                 author=getattr(client, "user", None)
@@ -4604,7 +4626,11 @@ def run_bot(program: ast.Program, token: str,
                 try:
                     guild = await client.fetch_guild(
                         int(record["guild_id"]))
-                except Exception:
+                except Exception as exc:
+                    log_message(
+                        "debug",
+                        "reminder のサーバーを取得できませんでした"
+                        f"（{type(exc).__name__}）。")
                     guild = None
         channel = None
         if record.get("channel_id"):
@@ -4613,7 +4639,11 @@ def run_bot(program: ast.Program, token: str,
                 try:
                     channel = await client.fetch_channel(
                         int(record["channel_id"]))
-                except Exception:
+                except Exception as exc:
+                    log_message(
+                        "debug",
+                        "reminder のチャンネルを取得できませんでした"
+                        f"（{type(exc).__name__}）。")
                     channel = None
         if record.get("channel_id") and channel is None:
             log_message(
@@ -4628,7 +4658,11 @@ def run_bot(program: ast.Program, token: str,
                 try:
                     member = await guild.fetch_member(
                         int(record["member_id"]))
-                except Exception:
+                except Exception as exc:
+                    log_message(
+                        "debug",
+                        "reminder のメンバーを取得できませんでした"
+                        f"（{type(exc).__name__}）。")
                     member = None
         if guild is not None and not _bot_has_permissions(
                 guild, decl.permissions + decl.bot_permissions):
@@ -5169,7 +5203,11 @@ def run_bot(program: ast.Program, token: str,
         if me is not None and callable(permissions_for):
             try:
                 perms = permissions_for(me)
-            except Exception:
+            except Exception as exc:
+                log_message(
+                    "debug",
+                    "実効権限を取得できませんでした"
+                    f"（{type(exc).__name__}）。")
                 perms = getattr(me, "guild_permissions", None)
         else:
             perms = getattr(me, "guild_permissions", None)
@@ -5716,7 +5754,7 @@ def run_bot(program: ast.Program, token: str,
         try:
             user_install = bool(interaction.is_user_integration())
             guild_install = bool(interaction.is_guild_integration())
-        except Exception:
+        except (AttributeError, TypeError):
             return "guild"
         if user_install and not guild_install:
             return "user"

@@ -4162,7 +4162,7 @@ class Checker:
                 try:
                     validate_relative_path(
                         expr.value, "attach", SEND_EXTENSIONS)
-                except Exception as exc:
+                except SabaError as exc:
                     raise self.error(str(exc), line) from exc
         if len(stickers) > 3:
             raise self.error("sticker は3件までです。", line)
@@ -6962,7 +6962,7 @@ class Checker:
                     arg.value, str):
                 try:
                     validate_relative_path(arg.value, what, extensions)
-                except Exception as exc:
+                except SabaError as exc:
                     raise self.error(str(exc), expr.line) from exc
 
         image_exts = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}

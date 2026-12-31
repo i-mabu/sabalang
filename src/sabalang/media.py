@@ -7,6 +7,7 @@
 """
 
 import hashlib
+import logging
 import mimetypes
 import struct
 import zlib
@@ -397,8 +398,12 @@ def process_image_bytes(data: bytes, source_name: str,
                 image = opened.convert("RGBA")
         except SabaError:
             raise
-        except Exception:
-            raise SabaError("画像ファイルが読めませんでした。") from None
+        except Exception as exc:
+            # 💡 Pillowの例外型は多岐にわたるため、原因を残して包む
+            logging.getLogger("sabalang.media").debug(
+                "画像を読めませんでした: %s", type(exc).__name__)
+            raise SabaError(
+                "画像ファイルが読めませんでした。") from exc
         width, height, pixels = _transform_pixels(
             image.width, image.height, _image_pixels(image), options)
         result = Image.new("RGBA", (width, height))
@@ -452,8 +457,12 @@ def overlay_image_bytes(base_data: bytes, base_name: str,
                 over = opened_over.convert("RGBA")
         except SabaError:
             raise
-        except Exception:
-            raise SabaError("画像ファイルが読めませんでした。") from None
+        except Exception as exc:
+            # 💡 Pillowの例外型は多岐にわたるため、原因を残して包む
+            logging.getLogger("sabalang.media").debug(
+                "画像を読めませんでした: %s", type(exc).__name__)
+            raise SabaError(
+                "画像ファイルが読めませんでした。") from exc
         target_w = int(options.get("width", 0) or 0)
         target_h = int(options.get("height", 0) or 0)
         if target_w or target_h:
@@ -614,8 +623,12 @@ def frame_image_bytes(data: bytes, source_name: str, output_name: str,
                 picture = ImageOps.exif_transpose(opened).convert("RGBA")
         except SabaError:
             raise
-        except Exception:
-            raise SabaError("画像ファイルが読めませんでした。") from None
+        except Exception as exc:
+            # 💡 Pillowの例外型は多岐にわたるため、原因を残して包む
+            logging.getLogger("sabalang.media").debug(
+                "画像を読めませんでした: %s", type(exc).__name__)
+            raise SabaError(
+                "画像ファイルが読めませんでした。") from exc
         if picture.width * picture.height > MAX_IMAGE_PIXELS:
             raise SabaError("画像の大きさが上限を超えています。")
         if target_w and target_w != picture.width:
@@ -884,7 +897,7 @@ def image_info(data: bytes, filename: str) -> dict[str, Any]:
             import io
             with Image.open(io.BytesIO(data)) as image:
                 width, height = image.size
-        except Exception:
+        except (ImportError, OSError, ValueError, SyntaxError):
             width, height = 0, 0
     return {
         "filename": filename,

@@ -439,8 +439,9 @@ class DiscordVoiceBackend:
                 self.client.close(), self.loop)
             try:
                 future.result(timeout=10)
-            except Exception:
-                pass
+            except Exception as exc:
+                print("音声サイドカーの終了待ちに失敗しました"
+                      f"（{type(exc).__name__}）。", file=sys.stderr)
         self._ready.clear()
 
     # 💡 サーバーの解決と参加確認
@@ -449,7 +450,10 @@ class DiscordVoiceBackend:
         if guild is None:
             try:
                 guild = await self.client.fetch_guild(int(guild_id))
-            except Exception:
+            except Exception as exc:
+                print("音声サイドカー: サーバーを取得できません"
+                      f"でした（{type(exc).__name__}）。",
+                      file=sys.stderr)
                 guild = None
         if guild is None:
             raise SabaError(
@@ -465,7 +469,10 @@ class DiscordVoiceBackend:
             try:
                 channel = await self.client.fetch_channel(
                     int(channel_id))
-            except Exception:
+            except Exception as exc:
+                print("音声サイドカー: チャンネルを取得できません"
+                      f"でした（{type(exc).__name__}）。",
+                      file=sys.stderr)
                 channel = None
         if channel is None:
             raise SabaError(
@@ -683,7 +690,7 @@ class VoiceSidecarClient:
             try:
                 message = json.loads(
                     body.decode("utf-8"))["error"]
-            except Exception:
+            except (ValueError, KeyError, TypeError):
                 message = ("音声サイドカーでエラーが発生しました"
                            f"（HTTP {exc.code}）。")
             raise SabaError(str(message)) from None
