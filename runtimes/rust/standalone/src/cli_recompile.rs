@@ -795,6 +795,28 @@ fn recompile_gen_rust(
         "src/host.rs",
     )?;
     written.push("src/host.rs".to_string());
+    // 💡 host.rs が include! するメディア実装と埋め込みフォント
+    recompile_copy(
+        source,
+        out,
+        "rust/discord/src/host_extras.rs",
+        "src/host_extras.rs",
+    )?;
+    written.push("src/host_extras.rs".to_string());
+    recompile_copy(
+        source,
+        out,
+        "rust/discord/src/host_font.bin",
+        "src/host_font.bin",
+    )?;
+    written.push("src/host_font.bin".to_string());
+    recompile_copy(
+        source,
+        out,
+        "rust/discord/FONT_LICENSE.txt",
+        "FONT_LICENSE.txt",
+    )?;
+    written.push("FONT_LICENSE.txt".to_string());
     let header = recompile_header("//", source_name, "rust", ir);
     let program = format!(
         "{}// 💡 中間表現（IR）。元の .saba の宣言順のまま入っています\n\

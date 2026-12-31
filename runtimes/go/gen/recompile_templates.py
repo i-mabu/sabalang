@@ -47,6 +47,9 @@ FILES = [
     "rust/discord/Cargo.lock",
     "rust/discord/src/main.rs",
     "rust/discord/src/host.rs",
+    "rust/discord/src/host_extras.rs",
+    "rust/discord/src/host_font.bin",
+    "rust/discord/FONT_LICENSE.txt",
 ]
 
 

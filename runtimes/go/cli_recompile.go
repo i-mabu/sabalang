@@ -772,6 +772,25 @@ func recompileGenRust(source recompileTemplatesSource,
 		return nil, err
 	}
 	written = append(written, "src/host.rs")
+	// 💡 host.rs が include! するメディア実装と埋め込みフォント
+	if err := recompileCopy(source, out,
+		"rust/discord/src/host_extras.rs",
+		"src/host_extras.rs"); err != nil {
+		return nil, err
+	}
+	written = append(written, "src/host_extras.rs")
+	if err := recompileCopy(source, out,
+		"rust/discord/src/host_font.bin",
+		"src/host_font.bin"); err != nil {
+		return nil, err
+	}
+	written = append(written, "src/host_font.bin")
+	if err := recompileCopy(source, out,
+		"rust/discord/FONT_LICENSE.txt",
+		"FONT_LICENSE.txt"); err != nil {
+		return nil, err
+	}
+	written = append(written, "FONT_LICENSE.txt")
 	header := recompileHeader("//", sourceName, "rust", ir)
 	program := header +
 		"// 💡 中間表現（IR）。元の .saba の宣言順のまま入っています\n" +
