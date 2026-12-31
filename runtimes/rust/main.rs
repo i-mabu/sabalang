@@ -916,6 +916,12 @@ struct Vm {
     shared_store_path: Option<PathBuf>,
     buckets: Rc<RefCell<Vec<StoreBucketInfo>>>,
     dry_run: bool,
+    // 🧪 saba test専用の偽Discord状態（Go版vm.testFakeと同じ）
+    // 🧪 dry-runの決定的応答とは分け、test経路だけ有効化する
+    test_fake: bool,
+    fake_history: Vec<Value>,
+    fake_channel_id: String,
+    fake_bot: Value,
     host: Option<Rc<RefCell<dyn HostBoundary>>>,
     host_counter: usize,
     message_counter: usize,
@@ -993,6 +999,10 @@ impl Vm {
             shared_store_path,
             buckets: Rc::new(RefCell::new(Vec::new())),
             dry_run: false,
+            test_fake: false,
+            fake_history: Vec::new(),
+            fake_channel_id: String::new(),
+            fake_bot: Value::Null,
             host: None,
             host_counter: 0,
             message_counter: 0,
@@ -1553,7 +1563,18 @@ impl Vm {
     }
 
     // 💡 文脈とstoreを変数の置き場にする
-    fn scope(&self, context: &Value) -> VmResult<Scope> {
+    fn scope(&mut self, context: &Value) -> VmResult<Scope> {
+        if self.test_fake {
+            // 🧪 偽Discordの既定チャンネルとBotを文脈から覚える
+            let channel = field(context, "channel");
+            if channel.is_object() {
+                self.fake_channel_id = str_field(&channel, "id");
+            }
+            let bot = field(context, "bot");
+            if !matches!(bot, Value::Null) {
+                self.fake_bot = bot;
+            }
+        }
         let mut scope: Scope = Vec::new();
         for (name, value) in context.entries() {
             scope_set(&mut scope, &name, value);
@@ -2123,6 +2144,42 @@ impl Vm {
         Ok(())
     }
 
+    // 💡 ブロックスコープ（runtime._exec_block と同じ）。
+    // 💡 ブロック内でletし直した既存の名前は外側の値へ戻し、
+    // 💡 初めてletした名前は外でも使える。代入はそのまま残る
+    fn exec_block(
+        &mut self,
+        body: &[Value],
+        scope: &mut Scope,
+    ) -> VmResult<()> {
+        let mut names: Vec<String> = Vec::new();
+        let mut stack: Vec<Value> = body.to_vec();
+        while let Some(stmt) = stack.pop() {
+            if str_field(&stmt, "op") == "let" {
+                let name = str_field(&stmt, "name");
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+            for attr in
+                ["then", "else", "body", "catch_body", "finally_body"]
+            {
+                stack.extend(list_field(&stmt, attr));
+            }
+        }
+        let shadowed: Vec<(String, Value)> = names
+            .iter()
+            .filter_map(|name| {
+                scope_get(scope, name).map(|value| (name.clone(), value))
+            })
+            .collect();
+        let result = self.run_stmts(body, scope);
+        for (name, value) in shadowed {
+            scope_set(scope, &name, value);
+        }
+        result
+    }
+
     // 🔐 命令数上限（無限ループは日本語エラーで止める）
     fn tick(&mut self, line: usize) -> VmResult<()> {
         self.steps += 1;
@@ -2148,6 +2205,465 @@ impl Vm {
                 Ok(Some(self.expr(&expr, scope)?))
             }
             _ => Ok(None),
+        }
+    }
+
+    // 💡 layout内のボタンを他実行系と同じ形にする
+    fn layout_button(
+        &mut self,
+        button: &Value,
+        scope: &mut Scope,
+        allow: &[Value],
+    ) -> VmResult<Value> {
+        let label = self
+            .eval_field(button, "label", scope)?
+            .unwrap_or(Value::Null);
+        let url = self
+            .eval_field(button, "url", scope)?
+            .unwrap_or(Value::Null);
+        let emoji = self
+            .eval_field(button, "emoji", scope)?
+            .unwrap_or(Value::Null);
+        let style = str_field(button, "style");
+        Ok(Value::object(vec![
+            ("kind".to_string(), Value::Str("button".to_string())),
+            ("id".to_string(), Value::Str(str_field(button, "id"))),
+            (
+                "label".to_string(),
+                Value::Str(neutralize_mentions(
+                    &to_text(&label),
+                    allow,
+                )),
+            ),
+            (
+                "style".to_string(),
+                Value::Str(if style.is_empty() {
+                    "primary".to_string()
+                } else {
+                    style
+                }),
+            ),
+            ("url".to_string(), url),
+            ("emoji".to_string(), emoji),
+            (
+                "disabled".to_string(),
+                Value::Bool(bool_field(button, "disabled")),
+            ),
+            (
+                "persistent".to_string(),
+                Value::Bool(bool_field(button, "persistent")),
+            ),
+        ]))
+    }
+
+    // 💡 layout内の選択メニューを他実行系と同じ形にする
+    fn layout_select(
+        &mut self,
+        select: &Value,
+        scope: &mut Scope,
+        allow: &[Value],
+    ) -> VmResult<Value> {
+        let kind = str_field(select, "kind");
+        let kind = if kind.is_empty() {
+            "string".to_string()
+        } else {
+            kind
+        };
+        let mut options: Vec<Value> = Vec::new();
+        for option in list_field(select, "options") {
+            let value = self
+                .eval_field(&option, "value", scope)?
+                .unwrap_or(Value::Null);
+            let label = self
+                .eval_field(&option, "label", scope)?
+                .unwrap_or(Value::Null);
+            let description = match self
+                .eval_field(&option, "description", scope)?
+            {
+                Some(value) => Value::Str(neutralize_mentions(
+                    &to_text(&value),
+                    allow,
+                )),
+                None => Value::Null,
+            };
+            let emoji = self
+                .eval_field(&option, "emoji", scope)?
+                .unwrap_or(Value::Null);
+            options.push(Value::object(vec![
+                ("value".to_string(), Value::Str(to_text(&value))),
+                (
+                    "label".to_string(),
+                    Value::Str(neutralize_mentions(
+                        &to_text(&label),
+                        allow,
+                    )),
+                ),
+                ("description".to_string(), description),
+                ("emoji".to_string(), emoji),
+                (
+                    "default".to_string(),
+                    Value::Bool(bool_field(&option, "default")),
+                ),
+            ]));
+        }
+        let mut default_values: Vec<Value> = Vec::new();
+        if let Some(raw) =
+            self.eval_field(select, "default", scope)?
+        {
+            if raw.is_list() {
+                default_values = raw.items();
+            } else {
+                default_values.push(raw);
+            }
+            if kind == "string" {
+                default_values = default_values
+                    .iter()
+                    .map(|value| Value::Str(to_text(value)))
+                    .collect();
+                for option in &options {
+                    let found = default_values.iter().any(|value| {
+                        to_text(value)
+                            == str_field(option, "value")
+                    });
+                    option.set("default", Value::Bool(found));
+                }
+            }
+        }
+        let placeholder = match self
+            .eval_field(select, "placeholder", scope)?
+        {
+            Some(value) => Value::Str(neutralize_mentions(
+                &to_text(&value),
+                allow,
+            )),
+            None => Value::Null,
+        };
+        let min_values = field(select, "min_values");
+        let max_values = field(select, "max_values");
+        Ok(Value::object(vec![
+            ("kind".to_string(), Value::Str("select".to_string())),
+            ("select_kind".to_string(), Value::Str(kind)),
+            ("id".to_string(), Value::Str(str_field(select, "id"))),
+            ("placeholder".to_string(), placeholder),
+            ("options".to_string(), Value::list(options)),
+            (
+                "channel_types".to_string(),
+                match select.get("channel_types") {
+                    Some(types) if types.is_list() => types,
+                    _ => Value::list(Vec::new()),
+                },
+            ),
+            (
+                "default_values".to_string(),
+                Value::list(default_values),
+            ),
+            (
+                "min_values".to_string(),
+                if matches!(min_values, Value::Null) {
+                    Value::Num(1.0)
+                } else {
+                    min_values
+                },
+            ),
+            (
+                "max_values".to_string(),
+                if matches!(max_values, Value::Null) {
+                    Value::Num(1.0)
+                } else {
+                    max_values
+                },
+            ),
+            (
+                "disabled".to_string(),
+                Value::Bool(bool_field(select, "disabled")),
+            ),
+            (
+                "persistent".to_string(),
+                Value::Bool(bool_field(select, "persistent")),
+            ),
+        ]))
+    }
+
+    // 💡 Components V2レイアウトを評価する（無ければNone）
+    // 💡 Python版ir_vm._layout・Go版layoutEvalと同じ形・検証
+    fn layout_eval(
+        &mut self,
+        raw: &Value,
+        scope: &mut Scope,
+        allow: &[Value],
+    ) -> VmResult<Option<Value>> {
+        if !raw.is_object() {
+            return Ok(None);
+        }
+        let mut count = 0usize;
+        let mut text_total = 0usize;
+        let mut items: Vec<Value> = Vec::new();
+        for item in list_field(raw, "items") {
+            items.push(self.layout_item(
+                &item,
+                scope,
+                allow,
+                &mut count,
+                &mut text_total,
+            )?);
+        }
+        if count > 40 {
+            return fail_at(
+                "layout の部品は合計40件までです。".to_string(),
+                Some(line_of(raw)),
+            );
+        }
+        if text_total > 4000 {
+            return fail_at(
+                "layout の text は合計4000文字以内にしてください。"
+                    .to_string(),
+                Some(line_of(raw)),
+            );
+        }
+        Ok(Some(Value::object(vec![
+            ("kind".to_string(), Value::Str("layout".to_string())),
+            ("items".to_string(), Value::list(items)),
+        ])))
+    }
+
+    // 💡 layout部品1件を評価する
+    fn layout_item(
+        &mut self,
+        item: &Value,
+        scope: &mut Scope,
+        allow: &[Value],
+        count: &mut usize,
+        text_total: &mut usize,
+    ) -> VmResult<Value> {
+        *count += 1;
+        let kind = str_field(item, "kind");
+        let line = line_of(item);
+        // 💡 部品オプションの式を評価する（無ければNone）
+        let option = |vm: &mut Vm,
+                      scope: &mut Scope,
+                      key: &str|
+         -> VmResult<Option<Value>> {
+            let options = field(item, "options");
+            vm.eval_field(&options, key, scope)
+        };
+        match kind.as_str() {
+            "container" => {
+                let color = match option(self, scope, "color")? {
+                    Some(value) => {
+                        let text = to_text(&value);
+                        let hex = text.strip_prefix('#');
+                        let parsed = hex.and_then(|digits| {
+                            if digits.len() == 6 {
+                                i64::from_str_radix(digits, 16).ok()
+                            } else {
+                                None
+                            }
+                        });
+                        match parsed {
+                            Some(number) => {
+                                Value::Num(number as f64)
+                            }
+                            None => {
+                                return fail_at(
+                                    "color は #RRGGBB の形で書いて\
+                                     ください。"
+                                        .to_string(),
+                                    Some(line),
+                                )
+                            }
+                        }
+                    }
+                    None => Value::Null,
+                };
+                let spoiler = option(self, scope, "spoiler")?
+                    .map(|value| value.truthy())
+                    .unwrap_or(false);
+                let mut children: Vec<Value> = Vec::new();
+                for child in list_field(item, "children") {
+                    children.push(self.layout_item(
+                        &child, scope, allow, count, text_total,
+                    )?);
+                }
+                Ok(Value::object(vec![
+                    (
+                        "kind".to_string(),
+                        Value::Str("container".to_string()),
+                    ),
+                    ("color".to_string(), color),
+                    ("spoiler".to_string(), Value::Bool(spoiler)),
+                    ("children".to_string(), Value::list(children)),
+                ]))
+            }
+            "text" => {
+                let value = self
+                    .eval_field(item, "value", scope)?
+                    .unwrap_or(Value::Null);
+                let text =
+                    neutralize_mentions(&to_text(&value), allow);
+                *text_total += text.chars().count();
+                if text.is_empty() {
+                    return fail_at(
+                        "layout の text が空です。".to_string(),
+                        Some(line),
+                    );
+                }
+                Ok(Value::object(vec![
+                    (
+                        "kind".to_string(),
+                        Value::Str("text".to_string()),
+                    ),
+                    ("content".to_string(), Value::Str(text)),
+                ]))
+            }
+            "separator" => {
+                let visible = match option(self, scope, "visible")? {
+                    Some(value) => value.truthy(),
+                    None => true,
+                };
+                let spacing = option(self, scope, "spacing")?
+                    .map(|value| to_text(&value))
+                    .filter(|text| !text.is_empty())
+                    .unwrap_or_else(|| "small".to_string());
+                Ok(Value::object(vec![
+                    (
+                        "kind".to_string(),
+                        Value::Str("separator".to_string()),
+                    ),
+                    ("visible".to_string(), Value::Bool(visible)),
+                    ("spacing".to_string(), Value::Str(spacing)),
+                ]))
+            }
+            "section" => {
+                let mut children: Vec<Value> = Vec::new();
+                for child in list_field(item, "children") {
+                    children.push(self.layout_item(
+                        &child, scope, allow, count, text_total,
+                    )?);
+                }
+                let accessory = field(item, "accessory");
+                let button = field(&accessory, "button");
+                let accessory_data = if button.is_object() {
+                    *count += 1;
+                    self.layout_button(&button, scope, allow)?
+                } else if field(&accessory, "item").is_object() {
+                    let inner = field(&accessory, "item");
+                    self.layout_item(
+                        &inner, scope, allow, count, text_total,
+                    )?
+                } else {
+                    return fail_at(
+                        "section のアクセサリがありません。"
+                            .to_string(),
+                        Some(line),
+                    );
+                };
+                Ok(Value::object(vec![
+                    (
+                        "kind".to_string(),
+                        Value::Str("section".to_string()),
+                    ),
+                    ("children".to_string(), Value::list(children)),
+                    ("accessory".to_string(), accessory_data),
+                ]))
+            }
+            "thumbnail" | "image" => {
+                let what = if kind == "thumbnail" {
+                    "thumbnail"
+                } else {
+                    "gallery の image"
+                };
+                let value = self
+                    .eval_field(item, "value", scope)?
+                    .unwrap_or(Value::Null);
+                let url = to_text(&value);
+                if !(url.starts_with("https://")
+                    || url.starts_with("http://")
+                    || url.starts_with("attachment://"))
+                    || url.chars().count() > 2048
+                {
+                    return fail_at(
+                        format!(
+                            "{} は https:// か http:// で始まる\
+                             URLにしてください。",
+                            what
+                        ),
+                        Some(line),
+                    );
+                }
+                let description =
+                    match option(self, scope, "description")? {
+                        Some(value) => {
+                            let text = neutralize_mentions(
+                                &to_text(&value),
+                                allow,
+                            );
+                            if text.chars().count() > 1024 {
+                                return fail_at(
+                                    format!(
+                                        "{} の description は1024\
+                                         文字以内にしてください。",
+                                        kind
+                                    ),
+                                    Some(line),
+                                );
+                            }
+                            Value::Str(text)
+                        }
+                        None => Value::Null,
+                    };
+                let spoiler = option(self, scope, "spoiler")?
+                    .map(|value| value.truthy())
+                    .unwrap_or(false);
+                Ok(Value::object(vec![
+                    ("kind".to_string(), Value::Str(kind)),
+                    ("url".to_string(), Value::Str(url)),
+                    ("description".to_string(), description),
+                    ("spoiler".to_string(), Value::Bool(spoiler)),
+                ]))
+            }
+            "gallery" => {
+                let mut children: Vec<Value> = Vec::new();
+                for child in list_field(item, "children") {
+                    children.push(self.layout_item(
+                        &child, scope, allow, count, text_total,
+                    )?);
+                }
+                Ok(Value::object(vec![
+                    (
+                        "kind".to_string(),
+                        Value::Str("gallery".to_string()),
+                    ),
+                    ("children".to_string(), Value::list(children)),
+                ]))
+            }
+            "action_row" => {
+                let mut buttons: Vec<Value> = Vec::new();
+                for button in list_field(item, "buttons") {
+                    *count += 1;
+                    buttons.push(
+                        self.layout_button(&button, scope, allow)?,
+                    );
+                }
+                let mut selects: Vec<Value> = Vec::new();
+                for select in list_field(item, "selects") {
+                    *count += 1;
+                    selects.push(
+                        self.layout_select(&select, scope, allow)?,
+                    );
+                }
+                Ok(Value::object(vec![
+                    (
+                        "kind".to_string(),
+                        Value::Str("action_row".to_string()),
+                    ),
+                    ("buttons".to_string(), Value::list(buttons)),
+                    ("selects".to_string(), Value::list(selects)),
+                ]))
+            }
+            _ => fail_at(
+                "知らない layout 部品です。".to_string(),
+                Some(line),
+            ),
         }
     }
 
@@ -2471,7 +2987,10 @@ impl Vm {
         for attachment in list_field(raw, "attachments") {
             attachments.push(host_summary(&self.expr(&attachment, scope)?));
         }
-        Ok(Some(Value::object(vec![
+        // 💡 Components V2レイアウト（他実行系と同じくpayloadへ載せる）
+        let layout =
+            self.layout_eval(&field(raw, "layout"), scope, &allow)?;
+        let mut pairs: Vec<(String, Value)> = vec![
             ("content".to_string(), content),
             ("embeds".to_string(), Value::list(embeds)),
             ("buttons".to_string(), Value::list(buttons)),
@@ -2481,6 +3000,13 @@ impl Vm {
             ("stickers".to_string(), Value::list(stickers)),
             ("media_urls".to_string(), Value::list(media_urls)),
             ("pages".to_string(), Value::list(pages)),
+        ];
+        // 💡 layoutが無いときはキー自体を出さない
+        // 💡 （他実行系のdry-run出力とそろえる）
+        if let Some(layout) = layout {
+            pairs.push(("layout".to_string(), layout));
+        }
+        pairs.extend(vec![
             ("timeout".to_string(), field(raw, "timeout")),
             (
                 "owner_only".to_string(),
@@ -2498,7 +3024,8 @@ impl Vm {
                 "clear_attachments".to_string(),
                 Value::Bool(bool_field(raw, "clear_attachments")),
             ),
-        ])))
+        ]);
+        Ok(Some(Value::object(pairs)))
     }
 
     // 💡 メッセージ系アクションを作る
@@ -2537,7 +3064,7 @@ impl Vm {
         ]);
         if let Some(payload_value) = payload {
             // 💡 キーの順序を他実行系にそろえる
-            let ordered = Value::object(vec![
+            let mut pairs: Vec<(String, Value)> = vec![
                 ("kind".to_string(), field(&action, "kind")),
                 ("text".to_string(), field(&action, "text")),
                 ("payload".to_string(), payload_value.clone()),
@@ -2552,8 +3079,14 @@ impl Vm {
                 ),
                 ("poll".to_string(), field(&payload_value, "poll")),
                 ("pages".to_string(), field(&payload_value, "pages")),
-            ]);
-            return Ok(ordered);
+            ];
+            // 💡 layoutがあるときだけアクション直下へも載せる
+            if let Some(layout) = payload_value.get("layout") {
+                if !matches!(layout, Value::Null) {
+                    pairs.push(("layout".to_string(), layout));
+                }
+            }
+            return Ok(Value::object(pairs));
         }
         Ok(action)
     }
@@ -2871,7 +3404,7 @@ impl Vm {
                 } else {
                     list_field(stmt, "else")
                 };
-                self.run_stmts(&branch, scope)
+                self.exec_block(&branch, scope)
             }
             "let" | "assign" => {
                 let name = str_field(stmt, "name");
@@ -3053,7 +3586,7 @@ impl Vm {
             "try" => {
                 let body = list_field(stmt, "body");
                 let mut pending: VmResult<()> =
-                    self.run_stmts(&body, scope);
+                    self.exec_block(&body, scope);
                 if let Err(flow) = &pending {
                     let caught = match flow {
                         Flow::Stop
@@ -3074,12 +3607,12 @@ impl Vm {
                             let catch_body =
                                 list_field(stmt, "catch_body");
                             pending =
-                                self.run_stmts(&catch_body, scope);
+                                self.exec_block(&catch_body, scope);
                         }
                     }
                 }
                 let finally_body = list_field(stmt, "finally_body");
-                match self.run_stmts(&finally_body, scope) {
+                match self.exec_block(&finally_body, scope) {
                     Ok(()) => pending,
                     Err(flow) => Err(flow),
                 }
@@ -3116,19 +3649,44 @@ impl Vm {
                 let name = str_field(stmt, "name");
                 let value_name = str_field(stmt, "value_name");
                 let body = list_field(stmt, "body");
+                // 💡 ループ変数は終わったら外側の値へ戻す
+                let previous = scope_get(scope, &name);
+                let previous_value = if value_name.is_empty() {
+                    None
+                } else {
+                    scope_get(scope, &value_name)
+                };
+                let mut result: VmResult<()> = Ok(());
                 for (key, value) in entries {
                     scope_set(scope, &name, key);
                     if !value_name.is_empty() {
                         scope_set(scope, &value_name, value);
                     }
-                    match self.run_stmts(&body, scope) {
+                    match self.exec_block(&body, scope) {
                         Ok(()) => {}
                         Err(Flow::Break) => break,
                         Err(Flow::Continue) => continue,
-                        Err(flow) => return Err(flow),
+                        Err(flow) => {
+                            result = Err(flow);
+                            break;
+                        }
                     }
                 }
-                Ok(())
+                match previous {
+                    Some(value) => scope_set(scope, &name, value),
+                    None => scope.retain(|(key, _)| key != &name),
+                }
+                if !value_name.is_empty() {
+                    match previous_value {
+                        Some(value) => {
+                            scope_set(scope, &value_name, value)
+                        }
+                        None => {
+                            scope.retain(|(key, _)| key != &value_name)
+                        }
+                    }
+                }
+                result
             }
             "while" => {
                 let body = list_field(stmt, "body");
@@ -3143,7 +3701,7 @@ impl Vm {
                     if body.is_empty() {
                         self.tick(line)?;
                     }
-                    match self.run_stmts(&body, scope) {
+                    match self.exec_block(&body, scope) {
                         Ok(()) => {}
                         Err(Flow::Break) => break,
                         Err(Flow::Continue) => continue,
@@ -3852,11 +4410,13 @@ impl Vm {
                     "capitalize", "reverse_text", "lines", "words",
                     "is_blank", "starts_with", "ends_with",
                     "index_of", "find_text", "last_index_of",
-                    "remove_prefix", "remove_suffix", "count_text",
-                    "replace", "split", "substring", "slice_text",
-                    "repeat_text", "pad_left", "pad_right",
-                    "truncate_text", "parse_number", "to_number",
-                    "to_text", "to_string", "format_number",
+                    "remove_prefix", "remove_suffix", "matches",
+                    "count_text", "replace", "split", "substring",
+                    "slice_text", "repeat_text", "pad_left",
+                    "pad_right", "truncate_text", "parse_number",
+                    "to_number", "to_text", "to_string",
+                    "format_number", "replace_dict",
+                    "apply_dictionary",
                     "round_number", "floor_number", "ceil_number",
                     "abs_number", "percent", "format_percent",
                     "clamp_number", "min_number", "max_number",
@@ -3935,6 +4495,10 @@ const HOST_BUILTIN_NAMES: &[&str] = &[
     "invite_stats", "invite_stats_for", "store_entries",
     "store_sum", "store_count", "top_members",
     "tts_speakers", "transcribe_file", "delete_recording",
+    // 💡 メディア生成・加工と外部コマンド。実接続はホスト境界が担い、
+    // 💡 dry-runでは決定的な記述子・未実行エラーになる
+    "make_image", "process_image", "overlay_image", "frame_image",
+    "image_info", "run_external",
 ];
 
 // 💡 ホスト組み込みかどうかを判定する
@@ -3948,6 +4512,18 @@ fn same_object(a: &Value, b: &Value) -> bool {
         (Value::Object(x), Value::Object(y)) => Rc::ptr_eq(x, y),
         _ => false,
     }
+}
+
+// 🧪 絵文字引数を偽Discordのキー文字列にする
+fn fake_emoji_key(value: &Value) -> String {
+    if value.is_object() {
+        let mention = str_field(value, "mention");
+        if !mention.is_empty() {
+            return mention;
+        }
+        return str_field(value, "name");
+    }
+    to_text(value)
 }
 
 // 💡 秘密らしいキー名を落として複製する（Python版_host_summary）
@@ -5538,6 +6114,353 @@ fn dry_attachment(name: &str, arg: &Value) -> Value {
     ])
 }
 
+// 📌 メディア生成・加工（make_image / process_image 等）
+// 💡 dry-run / テストは決定的な記述子、実接続はホスト境界が担う
+// 💡 （Python版ir_vm._media_builtin・Go版media.goと同じ寸法計算）
+
+// 💡 メディア組み込みかどうか
+fn is_media_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "make_image"
+            | "process_image"
+            | "overlay_image"
+            | "frame_image"
+            | "image_info"
+    )
+}
+
+// 💡 オプション引数を取り出す
+fn media_options(args: &[Value], index: usize) -> Value {
+    match args.get(index) {
+        Some(value) if value.is_object() => value.clone(),
+        _ => Value::empty_object(),
+    }
+}
+
+// 💡 値を整数として読む（JSのNumber()相当から切り捨てる）
+fn media_int(value: &Value) -> i64 {
+    let number = js_number(value);
+    if number.is_finite() {
+        number.trunc() as i64
+    } else {
+        0
+    }
+}
+
+// 💡 対象の寸法（記述子の width / height、無ければ合成PNGの64x64）
+fn media_source_dims(source: &Value) -> (i64, i64) {
+    if source.is_object() {
+        let width = media_int(&field(source, "width"));
+        let height = media_int(&field(source, "height"));
+        if width > 0 && height > 0 {
+            return (width, height);
+        }
+        let mut label = str_field(source, "filename");
+        if label.is_empty() {
+            label = str_field(source, "path");
+        }
+        if label.to_lowercase().ends_with(".png") {
+            return (64, 64);
+        }
+        return (0, 0);
+    }
+    if to_text(source).to_lowercase().ends_with(".png") {
+        return (64, 64);
+    }
+    (0, 0)
+}
+
+// 💡 Python round と同じ偶数丸め
+fn media_round(value: f64) -> i64 {
+    value.round_ties_even() as i64
+}
+
+// 💡 ファイル記述子を作る（Python版 ir_vm._media_builtin と同じ形）
+fn media_file_descriptor(
+    path: &str,
+    width: i64,
+    height: i64,
+    options: &Value,
+) -> Value {
+    let normalized = path.replace('\\', "/");
+    let mut filename = normalized
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|part| !part.is_empty())
+        .unwrap_or("file")
+        .to_string();
+    let spoiler =
+        matches!(field(options, "spoiler"), Value::Bool(true));
+    if spoiler && !filename.starts_with("SPOILER_") {
+        filename = format!("SPOILER_{}", filename);
+    }
+    let extension = match filename.rfind('.') {
+        Some(pos) => filename[pos + 1..].to_lowercase(),
+        None => String::new(),
+    };
+    let content_type = match extension.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        _ => "application/octet-stream",
+    };
+    Value::object(vec![
+        ("id".to_string(), Value::Str("dry-run-attachment".to_string())),
+        ("name".to_string(), Value::Str(filename.clone())),
+        ("filename".to_string(), Value::Str(filename)),
+        ("url".to_string(), Value::Str(path.to_string())),
+        ("size".to_string(), Value::Num(0.0)),
+        ("spoiler".to_string(), Value::Bool(spoiler)),
+        ("path".to_string(), Value::Str(path.to_string())),
+        ("width".to_string(), Value::Num(width as f64)),
+        ("height".to_string(), Value::Num(height as f64)),
+        (
+            "content_type".to_string(),
+            Value::Str(content_type.to_string()),
+        ),
+    ])
+}
+
+// 💡 額縁の総寸法（media.frame_image_bytes の寸法計算と同じ）
+fn frame_dims(
+    inner_w: i64,
+    inner_h: i64,
+    options: &Value,
+) -> VmResult<(i64, i64)> {
+    let mut style = str_field(options, "style").to_lowercase();
+    if style.is_empty() {
+        style = "gold".to_string();
+    }
+    if !matches!(
+        style.as_str(),
+        "gold" | "wood" | "black" | "white" | "silver" | "金"
+            | "木" | "黒" | "白" | "銀"
+    ) {
+        return fail(
+            "frame_image の style は gold（金）、wood（木）、\
+             black（黒）、white（白）、silver（銀）の\
+             どれかです。"
+                .to_string(),
+        );
+    }
+    let (mut inner_w, mut inner_h) = (inner_w, inner_h);
+    let target_w = media_int(&field(options, "width"));
+    if target_w > 0 && inner_w > 0 && target_w != inner_w {
+        inner_h = media_round(
+            inner_h as f64 * target_w as f64 / inner_w as f64,
+        )
+        .max(1);
+        inner_w = target_w;
+    }
+    let mut frame_w = media_int(&field(options, "frame_width"));
+    if frame_w == 0 {
+        frame_w = media_round(inner_w as f64 * 0.062).clamp(20, 76);
+    }
+    let mat = media_round(frame_w as f64 * 0.55).max(10);
+    let scale = (inner_w as f64 / 800.0).max(0.5);
+    let plate_lines = ["title", "author"]
+        .iter()
+        .filter(|key| !str_field(options, key).is_empty())
+        .count();
+    let mut bottom_w = frame_w;
+    if plate_lines > 0 {
+        let plate = if plate_lines > 1 { 64.0 } else { 52.0 };
+        bottom_w = bottom_w.max(media_round(plate * scale));
+    }
+    // 💡 shadowは明示的にfalseのときだけ影なし（Go版と同じ）
+    let pad = if matches!(field(options, "shadow"), Value::Bool(false))
+    {
+        0
+    } else {
+        media_round(frame_w as f64 * 0.95)
+    };
+    let total_w = pad * 2 + frame_w * 2 + mat * 2 + inner_w;
+    let total_h = pad * 2 + frame_w + bottom_w + mat * 2 + inner_h;
+    Ok((total_w, total_h))
+}
+
+// 💡 dry-run / テストの決定的な記述子
+fn media_descriptor(name: &str, args: &[Value]) -> VmResult<Value> {
+    match name {
+        "make_image" => {
+            let Some(dest) = args.first() else {
+                return fail(
+                    "make_image には出力先のパスが必要です。"
+                        .to_string(),
+                );
+            };
+            let options = media_options(args, 1);
+            let mut width = media_int(&field(&options, "width"));
+            if width == 0 {
+                width = 800;
+            }
+            let mut height = media_int(&field(&options, "height"));
+            if height == 0 {
+                height = 450;
+            }
+            if !(16..=4000).contains(&width)
+                || !(16..=4000).contains(&height)
+            {
+                return fail(
+                    "画像の幅と高さは16〜4000にしてください。"
+                        .to_string(),
+                );
+            }
+            Ok(media_file_descriptor(
+                &to_text(dest),
+                width,
+                height,
+                &options,
+            ))
+        }
+        "image_info" => {
+            let source = args.first().cloned().unwrap_or(Value::Null);
+            let (width, height) = media_source_dims(&source);
+            let label = if source.is_object() {
+                let filename = str_field(&source, "filename");
+                if filename.is_empty() {
+                    str_field(&source, "path")
+                } else {
+                    filename
+                }
+            } else {
+                to_text(&source)
+            };
+            let record = media_file_descriptor(
+                &label,
+                width,
+                height,
+                &Value::empty_object(),
+            );
+            let filename = str_field(&record, "filename");
+            let extension = match filename.rfind('.') {
+                Some(pos) => filename[pos + 1..].to_lowercase(),
+                None => String::new(),
+            };
+            Ok(Value::object(vec![
+                ("filename".to_string(), Value::Str(filename)),
+                (
+                    "extension".to_string(),
+                    Value::Str(extension.clone()),
+                ),
+                ("format".to_string(), Value::Str(extension)),
+                ("size".to_string(), Value::Num(0.0)),
+                ("width".to_string(), Value::Num(width as f64)),
+                ("height".to_string(), Value::Num(height as f64)),
+                (
+                    "content_type".to_string(),
+                    field(&record, "content_type"),
+                ),
+            ]))
+        }
+        "process_image" => {
+            if args.len() < 2 {
+                return fail(
+                    "process_image には対象と出力先が必要です。"
+                        .to_string(),
+                );
+            }
+            let options = media_options(args, 2);
+            let (mut width, mut height) =
+                media_source_dims(&args[0]);
+            let crop_w = media_int(&field(&options, "crop_width"));
+            let crop_h = media_int(&field(&options, "crop_height"));
+            if crop_w > 0 || crop_h > 0 {
+                if crop_w > 0 {
+                    width = crop_w;
+                } else {
+                    width -= media_int(&field(&options, "crop_x"));
+                }
+                if crop_h > 0 {
+                    height = crop_h;
+                } else {
+                    height -= media_int(&field(&options, "crop_y"));
+                }
+            }
+            let rotate =
+                media_int(&field(&options, "rotate")).rem_euclid(360);
+            if rotate == 90 || rotate == 270 {
+                std::mem::swap(&mut width, &mut height);
+            }
+            let mut target_w = media_int(&field(&options, "width"));
+            let mut target_h =
+                media_int(&field(&options, "height"));
+            if target_w > 0 || target_h > 0 {
+                if target_w == 0 {
+                    target_w = if height > 0 {
+                        media_round(
+                            width as f64 * target_h as f64
+                                / height as f64,
+                        )
+                        .max(1)
+                    } else {
+                        1
+                    };
+                }
+                if target_h == 0 {
+                    target_h = if width > 0 {
+                        media_round(
+                            height as f64 * target_w as f64
+                                / width as f64,
+                        )
+                        .max(1)
+                    } else {
+                        1
+                    };
+                }
+                width = target_w;
+                height = target_h;
+            }
+            Ok(media_file_descriptor(
+                &to_text(&args[1]),
+                width,
+                height,
+                &options,
+            ))
+        }
+        "overlay_image" => {
+            if args.len() < 3 {
+                return fail(
+                    "overlay_image には対象・重ね画像・出力先が\
+                     必要です。"
+                        .to_string(),
+                );
+            }
+            let options = media_options(args, 3);
+            let (width, height) = media_source_dims(&args[0]);
+            Ok(media_file_descriptor(
+                &to_text(&args[2]),
+                width,
+                height,
+                &options,
+            ))
+        }
+        "frame_image" => {
+            if args.len() < 2 {
+                return fail(
+                    "frame_image には対象と出力先が必要です。"
+                        .to_string(),
+                );
+            }
+            let options = media_options(args, 2);
+            let (inner_w, inner_h) = media_source_dims(&args[0]);
+            let (total_w, total_h) =
+                frame_dims(inner_w, inner_h, &options)?;
+            Ok(media_file_descriptor(
+                &to_text(&args[1]),
+                total_w,
+                total_h,
+                &options,
+            ))
+        }
+        _ => fail(format!("{} に対応していません。", name)),
+    }
+}
+
 impl Vm {
     // 💡 bot宣言の文字列リストを読む
     fn bot_string_list(&self, key: &str) -> Vec<String> {
@@ -5568,10 +6491,111 @@ impl Vm {
                 )),
             ),
             ("content".to_string(), field(&action, "text")),
-            ("channel_id".to_string(), channel_id),
+            ("channel_id".to_string(), channel_id.clone()),
             ("embeds".to_string(), embeds),
             ("attachments".to_string(), attachments),
         ]);
+        if self.test_fake {
+            // 🧪 偽Discordの履歴へ載せる形にそろえる（fake.py
+            // 🧪 _sent_message。ephemeralは履歴へ入れない）
+            if matches!(channel_id, Value::Null) {
+                record.set(
+                    "channel_id",
+                    Value::Str(self.fake_channel_id.clone()),
+                );
+            }
+            record.set("author", self.fake_bot.clone());
+            record.set("deleted", Value::Bool(false));
+            record.set("reactions", Value::list(Vec::new()));
+            record.set("reaction_count", Value::Num(0.0));
+            record.set(
+                "layout",
+                action.get("layout").unwrap_or(Value::Null),
+            );
+            let poll = match action.get("poll") {
+                Some(raw_poll) if raw_poll.is_object() => {
+                    let mut answers: Vec<Value> = Vec::new();
+                    for (index, answer) in
+                        list_field(&raw_poll, "answers")
+                            .iter()
+                            .enumerate()
+                    {
+                        answers.push(Value::object(vec![
+                            (
+                                "text".to_string(),
+                                field(answer, "text"),
+                            ),
+                            (
+                                "emoji".to_string(),
+                                field(answer, "emoji"),
+                            ),
+                            ("votes".to_string(), Value::Num(0.0)),
+                            (
+                                "id".to_string(),
+                                Value::Num((index + 1) as f64),
+                            ),
+                        ]));
+                    }
+                    let mut duration = field(
+                        &raw_poll,
+                        "duration_hours",
+                    )
+                    .as_num()
+                    .unwrap_or(0.0);
+                    if duration == 0.0 {
+                        duration = 24.0;
+                    }
+                    let answer_count = answers.len() as f64;
+                    Value::object(vec![
+                        (
+                            "question".to_string(),
+                            field(&raw_poll, "question"),
+                        ),
+                        (
+                            "answers".to_string(),
+                            Value::list(answers),
+                        ),
+                        (
+                            "multiple".to_string(),
+                            Value::Bool(bool_field(
+                                &raw_poll, "multiple",
+                            )),
+                        ),
+                        (
+                            "duration_hours".to_string(),
+                            Value::Num(duration),
+                        ),
+                        (
+                            "expires_at".to_string(),
+                            Value::Str(String::new()),
+                        ),
+                        (
+                            "finalized".to_string(),
+                            Value::Bool(false),
+                        ),
+                        (
+                            "total_votes".to_string(),
+                            Value::Num(0.0),
+                        ),
+                        (
+                            "answer_count".to_string(),
+                            Value::Num(answer_count),
+                        ),
+                        (
+                            "victor".to_string(),
+                            Value::Str(String::new()),
+                        ),
+                    ])
+                }
+                _ => Value::Null,
+            };
+            record.set("poll", poll);
+            if str_field(&action, "kind") != "update"
+                && !bool_field(&action, "ephemeral")
+            {
+                self.fake_history.push(record.clone());
+            }
+        }
         if let Some(host) = self.host.clone() {
             let sent = host.borrow_mut().execute_message(self, &action)?;
             self.last_message = sent;
@@ -5634,6 +6658,9 @@ impl Vm {
                 &context,
             );
         }
+        if self.test_fake {
+            self.apply_fake_action(&name, &args, &options);
+        }
         self.actions.push(Value::object(vec![
             ("kind".to_string(), Value::Str("action".to_string())),
             ("name".to_string(), Value::Str(name)),
@@ -5644,6 +6671,291 @@ impl Vm {
             ("options".to_string(), host_summary(&options)),
         ]));
         Ok(())
+    }
+
+    // 🧪 saba test の偽状態へ操作文を反映する（fake.py と同じ範囲）
+    fn apply_fake_action(
+        &mut self,
+        name: &str,
+        args: &[Value],
+        options: &Value,
+    ) {
+        let target = |index: usize| -> Option<Value> {
+            match args.get(index) {
+                Some(value) if value.is_object() => {
+                    Some(value.clone())
+                }
+                _ => None,
+            }
+        };
+        match name {
+            "add_reaction" | "remove_reaction"
+            | "clear_reaction" => {
+                let Some(message) = target(0) else {
+                    return;
+                };
+                if args.len() < 2 {
+                    return;
+                }
+                let emoji = fake_emoji_key(&args[1]);
+                let users = match message.get("reaction_users") {
+                    Some(value) if value.is_object() => value,
+                    _ => {
+                        let value = Value::empty_object();
+                        message.set("reaction_users", value.clone());
+                        value
+                    }
+                };
+                let mut reactions =
+                    list_field(&message, "reactions");
+                let bot_id = str_field(&self.fake_bot, "id");
+                if name == "add_reaction" {
+                    if !reactions
+                        .iter()
+                        .any(|item| to_text(item) == emoji)
+                    {
+                        reactions
+                            .push(Value::Str(emoji.clone()));
+                    }
+                    let mut rows =
+                        list_field(&users, &emoji);
+                    let present = rows.iter().any(|user| {
+                        user.is_object()
+                            && str_field(user, "id") == bot_id
+                    });
+                    if !present {
+                        rows.push(self.fake_bot.clone());
+                    }
+                    users.set(&emoji, Value::list(rows));
+                } else {
+                    // 🧪 remove / clear はBot分を取り除く
+                    let kept: Vec<Value> =
+                        list_field(&users, &emoji)
+                            .into_iter()
+                            .filter(|user| {
+                                !user.is_object()
+                                    || str_field(user, "id")
+                                        != bot_id
+                            })
+                            .collect();
+                    if kept.is_empty() {
+                        reactions.retain(|item| {
+                            to_text(item) != emoji
+                        });
+                    }
+                    users.set(&emoji, Value::list(kept));
+                }
+                message.set(
+                    "reactions",
+                    Value::list(reactions),
+                );
+                let total: usize = users
+                    .entries()
+                    .iter()
+                    .map(|(_, rows)| rows.items().len())
+                    .sum();
+                message.set(
+                    "reaction_count",
+                    Value::Num(total as f64),
+                );
+            }
+            "clear_reactions" => {
+                if let Some(message) = target(0) {
+                    message.set(
+                        "reactions",
+                        Value::list(Vec::new()),
+                    );
+                    message.set(
+                        "reaction_users",
+                        Value::empty_object(),
+                    );
+                    message.set(
+                        "reaction_count",
+                        Value::Num(0.0),
+                    );
+                }
+            }
+            "end_poll" => {
+                if let Some(message) = target(0) {
+                    let poll = field(&message, "poll");
+                    if poll.is_object() {
+                        poll.set("finalized", Value::Bool(true));
+                    }
+                }
+            }
+            "edit_channel_overwrite" => {
+                let Some(channel) = target(0) else {
+                    return;
+                };
+                if args.len() < 2 {
+                    return;
+                }
+                let subject = &args[1];
+                let (target_id, target_name) =
+                    if subject.is_object() {
+                        (
+                            str_field(subject, "id"),
+                            str_field(subject, "name"),
+                        )
+                    } else {
+                        (String::new(), String::new())
+                    };
+                let mut overwrites =
+                    list_field(&channel, "overwrites");
+                let entry = match overwrites.iter().find(|item| {
+                    item.is_object()
+                        && str_field(item, "target_id")
+                            == target_id
+                }) {
+                    Some(entry) => entry.clone(),
+                    None => {
+                        let entry = Value::object(vec![
+                            (
+                                "id".to_string(),
+                                Value::Str(target_id.clone()),
+                            ),
+                            (
+                                "target_id".to_string(),
+                                Value::Str(target_id.clone()),
+                            ),
+                            (
+                                "target_name".to_string(),
+                                Value::Str(target_name),
+                            ),
+                            (
+                                "allow".to_string(),
+                                Value::list(Vec::new()),
+                            ),
+                            (
+                                "deny".to_string(),
+                                Value::list(Vec::new()),
+                            ),
+                        ]);
+                        overwrites.push(entry.clone());
+                        entry
+                    }
+                };
+                let mut allow: Vec<String> =
+                    list_field(&entry, "allow")
+                        .iter()
+                        .map(to_text)
+                        .collect();
+                let mut deny: Vec<String> =
+                    list_field(&entry, "deny")
+                        .iter()
+                        .map(to_text)
+                        .collect();
+                for item in list_field(options, "allow") {
+                    let text = to_text(&item);
+                    if !allow.contains(&text) {
+                        allow.push(text.clone());
+                    }
+                    deny.retain(|name| name != &text);
+                }
+                for item in list_field(options, "deny") {
+                    let text = to_text(&item);
+                    if !deny.contains(&text) {
+                        deny.push(text.clone());
+                    }
+                    allow.retain(|name| name != &text);
+                }
+                for item in list_field(options, "neutral") {
+                    let text = to_text(&item);
+                    allow.retain(|name| name != &text);
+                    deny.retain(|name| name != &text);
+                }
+                allow.sort();
+                deny.sort();
+                entry.set(
+                    "allow",
+                    Value::list(
+                        allow
+                            .into_iter()
+                            .map(Value::Str)
+                            .collect(),
+                    ),
+                );
+                entry.set(
+                    "deny",
+                    Value::list(
+                        deny.into_iter()
+                            .map(Value::Str)
+                            .collect(),
+                    ),
+                );
+                channel.set(
+                    "overwrites",
+                    Value::list(overwrites),
+                );
+            }
+            "sync_channel_permissions" => {
+                let Some(channel) = target(0) else {
+                    return;
+                };
+                let mut category = field(&channel, "category");
+                if !category.is_object() {
+                    category = field(&channel, "parent");
+                }
+                if category.is_object() {
+                    channel.set(
+                        "overwrites",
+                        field(&category, "overwrites")
+                            .deep_clone(),
+                    );
+                }
+            }
+            "edit_forum_tag" | "edit_channel" | "edit_role" => {
+                if let Some(record) = target(0) {
+                    for (key, value) in options.entries() {
+                        if key != "reason" {
+                            record.set(&key, value);
+                        }
+                    }
+                }
+            }
+            "set_thread_tags" | "add_thread_tags"
+            | "remove_thread_tags" => {
+                let Some(thread) = target(0) else {
+                    return;
+                };
+                if args.len() < 2 {
+                    return;
+                }
+                let mut names: Vec<Value> =
+                    if name == "set_thread_tags" {
+                        Vec::new()
+                    } else {
+                        list_field(&thread, "tag_names")
+                    };
+                for item in args[1].items() {
+                    let tag_name = if item.is_object() {
+                        str_field(&item, "name")
+                    } else {
+                        to_text(&item)
+                    };
+                    if name == "remove_thread_tags" {
+                        names.retain(|existing| {
+                            to_text(existing) != tag_name
+                        });
+                        continue;
+                    }
+                    if !names.iter().any(|existing| {
+                        to_text(existing) == tag_name
+                    }) {
+                        names.push(Value::Str(tag_name));
+                    }
+                }
+                thread.set(
+                    "tag_names",
+                    Value::list(names.clone()),
+                );
+                thread.set(
+                    "applied_tags",
+                    Value::list(names),
+                );
+            }
+            _ => {}
+        }
     }
 
     // 📌 音声操作を実行する（dry-runは記録、実接続はサイドカー委譲）
@@ -7486,6 +8798,104 @@ impl Vm {
         })
     }
 
+    // 📌 外部コマンドを実行する（dry-run / テストでは実実行しない）
+    // 🔐 bot宣言のexternal_commands許可リストだけが対象で、
+    // 🔐 実実行はホスト境界へ委譲する（Go版external.goの検証と同じ）
+    fn run_external_builtin(
+        &mut self,
+        args: &[Value],
+        context: &Value,
+    ) -> VmResult<Value> {
+        let name = args.first().map(to_text).unwrap_or_default();
+        let bot = field(&self.ir, "bot");
+        let decl = list_field(&bot, "external_commands")
+            .into_iter()
+            .find(|item| str_field(item, "name") == name);
+        let Some(decl) = decl else {
+            return fail(format!(
+                "外部コマンド {} は bot 宣言の \
+                 external_commands で許可されていません。\
+                 明示opt-inが必要です。",
+                name
+            ));
+        };
+        if let Some(raw) = args.get(1) {
+            if !matches!(raw, Value::Null) {
+                if !raw.is_list() {
+                    return fail(
+                        "run_external の2番目は引数のリストに\
+                         してください。"
+                            .to_string(),
+                    );
+                }
+                let items = raw.items();
+                if items.len() > 32 {
+                    return fail(
+                        "run_external の引数は32件までです。"
+                            .to_string(),
+                    );
+                }
+                for item in &items {
+                    if !matches!(
+                        item,
+                        Value::Str(_) | Value::Num(_)
+                    ) {
+                        return fail(
+                            "run_external の引数は文字列か数値の\
+                             リストにしてください。"
+                                .to_string(),
+                        );
+                    }
+                    let text = to_text(item);
+                    if text.chars().count() > 4000
+                        || text.contains('\0')
+                    {
+                        return fail(
+                            "run_external の引数が長すぎるか、\
+                             使えない文字が入っています。"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        }
+        let options = media_options(args, 2);
+        let input = to_text(&field(&options, "input"));
+        let mut max_input =
+            media_int(&field(&decl, "max_input_bytes"));
+        if max_input == 0 {
+            max_input = 65536;
+        }
+        if input.len() as i64 > max_input {
+            return fail(format!(
+                "run_external の入力は{}バイト以内にしてください。",
+                max_input
+            ));
+        }
+        if self.host.is_none() || self.dry_run {
+            // 💡 偽Discordと同じくdry-run / テストでは実実行しない
+            return fail(format!(
+                "外部コマンド {} は dry-run / テストでは\
+                 実行しません。偽Discordの external_stubs へ\
+                 結果を用意してください。",
+                name
+            ));
+        }
+        let host = self.host.clone().unwrap();
+        self.flush_host()?;
+        if let Some(value) =
+            host.borrow_mut()
+                .host_call(self, "run_external", args, context)?
+        {
+            return Ok(value);
+        }
+        fail(
+            "run_external はこの実行系の実接続では未対応です。\
+             Python版ではそのまま実行できます。"
+                .to_string(),
+        )
+    }
+
     // 📌 ホスト組み込みを実行する（Python版HOST_BUILTINSと同等）
     fn host_builtin(
         &mut self,
@@ -7495,6 +8905,55 @@ impl Vm {
     ) -> VmResult<Value> {
         if is_voice_builtin(name) {
             return self.voice_builtin(name, args, context);
+        }
+        // 💡 メディア生成・加工は実接続ではホスト境界へ委譲し、
+        // 💡 dry-run / テストでは決定的な記述子を返す
+        if is_media_builtin(name) {
+            if self.host.is_some() && !self.dry_run {
+                let host = self.host.clone().unwrap();
+                self.flush_host()?;
+                if let Some(value) = host
+                    .borrow_mut()
+                    .host_call(self, name, args, context)?
+                {
+                    return Ok(value);
+                }
+                return fail(format!(
+                    "{} はこの実行系の実接続では未対応です。\
+                     Python版ではそのまま実行できます。",
+                    name
+                ));
+            }
+            return media_descriptor(name, args);
+        }
+        if name == "run_external" {
+            return self.run_external_builtin(args, context);
+        }
+        if name == "emoji_mention" {
+            let Some(first) = args.first() else {
+                return Ok(Value::Str(String::new()));
+            };
+            if first.is_object() {
+                let mention = str_field(first, "mention");
+                if !mention.is_empty() {
+                    return Ok(Value::Str(mention));
+                }
+                let animated = if matches!(
+                    field(first, "animated"),
+                    Value::Bool(true)
+                ) {
+                    "a"
+                } else {
+                    ""
+                };
+                return Ok(Value::Str(format!(
+                    "<{}:{}:{}>",
+                    animated,
+                    str_field(first, "name"),
+                    str_field(first, "id")
+                )));
+            }
+            return Ok(Value::Str(to_text(first)));
         }
         if name.starts_with("env") {
             return self.env_builtin(name, args);
@@ -7633,6 +9092,26 @@ impl Vm {
                         return Ok(value);
                     }
                 }
+                if self.test_fake
+                    && name == "download_attachment"
+                    && args.len() > 1
+                {
+                    // 🧪 偽Discordでは保存先の名前で返る（fake.py
+                    // 🧪 download_attachment の LocalFile）
+                    let record =
+                        dry_attachment(name, &args[1]);
+                    record.set(
+                        "path",
+                        Value::Str(to_text(&args[1])),
+                    );
+                    if args[0].is_object() {
+                        record.set(
+                            "size",
+                            field(&args[0], "size"),
+                        );
+                    }
+                    return Ok(record);
+                }
                 let arg = args.first().cloned().unwrap_or(Value::Null);
                 return Ok(dry_attachment(name, &arg));
             }
@@ -7666,6 +9145,95 @@ impl Vm {
                 return Ok(Value::Null);
             }
             _ => {}
+        }
+        if self.test_fake && name == "list_forum_tags" {
+            if !args.is_empty() && args[0].is_object() {
+                return Ok(Value::list(
+                    field(&args[0], "available_tags").items(),
+                ));
+            }
+            return Ok(Value::list(Vec::new()));
+        }
+        if self.test_fake
+            && (name == "reaction_users"
+                || name == "list_reaction_users")
+        {
+            if args.len() >= 2 && args[0].is_object() {
+                let users = field(&args[0], "reaction_users");
+                let mut rows =
+                    list_field(&users, &fake_emoji_key(&args[1]));
+                if args.len() > 2 {
+                    if let Some(limit) = args[2].as_num() {
+                        let limit = limit as i64;
+                        if limit >= 0
+                            && (limit as usize) < rows.len()
+                        {
+                            rows.truncate(limit as usize);
+                        }
+                    }
+                }
+                return Ok(Value::list(rows));
+            }
+            return Ok(Value::list(Vec::new()));
+        }
+        if self.test_fake && name == "purge_messages" {
+            // 🧪 偽Discordの履歴から条件に合う分を消して件数を返す
+            let mut channel_id = self.fake_channel_id.clone();
+            let mut limit: i64 = 100;
+            let mut contains = String::new();
+            if !args.is_empty() && args[0].is_object() {
+                channel_id = str_field(&args[0], "id");
+            }
+            if args.len() > 1 {
+                if args[1].is_object()
+                    && !matches!(
+                        field(&args[1], "limit"),
+                        Value::Null
+                    )
+                {
+                    limit = field(&args[1], "limit")
+                        .as_num()
+                        .unwrap_or(100.0)
+                        as i64;
+                } else if !args[1].is_object() {
+                    limit =
+                        args[1].as_num().unwrap_or(100.0) as i64;
+                }
+            }
+            if args.len() > 2 && args[2].is_object() {
+                contains = str_field(&args[2], "contains");
+                if !matches!(
+                    field(&args[2], "limit"),
+                    Value::Null
+                ) {
+                    limit = field(&args[2], "limit")
+                        .as_num()
+                        .unwrap_or(100.0)
+                        as i64;
+                }
+            }
+            let mut deleted = 0i64;
+            let mut scanned = 0i64;
+            for message in self.fake_history.iter().rev() {
+                if scanned >= limit {
+                    break;
+                }
+                if str_field(message, "channel_id") != channel_id
+                    || bool_field(message, "deleted")
+                {
+                    continue;
+                }
+                scanned += 1;
+                if !contains.is_empty()
+                    && !str_field(message, "content")
+                        .contains(&contains)
+                {
+                    continue;
+                }
+                message.set("deleted", Value::Bool(true));
+                deleted += 1;
+            }
+            return Ok(Value::Num(deleted as f64));
         }
         if name.starts_with("find_") || name == "fetch_member" {
             if let Some(found) =
@@ -7712,6 +9280,40 @@ impl Vm {
             return Ok(field(context, "message"));
         }
         if name == "fetch_messages" || name == "search_messages" {
+            if self.test_fake {
+                // 🧪 偽Discordの履歴を新しい順に返す（fake.py
+                // 🧪 fetch_messages）。履歴が無ければ文脈の
+                // 🧪 メッセージ1件（従来のdry-run形）
+                let mut channel_id =
+                    self.fake_channel_id.clone();
+                let mut limit: i64 = 100;
+                if !args.is_empty() && args[0].is_object() {
+                    channel_id = str_field(&args[0], "id");
+                }
+                if args.len() > 1 {
+                    limit =
+                        args[1].as_num().unwrap_or(100.0) as i64;
+                }
+                let mut rows: Vec<Value> = Vec::new();
+                for message in self.fake_history.iter().rev() {
+                    if str_field(message, "channel_id")
+                        != channel_id
+                        || bool_field(message, "deleted")
+                    {
+                        continue;
+                    }
+                    rows.push(message.clone());
+                    if limit > 0
+                        && rows.len() as i64 >= limit
+                    {
+                        break;
+                    }
+                }
+                if rows.is_empty() {
+                    rows = vec![field(context, "message")];
+                }
+                return Ok(Value::list(rows));
+            }
             if let Some(host) = self.host.clone() {
                 self.flush_host()?;
                 if let Some(value) =
@@ -7736,6 +9338,29 @@ impl Vm {
             ));
         }
         self.host_counter += 1;
+        if self.test_fake {
+            if let Some(record) =
+                self.fake_host_record(name, args)
+            {
+                self.actions.push(Value::object(vec![
+                    (
+                        "kind".to_string(),
+                        Value::Str("host_call".to_string()),
+                    ),
+                    (
+                        "name".to_string(),
+                        Value::Str(name.to_string()),
+                    ),
+                    (
+                        "args".to_string(),
+                        host_summary(&Value::list(
+                            args.to_vec(),
+                        )),
+                    ),
+                ]));
+                return Ok(record);
+            }
+        }
         let label = args
             .last()
             .map(|value| to_text(value))
@@ -7769,6 +9394,267 @@ impl Vm {
                 )),
             ),
         ]))
+    }
+
+    // 🧪 saba test の偽レコード（fake.py の create系戻り値にそろえる）
+    // 🧪 対応しない名前はNoneで、汎用の決定的レコードへ落とす
+    fn fake_host_record(
+        &self,
+        name: &str,
+        args: &[Value],
+    ) -> Option<Value> {
+        let id = format!("dry-run-{}-{}", name, self.host_counter);
+        let text = |index: usize| -> String {
+            match args.get(index) {
+                Some(Value::Str(value)) => value.clone(),
+                _ => String::new(),
+            }
+        };
+        let options = args
+            .iter()
+            .rev()
+            .find(|value| value.is_object())
+            .cloned();
+        let pair = |key: &str, value: Value| {
+            (key.to_string(), value)
+        };
+        let str_pair = |key: &str, value: &str| {
+            (key.to_string(), Value::Str(value.to_string()))
+        };
+        match name {
+            "create_channel" => {
+                let record = Value::object(vec![
+                    str_pair("id", &id),
+                    str_pair("name", &text(0)),
+                    str_pair("type", &text(1)),
+                    str_pair("topic", ""),
+                    str_pair("mention", &format!("<#{}>", id)),
+                    pair("overwrites", Value::list(Vec::new())),
+                    pair(
+                        "available_tags",
+                        Value::list(Vec::new()),
+                    ),
+                    pair("applied_tags", Value::list(Vec::new())),
+                    pair("threads", Value::list(Vec::new())),
+                    pair("messages", Value::list(Vec::new())),
+                    pair("category", Value::Null),
+                    pair("parent", Value::Null),
+                    str_pair("category_id", ""),
+                    pair("guild", Value::Null),
+                ]);
+                if let Some(options) = options {
+                    for (key, value) in options.entries() {
+                        if key == "category" {
+                            record.set("category", value.clone());
+                            record.set("parent", value.clone());
+                            if value.is_object() {
+                                record.set(
+                                    "category_id",
+                                    Value::Str(str_field(
+                                        &value, "id",
+                                    )),
+                                );
+                            }
+                            continue;
+                        }
+                        record.set(&key, value);
+                    }
+                }
+                Some(record)
+            }
+            "create_forum_tag" => {
+                let tag = Value::object(vec![
+                    str_pair("id", &id),
+                    str_pair("name", &text(1)),
+                    str_pair("emoji", ""),
+                    pair("moderated", Value::Bool(false)),
+                    pair("deleted", Value::Bool(false)),
+                ]);
+                if let Some(options) = &options {
+                    if !matches!(
+                        field(options, "emoji"),
+                        Value::Null
+                    ) {
+                        tag.set(
+                            "emoji",
+                            Value::Str(to_text(&field(
+                                options, "emoji",
+                            ))),
+                        );
+                    }
+                    tag.set(
+                        "moderated",
+                        Value::Bool(bool_field(
+                            options,
+                            "moderated",
+                        )),
+                    );
+                }
+                if let Some(forum) = args.first() {
+                    if forum.is_object() {
+                        let mut tags = list_field(
+                            forum,
+                            "available_tags",
+                        );
+                        tags.push(tag.clone());
+                        forum.set(
+                            "available_tags",
+                            Value::list(tags),
+                        );
+                    }
+                }
+                Some(tag)
+            }
+            "create_forum_post" => {
+                let mut tag_names: Vec<Value> = Vec::new();
+                if let Some(options) = &options {
+                    for item in list_field(options, "tags") {
+                        if item.is_object() {
+                            tag_names.push(Value::Str(
+                                str_field(&item, "name"),
+                            ));
+                        } else {
+                            tag_names.push(Value::Str(
+                                to_text(&item),
+                            ));
+                        }
+                    }
+                }
+                let parent_id = match args.first() {
+                    Some(forum) if forum.is_object() => {
+                        str_field(forum, "id")
+                    }
+                    _ => String::new(),
+                };
+                Some(Value::object(vec![
+                    str_pair("id", &id),
+                    str_pair("name", &text(1)),
+                    str_pair("type", "public_thread"),
+                    str_pair("mention", &format!("<#{}>", id)),
+                    str_pair("parent_id", &parent_id),
+                    pair(
+                        "tag_names",
+                        Value::list(tag_names.clone()),
+                    ),
+                    pair(
+                        "applied_tags",
+                        Value::list(tag_names),
+                    ),
+                    pair("message_count", Value::Num(1.0)),
+                    str_pair("content", &text(2)),
+                ]))
+            }
+            "create_thread" => {
+                let thread_name = if text(1).is_empty() {
+                    text(0)
+                } else {
+                    text(1)
+                };
+                Some(Value::object(vec![
+                    str_pair("id", &id),
+                    str_pair("name", &thread_name),
+                    str_pair("type", "public_thread"),
+                    str_pair("mention", &format!("<#{}>", id)),
+                    pair("tag_names", Value::list(Vec::new())),
+                    pair(
+                        "applied_tags",
+                        Value::list(Vec::new()),
+                    ),
+                ]))
+            }
+            "create_emoji" => Some(Value::object(vec![
+                str_pair("id", &id),
+                str_pair("name", &text(0)),
+                str_pair(
+                    "mention",
+                    &format!("<:{}:{}>", text(0), id),
+                ),
+                pair("animated", Value::Bool(false)),
+                str_pair(
+                    "url",
+                    &format!(
+                        "https://cdn.discordapp.com/emojis/{}.png",
+                        id
+                    ),
+                ),
+            ])),
+            "create_sticker" => {
+                let record = Value::object(vec![
+                    str_pair("id", &id),
+                    str_pair("name", &text(0)),
+                    str_pair("description", ""),
+                    str_pair("emoji", ""),
+                    str_pair(
+                        "url",
+                        &format!(
+                            "https://cdn.discordapp.com/stickers/{}.png",
+                            id
+                        ),
+                    ),
+                ]);
+                if let Some(options) = &options {
+                    if !matches!(
+                        field(options, "description"),
+                        Value::Null
+                    ) {
+                        record.set(
+                            "description",
+                            Value::Str(to_text(&field(
+                                options,
+                                "description",
+                            ))),
+                        );
+                    }
+                    if !matches!(
+                        field(options, "emoji"),
+                        Value::Null
+                    ) {
+                        record.set(
+                            "emoji",
+                            Value::Str(to_text(&field(
+                                options, "emoji",
+                            ))),
+                        );
+                    }
+                }
+                Some(record)
+            }
+            "create_role" => Some(Value::object(vec![
+                str_pair("id", &id),
+                str_pair("name", &text(0)),
+                str_pair("mention", &format!("<@&{}>", id)),
+                str_pair("color", "#99AAB5"),
+                pair("position", Value::Num(1.0)),
+                pair("permissions", Value::list(Vec::new())),
+                pair("members", Value::list(Vec::new())),
+            ])),
+            "create_invite" => {
+                let code =
+                    format!("dry-run-{}", self.host_counter);
+                Some(Value::object(vec![
+                    str_pair("id", &id),
+                    str_pair("code", &code),
+                    str_pair(
+                        "url",
+                        &format!("https://discord.gg/{}", code),
+                    ),
+                ]))
+            }
+            "start_stage" => {
+                let channel_id = match args.first() {
+                    Some(channel) if channel.is_object() => {
+                        str_field(channel, "id")
+                    }
+                    _ => String::new(),
+                };
+                Some(Value::object(vec![
+                    str_pair("id", &id),
+                    str_pair("topic", &text(1)),
+                    str_pair("channel_id", &channel_id),
+                ]))
+            }
+            _ => None,
+        }
     }
 }
 
@@ -8035,6 +9921,19 @@ impl Vm {
         let (allow_hosts, allow_local, allow_http) =
             self.http_policy();
         validate_http_url(&url, &allow_hosts, &allow_local, allow_http)?;
+        if self.test_fake {
+            // 🧪 偽Discordのスタブ未登録応答（fake.py http_request）
+            // 🧪 dry-runの決定的200とは分ける
+            return Ok(Value::object(vec![
+                ("status".to_string(), Value::Num(404.0)),
+                ("ok".to_string(), Value::Bool(false)),
+                ("headers".to_string(), Value::empty_object()),
+                ("text".to_string(), Value::Str(String::new())),
+                ("json".to_string(), Value::Null),
+                ("url".to_string(), Value::Str(url)),
+                ("bytes".to_string(), Value::Num(0.0)),
+            ]));
+        }
         if self.dry_run || self.host.is_none() {
             self.actions.push(Value::object(vec![
                 ("kind".to_string(), Value::Str("host_call".to_string())),
@@ -8125,6 +10024,112 @@ fn index_get(target: &Value, key: &str) -> Option<Value> {
     None
 }
 
+// 💡 ワイルドカード照合（Python版fnmatchcaseと同じ意味論）
+// 💡 * は任意列、? は任意の1文字、[seq] / [!seq] は文字集合
+fn glob_match(text: &str, pattern: &str) -> bool {
+    // 💡 パターンをトークン列へ分解する
+    enum Token {
+        Star,
+        AnyOne,
+        Literal(char),
+        Class { negated: bool, ranges: Vec<(char, char)> },
+    }
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut tokens: Vec<Token> = Vec::new();
+    let mut index = 0;
+    while index < chars.len() {
+        match chars[index] {
+            '*' => {
+                tokens.push(Token::Star);
+                index += 1;
+            }
+            '?' => {
+                tokens.push(Token::AnyOne);
+                index += 1;
+            }
+            '[' => {
+                // 💡 閉じ括弧が無ければただの文字として扱う
+                let mut cursor = index + 1;
+                let negated = cursor < chars.len()
+                    && chars[cursor] == '!';
+                if negated {
+                    cursor += 1;
+                }
+                let start = cursor;
+                if cursor < chars.len() && chars[cursor] == ']' {
+                    cursor += 1;
+                }
+                while cursor < chars.len() && chars[cursor] != ']' {
+                    cursor += 1;
+                }
+                if cursor >= chars.len() {
+                    tokens.push(Token::Literal('['));
+                    index += 1;
+                    continue;
+                }
+                let inner = &chars[start..cursor];
+                let mut ranges: Vec<(char, char)> = Vec::new();
+                let mut pos = 0;
+                while pos < inner.len() {
+                    if pos + 2 < inner.len() && inner[pos + 1] == '-'
+                    {
+                        ranges.push((inner[pos], inner[pos + 2]));
+                        pos += 3;
+                    } else {
+                        ranges.push((inner[pos], inner[pos]));
+                        pos += 1;
+                    }
+                }
+                tokens.push(Token::Class { negated, ranges });
+                index = cursor + 1;
+            }
+            ch => {
+                tokens.push(Token::Literal(ch));
+                index += 1;
+            }
+        }
+    }
+    // 💡 動的計画法で照合する（* の組み合わせ爆発を避ける）
+    let target: Vec<char> = text.chars().collect();
+    let mut dp = vec![vec![false; target.len() + 1]; tokens.len() + 1];
+    dp[0][0] = true;
+    for (row, token) in tokens.iter().enumerate() {
+        for col in 0..=target.len() {
+            if !dp[row][col] {
+                continue;
+            }
+            match token {
+                Token::Star => {
+                    for next in col..=target.len() {
+                        dp[row + 1][next] = true;
+                    }
+                }
+                Token::AnyOne => {
+                    if col < target.len() {
+                        dp[row + 1][col + 1] = true;
+                    }
+                }
+                Token::Literal(ch) => {
+                    if col < target.len() && target[col] == *ch {
+                        dp[row + 1][col + 1] = true;
+                    }
+                }
+                Token::Class { negated, ranges } => {
+                    if col < target.len() {
+                        let inside = ranges.iter().any(|(low, high)| {
+                            *low <= target[col] && target[col] <= *high
+                        });
+                        if inside != *negated {
+                            dp[row + 1][col + 1] = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    dp[tokens.len()][target.len()]
+}
+
 // 💡 純粋な組み込みの本体
 // 💡 テスト等から使う純粋な組み込み（乱数は決定的に初期化する）
 #[allow(dead_code)]
@@ -8141,6 +10146,10 @@ fn pure_builtin(name: &str, args: &[Value]) -> VmResult<Option<Value>> {
         shared_store_path: None,
         buckets: Rc::new(RefCell::new(Vec::new())),
         dry_run: false,
+        test_fake: false,
+        fake_history: Vec::new(),
+        fake_channel_id: String::new(),
+        fake_bot: Value::Null,
         host: None,
         host_counter: 0,
         message_counter: 0,
@@ -8296,6 +10305,17 @@ impl Vm {
             } else {
                 Value::Str(text)
             }
+        }
+        "matches" if args.len() == 2 => {
+            // 💡 ワイルドカード照合（runtime.pyのfnmatchcaseと同じ）
+            let pattern = t(&args[1]);
+            if pattern.chars().count() > 200 {
+                return fail(
+                    "matches のパターンは200文字までです。"
+                        .to_string(),
+                );
+            }
+            Value::Bool(glob_match(&t(&args[0]), &pattern))
         }
         "count_text" if args.len() == 2 => {
             let needle = t(&args[1]);
@@ -8476,6 +10496,51 @@ impl Vm {
                 0
             };
             Value::Str(group_number(n(&args[0]), digits))
+        }
+        "replace_dict" | "apply_dictionary" if args.len() == 2 => {
+            // 💡 最長一致で置換し、置換結果は再置換しない
+            // 💡 （extras.replace_dict と同じ）
+            if !args[1].is_object() {
+                return fail(format!(
+                    "{} の引数が正しくありません。",
+                    name
+                ));
+            }
+            let mut entries: Vec<(Vec<char>, String)> = args[1]
+                .entries()
+                .into_iter()
+                .filter(|(key, _)| !key.is_empty())
+                .map(|(key, value)| {
+                    (key.chars().collect(), t(&value))
+                })
+                .collect();
+            if entries.len() > 1000 {
+                return fail(
+                    "replace_dict の辞書は1000件までです。"
+                        .to_string(),
+                );
+            }
+            // 💡 長いキーから試す（最長一致）。同じ長さは宣言順
+            entries.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+            let source: Vec<char> = t(&args[0]).chars().collect();
+            let mut out = String::new();
+            let mut index = 0;
+            while index < source.len() {
+                let matched = entries.iter().find(|(key, _)| {
+                    source[index..].starts_with(key)
+                });
+                match matched {
+                    Some((key, value)) => {
+                        out.push_str(value);
+                        index += key.len();
+                    }
+                    None => {
+                        out.push(source[index]);
+                        index += 1;
+                    }
+                }
+            }
+            Value::Str(out)
         }
         "abs_number" if args.len() == 1 => {
             Value::Num(n(&args[0]).abs())
@@ -11120,18 +13185,124 @@ fn dry_run_context() -> Value {
 }
 
 // 💡 必須オプションへdry-run用の値を入れる
+// 💡 宣言した型どおりのダミー値にする（偽Discordの
+// 💡 dummyOptionsと同じ。数値へ文字列を渡して落ちないように）
 fn dry_run_options(command: &Value, context: &Value) -> Value {
     let options = Value::empty_object();
     for option in list_field(command, "options") {
-        if bool_field(&option, "required") {
-            let value =
-                if str_field(&option, "type") == "voice_channel" {
-                    field(&field(context, "member"), "voice_channel")
-                } else {
-                    Value::Str("テスト".to_string())
-                };
-            options.set(&str_field(&option, "name"), value);
+        if !bool_field(&option, "required") {
+            continue;
         }
+        let choices = list_field(&option, "choices");
+        let value = if let Some(choice) = choices.first() {
+            field(choice, "value")
+        } else {
+            match str_field(&option, "type").as_str() {
+                "string" => {
+                    let mut text = "テスト".to_string();
+                    if let Some(minimum) =
+                        field(&option, "min_length").as_num()
+                    {
+                        while (text.chars().count() as f64) < minimum
+                        {
+                            text.push('あ');
+                        }
+                    }
+                    if let Some(maximum) =
+                        field(&option, "max_length").as_num()
+                    {
+                        text = text
+                            .chars()
+                            .take(maximum.max(0.0) as usize)
+                            .collect();
+                    }
+                    Value::Str(text)
+                }
+                "number" | "integer" => {
+                    let mut number = 1.0;
+                    if let Some(minimum) =
+                        field(&option, "minimum").as_num()
+                    {
+                        number = minimum;
+                    }
+                    if let Some(maximum) =
+                        field(&option, "maximum").as_num()
+                    {
+                        if number > maximum {
+                            number = maximum;
+                        }
+                    }
+                    if str_field(&option, "type") == "integer" {
+                        number = number.trunc();
+                    }
+                    Value::Num(number)
+                }
+                "boolean" => Value::Bool(false),
+                "channel" | "text_channel" => {
+                    field(context, "channel")
+                }
+                "voice_channel" => {
+                    field(&field(context, "member"), "voice_channel")
+                }
+                "role" => list_field(&field(context, "guild"), "roles")
+                    .into_iter()
+                    .next()
+                    .unwrap_or(Value::Null),
+                "mentionable" => {
+                    let member = field(context, "member");
+                    Value::object(vec![
+                        ("id".to_string(), field(&member, "id")),
+                        ("name".to_string(), field(&member, "name")),
+                        (
+                            "mention".to_string(),
+                            field(&member, "mention"),
+                        ),
+                        (
+                            "kind".to_string(),
+                            Value::Str("member".to_string()),
+                        ),
+                        ("target".to_string(), member),
+                    ])
+                }
+                "attachment" => {
+                    let extensions =
+                        list_field(&option, "extensions");
+                    let extension = extensions
+                        .first()
+                        .map(to_text)
+                        .filter(|ext| !ext.is_empty())
+                        .unwrap_or_else(|| "png".to_string());
+                    let mut size = 1024.0;
+                    if let Some(maximum) =
+                        field(&option, "max_size").as_num()
+                    {
+                        if size > maximum {
+                            size = maximum;
+                        }
+                    }
+                    let filename = format!("test.{}", extension);
+                    Value::object(vec![
+                        (
+                            "id".to_string(),
+                            Value::Str(
+                                "dry-run-attachment".to_string(),
+                            ),
+                        ),
+                        (
+                            "name".to_string(),
+                            Value::Str(filename.clone()),
+                        ),
+                        ("filename".to_string(), Value::Str(filename)),
+                        ("url".to_string(), Value::Str(String::new())),
+                        ("size".to_string(), Value::Num(size)),
+                        ("spoiler".to_string(), Value::Bool(false)),
+                    ])
+                }
+                // 💡 member / user は文脈のメンバーを渡す
+                _ => field(context, "member"),
+            }
+        };
+        options.set(&str_field(&option, "name"), value);
     }
     options
 }
@@ -11246,6 +13417,17 @@ fn run_dry_run(vm: &mut Vm) -> VmResult<()> {
         }
         component_context
             .set("selected", Value::Str("テスト".to_string()));
+        // 💡 選択件数・一覧・IDも偽Discordと同じ形で渡す
+        component_context
+            .set("selected_count", Value::Num(1.0));
+        component_context.set(
+            "selected_items",
+            Value::list(vec![Value::Str("テスト".to_string())]),
+        );
+        component_context.set(
+            "selected_ids",
+            Value::list(vec![Value::Str("テスト".to_string())]),
+        );
         component_context.set(
             "values",
             Value::list(vec![Value::Str("テスト".to_string())]),
@@ -11267,15 +13449,99 @@ fn run_dry_run(vm: &mut Vm) -> VmResult<()> {
         let values = Value::empty_object();
         for modal_field in list_field(&modal, "fields") {
             let name = str_field(&modal_field, "name");
-            let value = if ["capacity", "count", "number", "amount"]
+            let kind = str_field(&modal_field, "kind");
+            if kind.is_empty() || kind == "text" {
+                let value = if [
+                    "capacity", "count", "number", "amount",
+                ]
                 .iter()
                 .any(|suffix| name.ends_with(suffix))
-            {
-                "1"
-            } else {
-                "テスト"
+                {
+                    "1"
+                } else {
+                    "テスト"
+                };
+                values.set(&name, Value::Str(value.to_string()));
+                continue;
+            }
+            // 💡 選択・ファイル系は偽Discordと同じく
+            // 💡 <名前>_values の一覧と単体値の両方を渡す
+            let item = match kind.as_str() {
+                "select" => list_field(&modal_field, "options")
+                    .first()
+                    .map(|option| {
+                        field(&field(option, "value"), "value")
+                    })
+                    .filter(|value| {
+                        !matches!(value, Value::Null)
+                    })
+                    .unwrap_or_else(|| {
+                        Value::Str("テスト".to_string())
+                    }),
+                "user_select" => field(&context, "member"),
+                "role_select" => {
+                    list_field(&field(&context, "guild"), "roles")
+                        .into_iter()
+                        .next()
+                        .unwrap_or(Value::Null)
+                }
+                "channel_select" => field(&context, "channel"),
+                "mentionable_select" => {
+                    let member = field(&context, "member");
+                    Value::object(vec![
+                        ("id".to_string(), field(&member, "id")),
+                        ("name".to_string(), field(&member, "name")),
+                        (
+                            "mention".to_string(),
+                            field(&member, "mention"),
+                        ),
+                        (
+                            "kind".to_string(),
+                            Value::Str("member".to_string()),
+                        ),
+                        ("target".to_string(), member),
+                    ])
+                }
+                "file_upload" => {
+                    let extensions =
+                        list_field(&modal_field, "extensions");
+                    let extension = extensions
+                        .first()
+                        .map(to_text)
+                        .filter(|ext| !ext.is_empty())
+                        .unwrap_or_else(|| "png".to_string());
+                    let filename = format!("test.{}", extension);
+                    Value::object(vec![
+                        (
+                            "id".to_string(),
+                            Value::Str(
+                                "dry-run-attachment".to_string(),
+                            ),
+                        ),
+                        (
+                            "name".to_string(),
+                            Value::Str(filename.clone()),
+                        ),
+                        ("filename".to_string(), Value::Str(filename)),
+                        ("url".to_string(), Value::Str(String::new())),
+                        ("size".to_string(), Value::Num(1024.0)),
+                        ("spoiler".to_string(), Value::Bool(false)),
+                    ])
+                }
+                _ => Value::Str("テスト".to_string()),
             };
-            values.set(&name, Value::Str(value.to_string()));
+            let max_values = field(&modal_field, "max_values")
+                .as_num()
+                .unwrap_or(1.0);
+            values.set(
+                &format!("{}_values", name),
+                Value::list(vec![item.clone()]),
+            );
+            if max_values == 1.0 {
+                values.set(&name, item);
+            } else {
+                values.set(&name, Value::list(vec![item]));
+            }
         }
         vm.run_modal(&str_field(&modal, "id"), &values, &context)?;
     }
@@ -11922,5 +14188,219 @@ mod store_p0_tests {
         .expect("読める")
         .is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+// 📌 組み込み補完の回帰テスト
+// 🧪 メディア記述子・辞書置換・ワイルドカード・外部コマンド・
+// 🧪 dry-runダミー値がPython版・Go版とそろうこと
+#[cfg(test)]
+mod builtin_parity_tests {
+    use super::*;
+
+    // 🧪 レコード値を短く作る
+    fn record(pairs: Vec<(&str, Value)>) -> Value {
+        Value::object(
+            pairs
+                .into_iter()
+                .map(|(key, value)| (key.to_string(), value))
+                .collect(),
+        )
+    }
+
+    // 🧪 メディア記述子の寸法がPython版_media_builtinと一致すること
+    #[test]
+    fn media_descriptor_dims() {
+        let card = media_descriptor(
+            "make_image",
+            &[
+                Value::Str("generated/card.png".to_string()),
+                record(vec![
+                    ("width".into(), Value::Num(800.0)),
+                    ("height".into(), Value::Num(450.0)),
+                ]),
+            ],
+        )
+        .expect("カードを作れる");
+        assert_eq!(str_field(&card, "filename"), "card.png");
+        assert_eq!(field(&card, "width").as_num(), Some(800.0));
+        let small = media_descriptor(
+            "process_image",
+            &[
+                card,
+                Value::Str("generated/card-small.png".to_string()),
+                record(vec![("width".into(), Value::Num(400.0))]),
+            ],
+        )
+        .expect("縮小できる");
+        assert_eq!(field(&small, "height").as_num(), Some(225.0));
+        let framed = media_descriptor(
+            "frame_image",
+            &[
+                small,
+                Value::Str("generated/card-framed.png".to_string()),
+                record(vec![
+                    ("width".into(), Value::Num(400.0)),
+                    ("style".into(), Value::Str("gold".to_string())),
+                    ("shadow".into(), Value::Bool(true)),
+                    ("title".into(), Value::Str("SabaLang".to_string())),
+                ]),
+            ],
+        )
+        .expect("額縁を付けられる");
+        // 💡 Python版の計算結果は526x352
+        assert_eq!(field(&framed, "width").as_num(), Some(526.0));
+        assert_eq!(field(&framed, "height").as_num(), Some(352.0));
+        let info = media_descriptor("image_info", &[framed])
+            .expect("情報を読める");
+        assert_eq!(str_field(&info, "extension"), "png");
+        assert_eq!(
+            str_field(&info, "content_type"),
+            "image/png"
+        );
+        // 🧪 寸法の範囲外と未知のstyleは日本語エラーになること
+        let bad = media_descriptor(
+            "make_image",
+            &[
+                Value::Str("a.png".to_string()),
+                record(vec![("width".into(), Value::Num(8.0))]),
+            ],
+        );
+        assert!(matches!(bad, Err(Flow::Error { .. })));
+        let bad_style = media_descriptor(
+            "frame_image",
+            &[
+                Value::Str("a.png".to_string()),
+                Value::Str("b.png".to_string()),
+                record(vec![(
+                    "style".into(),
+                    Value::Str("rainbow".to_string()),
+                )]),
+            ],
+        );
+        assert!(matches!(bad_style, Err(Flow::Error { .. })));
+    }
+
+    // 🧪 辞書置換が最長一致で、置換結果を再置換しないこと
+    #[test]
+    fn replace_dict_longest_match() {
+        let mapping = record(vec![
+            ("ずんだもん".into(), Value::Str("ずんだ".to_string())),
+            ("ずん".into(), Value::Str("X".to_string())),
+        ]);
+        let replaced = pure_builtin(
+            "replace_dict",
+            &[
+                Value::Str("ずんだもんと四国めたん".to_string()),
+                mapping,
+            ],
+        )
+        .expect("置換できる")
+        .expect("対応している");
+        assert_eq!(to_text(&replaced), "ずんだと四国めたん");
+        let chain = record(vec![
+            ("a".into(), Value::Str("b".to_string())),
+            ("b".into(), Value::Str("c".to_string())),
+        ]);
+        let once = pure_builtin(
+            "apply_dictionary",
+            &[Value::Str("a".to_string()), chain],
+        )
+        .expect("置換できる")
+        .expect("対応している");
+        assert_eq!(to_text(&once), "b");
+    }
+
+    // 🧪 ワイルドカード照合がfnmatchcaseと同じこと
+    #[test]
+    fn matches_glob() {
+        assert!(glob_match("report-2026.txt", "report-*.txt"));
+        assert!(glob_match("abc", "a?c"));
+        assert!(glob_match("b", "[abc]"));
+        assert!(!glob_match("d", "[abc]"));
+        assert!(glob_match("d", "[!abc]"));
+        assert!(glob_match("5", "[0-9]"));
+        assert!(!glob_match("report-2026.txt", "report-*.png"));
+        assert!(glob_match("[", "["));
+        assert!(glob_match("]", "[]]"));
+    }
+
+    // 🧪 外部コマンドは許可宣言とdry-run未実行を守ること
+    #[test]
+    fn run_external_dry_run() {
+        let ir = JsonParser::parse(
+            "{\"format\":\"sabalang-ir\",\"version\":5,\
+             \"bot\":{\"name\":\"t\",\"external_commands\":[\
+             {\"name\":\"frame\",\"command\":\"/path/to/frame\",\
+             \"timeout_seconds\":10,\"max_input_bytes\":65536,\
+             \"max_output_bytes\":65536}]},\
+             \"handlers\":[],\"commands\":[],\"stores\":[],\
+             \"functions\":[]}",
+        )
+        .expect("テストIRを読める");
+        let mut vm =
+            Vm::new_with_shared(ir, None, None).expect("作れる");
+        let context = dry_run_context();
+        // 💡 許可済みでもdry-runでは実実行せずエラーになる
+        let denied = vm.host_builtin(
+            "run_external",
+            &[
+                Value::Str("frame".to_string()),
+                Value::list(vec![Value::Str("--help".to_string())]),
+            ],
+            &context,
+        );
+        match denied {
+            Err(Flow::Error { message, .. }) => {
+                assert!(message.contains("dry-run"), "{}", message);
+            }
+            _ => panic!("dry-runでは未実行エラーになるはず"),
+        }
+        // 💡 宣言に無い名前は許可エラーになる
+        let unknown = vm.host_builtin(
+            "run_external",
+            &[Value::Str("nope".to_string())],
+            &context,
+        );
+        match unknown {
+            Err(Flow::Error { message, .. }) => {
+                assert!(
+                    message.contains("許可されていません"),
+                    "{}",
+                    message
+                );
+            }
+            _ => panic!("許可エラーになるはず"),
+        }
+    }
+
+    // 🧪 dry-runの必須オプションが宣言型どおりの値になること
+    #[test]
+    fn dry_run_typed_options() {
+        let command = record(vec![(
+            "options".into(),
+            Value::list(vec![
+                record(vec![
+                    ("name".into(), Value::Str("a".to_string())),
+                    ("type".into(), Value::Str("number".to_string())),
+                    ("required".into(), Value::Bool(true)),
+                ]),
+                record(vec![
+                    ("name".into(), Value::Str("fruit".to_string())),
+                    ("type".into(), Value::Str("string".to_string())),
+                    ("required".into(), Value::Bool(true)),
+                    (
+                        "choices".into(),
+                        Value::list(vec![record(vec![(
+                            "value".into(),
+                            Value::Str("apple".to_string()),
+                        )])]),
+                    ),
+                ]),
+            ]),
+        )]);
+        let options = dry_run_options(&command, &dry_run_context());
+        assert_eq!(field(&options, "a").as_num(), Some(1.0));
+        assert_eq!(str_field(&options, "fruit"), "apple");
     }
 }

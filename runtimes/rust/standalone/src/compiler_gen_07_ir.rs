@@ -8,63 +8,74 @@ thread_local! { static G_IR_SUPPORTED_IR_VERSIONS: std::cell::RefCell<PyValue> =
 
 #[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
 pub fn fn_ir__unsupported(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
-	let v_node = PyCell::new(py_pos(pos, kw, 0, "node", py_missing()));
-	let v_label = PyCell::new(py_nil());
-	let v_line = PyCell::new(py_nil());
-	let v_names = PyCell::new(py_nil());
-	v_line.set(py_get_attr_call(v_node.get(), py_str("line"), py_int(1), true));
-	v_names.set(py_dict_of(vec![py_str("Reply"), py_str("未対応のpayload付きreply"), py_str("Send"), py_str("未対応のpayload付きsend"), py_str("Update"), py_str("未対応のpayload付きupdate"), py_str("Followup"), py_str("未対応のpayload付きfollowup"), py_str("ActionStmt"), py_str("Discord操作の文"), py_str("Call"), py_str("メソッド呼び出し")]));
-	v_label.set(py_dict_get(v_names.get(), py_get_attr(py_type_call(v_node.get()), "__name__"), py_get_attr(py_type_call(v_node.get()), "__name__")));
-	return py_call(py_class_value("SabaError"), &[py_string(["中間表現への変換はまだ対応していません: ".to_string(), py_str_of(v_label.get()), "（".to_string(), py_str_of(v_line.get()), "行目）。Python版ではそのまま実行できます。IRで使える範囲はIR.mdの「現在の対応範囲」を確認してください。".to_string()].concat()), v_line.get()], &py_kw_dict(vec![]));
+	let mut v_node: PyValue = py_pos(pos, kw, 0, "node", py_missing());
+	let mut v_label: PyValue = py_nil();
+	let mut v_line: PyValue = py_nil();
+	let mut v_names: PyValue = py_nil();
+	v_line = py_get_attr_or(v_node.clone(), "line", || py_int(1));
+	v_names = py_dict_of(vec![py_str_lit("Reply"), py_str_lit("未対応のpayload付きreply"), py_str_lit("Send"), py_str_lit("未対応のpayload付きsend"), py_str_lit("Update"), py_str_lit("未対応のpayload付きupdate"), py_str_lit("Followup"), py_str_lit("未対応のpayload付きfollowup"), py_str_lit("ActionStmt"), py_str_lit("Discord操作の文"), py_str_lit("Call"), py_str_lit("メソッド呼び出し")]);
+	v_label = py_dict_get(v_names.clone(), py_get_attr(py_type_call(v_node.clone()), "__name__"), py_get_attr(py_type_call(v_node.clone()), "__name__"));
+	return py_construct_named("SabaError", &[{
+let mut tmp2 = String::new();
+tmp2.push_str("中間表現への変換はまだ対応していません: ");
+py_push_str_of(&mut tmp2, &v_label.clone());
+tmp2.push_str("（");
+py_push_str_of(&mut tmp2, &v_line.clone());
+tmp2.push_str("行目）。Python版ではそのまま実行できます。IRで使える範囲はIR.mdの「現在の対応範囲」を確認してください。");
+py_string(tmp2)
+}, v_line.clone()], &py_nil());
 }
 
 #[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
 pub fn fn_ir__option_value(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
-	let v_value = PyCell::new(py_pos(pos, kw, 0, "value", py_missing()));
-	if py_truthy(&{ let tmp1 = py_bool(py_is(v_value.get(), py_nil())); if py_truthy(&tmp1) { tmp1 } else { py_bool(py_is_instance(v_value.get(), py_tuple_of(vec![py_type_value("str"), py_type_value("int"), py_type_value("float"), py_type_value("bool")]))) } }) {
-		return py_dict_of(vec![py_str("kind"), py_str("literal"), py_str("value"), v_value.get(), py_str("line"), py_int(1)]);
+	let mut v_value: PyValue = py_pos(pos, kw, 0, "value", py_missing());
+	if py_truthy(&{ let tmp1 = py_bool(py_is(v_value.clone(), py_nil())); if py_truthy(&tmp1) { tmp1 } else { py_bool(py_is_instance_named(v_value.clone(), &["str", "int", "float", "bool"])) } }) {
+		return py_dict_of(vec![py_str_lit("kind"), py_str_lit("literal"), py_str_lit("value"), v_value.clone(), py_str_lit("line"), py_int(1)]);
 	}
-	if py_truthy(&py_bool(py_is_instance(v_value.get(), py_tuple_of(vec![py_type_value("list"), py_type_value("tuple")])))) {
-		return py_dict_of(vec![py_str("kind"), py_str("list"), py_str("line"), py_int(1), py_str("items"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+	if py_truthy(&py_bool(py_is_instance_named(v_value.clone(), &["list", "tuple"]))) {
+		return py_dict_of(vec![py_str_lit("kind"), py_str_lit("list"), py_str_lit("line"), py_int(1), py_str_lit("items"), {
+let tmp2 = v_value.clone();
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_v = PyCell::new(py_nil());
-for tmp2 in py_iter(&v_value.get()) {
-	v_v.set(tmp2);
-	tmp1_out.push(fn_ir__option_value(py_nil(), &[v_v.get()], &py_kw_dict(vec![])));
+for tmp3 in py_iter_of(&tmp2) {
+	v_v.set(tmp3);
+	tmp1_out.push(fn_ir__option_value(py_nil(), &[v_v.get()], &py_nil()));
 }
 py_list_of(tmp1_out)
 }]);
 	}
-	if py_truthy(&py_bool(py_is_instance(v_value.get(), py_type_value("dict")))) {
-		return py_dict_of(vec![py_str("kind"), py_str("record"), py_str("line"), py_int(1), py_str("items"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+	if py_truthy(&py_bool(py_is_instance_named(v_value.clone(), &["dict"]))) {
+		return py_dict_of(vec![py_str_lit("kind"), py_str_lit("record"), py_str_lit("line"), py_int(1), py_str_lit("items"), {
+let tmp2 = py_items(v_value.clone());
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_k = PyCell::new(py_nil());
 let v_v = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_items(v_value.get())) {
-	let tmp3 = py_unpack(tmp2, 2);
-	v_k.set(tmp3[0].clone());
-	v_v.set(tmp3[1].clone());
-	tmp1_out.push(py_list_of(vec![py_string(py_str_of(v_k.get())), fn_ir__option_value(py_nil(), &[v_v.get()], &py_kw_dict(vec![]))]));
+for tmp3 in py_iter_of(&tmp2) {
+	let tmp4 = py_unpack(tmp3, 2);
+	v_k.set(tmp4[0].clone());
+	v_v.set(tmp4[1].clone());
+	tmp1_out.push(py_list_of(vec![py_to_str_value(v_k.get()), fn_ir__option_value(py_nil(), &[v_v.get()], &py_nil())]));
 }
 py_list_of(tmp1_out)
 }]);
 	}
-	return fn_ir__expr(py_nil(), &[v_value.get()], &py_kw_dict(vec![]));
+	return fn_ir__expr(py_nil(), &[v_value.clone()], &py_nil());
 }
 
 #[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
 pub fn fn_ir__options(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
-	let v_options = PyCell::new(py_pos(pos, kw, 0, "options", py_missing()));
+	let mut v_options: PyValue = py_pos(pos, kw, 0, "options", py_missing());
 	return {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+let tmp2 = py_items({ let tmp1 = v_options.clone(); if py_truthy(&tmp1) { tmp1 } else { py_dict_of(vec![]) } });
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2) * 2);
 let v_k = PyCell::new(py_nil());
 let v_v = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_items({ let tmp1 = v_options.get(); if py_truthy(&tmp1) { tmp1 } else { py_dict_of(vec![]) } })) {
-	let tmp3 = py_unpack(tmp2, 2);
-	v_k.set(tmp3[0].clone());
-	v_v.set(tmp3[1].clone());
-	tmp1_out.push(py_string(py_str_of(v_k.get())));
-	tmp1_out.push(fn_ir__option_value(py_nil(), &[v_v.get()], &py_kw_dict(vec![])));
+for tmp3 in py_iter_of(&tmp2) {
+	let tmp4 = py_unpack(tmp3, 2);
+	v_k.set(tmp4[0].clone());
+	v_v.set(tmp4[1].clone());
+	tmp1_out.push(py_to_str_value(v_k.get()));
+	tmp1_out.push(fn_ir__option_value(py_nil(), &[v_v.get()], &py_nil()));
 }
 py_dict_of(tmp1_out)
 };
@@ -72,115 +83,122 @@ py_dict_of(tmp1_out)
 
 #[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
 pub fn fn_ir__expr(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
-	let v_expr = PyCell::new(py_pos(pos, kw, 0, "expr", py_missing()));
-	let v_func = PyCell::new(py_nil());
-	if py_truthy(&py_bool(py_is_instance(v_expr.get(), py_tuple_of(vec![py_module_attr("ast_nodes", "Reply"), py_module_attr("ast_nodes", "Send"), py_module_attr("ast_nodes", "Update"), py_module_attr("ast_nodes", "Followup"), py_module_attr("ast_nodes", "EditMessage")])))) {
-		return py_dict_of(vec![py_str("kind"), py_str("message_effect"), py_str("stmt"), fn_ir__stmt(py_nil(), &[v_expr.get()], &py_kw_dict(vec![])), py_str("line"), py_get_attr(v_expr.get(), "line")]);
+	let mut v_expr: PyValue = py_pos(pos, kw, 0, "expr", py_missing());
+	let mut v_func: PyValue = py_nil();
+	if py_truthy(&py_bool(py_is_instance_named(v_expr.clone(), &["Reply", "Send", "Update", "Followup", "EditMessage"]))) {
+		return py_dict_of(vec![py_str_lit("kind"), py_str_lit("message_effect"), py_str_lit("stmt"), fn_ir__stmt(py_nil(), &[v_expr.clone()], &py_nil()), py_str_lit("line"), py_get_attr(v_expr.clone(), "line")]);
 	}
-	if py_truthy(&py_bool(py_is_instance(v_expr.get(), py_module_attr("ast_nodes", "Literal")))) {
-		return py_dict_of(vec![py_str("kind"), py_str("literal"), py_str("value"), py_get_attr(v_expr.get(), "value"), py_str("line"), py_get_attr(v_expr.get(), "line")]);
+	if py_truthy(&py_bool(py_is_instance_named(v_expr.clone(), &["Literal"]))) {
+		return py_dict_of(vec![py_str_lit("kind"), py_str_lit("literal"), py_str_lit("value"), py_get_attr(v_expr.clone(), "value"), py_str_lit("line"), py_get_attr(v_expr.clone(), "line")]);
 	}
-	if py_truthy(&py_bool(py_is_instance(v_expr.get(), py_module_attr("ast_nodes", "StringTemplate")))) {
-		return py_dict_of(vec![py_str("kind"), py_str("template"), py_str("line"), py_get_attr(v_expr.get(), "line"), py_str("parts"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+	if py_truthy(&py_bool(py_is_instance_named(v_expr.clone(), &["StringTemplate"]))) {
+		return py_dict_of(vec![py_str_lit("kind"), py_str_lit("template"), py_str_lit("line"), py_get_attr(v_expr.clone(), "line"), py_str_lit("parts"), {
+let tmp2 = py_get_attr(v_expr.clone(), "parts");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_p = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_expr.get(), "parts")) {
-	v_p.set(tmp2);
-	tmp1_out.push({ if py_truthy(&py_bool(py_is_instance(v_p.get(), py_type_value("str")))) { v_p.get() } else { fn_ir__expr(py_nil(), &[v_p.get()], &py_kw_dict(vec![])) } });
+for tmp3 in py_iter_of(&tmp2) {
+	v_p.set(tmp3);
+	tmp1_out.push({ if py_truthy(&py_bool(py_is_instance_named(v_p.get(), &["str"]))) { v_p.get() } else { fn_ir__expr(py_nil(), &[v_p.get()], &py_nil()) } });
 }
 py_list_of(tmp1_out)
 }]);
 	}
-	if py_truthy(&py_bool(py_is_instance(v_expr.get(), py_module_attr("ast_nodes", "Var")))) {
-		return py_dict_of(vec![py_str("kind"), py_str("var"), py_str("name"), py_get_attr(v_expr.get(), "name"), py_str("line"), py_get_attr(v_expr.get(), "line")]);
+	if py_truthy(&py_bool(py_is_instance_named(v_expr.clone(), &["Var"]))) {
+		return py_dict_of(vec![py_str_lit("kind"), py_str_lit("var"), py_str_lit("name"), py_get_attr(v_expr.clone(), "name"), py_str_lit("line"), py_get_attr(v_expr.clone(), "line")]);
 	}
-	if py_truthy(&py_bool(py_is_instance(v_expr.get(), py_module_attr("ast_nodes", "Property")))) {
-		return py_dict_of(vec![py_str("kind"), py_str("property"), py_str("name"), py_get_attr(v_expr.get(), "name"), py_str("target"), fn_ir__expr(py_nil(), &[py_get_attr(v_expr.get(), "target")], &py_kw_dict(vec![])), py_str("line"), py_get_attr(v_expr.get(), "line")]);
+	if py_truthy(&py_bool(py_is_instance_named(v_expr.clone(), &["Property"]))) {
+		return py_dict_of(vec![py_str_lit("kind"), py_str_lit("property"), py_str_lit("name"), py_get_attr(v_expr.clone(), "name"), py_str_lit("target"), fn_ir__expr(py_nil(), &[py_get_attr(v_expr.clone(), "target")], &py_nil()), py_str_lit("line"), py_get_attr(v_expr.clone(), "line")]);
 	}
-	if py_truthy(&py_bool(py_is_instance(v_expr.get(), py_module_attr("ast_nodes", "Unary")))) {
-		return py_dict_of(vec![py_str("kind"), py_str("unary"), py_str("op"), py_get_attr(v_expr.get(), "op"), py_str("operand"), fn_ir__expr(py_nil(), &[py_get_attr(v_expr.get(), "operand")], &py_kw_dict(vec![])), py_str("line"), py_get_attr(v_expr.get(), "line")]);
+	if py_truthy(&py_bool(py_is_instance_named(v_expr.clone(), &["Unary"]))) {
+		return py_dict_of(vec![py_str_lit("kind"), py_str_lit("unary"), py_str_lit("op"), py_get_attr(v_expr.clone(), "op"), py_str_lit("operand"), fn_ir__expr(py_nil(), &[py_get_attr(v_expr.clone(), "operand")], &py_nil()), py_str_lit("line"), py_get_attr(v_expr.clone(), "line")]);
 	}
-	if py_truthy(&py_bool(py_is_instance(v_expr.get(), py_module_attr("ast_nodes", "Binary")))) {
-		return py_dict_of(vec![py_str("kind"), py_str("binary"), py_str("op"), py_get_attr(v_expr.get(), "op"), py_str("left"), fn_ir__expr(py_nil(), &[py_get_attr(v_expr.get(), "left")], &py_kw_dict(vec![])), py_str("right"), fn_ir__expr(py_nil(), &[py_get_attr(v_expr.get(), "right")], &py_kw_dict(vec![])), py_str("line"), py_get_attr(v_expr.get(), "line")]);
+	if py_truthy(&py_bool(py_is_instance_named(v_expr.clone(), &["Binary"]))) {
+		return py_dict_of(vec![py_str_lit("kind"), py_str_lit("binary"), py_str_lit("op"), py_get_attr(v_expr.clone(), "op"), py_str_lit("left"), fn_ir__expr(py_nil(), &[py_get_attr(v_expr.clone(), "left")], &py_nil()), py_str_lit("right"), fn_ir__expr(py_nil(), &[py_get_attr(v_expr.clone(), "right")], &py_nil()), py_str_lit("line"), py_get_attr(v_expr.clone(), "line")]);
 	}
-	if py_truthy(&py_bool(py_is_instance(v_expr.get(), py_module_attr("ast_nodes", "ListLiteral")))) {
-		return py_dict_of(vec![py_str("kind"), py_str("list"), py_str("line"), py_get_attr(v_expr.get(), "line"), py_str("items"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+	if py_truthy(&py_bool(py_is_instance_named(v_expr.clone(), &["ListLiteral"]))) {
+		return py_dict_of(vec![py_str_lit("kind"), py_str_lit("list"), py_str_lit("line"), py_get_attr(v_expr.clone(), "line"), py_str_lit("items"), {
+let tmp2 = py_get_attr(v_expr.clone(), "items");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_i = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_expr.get(), "items")) {
-	v_i.set(tmp2);
-	tmp1_out.push(fn_ir__expr(py_nil(), &[v_i.get()], &py_kw_dict(vec![])));
+for tmp3 in py_iter_of(&tmp2) {
+	v_i.set(tmp3);
+	tmp1_out.push(fn_ir__expr(py_nil(), &[v_i.get()], &py_nil()));
 }
 py_list_of(tmp1_out)
 }]);
 	}
-	if py_truthy(&py_bool(py_is_instance(v_expr.get(), py_module_attr("ast_nodes", "RecordLiteral")))) {
-		return py_dict_of(vec![py_str("kind"), py_str("record"), py_str("line"), py_get_attr(v_expr.get(), "line"), py_str("items"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+	if py_truthy(&py_bool(py_is_instance_named(v_expr.clone(), &["RecordLiteral"]))) {
+		return py_dict_of(vec![py_str_lit("kind"), py_str_lit("record"), py_str_lit("line"), py_get_attr(v_expr.clone(), "line"), py_str_lit("items"), {
+let tmp2 = py_get_attr(v_expr.clone(), "items");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_k = PyCell::new(py_nil());
 let v_v = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_expr.get(), "items")) {
-	let tmp3 = py_unpack(tmp2, 2);
-	v_k.set(tmp3[0].clone());
-	v_v.set(tmp3[1].clone());
-	tmp1_out.push(py_list_of(vec![v_k.get(), fn_ir__expr(py_nil(), &[v_v.get()], &py_kw_dict(vec![]))]));
+for tmp3 in py_iter_of(&tmp2) {
+	let tmp4 = py_unpack(tmp3, 2);
+	v_k.set(tmp4[0].clone());
+	v_v.set(tmp4[1].clone());
+	tmp1_out.push(py_list_of(vec![v_k.get(), fn_ir__expr(py_nil(), &[v_v.get()], &py_nil())]));
 }
 py_list_of(tmp1_out)
 }]);
 	}
-	if py_truthy(&py_bool(py_is_instance(v_expr.get(), py_module_attr("ast_nodes", "Index")))) {
-		return py_dict_of(vec![py_str("kind"), py_str("index"), py_str("target"), fn_ir__expr(py_nil(), &[py_get_attr(v_expr.get(), "target")], &py_kw_dict(vec![])), py_str("index"), fn_ir__expr(py_nil(), &[py_get_attr(v_expr.get(), "index")], &py_kw_dict(vec![])), py_str("line"), py_get_attr(v_expr.get(), "line")]);
+	if py_truthy(&py_bool(py_is_instance_named(v_expr.clone(), &["Index"]))) {
+		return py_dict_of(vec![py_str_lit("kind"), py_str_lit("index"), py_str_lit("target"), fn_ir__expr(py_nil(), &[py_get_attr(v_expr.clone(), "target")], &py_nil()), py_str_lit("index"), fn_ir__expr(py_nil(), &[py_get_attr(v_expr.clone(), "index")], &py_nil()), py_str_lit("line"), py_get_attr(v_expr.clone(), "line")]);
 	}
-	if py_truthy(&py_bool(py_is_instance(v_expr.get(), py_module_attr("ast_nodes", "Call")))) {
-		v_func.set(py_get_attr(v_expr.get(), "func"));
-		if py_truthy(&py_bool(py_is_instance(v_func.get(), py_module_attr("ast_nodes", "Var")))) {
-			return py_dict_of(vec![py_str("kind"), py_str("call"), py_str("name"), py_get_attr(v_func.get(), "name"), py_str("args"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+	if py_truthy(&py_bool(py_is_instance_named(v_expr.clone(), &["Call"]))) {
+		v_func = py_get_attr(v_expr.clone(), "func");
+		if py_truthy(&py_bool(py_is_instance_named(v_func.clone(), &["Var"]))) {
+			return py_dict_of(vec![py_str_lit("kind"), py_str_lit("call"), py_str_lit("name"), py_get_attr(v_func.clone(), "name"), py_str_lit("args"), {
+let tmp2 = py_get_attr(v_expr.clone(), "args");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_a = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_expr.get(), "args")) {
-	v_a.set(tmp2);
-	tmp1_out.push(fn_ir__expr(py_nil(), &[v_a.get()], &py_kw_dict(vec![])));
+for tmp3 in py_iter_of(&tmp2) {
+	v_a.set(tmp3);
+	tmp1_out.push(fn_ir__expr(py_nil(), &[v_a.get()], &py_nil()));
 }
 py_list_of(tmp1_out)
-}, py_str("line"), py_get_attr(v_expr.get(), "line")]);
+}, py_str_lit("line"), py_get_attr(v_expr.clone(), "line")]);
 		}
-		if py_truthy(&py_bool(py_is_instance(v_func.get(), py_module_attr("ast_nodes", "Property")))) {
-			return py_dict_of(vec![py_str("kind"), py_str("method"), py_str("target"), fn_ir__expr(py_nil(), &[py_get_attr(v_func.get(), "target")], &py_kw_dict(vec![])), py_str("name"), py_get_attr(v_func.get(), "name"), py_str("args"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+		if py_truthy(&py_bool(py_is_instance_named(v_func.clone(), &["Property"]))) {
+			return py_dict_of(vec![py_str_lit("kind"), py_str_lit("method"), py_str_lit("target"), fn_ir__expr(py_nil(), &[py_get_attr(v_func.clone(), "target")], &py_nil()), py_str_lit("name"), py_get_attr(v_func.clone(), "name"), py_str_lit("args"), {
+let tmp2 = py_get_attr(v_expr.clone(), "args");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_a = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_expr.get(), "args")) {
-	v_a.set(tmp2);
-	tmp1_out.push(fn_ir__expr(py_nil(), &[v_a.get()], &py_kw_dict(vec![])));
+for tmp3 in py_iter_of(&tmp2) {
+	v_a.set(tmp3);
+	tmp1_out.push(fn_ir__expr(py_nil(), &[v_a.get()], &py_nil()));
 }
 py_list_of(tmp1_out)
-}, py_str("line"), py_get_attr(v_expr.get(), "line")]);
+}, py_str_lit("line"), py_get_attr(v_expr.clone(), "line")]);
 		}
 	}
-	return py_raise_value(fn_ir__unsupported(py_nil(), &[v_expr.get()], &py_kw_dict(vec![])));
+	return py_raise_value(fn_ir__unsupported(py_nil(), &[v_expr.clone()], &py_nil()));
 }
 
 #[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
 pub fn fn_ir__embed(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
-	let v_embed = PyCell::new(py_pos(pos, kw, 0, "embed", py_missing()));
-	return py_dict_of(vec![py_str("line"), py_get_attr(v_embed.get(), "line"), py_str("items"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+	let mut v_embed: PyValue = py_pos(pos, kw, 0, "embed", py_missing());
+	return py_dict_of(vec![py_str_lit("line"), py_get_attr(v_embed.clone(), "line"), py_str_lit("items"), {
+let tmp2 = py_get_attr(v_embed.clone(), "items");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_key = PyCell::new(py_nil());
 let v_line = PyCell::new(py_nil());
 let v_value = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_embed.get(), "items")) {
-	let tmp3 = py_unpack(tmp2, 3);
-	v_key.set(tmp3[0].clone());
-	v_value.set(tmp3[1].clone());
-	v_line.set(tmp3[2].clone());
-	tmp1_out.push(py_list_of(vec![v_key.get(), fn_ir__expr(py_nil(), &[v_value.get()], &py_kw_dict(vec![])), v_line.get()]));
+for tmp3 in py_iter_of(&tmp2) {
+	let tmp4 = py_unpack(tmp3, 3);
+	v_key.set(tmp4[0].clone());
+	v_value.set(tmp4[1].clone());
+	v_line.set(tmp4[2].clone());
+	tmp1_out.push(py_list_of(vec![v_key.get(), fn_ir__expr(py_nil(), &[v_value.get()], &py_nil()), v_line.get()]));
 }
 py_list_of(tmp1_out)
-}, py_str("fields"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+}, py_str_lit("fields"), {
+let tmp2 = py_get_attr(v_embed.clone(), "fields");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_f = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_embed.get(), "fields")) {
-	v_f.set(tmp2);
-	tmp1_out.push(py_dict_of(vec![py_str("name"), fn_ir__expr(py_nil(), &[py_get_attr(v_f.get(), "name")], &py_kw_dict(vec![])), py_str("value"), fn_ir__expr(py_nil(), &[py_get_attr(v_f.get(), "value")], &py_kw_dict(vec![])), py_str("inline"), py_get_attr(v_f.get(), "inline"), py_str("line"), py_get_attr(v_f.get(), "line")]));
+for tmp3 in py_iter_of(&tmp2) {
+	v_f.set(tmp3);
+	tmp1_out.push(py_dict_of(vec![py_str_lit("name"), fn_ir__expr(py_nil(), &[py_get_attr(v_f.get(), "name")], &py_nil()), py_str_lit("value"), fn_ir__expr(py_nil(), &[py_get_attr(v_f.get(), "value")], &py_nil()), py_str_lit("inline"), py_get_attr(v_f.get(), "inline"), py_str_lit("line"), py_get_attr(v_f.get(), "line")]));
 }
 py_list_of(tmp1_out)
 }]);
@@ -188,84 +206,89 @@ py_list_of(tmp1_out)
 
 #[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
 pub fn fn_ir__button(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
-	let v_button = PyCell::new(py_pos(pos, kw, 0, "button", py_missing()));
-	return py_dict_of(vec![py_str("id"), py_get_attr(v_button.get(), "id"), py_str("label"), fn_ir__expr(py_nil(), &[py_get_attr(v_button.get(), "label")], &py_kw_dict(vec![])), py_str("style"), py_get_attr(v_button.get(), "style"), py_str("url"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_button.get(), "url"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_button.get(), "url")], &py_kw_dict(vec![])) } else { py_nil() } }, py_str("emoji"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_button.get(), "emoji"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_button.get(), "emoji")], &py_kw_dict(vec![])) } else { py_nil() } }, py_str("disabled"), py_get_attr(v_button.get(), "disabled"), py_str("persistent"), py_get_attr(v_button.get(), "persistent"), py_str("line"), py_get_attr(v_button.get(), "line")]);
+	let mut v_button: PyValue = py_pos(pos, kw, 0, "button", py_missing());
+	return py_dict_of(vec![py_str_lit("id"), py_get_attr(v_button.clone(), "id"), py_str_lit("label"), fn_ir__expr(py_nil(), &[py_get_attr(v_button.clone(), "label")], &py_nil()), py_str_lit("style"), py_get_attr(v_button.clone(), "style"), py_str_lit("url"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_button.clone(), "url"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_button.clone(), "url")], &py_nil()) } else { py_nil() } }, py_str_lit("emoji"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_button.clone(), "emoji"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_button.clone(), "emoji")], &py_nil()) } else { py_nil() } }, py_str_lit("disabled"), py_get_attr(v_button.clone(), "disabled"), py_str_lit("persistent"), py_get_attr(v_button.clone(), "persistent"), py_str_lit("line"), py_get_attr(v_button.clone(), "line")]);
 }
 
 #[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
 pub fn fn_ir__select_option(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
-	let v_o = PyCell::new(py_pos(pos, kw, 0, "o", py_missing()));
-	return py_dict_of(vec![py_str("value"), fn_ir__expr(py_nil(), &[py_get_attr(v_o.get(), "value")], &py_kw_dict(vec![])), py_str("label"), fn_ir__expr(py_nil(), &[py_get_attr(v_o.get(), "label")], &py_kw_dict(vec![])), py_str("description"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_o.get(), "description"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_o.get(), "description")], &py_kw_dict(vec![])) } else { py_nil() } }, py_str("emoji"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_o.get(), "emoji"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_o.get(), "emoji")], &py_kw_dict(vec![])) } else { py_nil() } }, py_str("default"), py_get_attr(v_o.get(), "default"), py_str("line"), py_get_attr(v_o.get(), "line")]);
+	let mut v_o: PyValue = py_pos(pos, kw, 0, "o", py_missing());
+	return py_dict_of(vec![py_str_lit("value"), fn_ir__expr(py_nil(), &[py_get_attr(v_o.clone(), "value")], &py_nil()), py_str_lit("label"), fn_ir__expr(py_nil(), &[py_get_attr(v_o.clone(), "label")], &py_nil()), py_str_lit("description"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_o.clone(), "description"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_o.clone(), "description")], &py_nil()) } else { py_nil() } }, py_str_lit("emoji"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_o.clone(), "emoji"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_o.clone(), "emoji")], &py_nil()) } else { py_nil() } }, py_str_lit("default"), py_get_attr(v_o.clone(), "default"), py_str_lit("line"), py_get_attr(v_o.clone(), "line")]);
 }
 
 #[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
 pub fn fn_ir__select(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
-	let v_select = PyCell::new(py_pos(pos, kw, 0, "select", py_missing()));
-	return py_dict_of(vec![py_str("id"), py_get_attr(v_select.get(), "id"), py_str("kind"), py_get_attr(v_select.get(), "kind"), py_str("placeholder"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_select.get(), "placeholder"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_select.get(), "placeholder")], &py_kw_dict(vec![])) } else { py_nil() } }, py_str("options"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+	let mut v_select: PyValue = py_pos(pos, kw, 0, "select", py_missing());
+	return py_dict_of(vec![py_str_lit("id"), py_get_attr(v_select.clone(), "id"), py_str_lit("kind"), py_get_attr(v_select.clone(), "kind"), py_str_lit("placeholder"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_select.clone(), "placeholder"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_select.clone(), "placeholder")], &py_nil()) } else { py_nil() } }, py_str_lit("options"), {
+let tmp2 = py_get_attr(v_select.clone(), "options");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_o = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_select.get(), "options")) {
-	v_o.set(tmp2);
-	tmp1_out.push(py_dict_of(vec![py_str("value"), fn_ir__expr(py_nil(), &[py_get_attr(v_o.get(), "value")], &py_kw_dict(vec![])), py_str("label"), fn_ir__expr(py_nil(), &[py_get_attr(v_o.get(), "label")], &py_kw_dict(vec![])), py_str("description"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_o.get(), "description"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_o.get(), "description")], &py_kw_dict(vec![])) } else { py_nil() } }, py_str("emoji"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_o.get(), "emoji"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_o.get(), "emoji")], &py_kw_dict(vec![])) } else { py_nil() } }, py_str("default"), py_get_attr(v_o.get(), "default"), py_str("line"), py_get_attr(v_o.get(), "line")]));
+for tmp3 in py_iter_of(&tmp2) {
+	v_o.set(tmp3);
+	tmp1_out.push(py_dict_of(vec![py_str_lit("value"), fn_ir__expr(py_nil(), &[py_get_attr(v_o.get(), "value")], &py_nil()), py_str_lit("label"), fn_ir__expr(py_nil(), &[py_get_attr(v_o.get(), "label")], &py_nil()), py_str_lit("description"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_o.get(), "description"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_o.get(), "description")], &py_nil()) } else { py_nil() } }, py_str_lit("emoji"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_o.get(), "emoji"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_o.get(), "emoji")], &py_nil()) } else { py_nil() } }, py_str_lit("default"), py_get_attr(v_o.get(), "default"), py_str_lit("line"), py_get_attr(v_o.get(), "line")]));
 }
 py_list_of(tmp1_out)
-}, py_str("min_values"), py_get_attr(v_select.get(), "min_values"), py_str("max_values"), py_get_attr(v_select.get(), "max_values"), py_str("disabled"), py_get_attr(v_select.get(), "disabled"), py_str("persistent"), py_get_attr(v_select.get(), "persistent"), py_str("channel_types"), py_builtin("list", &[py_get_attr(v_select.get(), "channel_types")], &py_kw_dict(vec![])), py_str("default"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_select.get(), "default"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_select.get(), "default")], &py_kw_dict(vec![])) } else { py_nil() } }, py_str("line"), py_get_attr(v_select.get(), "line")]);
+}, py_str_lit("min_values"), py_get_attr(v_select.clone(), "min_values"), py_str_lit("max_values"), py_get_attr(v_select.clone(), "max_values"), py_str_lit("disabled"), py_get_attr(v_select.clone(), "disabled"), py_str_lit("persistent"), py_get_attr(v_select.clone(), "persistent"), py_str_lit("channel_types"), py_builtin("list", &[py_get_attr(v_select.clone(), "channel_types")], &py_nil()), py_str_lit("default"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_select.clone(), "default"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_select.clone(), "default")], &py_nil()) } else { py_nil() } }, py_str_lit("line"), py_get_attr(v_select.clone(), "line")]);
 }
 
 #[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
 pub fn fn_ir__layout_item(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
-	let v_item = PyCell::new(py_pos(pos, kw, 0, "item", py_missing()));
-	let v_accessory = PyCell::new(py_nil());
-	let v_accessory_ir = PyCell::new(py_nil());
-	v_accessory.set(py_get_attr(v_item.get(), "accessory"));
-	if py_truthy(&py_bool(py_is(v_accessory.get(), py_nil()))) {
-		v_accessory_ir.set(py_nil());
+	let mut v_item: PyValue = py_pos(pos, kw, 0, "item", py_missing());
+	let mut v_accessory: PyValue = py_nil();
+	let mut v_accessory_ir: PyValue = py_nil();
+	v_accessory = py_get_attr(v_item.clone(), "accessory");
+	if py_truthy(&py_bool(py_is(v_accessory.clone(), py_nil()))) {
+		v_accessory_ir = py_nil();
 	} else {
-		if py_truthy(&py_bool(py_is_instance(v_accessory.get(), py_module_attr("ast_nodes", "ButtonDecl")))) {
-			v_accessory_ir.set(py_dict_of(vec![py_str("button"), fn_ir__button(py_nil(), &[v_accessory.get()], &py_kw_dict(vec![]))]));
+		if py_truthy(&py_bool(py_is_instance_named(v_accessory.clone(), &["ButtonDecl"]))) {
+			v_accessory_ir = py_dict_of(vec![py_str_lit("button"), fn_ir__button(py_nil(), &[v_accessory.clone()], &py_nil())]);
 		} else {
-			v_accessory_ir.set(py_dict_of(vec![py_str("item"), fn_ir__layout_item(py_nil(), &[v_accessory.get()], &py_kw_dict(vec![]))]));
+			v_accessory_ir = py_dict_of(vec![py_str_lit("item"), fn_ir__layout_item(py_nil(), &[v_accessory.clone()], &py_nil())]);
 		}
 	}
-	return py_dict_of(vec![py_str("kind"), py_get_attr(v_item.get(), "kind"), py_str("line"), py_get_attr(v_item.get(), "line"), py_str("value"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_item.get(), "value"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_item.get(), "value")], &py_kw_dict(vec![])) } else { py_nil() } }, py_str("children"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+	return py_dict_of(vec![py_str_lit("kind"), py_get_attr(v_item.clone(), "kind"), py_str_lit("line"), py_get_attr(v_item.clone(), "line"), py_str_lit("value"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_item.clone(), "value"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_item.clone(), "value")], &py_nil()) } else { py_nil() } }, py_str_lit("children"), {
+let tmp2 = py_get_attr(v_item.clone(), "children");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_child = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_item.get(), "children")) {
-	v_child.set(tmp2);
-	tmp1_out.push(fn_ir__layout_item(py_nil(), &[v_child.get()], &py_kw_dict(vec![])));
+for tmp3 in py_iter_of(&tmp2) {
+	v_child.set(tmp3);
+	tmp1_out.push(fn_ir__layout_item(py_nil(), &[v_child.get()], &py_nil()));
 }
 py_list_of(tmp1_out)
-}, py_str("buttons"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+}, py_str_lit("buttons"), {
+let tmp2 = py_get_attr(v_item.clone(), "buttons");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_b = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_item.get(), "buttons")) {
-	v_b.set(tmp2);
-	tmp1_out.push(fn_ir__button(py_nil(), &[v_b.get()], &py_kw_dict(vec![])));
+for tmp3 in py_iter_of(&tmp2) {
+	v_b.set(tmp3);
+	tmp1_out.push(fn_ir__button(py_nil(), &[v_b.get()], &py_nil()));
 }
 py_list_of(tmp1_out)
-}, py_str("selects"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+}, py_str_lit("selects"), {
+let tmp2 = py_get_attr(v_item.clone(), "selects");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_sel = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_item.get(), "selects")) {
-	v_sel.set(tmp2);
-	tmp1_out.push(fn_ir__select(py_nil(), &[v_sel.get()], &py_kw_dict(vec![])));
+for tmp3 in py_iter_of(&tmp2) {
+	v_sel.set(tmp3);
+	tmp1_out.push(fn_ir__select(py_nil(), &[v_sel.get()], &py_nil()));
 }
 py_list_of(tmp1_out)
-}, py_str("accessory"), v_accessory_ir.get(), py_str("options"), fn_ir__options(py_nil(), &[py_get_attr(v_item.get(), "options")], &py_kw_dict(vec![]))]);
+}, py_str_lit("accessory"), v_accessory_ir.clone(), py_str_lit("options"), fn_ir__options(py_nil(), &[py_get_attr(v_item.clone(), "options")], &py_nil())]);
 }
 
 #[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
 pub fn fn_ir__layout(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
-	let v_layout = PyCell::new(py_pos(pos, kw, 0, "layout", py_missing()));
-	if py_truthy(&py_bool(py_is(v_layout.get(), py_nil()))) {
+	let mut v_layout: PyValue = py_pos(pos, kw, 0, "layout", py_missing());
+	if py_truthy(&py_bool(py_is(v_layout.clone(), py_nil()))) {
 		return py_nil();
 	}
-	return py_dict_of(vec![py_str("line"), py_get_attr(v_layout.get(), "line"), py_str("items"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+	return py_dict_of(vec![py_str_lit("line"), py_get_attr(v_layout.clone(), "line"), py_str_lit("items"), {
+let tmp2 = py_get_attr(v_layout.clone(), "items");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_item = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_layout.get(), "items")) {
-	v_item.set(tmp2);
-	tmp1_out.push(fn_ir__layout_item(py_nil(), &[v_item.get()], &py_kw_dict(vec![])));
+for tmp3 in py_iter_of(&tmp2) {
+	v_item.set(tmp3);
+	tmp1_out.push(fn_ir__layout_item(py_nil(), &[v_item.get()], &py_nil()));
 }
 py_list_of(tmp1_out)
 }]);
@@ -273,345 +296,371 @@ py_list_of(tmp1_out)
 
 #[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
 pub fn fn_ir__poll(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
-	let v_poll = PyCell::new(py_pos(pos, kw, 0, "poll", py_missing()));
-	if py_truthy(&py_bool(py_is(v_poll.get(), py_nil()))) {
+	let mut v_poll: PyValue = py_pos(pos, kw, 0, "poll", py_missing());
+	if py_truthy(&py_bool(py_is(v_poll.clone(), py_nil()))) {
 		return py_nil();
 	}
-	return py_dict_of(vec![py_str("question"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_poll.get(), "question"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_poll.get(), "question")], &py_kw_dict(vec![])) } else { py_nil() } }, py_str("answers"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+	return py_dict_of(vec![py_str_lit("question"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_poll.clone(), "question"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_poll.clone(), "question")], &py_nil()) } else { py_nil() } }, py_str_lit("answers"), {
+let tmp2 = py_get_attr(v_poll.clone(), "answers");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_emoji = PyCell::new(py_nil());
 let v_line = PyCell::new(py_nil());
 let v_text = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_poll.get(), "answers")) {
-	let tmp3 = py_unpack(tmp2, 3);
-	v_text.set(tmp3[0].clone());
-	v_emoji.set(tmp3[1].clone());
-	v_line.set(tmp3[2].clone());
-	tmp1_out.push(py_dict_of(vec![py_str("text"), fn_ir__expr(py_nil(), &[v_text.get()], &py_kw_dict(vec![])), py_str("emoji"), { if py_truthy(&py_bool(!py_is(v_emoji.get(), py_nil()))) { fn_ir__expr(py_nil(), &[v_emoji.get()], &py_kw_dict(vec![])) } else { py_nil() } }, py_str("line"), v_line.get()]));
+for tmp3 in py_iter_of(&tmp2) {
+	let tmp4 = py_unpack(tmp3, 3);
+	v_text.set(tmp4[0].clone());
+	v_emoji.set(tmp4[1].clone());
+	v_line.set(tmp4[2].clone());
+	tmp1_out.push(py_dict_of(vec![py_str_lit("text"), fn_ir__expr(py_nil(), &[v_text.get()], &py_nil()), py_str_lit("emoji"), { if py_truthy(&py_bool(!py_is(v_emoji.get(), py_nil()))) { fn_ir__expr(py_nil(), &[v_emoji.get()], &py_nil()) } else { py_nil() } }, py_str_lit("line"), v_line.get()]));
 }
 py_list_of(tmp1_out)
-}, py_str("duration_hours"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_poll.get(), "duration_hours"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_poll.get(), "duration_hours")], &py_kw_dict(vec![])) } else { py_nil() } }, py_str("multiple"), py_get_attr(v_poll.get(), "multiple"), py_str("line"), py_get_attr(v_poll.get(), "line")]);
+}, py_str_lit("duration_hours"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_poll.clone(), "duration_hours"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_poll.clone(), "duration_hours")], &py_nil()) } else { py_nil() } }, py_str_lit("multiple"), py_get_attr(v_poll.clone(), "multiple"), py_str_lit("line"), py_get_attr(v_poll.clone(), "line")]);
 }
 
 #[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
 pub fn fn_ir__payload(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
-	let v_stmt = PyCell::new(py_pos(pos, kw, 0, "stmt", py_missing()));
-	let v_options = PyCell::new(py_nil());
-	let v_payload = PyCell::new(py_nil());
-	v_payload.set(py_get_attr_call(v_stmt.get(), py_str("payload"), py_nil(), true));
-	v_options.set({ let tmp1 = py_get_attr_call(v_stmt.get(), py_str("options"), py_dict_of(vec![]), true); if py_truthy(&tmp1) { tmp1 } else { py_dict_of(vec![]) } });
-	if py_truthy(&{ let tmp2 = py_bool(py_is(v_payload.get(), py_nil())); if !py_truthy(&tmp2) { tmp2 } else { py_unary_op("not", v_options.get()) } }) {
+	let mut v_stmt: PyValue = py_pos(pos, kw, 0, "stmt", py_missing());
+	let mut v_options: PyValue = py_nil();
+	let mut v_payload: PyValue = py_nil();
+	v_payload = py_get_attr_or(v_stmt.clone(), "payload", || py_nil());
+	v_options = { let tmp1 = py_get_attr_or(v_stmt.clone(), "options", || py_dict_of(vec![])); if py_truthy(&tmp1) { tmp1 } else { py_dict_of(vec![]) } };
+	if py_truthy(&{ let tmp2 = py_bool(py_is(v_payload.clone(), py_nil())); if !py_truthy(&tmp2) { tmp2 } else { py_unary_op(0, v_options.clone()) } }) {
 		return py_nil();
 	}
-	if py_truthy(&py_bool(py_is(v_payload.get(), py_nil()))) {
-		return py_dict_of(vec![py_str("line"), py_get_attr(v_stmt.get(), "line"), py_str("content"), py_nil(), py_str("embeds"), py_list_of(vec![]), py_str("buttons"), py_list_of(vec![]), py_str("timeout"), py_nil(), py_str("owner_only"), py_bool(false), py_str("allow_mentions"), py_builtin("list", &[py_dict_get(v_options.get(), py_str("allow_mentions"), py_list_of(vec![]))], &py_kw_dict(vec![])), py_str("allow_targets"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+	if py_truthy(&py_bool(py_is(v_payload.clone(), py_nil()))) {
+		return py_dict_of(vec![py_str_lit("line"), py_get_attr(v_stmt.clone(), "line"), py_str_lit("content"), py_nil(), py_str_lit("embeds"), py_list_of(vec![]), py_str_lit("buttons"), py_list_of(vec![]), py_str_lit("timeout"), py_nil(), py_str_lit("owner_only"), py_bool(false), py_str_lit("allow_mentions"), py_builtin("list", &[py_dict_get_or(v_options.clone(), py_str_lit("allow_mentions"), || py_list_of(vec![]))], &py_nil()), py_str_lit("allow_targets"), {
+let tmp2 = py_dict_get_or(v_options.clone(), py_str_lit("allow_targets"), || py_list_of(vec![]));
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_t = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_dict_get(v_options.get(), py_str("allow_targets"), py_list_of(vec![]))) {
-	v_t.set(tmp2);
-	tmp1_out.push(fn_ir__expr(py_nil(), &[v_t.get()], &py_kw_dict(vec![])));
+for tmp3 in py_iter_of(&tmp2) {
+	v_t.set(tmp3);
+	tmp1_out.push(fn_ir__expr(py_nil(), &[v_t.get()], &py_nil()));
 }
 py_list_of(tmp1_out)
-}, py_str("selects"), py_list_of(vec![]), py_str("poll"), py_nil(), py_str("reference"), { if py_truthy(&py_bool(!py_is(py_dict_get(v_options.get(), py_str("reference"), py_nil()), py_nil()))) { fn_ir__expr(py_nil(), &[py_index(v_options.get(), py_str("reference"))], &py_kw_dict(vec![])) } else { py_nil() } }, py_str("stickers"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+}, py_str_lit("selects"), py_list_of(vec![]), py_str_lit("poll"), py_nil(), py_str_lit("reference"), { if py_truthy(&py_bool(!py_is(py_dict_get(v_options.clone(), py_str_lit("reference"), py_nil()), py_nil()))) { fn_ir__expr(py_nil(), &[py_index(v_options.clone(), py_str_lit("reference"))], &py_nil()) } else { py_nil() } }, py_str_lit("stickers"), {
+let tmp2 = py_dict_get_or(v_options.clone(), py_str_lit("stickers"), || py_list_of(vec![]));
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_st = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_dict_get(v_options.get(), py_str("stickers"), py_list_of(vec![]))) {
-	v_st.set(tmp2);
-	tmp1_out.push(fn_ir__expr(py_nil(), &[v_st.get()], &py_kw_dict(vec![])));
+for tmp3 in py_iter_of(&tmp2) {
+	v_st.set(tmp3);
+	tmp1_out.push(fn_ir__expr(py_nil(), &[v_st.get()], &py_nil()));
 }
 py_list_of(tmp1_out)
-}, py_str("media_urls"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+}, py_str_lit("media_urls"), {
+let tmp2 = py_dict_get_or(v_options.clone(), py_str_lit("media_urls"), || py_list_of(vec![]));
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_kind = PyCell::new(py_nil());
 let v_url = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_dict_get(v_options.get(), py_str("media_urls"), py_list_of(vec![]))) {
-	let tmp3 = py_unpack(tmp2, 2);
-	v_kind.set(tmp3[0].clone());
-	v_url.set(tmp3[1].clone());
-	tmp1_out.push(py_list_of(vec![v_kind.get(), fn_ir__expr(py_nil(), &[v_url.get()], &py_kw_dict(vec![]))]));
+for tmp3 in py_iter_of(&tmp2) {
+	let tmp4 = py_unpack(tmp3, 2);
+	v_kind.set(tmp4[0].clone());
+	v_url.set(tmp4[1].clone());
+	tmp1_out.push(py_list_of(vec![v_kind.get(), fn_ir__expr(py_nil(), &[v_url.get()], &py_nil())]));
 }
 py_list_of(tmp1_out)
-}, py_str("pages"), py_list_of(vec![]), py_str("layout"), py_nil(), py_str("silent"), py_bool(py_truthy(&py_dict_get(v_options.get(), py_str("silent"), py_bool(false)))), py_str("attachments"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+}, py_str_lit("pages"), py_list_of(vec![]), py_str_lit("layout"), py_nil(), py_str_lit("silent"), py_bool(py_truthy(&py_dict_get(v_options.clone(), py_str_lit("silent"), py_bool(false)))), py_str_lit("attachments"), {
+let tmp2 = py_dict_get_or(v_options.clone(), py_str_lit("attachments"), || py_list_of(vec![]));
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_a = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_dict_get(v_options.get(), py_str("attachments"), py_list_of(vec![]))) {
-	v_a.set(tmp2);
-	tmp1_out.push(fn_ir__expr(py_nil(), &[v_a.get()], &py_kw_dict(vec![])));
+for tmp3 in py_iter_of(&tmp2) {
+	v_a.set(tmp3);
+	tmp1_out.push(fn_ir__expr(py_nil(), &[v_a.get()], &py_nil()));
 }
 py_list_of(tmp1_out)
-}, py_str("clear_attachments"), py_bool(py_truthy(&py_dict_get(v_options.get(), py_str("clear_attachments"), py_bool(false))))]);
+}, py_str_lit("clear_attachments"), py_bool(py_truthy(&py_dict_get(v_options.clone(), py_str_lit("clear_attachments"), py_bool(false))))]);
 	}
-	return py_dict_of(vec![py_str("line"), py_get_attr(v_payload.get(), "line"), py_str("content"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_payload.get(), "content"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_payload.get(), "content")], &py_kw_dict(vec![])) } else { py_nil() } }, py_str("embeds"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+	return py_dict_of(vec![py_str_lit("line"), py_get_attr(v_payload.clone(), "line"), py_str_lit("content"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_payload.clone(), "content"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_payload.clone(), "content")], &py_nil()) } else { py_nil() } }, py_str_lit("embeds"), {
+let tmp2 = py_get_attr(v_payload.clone(), "embeds");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_e = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_payload.get(), "embeds")) {
-	v_e.set(tmp2);
-	tmp1_out.push(fn_ir__embed(py_nil(), &[v_e.get()], &py_kw_dict(vec![])));
+for tmp3 in py_iter_of(&tmp2) {
+	v_e.set(tmp3);
+	tmp1_out.push(fn_ir__embed(py_nil(), &[v_e.get()], &py_nil()));
 }
 py_list_of(tmp1_out)
-}, py_str("buttons"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+}, py_str_lit("buttons"), {
+let tmp2 = py_get_attr(v_payload.clone(), "buttons");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_b = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_payload.get(), "buttons")) {
-	v_b.set(tmp2);
-	tmp1_out.push(fn_ir__button(py_nil(), &[v_b.get()], &py_kw_dict(vec![])));
+for tmp3 in py_iter_of(&tmp2) {
+	v_b.set(tmp3);
+	tmp1_out.push(fn_ir__button(py_nil(), &[v_b.get()], &py_nil()));
 }
 py_list_of(tmp1_out)
-}, py_str("timeout"), py_get_attr(v_payload.get(), "timeout"), py_str("owner_only"), py_get_attr(v_payload.get(), "owner_only"), py_str("allow_mentions"), py_builtin("list", &[py_get_attr(v_payload.get(), "allow_mentions")], &py_kw_dict(vec![])), py_str("allow_targets"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+}, py_str_lit("timeout"), py_get_attr(v_payload.clone(), "timeout"), py_str_lit("owner_only"), py_get_attr(v_payload.clone(), "owner_only"), py_str_lit("allow_mentions"), py_builtin("list", &[py_get_attr(v_payload.clone(), "allow_mentions")], &py_nil()), py_str_lit("allow_targets"), {
+let tmp2 = py_get_attr(v_payload.clone(), "allow_targets");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_t = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_payload.get(), "allow_targets")) {
-	v_t.set(tmp2);
-	tmp1_out.push(fn_ir__expr(py_nil(), &[v_t.get()], &py_kw_dict(vec![])));
+for tmp3 in py_iter_of(&tmp2) {
+	v_t.set(tmp3);
+	tmp1_out.push(fn_ir__expr(py_nil(), &[v_t.get()], &py_nil()));
 }
 py_list_of(tmp1_out)
-}, py_str("selects"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+}, py_str_lit("selects"), {
+let tmp2 = py_get_attr(v_payload.clone(), "selects");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_sel = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_payload.get(), "selects")) {
-	v_sel.set(tmp2);
-	tmp1_out.push(fn_ir__select(py_nil(), &[v_sel.get()], &py_kw_dict(vec![])));
+for tmp3 in py_iter_of(&tmp2) {
+	v_sel.set(tmp3);
+	tmp1_out.push(fn_ir__select(py_nil(), &[v_sel.get()], &py_nil()));
 }
 py_list_of(tmp1_out)
-}, py_str("poll"), fn_ir__poll(py_nil(), &[py_get_attr(v_payload.get(), "poll")], &py_kw_dict(vec![])), py_str("reference"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_payload.get(), "reference"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_payload.get(), "reference")], &py_kw_dict(vec![])) } else { py_nil() } }, py_str("stickers"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+}, py_str_lit("poll"), fn_ir__poll(py_nil(), &[py_get_attr(v_payload.clone(), "poll")], &py_nil()), py_str_lit("reference"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_payload.clone(), "reference"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_payload.clone(), "reference")], &py_nil()) } else { py_nil() } }, py_str_lit("stickers"), {
+let tmp2 = py_get_attr(v_payload.clone(), "stickers");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_st = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_payload.get(), "stickers")) {
-	v_st.set(tmp2);
-	tmp1_out.push(fn_ir__expr(py_nil(), &[v_st.get()], &py_kw_dict(vec![])));
+for tmp3 in py_iter_of(&tmp2) {
+	v_st.set(tmp3);
+	tmp1_out.push(fn_ir__expr(py_nil(), &[v_st.get()], &py_nil()));
 }
 py_list_of(tmp1_out)
-}, py_str("media_urls"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+}, py_str_lit("media_urls"), {
+let tmp2 = py_get_attr(v_payload.clone(), "media_urls");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_kind = PyCell::new(py_nil());
 let v_url = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_payload.get(), "media_urls")) {
-	let tmp3 = py_unpack(tmp2, 2);
-	v_kind.set(tmp3[0].clone());
-	v_url.set(tmp3[1].clone());
-	tmp1_out.push(py_list_of(vec![v_kind.get(), fn_ir__expr(py_nil(), &[v_url.get()], &py_kw_dict(vec![]))]));
+for tmp3 in py_iter_of(&tmp2) {
+	let tmp4 = py_unpack(tmp3, 2);
+	v_kind.set(tmp4[0].clone());
+	v_url.set(tmp4[1].clone());
+	tmp1_out.push(py_list_of(vec![v_kind.get(), fn_ir__expr(py_nil(), &[v_url.get()], &py_nil())]));
 }
 py_list_of(tmp1_out)
-}, py_str("pages"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+}, py_str_lit("pages"), {
+let tmp2 = py_get_attr(v_payload.clone(), "pages");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_page = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_payload.get(), "pages")) {
-	v_page.set(tmp2);
-	tmp1_out.push(py_dict_of(vec![py_str("content"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_page.get(), "content"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_page.get(), "content")], &py_kw_dict(vec![])) } else { py_nil() } }, py_str("embeds"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+for tmp3 in py_iter_of(&tmp2) {
+	v_page.set(tmp3);
+	tmp1_out.push(py_dict_of(vec![py_str_lit("content"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_page.get(), "content"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_page.get(), "content")], &py_nil()) } else { py_nil() } }, py_str_lit("embeds"), {
+let tmp2 = py_get_attr(v_page.get(), "embeds");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_e = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_page.get(), "embeds")) {
-	v_e.set(tmp2);
-	tmp1_out.push(fn_ir__embed(py_nil(), &[v_e.get()], &py_kw_dict(vec![])));
+for tmp3 in py_iter_of(&tmp2) {
+	v_e.set(tmp3);
+	tmp1_out.push(fn_ir__embed(py_nil(), &[v_e.get()], &py_nil()));
 }
 py_list_of(tmp1_out)
-}, py_str("line"), py_get_attr(v_page.get(), "line")]));
+}, py_str_lit("line"), py_get_attr(v_page.get(), "line")]));
 }
 py_list_of(tmp1_out)
-}, py_str("layout"), fn_ir__layout(py_nil(), &[py_get_attr(v_payload.get(), "layout")], &py_kw_dict(vec![])), py_str("silent"), py_bool(py_truthy(&py_get_attr(v_payload.get(), "silent"))), py_str("attachments"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+}, py_str_lit("layout"), fn_ir__layout(py_nil(), &[py_get_attr(v_payload.clone(), "layout")], &py_nil()), py_str_lit("silent"), py_bool(py_truthy(&py_get_attr(v_payload.clone(), "silent"))), py_str_lit("attachments"), {
+let tmp2 = py_get_attr(v_payload.clone(), "attachments");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_a = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_payload.get(), "attachments")) {
-	v_a.set(tmp2);
-	tmp1_out.push(fn_ir__expr(py_nil(), &[v_a.get()], &py_kw_dict(vec![])));
+for tmp3 in py_iter_of(&tmp2) {
+	v_a.set(tmp3);
+	tmp1_out.push(fn_ir__expr(py_nil(), &[v_a.get()], &py_nil()));
 }
 py_list_of(tmp1_out)
-}, py_str("clear_attachments"), py_bool(py_truthy(&py_get_attr(v_payload.get(), "clear_attachments")))]);
+}, py_str_lit("clear_attachments"), py_bool(py_truthy(&py_get_attr(v_payload.clone(), "clear_attachments")))]);
 }
 
 #[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
 pub fn fn_ir__stmt(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
-	let v_stmt = PyCell::new(py_pos(pos, kw, 0, "stmt", py_missing()));
-	if py_truthy(&py_bool(py_is_instance(v_stmt.get(), py_module_attr("ast_nodes", "Reply")))) {
-		return py_dict_of(vec![py_str("op"), py_str("reply"), py_str("value"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_stmt.get(), "value"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.get(), "value")], &py_kw_dict(vec![])) } else { py_nil() } }, py_str("payload"), fn_ir__payload(py_nil(), &[v_stmt.get()], &py_kw_dict(vec![])), py_str("ephemeral"), py_get_attr(v_stmt.get(), "ephemeral"), py_str("line"), py_get_attr(v_stmt.get(), "line")]);
+	let mut v_stmt: PyValue = py_pos(pos, kw, 0, "stmt", py_missing());
+	if py_truthy(&py_bool(py_is_instance_named(v_stmt.clone(), &["Reply"]))) {
+		return py_dict_of(vec![py_str_lit("op"), py_str_lit("reply"), py_str_lit("value"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_stmt.clone(), "value"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.clone(), "value")], &py_nil()) } else { py_nil() } }, py_str_lit("payload"), fn_ir__payload(py_nil(), &[v_stmt.clone()], &py_nil()), py_str_lit("ephemeral"), py_get_attr(v_stmt.clone(), "ephemeral"), py_str_lit("line"), py_get_attr(v_stmt.clone(), "line")]);
 	}
-	if py_truthy(&py_bool(py_is_instance(v_stmt.get(), py_module_attr("ast_nodes", "Log")))) {
-		return py_dict_of(vec![py_str("op"), py_str("log"), py_str("value"), fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.get(), "value")], &py_kw_dict(vec![])), py_str("level"), py_get_attr(v_stmt.get(), "level"), py_str("line"), py_get_attr(v_stmt.get(), "line")]);
+	if py_truthy(&py_bool(py_is_instance_named(v_stmt.clone(), &["Log"]))) {
+		return py_dict_of(vec![py_str_lit("op"), py_str_lit("log"), py_str_lit("value"), fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.clone(), "value")], &py_nil()), py_str_lit("level"), py_get_attr(v_stmt.clone(), "level"), py_str_lit("line"), py_get_attr(v_stmt.clone(), "line")]);
 	}
-	if py_truthy(&py_bool(py_is_instance(v_stmt.get(), py_module_attr("ast_nodes", "If")))) {
-		return py_dict_of(vec![py_str("op"), py_str("if"), py_str("condition"), fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.get(), "condition")], &py_kw_dict(vec![])), py_str("then"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+	if py_truthy(&py_bool(py_is_instance_named(v_stmt.clone(), &["If"]))) {
+		return py_dict_of(vec![py_str_lit("op"), py_str_lit("if"), py_str_lit("condition"), fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.clone(), "condition")], &py_nil()), py_str_lit("then"), {
+let tmp2 = py_get_attr(v_stmt.clone(), "then_body");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_s = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_stmt.get(), "then_body")) {
-	v_s.set(tmp2);
-	tmp1_out.push(fn_ir__stmt(py_nil(), &[v_s.get()], &py_kw_dict(vec![])));
+for tmp3 in py_iter_of(&tmp2) {
+	v_s.set(tmp3);
+	tmp1_out.push(fn_ir__stmt(py_nil(), &[v_s.get()], &py_nil()));
 }
 py_list_of(tmp1_out)
-}, py_str("else"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+}, py_str_lit("else"), {
+let tmp2 = py_get_attr(v_stmt.clone(), "else_body");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_s = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_stmt.get(), "else_body")) {
-	v_s.set(tmp2);
-	tmp1_out.push(fn_ir__stmt(py_nil(), &[v_s.get()], &py_kw_dict(vec![])));
+for tmp3 in py_iter_of(&tmp2) {
+	v_s.set(tmp3);
+	tmp1_out.push(fn_ir__stmt(py_nil(), &[v_s.get()], &py_nil()));
 }
 py_list_of(tmp1_out)
-}, py_str("line"), py_get_attr(v_stmt.get(), "line")]);
+}, py_str_lit("line"), py_get_attr(v_stmt.clone(), "line")]);
 	}
-	if py_truthy(&py_bool(py_is_instance(v_stmt.get(), py_module_attr("ast_nodes", "Let")))) {
-		return py_dict_of(vec![py_str("op"), py_str("let"), py_str("name"), py_get_attr(v_stmt.get(), "name"), py_str("value"), fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.get(), "value")], &py_kw_dict(vec![])), py_str("line"), py_get_attr(v_stmt.get(), "line")]);
+	if py_truthy(&py_bool(py_is_instance_named(v_stmt.clone(), &["Let"]))) {
+		return py_dict_of(vec![py_str_lit("op"), py_str_lit("let"), py_str_lit("name"), py_get_attr(v_stmt.clone(), "name"), py_str_lit("value"), fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.clone(), "value")], &py_nil()), py_str_lit("line"), py_get_attr(v_stmt.clone(), "line")]);
 	}
-	if py_truthy(&{ let tmp1 = py_bool(py_is_instance(v_stmt.get(), py_module_attr("ast_nodes", "Assign"))); if !py_truthy(&tmp1) { tmp1 } else { py_bool(py_is_instance(py_get_attr(v_stmt.get(), "target"), py_module_attr("ast_nodes", "Var"))) } }) {
-		return py_dict_of(vec![py_str("op"), py_str("assign"), py_str("name"), py_get_attr(py_get_attr(v_stmt.get(), "target"), "name"), py_str("assign_op"), py_get_attr(v_stmt.get(), "op"), py_str("value"), fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.get(), "value")], &py_kw_dict(vec![])), py_str("line"), py_get_attr(v_stmt.get(), "line")]);
+	if py_truthy(&{ let tmp1 = py_bool(py_is_instance_named(v_stmt.clone(), &["Assign"])); if !py_truthy(&tmp1) { tmp1 } else { py_bool(py_is_instance_named(py_get_attr(v_stmt.clone(), "target"), &["Var"])) } }) {
+		return py_dict_of(vec![py_str_lit("op"), py_str_lit("assign"), py_str_lit("name"), py_get_attr(py_get_attr(v_stmt.clone(), "target"), "name"), py_str_lit("assign_op"), py_get_attr(v_stmt.clone(), "op"), py_str_lit("value"), fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.clone(), "value")], &py_nil()), py_str_lit("line"), py_get_attr(v_stmt.clone(), "line")]);
 	}
-	if py_truthy(&py_bool(py_is_instance(v_stmt.get(), py_module_attr("ast_nodes", "Stop")))) {
-		return py_dict_of(vec![py_str("op"), py_str("stop"), py_str("line"), py_get_attr(v_stmt.get(), "line")]);
+	if py_truthy(&py_bool(py_is_instance_named(v_stmt.clone(), &["Stop"]))) {
+		return py_dict_of(vec![py_str_lit("op"), py_str_lit("stop"), py_str_lit("line"), py_get_attr(v_stmt.clone(), "line")]);
 	}
-	if py_truthy(&py_bool(py_is_instance(v_stmt.get(), py_module_attr("ast_nodes", "Return")))) {
-		return py_dict_of(vec![py_str("op"), py_str("return"), py_str("line"), py_get_attr(v_stmt.get(), "line"), py_str("value"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_stmt.get(), "value"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.get(), "value")], &py_kw_dict(vec![])) } else { py_nil() } }]);
+	if py_truthy(&py_bool(py_is_instance_named(v_stmt.clone(), &["Return"]))) {
+		return py_dict_of(vec![py_str_lit("op"), py_str_lit("return"), py_str_lit("line"), py_get_attr(v_stmt.clone(), "line"), py_str_lit("value"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_stmt.clone(), "value"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.clone(), "value")], &py_nil()) } else { py_nil() } }]);
 	}
-	if py_truthy(&py_bool(py_is_instance(v_stmt.get(), py_module_attr("ast_nodes", "For")))) {
-		return py_dict_of(vec![py_str("op"), py_str("for"), py_str("name"), py_get_attr(v_stmt.get(), "name"), py_str("value_name"), py_get_attr(v_stmt.get(), "value_name"), py_str("iterable"), fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.get(), "iterable")], &py_kw_dict(vec![])), py_str("body"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+	if py_truthy(&py_bool(py_is_instance_named(v_stmt.clone(), &["For"]))) {
+		return py_dict_of(vec![py_str_lit("op"), py_str_lit("for"), py_str_lit("name"), py_get_attr(v_stmt.clone(), "name"), py_str_lit("value_name"), py_get_attr(v_stmt.clone(), "value_name"), py_str_lit("iterable"), fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.clone(), "iterable")], &py_nil()), py_str_lit("body"), {
+let tmp2 = py_get_attr(v_stmt.clone(), "body");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_s = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_stmt.get(), "body")) {
-	v_s.set(tmp2);
-	tmp1_out.push(fn_ir__stmt(py_nil(), &[v_s.get()], &py_kw_dict(vec![])));
+for tmp3 in py_iter_of(&tmp2) {
+	v_s.set(tmp3);
+	tmp1_out.push(fn_ir__stmt(py_nil(), &[v_s.get()], &py_nil()));
 }
 py_list_of(tmp1_out)
-}, py_str("line"), py_get_attr(v_stmt.get(), "line")]);
+}, py_str_lit("line"), py_get_attr(v_stmt.clone(), "line")]);
 	}
-	if py_truthy(&py_bool(py_is_instance(v_stmt.get(), py_module_attr("ast_nodes", "While")))) {
-		return py_dict_of(vec![py_str("op"), py_str("while"), py_str("condition"), fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.get(), "condition")], &py_kw_dict(vec![])), py_str("body"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+	if py_truthy(&py_bool(py_is_instance_named(v_stmt.clone(), &["While"]))) {
+		return py_dict_of(vec![py_str_lit("op"), py_str_lit("while"), py_str_lit("condition"), fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.clone(), "condition")], &py_nil()), py_str_lit("body"), {
+let tmp2 = py_get_attr(v_stmt.clone(), "body");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_s = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_stmt.get(), "body")) {
-	v_s.set(tmp2);
-	tmp1_out.push(fn_ir__stmt(py_nil(), &[v_s.get()], &py_kw_dict(vec![])));
+for tmp3 in py_iter_of(&tmp2) {
+	v_s.set(tmp3);
+	tmp1_out.push(fn_ir__stmt(py_nil(), &[v_s.get()], &py_nil()));
 }
 py_list_of(tmp1_out)
-}, py_str("line"), py_get_attr(v_stmt.get(), "line")]);
+}, py_str_lit("line"), py_get_attr(v_stmt.clone(), "line")]);
 	}
-	if py_truthy(&{ let tmp2 = py_bool(py_is_instance(v_stmt.get(), py_module_attr("ast_nodes", "Assign"))); if !py_truthy(&tmp2) { tmp2 } else { py_bool(py_is_instance(py_get_attr(v_stmt.get(), "target"), py_module_attr("ast_nodes", "Property"))) } }) {
-		return py_dict_of(vec![py_str("op"), py_str("assign_property"), py_str("target"), fn_ir__expr(py_nil(), &[py_get_attr(py_get_attr(v_stmt.get(), "target"), "target")], &py_kw_dict(vec![])), py_str("name"), py_get_attr(py_get_attr(v_stmt.get(), "target"), "name"), py_str("assign_op"), py_get_attr(v_stmt.get(), "op"), py_str("value"), fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.get(), "value")], &py_kw_dict(vec![])), py_str("line"), py_get_attr(v_stmt.get(), "line")]);
+	if py_truthy(&{ let tmp2 = py_bool(py_is_instance_named(v_stmt.clone(), &["Assign"])); if !py_truthy(&tmp2) { tmp2 } else { py_bool(py_is_instance_named(py_get_attr(v_stmt.clone(), "target"), &["Property"])) } }) {
+		return py_dict_of(vec![py_str_lit("op"), py_str_lit("assign_property"), py_str_lit("target"), fn_ir__expr(py_nil(), &[py_get_attr(py_get_attr(v_stmt.clone(), "target"), "target")], &py_nil()), py_str_lit("name"), py_get_attr(py_get_attr(v_stmt.clone(), "target"), "name"), py_str_lit("assign_op"), py_get_attr(v_stmt.clone(), "op"), py_str_lit("value"), fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.clone(), "value")], &py_nil()), py_str_lit("line"), py_get_attr(v_stmt.clone(), "line")]);
 	}
-	if py_truthy(&py_bool(py_is_instance(v_stmt.get(), py_module_attr("ast_nodes", "Reset")))) {
-		return py_dict_of(vec![py_str("op"), py_str("reset"), py_str("target"), fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.get(), "target")], &py_kw_dict(vec![])), py_str("line"), py_get_attr(v_stmt.get(), "line")]);
+	if py_truthy(&py_bool(py_is_instance_named(v_stmt.clone(), &["Reset"]))) {
+		return py_dict_of(vec![py_str_lit("op"), py_str_lit("reset"), py_str_lit("target"), fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.clone(), "target")], &py_nil()), py_str_lit("line"), py_get_attr(v_stmt.clone(), "line")]);
 	}
-	if py_truthy(&py_bool(py_is_instance(v_stmt.get(), py_module_attr("ast_nodes", "ShowModal")))) {
-		return py_dict_of(vec![py_str("op"), py_str("show_modal"), py_str("modal"), py_get_attr(v_stmt.get(), "modal_id"), py_str("defaults"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_stmt.get(), "defaults"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.get(), "defaults")], &py_kw_dict(vec![])) } else { py_nil() } }, py_str("line"), py_get_attr(v_stmt.get(), "line")]);
+	if py_truthy(&py_bool(py_is_instance_named(v_stmt.clone(), &["ShowModal"]))) {
+		return py_dict_of(vec![py_str_lit("op"), py_str_lit("show_modal"), py_str_lit("modal"), py_get_attr(v_stmt.clone(), "modal_id"), py_str_lit("defaults"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_stmt.clone(), "defaults"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.clone(), "defaults")], &py_nil()) } else { py_nil() } }, py_str_lit("line"), py_get_attr(v_stmt.clone(), "line")]);
 	}
-	if py_truthy(&py_bool(py_is_instance(v_stmt.get(), py_module_attr("ast_nodes", "Send")))) {
-		return py_dict_of(vec![py_str("op"), py_str("send"), py_str("channel"), fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.get(), "channel")], &py_kw_dict(vec![])), py_str("value"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_stmt.get(), "value"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.get(), "value")], &py_kw_dict(vec![])) } else { py_nil() } }, py_str("payload"), fn_ir__payload(py_nil(), &[v_stmt.get()], &py_kw_dict(vec![])), py_str("line"), py_get_attr(v_stmt.get(), "line")]);
+	if py_truthy(&py_bool(py_is_instance_named(v_stmt.clone(), &["Send"]))) {
+		return py_dict_of(vec![py_str_lit("op"), py_str_lit("send"), py_str_lit("channel"), fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.clone(), "channel")], &py_nil()), py_str_lit("value"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_stmt.clone(), "value"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.clone(), "value")], &py_nil()) } else { py_nil() } }, py_str_lit("payload"), fn_ir__payload(py_nil(), &[v_stmt.clone()], &py_nil()), py_str_lit("line"), py_get_attr(v_stmt.clone(), "line")]);
 	}
-	if py_truthy(&py_bool(py_is_instance(v_stmt.get(), py_module_attr("ast_nodes", "Update")))) {
-		return py_dict_of(vec![py_str("op"), py_str("update"), py_str("value"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_stmt.get(), "value"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.get(), "value")], &py_kw_dict(vec![])) } else { py_nil() } }, py_str("payload"), fn_ir__payload(py_nil(), &[v_stmt.get()], &py_kw_dict(vec![])), py_str("line"), py_get_attr(v_stmt.get(), "line")]);
+	if py_truthy(&py_bool(py_is_instance_named(v_stmt.clone(), &["Update"]))) {
+		return py_dict_of(vec![py_str_lit("op"), py_str_lit("update"), py_str_lit("value"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_stmt.clone(), "value"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.clone(), "value")], &py_nil()) } else { py_nil() } }, py_str_lit("payload"), fn_ir__payload(py_nil(), &[v_stmt.clone()], &py_nil()), py_str_lit("line"), py_get_attr(v_stmt.clone(), "line")]);
 	}
-	if py_truthy(&py_bool(py_is_instance(v_stmt.get(), py_module_attr("ast_nodes", "Followup")))) {
-		return py_dict_of(vec![py_str("op"), py_str("followup"), py_str("value"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_stmt.get(), "value"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.get(), "value")], &py_kw_dict(vec![])) } else { py_nil() } }, py_str("payload"), fn_ir__payload(py_nil(), &[v_stmt.get()], &py_kw_dict(vec![])), py_str("ephemeral"), py_get_attr(v_stmt.get(), "ephemeral"), py_str("line"), py_get_attr(v_stmt.get(), "line")]);
+	if py_truthy(&py_bool(py_is_instance_named(v_stmt.clone(), &["Followup"]))) {
+		return py_dict_of(vec![py_str_lit("op"), py_str_lit("followup"), py_str_lit("value"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_stmt.clone(), "value"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.clone(), "value")], &py_nil()) } else { py_nil() } }, py_str_lit("payload"), fn_ir__payload(py_nil(), &[v_stmt.clone()], &py_nil()), py_str_lit("ephemeral"), py_get_attr(v_stmt.clone(), "ephemeral"), py_str_lit("line"), py_get_attr(v_stmt.clone(), "line")]);
 	}
-	if py_truthy(&py_bool(py_is_instance(v_stmt.get(), py_module_attr("ast_nodes", "Defer")))) {
-		return py_dict_of(vec![py_str("op"), py_str("defer"), py_str("ephemeral"), py_get_attr(v_stmt.get(), "ephemeral"), py_str("thinking"), py_get_attr(v_stmt.get(), "thinking"), py_str("line"), py_get_attr(v_stmt.get(), "line")]);
+	if py_truthy(&py_bool(py_is_instance_named(v_stmt.clone(), &["Defer"]))) {
+		return py_dict_of(vec![py_str_lit("op"), py_str_lit("defer"), py_str_lit("ephemeral"), py_get_attr(v_stmt.clone(), "ephemeral"), py_str_lit("thinking"), py_get_attr(v_stmt.clone(), "thinking"), py_str_lit("line"), py_get_attr(v_stmt.clone(), "line")]);
 	}
-	if py_truthy(&py_bool(py_is_instance(v_stmt.get(), py_module_attr("ast_nodes", "DisableComponents")))) {
-		return py_dict_of(vec![py_str("op"), py_str("disable_components"), py_str("line"), py_get_attr(v_stmt.get(), "line")]);
+	if py_truthy(&py_bool(py_is_instance_named(v_stmt.clone(), &["DisableComponents"]))) {
+		return py_dict_of(vec![py_str_lit("op"), py_str_lit("disable_components"), py_str_lit("line"), py_get_attr(v_stmt.clone(), "line")]);
 	}
-	if py_truthy(&py_bool(py_is_instance(v_stmt.get(), py_module_attr("ast_nodes", "Break")))) {
-		return py_dict_of(vec![py_str("op"), py_str("break"), py_str("line"), py_get_attr(v_stmt.get(), "line")]);
+	if py_truthy(&py_bool(py_is_instance_named(v_stmt.clone(), &["Break"]))) {
+		return py_dict_of(vec![py_str_lit("op"), py_str_lit("break"), py_str_lit("line"), py_get_attr(v_stmt.clone(), "line")]);
 	}
-	if py_truthy(&py_bool(py_is_instance(v_stmt.get(), py_module_attr("ast_nodes", "Continue")))) {
-		return py_dict_of(vec![py_str("op"), py_str("continue"), py_str("line"), py_get_attr(v_stmt.get(), "line")]);
+	if py_truthy(&py_bool(py_is_instance_named(v_stmt.clone(), &["Continue"]))) {
+		return py_dict_of(vec![py_str_lit("op"), py_str_lit("continue"), py_str_lit("line"), py_get_attr(v_stmt.clone(), "line")]);
 	}
-	if py_truthy(&py_bool(py_is_instance(v_stmt.get(), py_module_attr("ast_nodes", "Try")))) {
-		return py_dict_of(vec![py_str("op"), py_str("try"), py_str("body"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+	if py_truthy(&py_bool(py_is_instance_named(v_stmt.clone(), &["Try"]))) {
+		return py_dict_of(vec![py_str_lit("op"), py_str_lit("try"), py_str_lit("body"), {
+let tmp2 = py_get_attr(v_stmt.clone(), "body");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_s = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_stmt.get(), "body")) {
-	v_s.set(tmp2);
-	tmp1_out.push(fn_ir__stmt(py_nil(), &[v_s.get()], &py_kw_dict(vec![])));
+for tmp3 in py_iter_of(&tmp2) {
+	v_s.set(tmp3);
+	tmp1_out.push(fn_ir__stmt(py_nil(), &[v_s.get()], &py_nil()));
 }
 py_list_of(tmp1_out)
-}, py_str("catch_name"), py_get_attr(v_stmt.get(), "catch_name"), py_str("catch_body"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+}, py_str_lit("catch_name"), py_get_attr(v_stmt.clone(), "catch_name"), py_str_lit("catch_body"), {
+let tmp2 = py_get_attr(v_stmt.clone(), "catch_body");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_s = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_stmt.get(), "catch_body")) {
-	v_s.set(tmp2);
-	tmp1_out.push(fn_ir__stmt(py_nil(), &[v_s.get()], &py_kw_dict(vec![])));
+for tmp3 in py_iter_of(&tmp2) {
+	v_s.set(tmp3);
+	tmp1_out.push(fn_ir__stmt(py_nil(), &[v_s.get()], &py_nil()));
 }
 py_list_of(tmp1_out)
-}, py_str("finally_body"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+}, py_str_lit("finally_body"), {
+let tmp2 = py_get_attr(v_stmt.clone(), "finally_body");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_s = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_stmt.get(), "finally_body")) {
-	v_s.set(tmp2);
-	tmp1_out.push(fn_ir__stmt(py_nil(), &[v_s.get()], &py_kw_dict(vec![])));
+for tmp3 in py_iter_of(&tmp2) {
+	v_s.set(tmp3);
+	tmp1_out.push(fn_ir__stmt(py_nil(), &[v_s.get()], &py_nil()));
 }
 py_list_of(tmp1_out)
-}, py_str("has_catch"), py_get_attr(v_stmt.get(), "has_catch"), py_str("line"), py_get_attr(v_stmt.get(), "line")]);
+}, py_str_lit("has_catch"), py_get_attr(v_stmt.clone(), "has_catch"), py_str_lit("line"), py_get_attr(v_stmt.clone(), "line")]);
 	}
-	if py_truthy(&py_bool(py_is_instance(v_stmt.get(), py_module_attr("ast_nodes", "Throw")))) {
-		return py_dict_of(vec![py_str("op"), py_str("throw"), py_str("value"), fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.get(), "value")], &py_kw_dict(vec![])), py_str("line"), py_get_attr(v_stmt.get(), "line")]);
+	if py_truthy(&py_bool(py_is_instance_named(v_stmt.clone(), &["Throw"]))) {
+		return py_dict_of(vec![py_str_lit("op"), py_str_lit("throw"), py_str_lit("value"), fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.clone(), "value")], &py_nil()), py_str_lit("line"), py_get_attr(v_stmt.clone(), "line")]);
 	}
-	if py_truthy(&py_bool(py_is_instance(v_stmt.get(), py_module_attr("ast_nodes", "Remind")))) {
-		return py_dict_of(vec![py_str("op"), py_str("remind"), py_str("name"), py_get_attr(v_stmt.get(), "name"), py_str("args"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+	if py_truthy(&py_bool(py_is_instance_named(v_stmt.clone(), &["Remind"]))) {
+		return py_dict_of(vec![py_str_lit("op"), py_str_lit("remind"), py_str_lit("name"), py_get_attr(v_stmt.clone(), "name"), py_str_lit("args"), {
+let tmp2 = py_get_attr(v_stmt.clone(), "args");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_a = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_stmt.get(), "args")) {
-	v_a.set(tmp2);
-	tmp1_out.push(fn_ir__expr(py_nil(), &[v_a.get()], &py_kw_dict(vec![])));
+for tmp3 in py_iter_of(&tmp2) {
+	v_a.set(tmp3);
+	tmp1_out.push(fn_ir__expr(py_nil(), &[v_a.get()], &py_nil()));
 }
 py_list_of(tmp1_out)
-}, py_str("delay_seconds"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_stmt.get(), "delay_seconds"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.get(), "delay_seconds")], &py_kw_dict(vec![])) } else { py_nil() } }, py_str("at_text"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_stmt.get(), "at_text"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.get(), "at_text")], &py_kw_dict(vec![])) } else { py_nil() } }, py_str("line"), py_get_attr(v_stmt.get(), "line")]);
+}, py_str_lit("delay_seconds"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_stmt.clone(), "delay_seconds"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.clone(), "delay_seconds")], &py_nil()) } else { py_nil() } }, py_str_lit("at_text"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_stmt.clone(), "at_text"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.clone(), "at_text")], &py_nil()) } else { py_nil() } }, py_str_lit("line"), py_get_attr(v_stmt.clone(), "line")]);
 	}
-	if py_truthy(&{ let tmp3 = py_bool(py_is_instance(v_stmt.get(), py_module_attr("ast_nodes", "Assign"))); if !py_truthy(&tmp3) { tmp3 } else { py_bool(py_is_instance(py_get_attr(v_stmt.get(), "target"), py_module_attr("ast_nodes", "Index"))) } }) {
-		return py_dict_of(vec![py_str("op"), py_str("assign_index"), py_str("target"), fn_ir__expr(py_nil(), &[py_get_attr(py_get_attr(v_stmt.get(), "target"), "target")], &py_kw_dict(vec![])), py_str("index"), fn_ir__expr(py_nil(), &[py_get_attr(py_get_attr(v_stmt.get(), "target"), "index")], &py_kw_dict(vec![])), py_str("assign_op"), py_get_attr(v_stmt.get(), "op"), py_str("value"), fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.get(), "value")], &py_kw_dict(vec![])), py_str("line"), py_get_attr(v_stmt.get(), "line")]);
+	if py_truthy(&{ let tmp3 = py_bool(py_is_instance_named(v_stmt.clone(), &["Assign"])); if !py_truthy(&tmp3) { tmp3 } else { py_bool(py_is_instance_named(py_get_attr(v_stmt.clone(), "target"), &["Index"])) } }) {
+		return py_dict_of(vec![py_str_lit("op"), py_str_lit("assign_index"), py_str_lit("target"), fn_ir__expr(py_nil(), &[py_get_attr(py_get_attr(v_stmt.clone(), "target"), "target")], &py_nil()), py_str_lit("index"), fn_ir__expr(py_nil(), &[py_get_attr(py_get_attr(v_stmt.clone(), "target"), "index")], &py_nil()), py_str_lit("assign_op"), py_get_attr(v_stmt.clone(), "op"), py_str_lit("value"), fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.clone(), "value")], &py_nil()), py_str_lit("line"), py_get_attr(v_stmt.clone(), "line")]);
 	}
-	if py_truthy(&py_bool(py_is_instance(v_stmt.get(), py_module_attr("ast_nodes", "EditMessage")))) {
-		return py_dict_of(vec![py_str("op"), py_str("edit_message"), py_str("target"), fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.get(), "target")], &py_kw_dict(vec![])), py_str("value"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_stmt.get(), "value"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.get(), "value")], &py_kw_dict(vec![])) } else { py_nil() } }, py_str("payload"), fn_ir__payload(py_nil(), &[v_stmt.get()], &py_kw_dict(vec![])), py_str("line"), py_get_attr(v_stmt.get(), "line")]);
+	if py_truthy(&py_bool(py_is_instance_named(v_stmt.clone(), &["EditMessage"]))) {
+		return py_dict_of(vec![py_str_lit("op"), py_str_lit("edit_message"), py_str_lit("target"), fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.clone(), "target")], &py_nil()), py_str_lit("value"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_stmt.clone(), "value"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.clone(), "value")], &py_nil()) } else { py_nil() } }, py_str_lit("payload"), fn_ir__payload(py_nil(), &[v_stmt.clone()], &py_nil()), py_str_lit("line"), py_get_attr(v_stmt.clone(), "line")]);
 	}
-	if py_truthy(&py_bool(py_is_instance(v_stmt.get(), py_module_attr("ast_nodes", "Typing")))) {
-		return py_dict_of(vec![py_str("op"), py_str("typing"), py_str("channel"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_stmt.get(), "channel"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.get(), "channel")], &py_kw_dict(vec![])) } else { py_nil() } }, py_str("line"), py_get_attr(v_stmt.get(), "line")]);
+	if py_truthy(&py_bool(py_is_instance_named(v_stmt.clone(), &["Typing"]))) {
+		return py_dict_of(vec![py_str_lit("op"), py_str_lit("typing"), py_str_lit("channel"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_stmt.clone(), "channel"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.clone(), "channel")], &py_nil()) } else { py_nil() } }, py_str_lit("line"), py_get_attr(v_stmt.clone(), "line")]);
 	}
-	if py_truthy(&py_bool(py_is_instance(v_stmt.get(), py_module_attr("ast_nodes", "ActionStmt")))) {
-		return py_dict_of(vec![py_str("op"), py_str("action"), py_str("name"), py_get_attr(v_stmt.get(), "kind"), py_str("args"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+	if py_truthy(&py_bool(py_is_instance_named(v_stmt.clone(), &["ActionStmt"]))) {
+		return py_dict_of(vec![py_str_lit("op"), py_str_lit("action"), py_str_lit("name"), py_get_attr(v_stmt.clone(), "kind"), py_str_lit("args"), {
+let tmp2 = py_get_attr(v_stmt.clone(), "args");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_a = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_stmt.get(), "args")) {
-	v_a.set(tmp2);
-	tmp1_out.push(fn_ir__expr(py_nil(), &[v_a.get()], &py_kw_dict(vec![])));
+for tmp3 in py_iter_of(&tmp2) {
+	v_a.set(tmp3);
+	tmp1_out.push(fn_ir__expr(py_nil(), &[v_a.get()], &py_nil()));
 }
 py_list_of(tmp1_out)
-}, py_str("options"), fn_ir__options(py_nil(), &[py_get_attr(v_stmt.get(), "options")], &py_kw_dict(vec![])), py_str("payload"), { if py_truthy(&py_bool(!py_is(py_get_attr_call(v_stmt.get(), py_str("payload"), py_nil(), true), py_nil()))) { fn_ir__payload(py_nil(), &[v_stmt.get()], &py_kw_dict(vec![])) } else { py_nil() } }, py_str("line"), py_get_attr(v_stmt.get(), "line")]);
+}, py_str_lit("options"), fn_ir__options(py_nil(), &[py_get_attr(v_stmt.clone(), "options")], &py_nil()), py_str_lit("payload"), { if py_truthy(&py_bool(!py_is(py_get_attr_or(v_stmt.clone(), "payload", || py_nil()), py_nil()))) { fn_ir__payload(py_nil(), &[v_stmt.clone()], &py_nil()) } else { py_nil() } }, py_str_lit("line"), py_get_attr(v_stmt.clone(), "line")]);
 	}
-	if py_truthy(&py_bool(py_is_instance(v_stmt.get(), py_module_attr("ast_nodes", "PurgeMessages")))) {
-		return py_dict_of(vec![py_str("op"), py_str("action"), py_str("name"), py_str("purge_messages"), py_str("args"), py_list_of(vec![fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.get(), "channel")], &py_kw_dict(vec![]))]), py_str("options"), fn_ir__options(py_nil(), &[py_get_attr(v_stmt.get(), "options")], &py_kw_dict(vec![])), py_str("payload"), py_nil(), py_str("line"), py_get_attr(v_stmt.get(), "line")]);
+	if py_truthy(&py_bool(py_is_instance_named(v_stmt.clone(), &["PurgeMessages"]))) {
+		return py_dict_of(vec![py_str_lit("op"), py_str_lit("action"), py_str_lit("name"), py_str_lit("purge_messages"), py_str_lit("args"), py_list_of(vec![fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.clone(), "channel")], &py_nil())]), py_str_lit("options"), fn_ir__options(py_nil(), &[py_get_attr(v_stmt.clone(), "options")], &py_nil()), py_str_lit("payload"), py_nil(), py_str_lit("line"), py_get_attr(v_stmt.clone(), "line")]);
 	}
-	if py_truthy(&py_bool(py_is_instance(v_stmt.get(), py_module_attr("ast_nodes", "ExprStmt")))) {
-		return py_dict_of(vec![py_str("op"), py_str("expr"), py_str("value"), fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.get(), "value")], &py_kw_dict(vec![])), py_str("line"), py_get_attr(v_stmt.get(), "line")]);
+	if py_truthy(&py_bool(py_is_instance_named(v_stmt.clone(), &["ExprStmt"]))) {
+		return py_dict_of(vec![py_str_lit("op"), py_str_lit("expr"), py_str_lit("value"), fn_ir__expr(py_nil(), &[py_get_attr(v_stmt.clone(), "value")], &py_nil()), py_str_lit("line"), py_get_attr(v_stmt.clone(), "line")]);
 	}
-	return py_raise_value(fn_ir__unsupported(py_nil(), &[v_stmt.get()], &py_kw_dict(vec![])));
+	return py_raise_value(fn_ir__unsupported(py_nil(), &[v_stmt.clone()], &py_nil()));
 }
 
 #[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
 pub fn fn_ir__option(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
-	let v_o = PyCell::new(py_pos(pos, kw, 0, "o", py_missing()));
-	return py_dict_of(vec![py_str("name"), py_get_attr(v_o.get(), "name"), py_str("type"), py_get_attr(v_o.get(), "type_name"), py_str("description"), py_get_attr(v_o.get(), "description"), py_str("required"), py_get_attr(v_o.get(), "required"), py_str("default"), { if py_truthy(&py_get_attr(v_o.get(), "has_default")) { py_get_attr(v_o.get(), "default") } else { py_nil() } }, py_str("has_default"), py_get_attr(v_o.get(), "has_default"), py_str("minimum"), py_get_attr(v_o.get(), "minimum"), py_str("maximum"), py_get_attr(v_o.get(), "maximum"), py_str("min_length"), py_get_attr(v_o.get(), "min_length"), py_str("max_length"), py_get_attr(v_o.get(), "max_length"), py_str("choices"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+	let mut v_o: PyValue = py_pos(pos, kw, 0, "o", py_missing());
+	return py_dict_of(vec![py_str_lit("name"), py_get_attr(v_o.clone(), "name"), py_str_lit("type"), py_get_attr(v_o.clone(), "type_name"), py_str_lit("description"), py_get_attr(v_o.clone(), "description"), py_str_lit("required"), py_get_attr(v_o.clone(), "required"), py_str_lit("default"), { if py_truthy(&py_get_attr(v_o.clone(), "has_default")) { py_get_attr(v_o.clone(), "default") } else { py_nil() } }, py_str_lit("has_default"), py_get_attr(v_o.clone(), "has_default"), py_str_lit("minimum"), py_get_attr(v_o.clone(), "minimum"), py_str_lit("maximum"), py_get_attr(v_o.clone(), "maximum"), py_str_lit("min_length"), py_get_attr(v_o.clone(), "min_length"), py_str_lit("max_length"), py_get_attr(v_o.clone(), "max_length"), py_str_lit("choices"), {
+let tmp2 = py_get_attr(v_o.clone(), "choices");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_c = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_o.get(), "choices")) {
-	v_c.set(tmp2);
-	tmp1_out.push(py_dict_of(vec![py_str("name"), py_get_attr(v_c.get(), "name"), py_str("value"), py_get_attr(v_c.get(), "value")]));
+for tmp3 in py_iter_of(&tmp2) {
+	v_c.set(tmp3);
+	tmp1_out.push(py_dict_of(vec![py_str_lit("name"), py_get_attr(v_c.get(), "name"), py_str_lit("value"), py_get_attr(v_c.get(), "value")]));
 }
 py_list_of(tmp1_out)
-}, py_str("autocomplete"), py_get_attr(v_o.get(), "autocomplete"), py_str("max_size"), py_get_attr(v_o.get(), "max_size"), py_str("extensions"), py_builtin("list", &[py_get_attr(v_o.get(), "extensions")], &py_kw_dict(vec![])), py_str("name_localizations"), py_builtin("dict", &[py_get_attr(v_o.get(), "name_localizations")], &py_kw_dict(vec![])), py_str("description_localizations"), py_builtin("dict", &[py_get_attr(v_o.get(), "description_localizations")], &py_kw_dict(vec![]))]);
+}, py_str_lit("autocomplete"), py_get_attr(v_o.clone(), "autocomplete"), py_str_lit("max_size"), py_get_attr(v_o.clone(), "max_size"), py_str_lit("extensions"), py_builtin("list", &[py_get_attr(v_o.clone(), "extensions")], &py_nil()), py_str_lit("name_localizations"), py_builtin("dict", &[py_get_attr(v_o.clone(), "name_localizations")], &py_nil()), py_str_lit("description_localizations"), py_builtin("dict", &[py_get_attr(v_o.clone(), "description_localizations")], &py_nil())]);
 }
 
 #[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
 pub fn fn_ir__command(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
-	let v_cmd = PyCell::new(py_pos(pos, kw, 0, "cmd", py_missing()));
-	return py_dict_of(vec![py_str("name"), py_get_attr(v_cmd.get(), "name"), py_str("path"), { if py_truthy(&py_get_attr(v_cmd.get(), "path")) { py_builtin("list", &[py_get_attr(v_cmd.get(), "path")], &py_kw_dict(vec![])) } else { py_list_of(vec![py_get_attr(v_cmd.get(), "name")]) } }, py_str("description"), py_get_attr(v_cmd.get(), "description"), py_str("line"), py_get_attr(v_cmd.get(), "line"), py_str("permissions"), py_builtin("list", &[py_get_attr(v_cmd.get(), "permissions")], &py_kw_dict(vec![])), py_str("bot_permissions"), py_builtin("list", &[py_get_attr(v_cmd.get(), "bot_permissions")], &py_kw_dict(vec![])), py_str("bot_owner_only"), py_get_attr(v_cmd.get(), "bot_owner_only"), py_str("guild_only"), py_get_attr(v_cmd.get(), "guild_only"), py_str("kind"), py_get_attr(v_cmd.get(), "kind"), py_str("aliases"), py_builtin("list", &[py_get_attr(v_cmd.get(), "aliases")], &py_kw_dict(vec![])), py_str("prefix"), py_get_attr(v_cmd.get(), "prefix"), py_str("contexts"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_cmd.get(), "contexts"), py_nil()))) { py_builtin("list", &[py_get_attr(v_cmd.get(), "contexts")], &py_kw_dict(vec![])) } else { py_nil() } }, py_str("installs"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_cmd.get(), "installs"), py_nil()))) { py_builtin("list", &[py_get_attr(v_cmd.get(), "installs")], &py_kw_dict(vec![])) } else { py_nil() } }, py_str("guild_ids"), py_builtin("list", &[py_get_attr(v_cmd.get(), "guild_ids")], &py_kw_dict(vec![])), py_str("cooldown_seconds"), py_get_attr(v_cmd.get(), "cooldown_seconds"), py_str("cooldown_scope"), py_get_attr(v_cmd.get(), "cooldown_scope"), py_str("cooldown_rate"), py_get_attr(v_cmd.get(), "cooldown_rate"), py_str("name_localizations"), py_builtin("dict", &[py_get_attr(v_cmd.get(), "name_localizations")], &py_kw_dict(vec![])), py_str("description_localizations"), py_builtin("dict", &[py_get_attr(v_cmd.get(), "description_localizations")], &py_kw_dict(vec![])), py_str("channel_ids"), py_builtin("list", &[py_get_attr(v_cmd.get(), "channel_ids")], &py_kw_dict(vec![])), py_str("channel_env"), py_get_attr(v_cmd.get(), "channel_env"), py_str("options"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+	let mut v_cmd: PyValue = py_pos(pos, kw, 0, "cmd", py_missing());
+	return py_dict_of(vec![py_str_lit("name"), py_get_attr(v_cmd.clone(), "name"), py_str_lit("path"), { if py_truthy(&py_get_attr(v_cmd.clone(), "path")) { py_builtin("list", &[py_get_attr(v_cmd.clone(), "path")], &py_nil()) } else { py_list_of(vec![py_get_attr(v_cmd.clone(), "name")]) } }, py_str_lit("description"), py_get_attr(v_cmd.clone(), "description"), py_str_lit("line"), py_get_attr(v_cmd.clone(), "line"), py_str_lit("permissions"), py_builtin("list", &[py_get_attr(v_cmd.clone(), "permissions")], &py_nil()), py_str_lit("bot_permissions"), py_builtin("list", &[py_get_attr(v_cmd.clone(), "bot_permissions")], &py_nil()), py_str_lit("bot_owner_only"), py_get_attr(v_cmd.clone(), "bot_owner_only"), py_str_lit("guild_only"), py_get_attr(v_cmd.clone(), "guild_only"), py_str_lit("kind"), py_get_attr(v_cmd.clone(), "kind"), py_str_lit("aliases"), py_builtin("list", &[py_get_attr(v_cmd.clone(), "aliases")], &py_nil()), py_str_lit("prefix"), py_get_attr(v_cmd.clone(), "prefix"), py_str_lit("contexts"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_cmd.clone(), "contexts"), py_nil()))) { py_builtin("list", &[py_get_attr(v_cmd.clone(), "contexts")], &py_nil()) } else { py_nil() } }, py_str_lit("installs"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_cmd.clone(), "installs"), py_nil()))) { py_builtin("list", &[py_get_attr(v_cmd.clone(), "installs")], &py_nil()) } else { py_nil() } }, py_str_lit("guild_ids"), py_builtin("list", &[py_get_attr(v_cmd.clone(), "guild_ids")], &py_nil()), py_str_lit("cooldown_seconds"), py_get_attr(v_cmd.clone(), "cooldown_seconds"), py_str_lit("cooldown_scope"), py_get_attr(v_cmd.clone(), "cooldown_scope"), py_str_lit("cooldown_rate"), py_get_attr(v_cmd.clone(), "cooldown_rate"), py_str_lit("name_localizations"), py_builtin("dict", &[py_get_attr(v_cmd.clone(), "name_localizations")], &py_nil()), py_str_lit("description_localizations"), py_builtin("dict", &[py_get_attr(v_cmd.clone(), "description_localizations")], &py_nil()), py_str_lit("channel_ids"), py_builtin("list", &[py_get_attr(v_cmd.clone(), "channel_ids")], &py_nil()), py_str_lit("channel_env"), py_get_attr(v_cmd.clone(), "channel_env"), py_str_lit("options"), {
+let tmp2 = py_get_attr(v_cmd.clone(), "options");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_o = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_cmd.get(), "options")) {
-	v_o.set(tmp2);
-	tmp1_out.push(fn_ir__option(py_nil(), &[v_o.get()], &py_kw_dict(vec![])));
+for tmp3 in py_iter_of(&tmp2) {
+	v_o.set(tmp3);
+	tmp1_out.push(fn_ir__option(py_nil(), &[v_o.get()], &py_nil()));
 }
 py_list_of(tmp1_out)
-}, py_str("body"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+}, py_str_lit("body"), {
+let tmp2 = py_get_attr(v_cmd.clone(), "body");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_s = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_cmd.get(), "body")) {
-	v_s.set(tmp2);
-	tmp1_out.push(fn_ir__stmt(py_nil(), &[v_s.get()], &py_kw_dict(vec![])));
+for tmp3 in py_iter_of(&tmp2) {
+	v_s.set(tmp3);
+	tmp1_out.push(fn_ir__stmt(py_nil(), &[v_s.get()], &py_nil()));
 }
 py_list_of(tmp1_out)
 }]);
@@ -619,21 +668,23 @@ py_list_of(tmp1_out)
 
 #[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
 pub fn fn_ir__group(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
-	let v_group = PyCell::new(py_pos(pos, kw, 0, "group", py_missing()));
-	return py_dict_of(vec![py_str("name"), py_get_attr(v_group.get(), "name"), py_str("path"), { if py_truthy(&py_get_attr(v_group.get(), "path")) { py_builtin("list", &[py_get_attr(v_group.get(), "path")], &py_kw_dict(vec![])) } else { py_list_of(vec![py_get_attr(v_group.get(), "name")]) } }, py_str("description"), py_get_attr(v_group.get(), "description"), py_str("line"), py_get_attr(v_group.get(), "line"), py_str("permissions"), py_builtin("list", &[py_get_attr(v_group.get(), "permissions")], &py_kw_dict(vec![])), py_str("bot_permissions"), py_builtin("list", &[py_get_attr(v_group.get(), "bot_permissions")], &py_kw_dict(vec![])), py_str("bot_owner_only"), py_get_attr(v_group.get(), "bot_owner_only"), py_str("guild_only"), py_get_attr(v_group.get(), "guild_only"), py_str("contexts"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_group.get(), "contexts"), py_nil()))) { py_builtin("list", &[py_get_attr(v_group.get(), "contexts")], &py_kw_dict(vec![])) } else { py_nil() } }, py_str("installs"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_group.get(), "installs"), py_nil()))) { py_builtin("list", &[py_get_attr(v_group.get(), "installs")], &py_kw_dict(vec![])) } else { py_nil() } }, py_str("guild_ids"), py_builtin("list", &[py_get_attr(v_group.get(), "guild_ids")], &py_kw_dict(vec![])), py_str("channel_ids"), py_builtin("list", &[py_get_attr(v_group.get(), "channel_ids")], &py_kw_dict(vec![])), py_str("channel_env"), py_get_attr(v_group.get(), "channel_env"), py_str("cooldown_seconds"), py_get_attr(v_group.get(), "cooldown_seconds"), py_str("cooldown_scope"), py_get_attr(v_group.get(), "cooldown_scope"), py_str("cooldown_rate"), py_get_attr(v_group.get(), "cooldown_rate"), py_str("commands"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+	let mut v_group: PyValue = py_pos(pos, kw, 0, "group", py_missing());
+	return py_dict_of(vec![py_str_lit("name"), py_get_attr(v_group.clone(), "name"), py_str_lit("path"), { if py_truthy(&py_get_attr(v_group.clone(), "path")) { py_builtin("list", &[py_get_attr(v_group.clone(), "path")], &py_nil()) } else { py_list_of(vec![py_get_attr(v_group.clone(), "name")]) } }, py_str_lit("description"), py_get_attr(v_group.clone(), "description"), py_str_lit("line"), py_get_attr(v_group.clone(), "line"), py_str_lit("permissions"), py_builtin("list", &[py_get_attr(v_group.clone(), "permissions")], &py_nil()), py_str_lit("bot_permissions"), py_builtin("list", &[py_get_attr(v_group.clone(), "bot_permissions")], &py_nil()), py_str_lit("bot_owner_only"), py_get_attr(v_group.clone(), "bot_owner_only"), py_str_lit("guild_only"), py_get_attr(v_group.clone(), "guild_only"), py_str_lit("contexts"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_group.clone(), "contexts"), py_nil()))) { py_builtin("list", &[py_get_attr(v_group.clone(), "contexts")], &py_nil()) } else { py_nil() } }, py_str_lit("installs"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_group.clone(), "installs"), py_nil()))) { py_builtin("list", &[py_get_attr(v_group.clone(), "installs")], &py_nil()) } else { py_nil() } }, py_str_lit("guild_ids"), py_builtin("list", &[py_get_attr(v_group.clone(), "guild_ids")], &py_nil()), py_str_lit("channel_ids"), py_builtin("list", &[py_get_attr(v_group.clone(), "channel_ids")], &py_nil()), py_str_lit("channel_env"), py_get_attr(v_group.clone(), "channel_env"), py_str_lit("cooldown_seconds"), py_get_attr(v_group.clone(), "cooldown_seconds"), py_str_lit("cooldown_scope"), py_get_attr(v_group.clone(), "cooldown_scope"), py_str_lit("cooldown_rate"), py_get_attr(v_group.clone(), "cooldown_rate"), py_str_lit("commands"), {
+let tmp2 = py_get_attr(v_group.clone(), "commands");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_c = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_group.get(), "commands")) {
-	v_c.set(tmp2);
+for tmp3 in py_iter_of(&tmp2) {
+	v_c.set(tmp3);
 	tmp1_out.push(py_get_attr(v_c.get(), "name"));
 }
 py_list_of(tmp1_out)
-}, py_str("groups"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+}, py_str_lit("groups"), {
+let tmp2 = py_get_attr(v_group.clone(), "groups");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_g = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_group.get(), "groups")) {
-	v_g.set(tmp2);
-	tmp1_out.push(fn_ir__group(py_nil(), &[v_g.get()], &py_kw_dict(vec![])));
+for tmp3 in py_iter_of(&tmp2) {
+	v_g.set(tmp3);
+	tmp1_out.push(fn_ir__group(py_nil(), &[v_g.get()], &py_nil()));
 }
 py_list_of(tmp1_out)
 }]);
@@ -641,191 +692,213 @@ py_list_of(tmp1_out)
 
 #[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
 pub fn fn_ir_compile_program(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
-	let v_program = PyCell::new(py_pos(pos, kw, 0, "program", py_missing()));
-	let v_cmd = PyCell::new(py_nil());
-	let v_commands = PyCell::new(py_nil());
-	if py_truthy(&py_bool(py_is(py_get_attr(v_program.get(), "bot"), py_nil()))) {
-		return py_raise_value(py_call(py_class_value("SabaError"), &[py_str("bot宣言がありません。"), py_int(1)], &py_kw_dict(vec![])));
+	let mut v_program: PyValue = py_pos(pos, kw, 0, "program", py_missing());
+	let mut v_cmd: PyValue = py_nil();
+	let mut v_commands: PyValue = py_nil();
+	if py_truthy(&py_bool(py_is(py_get_attr(v_program.clone(), "bot"), py_nil()))) {
+		return py_raise_value(py_construct_named("SabaError", &[py_str_lit("bot宣言がありません。"), py_int(1)], &py_nil()));
 	}
-	v_commands.set(py_list_of(vec![]));
-	for tmp1 in py_iter(&py_call(py_get_attr(v_program.get(), "slash_commands"), &[], &py_kw_dict(vec![]))) {
-		v_cmd.set(tmp1);
-		if py_truthy(&py_bool(!py_eq(py_get_attr(v_cmd.get(), "kind"), py_str("slash")))) {
-			return py_raise_value(fn_ir__unsupported(py_nil(), &[v_cmd.get()], &py_kw_dict(vec![])));
+	v_commands = py_list_of(vec![]);
+	for tmp1 in py_iter_of(&py_call(py_get_attr(v_program.clone(), "slash_commands"), &[], &py_nil())) {
+		v_cmd = tmp1;
+		if py_truthy(&py_bool(!py_eq(py_get_attr(v_cmd.clone(), "kind"), py_str_lit("slash")))) {
+			return py_raise_value(fn_ir__unsupported(py_nil(), &[v_cmd.clone()], &py_nil()));
 		}
-		let _ = py_append(v_commands.get(), fn_ir__command(py_nil(), &[v_cmd.get()], &py_kw_dict(vec![])));
+		let _ = py_append(v_commands.clone(), fn_ir__command(py_nil(), &[v_cmd.clone()], &py_nil()));
 	}
-	return py_dict_of(vec![py_str("format"), G_IR_IR_FORMAT.with(|c| c.borrow().clone()), py_str("version"), G_IR_IR_VERSION.with(|c| c.borrow().clone()), py_str("bot"), py_dict_of(vec![py_str("name"), py_get_attr(py_get_attr(v_program.get(), "bot"), "name"), py_str("intents"), py_builtin("list", &[py_get_attr(py_get_attr(v_program.get(), "bot"), "intents")], &py_kw_dict(vec![])), py_str("presence_status"), py_get_attr(py_get_attr(v_program.get(), "bot"), "presence_status"), py_str("presence_activity"), py_get_attr(py_get_attr(v_program.get(), "bot"), "presence_activity"), py_str("presence_text"), py_get_attr(py_get_attr(v_program.get(), "bot"), "presence_text"), py_str("prefix"), py_get_attr(py_get_attr(v_program.get(), "bot"), "prefix"), py_str("timezone"), py_get_attr(py_get_attr(v_program.get(), "bot"), "timezone_name"), py_str("reminder_restart"), py_get_attr(py_get_attr(v_program.get(), "bot"), "reminder_restart"), py_str("owner_ids"), py_builtin("list", &[py_get_attr(py_get_attr(v_program.get(), "bot"), "owner_ids")], &py_kw_dict(vec![])), py_str("owner_env"), py_get_attr(py_get_attr(v_program.get(), "bot"), "owner_env"), py_str("sync_mode"), py_get_attr(py_get_attr(v_program.get(), "bot"), "sync_mode"), py_str("sync_guild_ids"), py_builtin("list", &[py_get_attr(py_get_attr(v_program.get(), "bot"), "sync_guild_ids")], &py_kw_dict(vec![])), py_str("presence_url"), py_get_attr(py_get_attr(v_program.get(), "bot"), "presence_url"), py_str("voice_recording"), py_get_attr(py_get_attr(v_program.get(), "bot"), "voice_recording"), py_str("shard_mode"), py_get_attr(py_get_attr(v_program.get(), "bot"), "shard_mode"), py_str("shard_count"), py_get_attr(py_get_attr(v_program.get(), "bot"), "shard_count"), py_str("shard_ids"), py_builtin("list", &[py_get_attr(py_get_attr(v_program.get(), "bot"), "shard_ids")], &py_kw_dict(vec![])), py_str("log_level"), py_get_attr(py_get_attr(v_program.get(), "bot"), "log_level"), py_str("log_format"), py_get_attr(py_get_attr(v_program.get(), "bot"), "log_format"), py_str("http_allow_hosts"), py_builtin("list", &[py_get_attr(py_get_attr(v_program.get(), "bot"), "http_allow_hosts")], &py_kw_dict(vec![])), py_str("http_allow_local"), py_builtin("list", &[py_get_attr(py_get_attr(v_program.get(), "bot"), "http_allow_local")], &py_kw_dict(vec![])), py_str("http_allow_http"), py_get_attr(py_get_attr(v_program.get(), "bot"), "http_allow_http"), py_str("http_timeout"), py_get_attr(py_get_attr(v_program.get(), "bot"), "http_timeout"), py_str("http_max_bytes"), py_get_attr(py_get_attr(v_program.get(), "bot"), "http_max_bytes"), py_str("env_allow"), py_builtin("list", &[py_get_attr(py_get_attr(v_program.get(), "bot"), "env_allow")], &py_kw_dict(vec![])), py_str("env_override"), py_builtin("list", &[py_get_attr(py_get_attr(v_program.get(), "bot"), "env_override")], &py_kw_dict(vec![])), py_str("guild_leave"), py_get_attr(py_get_attr(v_program.get(), "bot"), "guild_leave"), py_str("speech_max_chars"), py_get_attr(py_get_attr(v_program.get(), "bot"), "speech_max_chars"), py_str("speech_on_exceed"), py_get_attr(py_get_attr(v_program.get(), "bot"), "speech_on_exceed"), py_str("execution_log"), py_get_attr(py_get_attr(v_program.get(), "bot"), "execution_log"), py_str("external_commands"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+	return py_dict_of(vec![py_str_lit("format"), G_IR_IR_FORMAT.with(|c| c.borrow().clone()), py_str_lit("version"), G_IR_IR_VERSION.with(|c| c.borrow().clone()), py_str_lit("bot"), py_dict_of(vec![py_str_lit("name"), py_get_attr(py_get_attr(v_program.clone(), "bot"), "name"), py_str_lit("intents"), py_builtin("list", &[py_get_attr(py_get_attr(v_program.clone(), "bot"), "intents")], &py_nil()), py_str_lit("presence_status"), py_get_attr(py_get_attr(v_program.clone(), "bot"), "presence_status"), py_str_lit("presence_activity"), py_get_attr(py_get_attr(v_program.clone(), "bot"), "presence_activity"), py_str_lit("presence_text"), py_get_attr(py_get_attr(v_program.clone(), "bot"), "presence_text"), py_str_lit("prefix"), py_get_attr(py_get_attr(v_program.clone(), "bot"), "prefix"), py_str_lit("timezone"), py_get_attr(py_get_attr(v_program.clone(), "bot"), "timezone_name"), py_str_lit("reminder_restart"), py_get_attr(py_get_attr(v_program.clone(), "bot"), "reminder_restart"), py_str_lit("owner_ids"), py_builtin("list", &[py_get_attr(py_get_attr(v_program.clone(), "bot"), "owner_ids")], &py_nil()), py_str_lit("owner_env"), py_get_attr(py_get_attr(v_program.clone(), "bot"), "owner_env"), py_str_lit("sync_mode"), py_get_attr(py_get_attr(v_program.clone(), "bot"), "sync_mode"), py_str_lit("sync_guild_ids"), py_builtin("list", &[py_get_attr(py_get_attr(v_program.clone(), "bot"), "sync_guild_ids")], &py_nil()), py_str_lit("presence_url"), py_get_attr(py_get_attr(v_program.clone(), "bot"), "presence_url"), py_str_lit("voice_recording"), py_get_attr(py_get_attr(v_program.clone(), "bot"), "voice_recording"), py_str_lit("shard_mode"), py_get_attr(py_get_attr(v_program.clone(), "bot"), "shard_mode"), py_str_lit("shard_count"), py_get_attr(py_get_attr(v_program.clone(), "bot"), "shard_count"), py_str_lit("shard_ids"), py_builtin("list", &[py_get_attr(py_get_attr(v_program.clone(), "bot"), "shard_ids")], &py_nil()), py_str_lit("log_level"), py_get_attr(py_get_attr(v_program.clone(), "bot"), "log_level"), py_str_lit("log_format"), py_get_attr(py_get_attr(v_program.clone(), "bot"), "log_format"), py_str_lit("http_allow_hosts"), py_builtin("list", &[py_get_attr(py_get_attr(v_program.clone(), "bot"), "http_allow_hosts")], &py_nil()), py_str_lit("http_allow_local"), py_builtin("list", &[py_get_attr(py_get_attr(v_program.clone(), "bot"), "http_allow_local")], &py_nil()), py_str_lit("http_allow_http"), py_get_attr(py_get_attr(v_program.clone(), "bot"), "http_allow_http"), py_str_lit("http_timeout"), py_get_attr(py_get_attr(v_program.clone(), "bot"), "http_timeout"), py_str_lit("http_max_bytes"), py_get_attr(py_get_attr(v_program.clone(), "bot"), "http_max_bytes"), py_str_lit("env_allow"), py_builtin("list", &[py_get_attr(py_get_attr(v_program.clone(), "bot"), "env_allow")], &py_nil()), py_str_lit("env_override"), py_builtin("list", &[py_get_attr(py_get_attr(v_program.clone(), "bot"), "env_override")], &py_nil()), py_str_lit("guild_leave"), py_get_attr(py_get_attr(v_program.clone(), "bot"), "guild_leave"), py_str_lit("speech_max_chars"), py_get_attr(py_get_attr(v_program.clone(), "bot"), "speech_max_chars"), py_str_lit("speech_on_exceed"), py_get_attr(py_get_attr(v_program.clone(), "bot"), "speech_on_exceed"), py_str_lit("execution_log"), py_get_attr(py_get_attr(v_program.clone(), "bot"), "execution_log"), py_str_lit("external_commands"), {
+let tmp2 = py_get_attr(py_get_attr(v_program.clone(), "bot"), "external_commands");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_decl = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(py_get_attr(v_program.get(), "bot"), "external_commands")) {
-	v_decl.set(tmp2);
-	tmp1_out.push(py_dict_of(vec![py_str("name"), py_get_attr(v_decl.get(), "name"), py_str("command"), py_get_attr(v_decl.get(), "command"), py_str("timeout_seconds"), py_get_attr(v_decl.get(), "timeout_seconds"), py_str("max_output_bytes"), py_get_attr(v_decl.get(), "max_output_bytes"), py_str("max_input_bytes"), py_get_attr(v_decl.get(), "max_input_bytes"), py_str("line"), py_get_attr(v_decl.get(), "line")]));
+for tmp3 in py_iter_of(&tmp2) {
+	v_decl.set(tmp3);
+	tmp1_out.push(py_dict_of(vec![py_str_lit("name"), py_get_attr(v_decl.get(), "name"), py_str_lit("command"), py_get_attr(v_decl.get(), "command"), py_str_lit("timeout_seconds"), py_get_attr(v_decl.get(), "timeout_seconds"), py_str_lit("max_output_bytes"), py_get_attr(v_decl.get(), "max_output_bytes"), py_str_lit("max_input_bytes"), py_get_attr(v_decl.get(), "max_input_bytes"), py_str_lit("line"), py_get_attr(v_decl.get(), "line")]));
 }
 py_list_of(tmp1_out)
-}]), py_str("handlers"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+}]), py_str_lit("handlers"), {
+let tmp2 = py_get_attr(v_program.clone(), "handlers");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_h = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_program.get(), "handlers")) {
-	v_h.set(tmp2);
-	tmp1_out.push(py_dict_of(vec![py_str("event"), py_get_attr(v_h.get(), "event"), py_str("target_id"), py_get_attr(v_h.get(), "target_id"), py_str("line"), py_get_attr(v_h.get(), "line"), py_str("permissions"), py_builtin("list", &[py_get_attr(v_h.get(), "permissions")], &py_kw_dict(vec![])), py_str("bot_permissions"), py_builtin("list", &[py_get_attr(v_h.get(), "bot_permissions")], &py_kw_dict(vec![])), py_str("bot_owner_only"), py_get_attr(v_h.get(), "bot_owner_only"), py_str("guild_only"), py_get_attr(v_h.get(), "guild_only"), py_str("body"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+for tmp3 in py_iter_of(&tmp2) {
+	v_h.set(tmp3);
+	tmp1_out.push(py_dict_of(vec![py_str_lit("event"), py_get_attr(v_h.get(), "event"), py_str_lit("target_id"), py_get_attr(v_h.get(), "target_id"), py_str_lit("line"), py_get_attr(v_h.get(), "line"), py_str_lit("permissions"), py_builtin("list", &[py_get_attr(v_h.get(), "permissions")], &py_nil()), py_str_lit("bot_permissions"), py_builtin("list", &[py_get_attr(v_h.get(), "bot_permissions")], &py_nil()), py_str_lit("bot_owner_only"), py_get_attr(v_h.get(), "bot_owner_only"), py_str_lit("guild_only"), py_get_attr(v_h.get(), "guild_only"), py_str_lit("body"), {
+let tmp2 = py_get_attr(v_h.get(), "body");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_s = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_h.get(), "body")) {
-	v_s.set(tmp2);
-	tmp1_out.push(fn_ir__stmt(py_nil(), &[v_s.get()], &py_kw_dict(vec![])));
+for tmp3 in py_iter_of(&tmp2) {
+	v_s.set(tmp3);
+	tmp1_out.push(fn_ir__stmt(py_nil(), &[v_s.get()], &py_nil()));
 }
 py_list_of(tmp1_out)
 }]));
 }
 py_list_of(tmp1_out)
-}, py_str("commands"), v_commands.get(), py_str("command_groups"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+}, py_str_lit("commands"), v_commands.clone(), py_str_lit("command_groups"), {
+let tmp2 = py_get_attr(v_program.clone(), "command_groups");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_g = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_program.get(), "command_groups")) {
-	v_g.set(tmp2);
-	tmp1_out.push(fn_ir__group(py_nil(), &[v_g.get()], &py_kw_dict(vec![])));
+for tmp3 in py_iter_of(&tmp2) {
+	v_g.set(tmp3);
+	tmp1_out.push(fn_ir__group(py_nil(), &[v_g.get()], &py_nil()));
 }
 py_list_of(tmp1_out)
-}, py_str("stores"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+}, py_str_lit("stores"), {
+let tmp2 = py_get_attr(v_program.clone(), "stores");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_st = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_program.get(), "stores")) {
-	v_st.set(tmp2);
-	tmp1_out.push(py_dict_of(vec![py_str("scope"), py_get_attr(v_st.get(), "scope"), py_str("shared"), py_get_attr(v_st.get(), "shared"), py_str("line"), py_get_attr(v_st.get(), "line"), py_str("fields"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+for tmp3 in py_iter_of(&tmp2) {
+	v_st.set(tmp3);
+	tmp1_out.push(py_dict_of(vec![py_str_lit("scope"), py_get_attr(v_st.get(), "scope"), py_str_lit("shared"), py_get_attr(v_st.get(), "shared"), py_str_lit("line"), py_get_attr(v_st.get(), "line"), py_str_lit("fields"), {
+let tmp2 = py_get_attr(v_st.get(), "fields");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_f = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_st.get(), "fields")) {
-	v_f.set(tmp2);
-	tmp1_out.push(py_dict_of(vec![py_str("name"), py_get_attr(v_f.get(), "name"), py_str("type"), py_get_attr(v_f.get(), "type_name"), py_str("default"), { if py_truthy(&py_get_attr(v_f.get(), "has_default")) { py_get_attr(v_f.get(), "default") } else { py_nil() } }, py_str("has_default"), py_get_attr(v_f.get(), "has_default"), py_str("shared"), py_call(py_get_attr(v_st.get(), "is_shared"), &[v_f.get()], &py_kw_dict(vec![]))]));
+for tmp3 in py_iter_of(&tmp2) {
+	v_f.set(tmp3);
+	tmp1_out.push(py_dict_of(vec![py_str_lit("name"), py_get_attr(v_f.get(), "name"), py_str_lit("type"), py_get_attr(v_f.get(), "type_name"), py_str_lit("default"), { if py_truthy(&py_get_attr(v_f.get(), "has_default")) { py_get_attr(v_f.get(), "default") } else { py_nil() } }, py_str_lit("has_default"), py_get_attr(v_f.get(), "has_default"), py_str_lit("shared"), py_call(py_get_attr(v_st.get(), "is_shared"), &[v_f.get()], &py_nil())]));
 }
 py_list_of(tmp1_out)
 }]));
 }
 py_list_of(tmp1_out)
-}, py_str("schedules"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+}, py_str_lit("schedules"), {
+let tmp2 = py_get_attr(v_program.clone(), "schedules");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_sc = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_program.get(), "schedules")) {
-	v_sc.set(tmp2);
-	tmp1_out.push(py_dict_of(vec![py_str("name"), py_get_attr(v_sc.get(), "name"), py_str("kind"), py_get_attr(v_sc.get(), "kind"), py_str("time"), py_get_attr(v_sc.get(), "time_text"), py_str("timezone"), py_get_attr(v_sc.get(), "timezone_name"), py_str("interval_seconds"), py_get_attr(v_sc.get(), "interval_seconds"), py_str("per_guild"), py_get_attr(v_sc.get(), "per_guild"), py_str("line"), py_get_attr(v_sc.get(), "line"), py_str("permissions"), py_builtin("list", &[py_get_attr(v_sc.get(), "permissions")], &py_kw_dict(vec![])), py_str("bot_permissions"), py_builtin("list", &[py_get_attr(v_sc.get(), "bot_permissions")], &py_kw_dict(vec![])), py_str("bot_owner_only"), py_get_attr(v_sc.get(), "bot_owner_only"), py_str("body"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+for tmp3 in py_iter_of(&tmp2) {
+	v_sc.set(tmp3);
+	tmp1_out.push(py_dict_of(vec![py_str_lit("name"), py_get_attr(v_sc.get(), "name"), py_str_lit("kind"), py_get_attr(v_sc.get(), "kind"), py_str_lit("time"), py_get_attr(v_sc.get(), "time_text"), py_str_lit("timezone"), py_get_attr(v_sc.get(), "timezone_name"), py_str_lit("interval_seconds"), py_get_attr(v_sc.get(), "interval_seconds"), py_str_lit("per_guild"), py_get_attr(v_sc.get(), "per_guild"), py_str_lit("line"), py_get_attr(v_sc.get(), "line"), py_str_lit("permissions"), py_builtin("list", &[py_get_attr(v_sc.get(), "permissions")], &py_nil()), py_str_lit("bot_permissions"), py_builtin("list", &[py_get_attr(v_sc.get(), "bot_permissions")], &py_nil()), py_str_lit("bot_owner_only"), py_get_attr(v_sc.get(), "bot_owner_only"), py_str_lit("body"), {
+let tmp2 = py_get_attr(v_sc.get(), "body");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_s = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_sc.get(), "body")) {
-	v_s.set(tmp2);
-	tmp1_out.push(fn_ir__stmt(py_nil(), &[v_s.get()], &py_kw_dict(vec![])));
+for tmp3 in py_iter_of(&tmp2) {
+	v_s.set(tmp3);
+	tmp1_out.push(fn_ir__stmt(py_nil(), &[v_s.get()], &py_nil()));
 }
 py_list_of(tmp1_out)
 }]));
 }
 py_list_of(tmp1_out)
-}, py_str("modals"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+}, py_str_lit("modals"), {
+let tmp2 = py_get_attr(v_program.clone(), "modals");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_m = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_program.get(), "modals")) {
-	v_m.set(tmp2);
-	tmp1_out.push(py_dict_of(vec![py_str("id"), py_get_attr(v_m.get(), "id"), py_str("title"), py_get_attr(v_m.get(), "title"), py_str("line"), py_get_attr(v_m.get(), "line"), py_str("fields"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+for tmp3 in py_iter_of(&tmp2) {
+	v_m.set(tmp3);
+	tmp1_out.push(py_dict_of(vec![py_str_lit("id"), py_get_attr(v_m.get(), "id"), py_str_lit("title"), py_get_attr(v_m.get(), "title"), py_str_lit("line"), py_get_attr(v_m.get(), "line"), py_str_lit("fields"), {
+let tmp2 = py_get_attr(v_m.get(), "fields");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_f = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_m.get(), "fields")) {
-	v_f.set(tmp2);
-	tmp1_out.push(py_dict_of(vec![py_str("name"), py_get_attr(v_f.get(), "name"), py_str("label"), py_get_attr(v_f.get(), "label"), py_str("style"), py_get_attr(v_f.get(), "style"), py_str("required"), py_get_attr(v_f.get(), "required"), py_str("placeholder"), py_get_attr(v_f.get(), "placeholder"), py_str("default"), py_get_attr(v_f.get(), "default"), py_str("min_length"), py_get_attr(v_f.get(), "min_length"), py_str("max_length"), py_get_attr(v_f.get(), "max_length"), py_str("kind"), py_get_attr(v_f.get(), "kind"), py_str("description"), py_get_attr(v_f.get(), "description"), py_str("options"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+for tmp3 in py_iter_of(&tmp2) {
+	v_f.set(tmp3);
+	tmp1_out.push(py_dict_of(vec![py_str_lit("name"), py_get_attr(v_f.get(), "name"), py_str_lit("label"), py_get_attr(v_f.get(), "label"), py_str_lit("style"), py_get_attr(v_f.get(), "style"), py_str_lit("required"), py_get_attr(v_f.get(), "required"), py_str_lit("placeholder"), py_get_attr(v_f.get(), "placeholder"), py_str_lit("default"), py_get_attr(v_f.get(), "default"), py_str_lit("min_length"), py_get_attr(v_f.get(), "min_length"), py_str_lit("max_length"), py_get_attr(v_f.get(), "max_length"), py_str_lit("kind"), py_get_attr(v_f.get(), "kind"), py_str_lit("description"), py_get_attr(v_f.get(), "description"), py_str_lit("options"), {
+let tmp2 = py_get_attr(v_f.get(), "options");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_o = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_f.get(), "options")) {
-	v_o.set(tmp2);
-	tmp1_out.push(fn_ir__select_option(py_nil(), &[v_o.get()], &py_kw_dict(vec![])));
+for tmp3 in py_iter_of(&tmp2) {
+	v_o.set(tmp3);
+	tmp1_out.push(fn_ir__select_option(py_nil(), &[v_o.get()], &py_nil()));
 }
 py_list_of(tmp1_out)
-}, py_str("min_values"), py_get_attr(v_f.get(), "min_values"), py_str("max_values"), py_get_attr(v_f.get(), "max_values"), py_str("channel_types"), py_builtin("list", &[py_get_attr(v_f.get(), "channel_types")], &py_kw_dict(vec![])), py_str("default_expr"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_f.get(), "default_expr"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_f.get(), "default_expr")], &py_kw_dict(vec![])) } else { py_nil() } }, py_str("max_size"), py_get_attr(v_f.get(), "max_size"), py_str("extensions"), py_builtin("list", &[py_get_attr(v_f.get(), "extensions")], &py_kw_dict(vec![]))]));
+}, py_str_lit("min_values"), py_get_attr(v_f.get(), "min_values"), py_str_lit("max_values"), py_get_attr(v_f.get(), "max_values"), py_str_lit("channel_types"), py_builtin("list", &[py_get_attr(v_f.get(), "channel_types")], &py_nil()), py_str_lit("default_expr"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_f.get(), "default_expr"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_f.get(), "default_expr")], &py_nil()) } else { py_nil() } }, py_str_lit("max_size"), py_get_attr(v_f.get(), "max_size"), py_str_lit("extensions"), py_builtin("list", &[py_get_attr(v_f.get(), "extensions")], &py_nil())]));
 }
 py_list_of(tmp1_out)
 }]));
 }
 py_list_of(tmp1_out)
-}, py_str("context_menus"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+}, py_str_lit("context_menus"), {
+let tmp2 = py_get_attr(v_program.clone(), "context_menus");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_c = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_program.get(), "context_menus")) {
-	v_c.set(tmp2);
-	tmp1_out.push(fn_ir__command(py_nil(), &[v_c.get()], &py_kw_dict(vec![])));
+for tmp3 in py_iter_of(&tmp2) {
+	v_c.set(tmp3);
+	tmp1_out.push(fn_ir__command(py_nil(), &[v_c.get()], &py_nil()));
 }
 py_list_of(tmp1_out)
-}, py_str("prefix_commands"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+}, py_str_lit("prefix_commands"), {
+let tmp2 = py_get_attr(v_program.clone(), "prefix_commands");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_c = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_program.get(), "prefix_commands")) {
-	v_c.set(tmp2);
-	tmp1_out.push(fn_ir__command(py_nil(), &[v_c.get()], &py_kw_dict(vec![])));
+for tmp3 in py_iter_of(&tmp2) {
+	v_c.set(tmp3);
+	tmp1_out.push(fn_ir__command(py_nil(), &[v_c.get()], &py_nil()));
 }
 py_list_of(tmp1_out)
-}, py_str("reminders"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+}, py_str_lit("reminders"), {
+let tmp2 = py_get_attr(v_program.clone(), "reminders");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_r = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_program.get(), "reminders")) {
-	v_r.set(tmp2);
-	tmp1_out.push(py_dict_of(vec![py_str("name"), py_get_attr(v_r.get(), "name"), py_str("params"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+for tmp3 in py_iter_of(&tmp2) {
+	v_r.set(tmp3);
+	tmp1_out.push(py_dict_of(vec![py_str_lit("name"), py_get_attr(v_r.get(), "name"), py_str_lit("params"), {
+let tmp2 = py_get_attr(v_r.get(), "params");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_p = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_r.get(), "params")) {
-	v_p.set(tmp2);
+for tmp3 in py_iter_of(&tmp2) {
+	v_p.set(tmp3);
 	tmp1_out.push(py_index(v_p.get(), py_int(0)));
 }
 py_list_of(tmp1_out)
-}, py_str("param_types"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+}, py_str_lit("param_types"), {
+let tmp2 = py_get_attr(v_r.get(), "params");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_p = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_r.get(), "params")) {
-	v_p.set(tmp2);
+for tmp3 in py_iter_of(&tmp2) {
+	v_p.set(tmp3);
 	tmp1_out.push(py_index(v_p.get(), py_int(1)));
 }
 py_list_of(tmp1_out)
-}, py_str("line"), py_get_attr(v_r.get(), "line"), py_str("permissions"), py_builtin("list", &[py_get_attr(v_r.get(), "permissions")], &py_kw_dict(vec![])), py_str("bot_permissions"), py_builtin("list", &[py_get_attr(v_r.get(), "bot_permissions")], &py_kw_dict(vec![])), py_str("bot_owner_only"), py_get_attr(v_r.get(), "bot_owner_only"), py_str("guild_only"), py_get_attr(v_r.get(), "guild_only"), py_str("body"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+}, py_str_lit("line"), py_get_attr(v_r.get(), "line"), py_str_lit("permissions"), py_builtin("list", &[py_get_attr(v_r.get(), "permissions")], &py_nil()), py_str_lit("bot_permissions"), py_builtin("list", &[py_get_attr(v_r.get(), "bot_permissions")], &py_nil()), py_str_lit("bot_owner_only"), py_get_attr(v_r.get(), "bot_owner_only"), py_str_lit("guild_only"), py_get_attr(v_r.get(), "guild_only"), py_str_lit("body"), {
+let tmp2 = py_get_attr(v_r.get(), "body");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_s = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_r.get(), "body")) {
-	v_s.set(tmp2);
-	tmp1_out.push(fn_ir__stmt(py_nil(), &[v_s.get()], &py_kw_dict(vec![])));
+for tmp3 in py_iter_of(&tmp2) {
+	v_s.set(tmp3);
+	tmp1_out.push(fn_ir__stmt(py_nil(), &[v_s.get()], &py_nil()));
 }
 py_list_of(tmp1_out)
 }]));
 }
 py_list_of(tmp1_out)
-}, py_str("histories"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+}, py_str_lit("histories"), {
+let tmp2 = py_get_attr(v_program.clone(), "histories");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_h = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_program.get(), "histories")) {
-	v_h.set(tmp2);
-	tmp1_out.push(py_dict_of(vec![py_str("name"), py_get_attr(v_h.get(), "name"), py_str("limit"), py_get_attr(v_h.get(), "limit"), py_str("shared"), py_get_attr(v_h.get(), "shared"), py_str("line"), py_get_attr(v_h.get(), "line")]));
+for tmp3 in py_iter_of(&tmp2) {
+	v_h.set(tmp3);
+	tmp1_out.push(py_dict_of(vec![py_str_lit("name"), py_get_attr(v_h.get(), "name"), py_str_lit("limit"), py_get_attr(v_h.get(), "limit"), py_str_lit("shared"), py_get_attr(v_h.get(), "shared"), py_str_lit("line"), py_get_attr(v_h.get(), "line")]));
 }
 py_list_of(tmp1_out)
-}, py_str("functions"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+}, py_str_lit("functions"), {
+let tmp2 = py_get_attr(v_program.clone(), "functions");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_f = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_program.get(), "functions")) {
-	v_f.set(tmp2);
-	tmp1_out.push(py_dict_of(vec![py_str("name"), py_get_attr(v_f.get(), "name"), py_str("params"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+for tmp3 in py_iter_of(&tmp2) {
+	v_f.set(tmp3);
+	tmp1_out.push(py_dict_of(vec![py_str_lit("name"), py_get_attr(v_f.get(), "name"), py_str_lit("params"), {
+let tmp2 = py_get_attr(v_f.get(), "params");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_p = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_f.get(), "params")) {
-	v_p.set(tmp2);
+for tmp3 in py_iter_of(&tmp2) {
+	v_p.set(tmp3);
 	tmp1_out.push(py_index(v_p.get(), py_int(0)));
 }
 py_list_of(tmp1_out)
-}, py_str("param_types"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+}, py_str_lit("param_types"), {
+let tmp2 = py_get_attr(v_f.get(), "params");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_p = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_f.get(), "params")) {
-	v_p.set(tmp2);
+for tmp3 in py_iter_of(&tmp2) {
+	v_p.set(tmp3);
 	tmp1_out.push(py_index(v_p.get(), py_int(1)));
 }
 py_list_of(tmp1_out)
-}, py_str("permissions"), py_builtin("list", &[py_get_attr(v_f.get(), "permissions")], &py_kw_dict(vec![])), py_str("bot_permissions"), py_builtin("list", &[py_get_attr(v_f.get(), "bot_permissions")], &py_kw_dict(vec![])), py_str("bot_owner_only"), py_get_attr(v_f.get(), "bot_owner_only"), py_str("guild_only"), py_get_attr(v_f.get(), "guild_only"), py_str("line"), py_get_attr(v_f.get(), "line"), py_str("body"), {
-let mut tmp1_out: Vec<PyValue> = Vec::new();
+}, py_str_lit("permissions"), py_builtin("list", &[py_get_attr(v_f.get(), "permissions")], &py_nil()), py_str_lit("bot_permissions"), py_builtin("list", &[py_get_attr(v_f.get(), "bot_permissions")], &py_nil()), py_str_lit("bot_owner_only"), py_get_attr(v_f.get(), "bot_owner_only"), py_str_lit("guild_only"), py_get_attr(v_f.get(), "guild_only"), py_str_lit("line"), py_get_attr(v_f.get(), "line"), py_str_lit("body"), {
+let tmp2 = py_get_attr(v_f.get(), "body");
+let mut tmp1_out: Vec<PyValue> = Vec::with_capacity(py_len_hint(&tmp2));
 let v_s = PyCell::new(py_nil());
-for tmp2 in py_iter(&py_get_attr(v_f.get(), "body")) {
-	v_s.set(tmp2);
-	tmp1_out.push(fn_ir__stmt(py_nil(), &[v_s.get()], &py_kw_dict(vec![])));
+for tmp3 in py_iter_of(&tmp2) {
+	v_s.set(tmp3);
+	tmp1_out.push(fn_ir__stmt(py_nil(), &[v_s.get()], &py_nil()));
 }
 py_list_of(tmp1_out)
 }]));
@@ -836,7 +909,7 @@ py_list_of(tmp1_out)
 
 #[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
 pub fn py_init_ir() {
-	G_IR_IR_FORMAT.with(|c| *c.borrow_mut() = py_str("sabalang-ir"));
+	G_IR_IR_FORMAT.with(|c| *c.borrow_mut() = py_str_lit("sabalang-ir"));
 	G_IR_IR_VERSION.with(|c| *c.borrow_mut() = py_int(5));
 	G_IR_SUPPORTED_IR_VERSIONS.with(|c| *c.borrow_mut() = py_tuple_of(vec![py_int(1), py_int(2), py_int(3), py_int(4), py_int(5)]));
 }

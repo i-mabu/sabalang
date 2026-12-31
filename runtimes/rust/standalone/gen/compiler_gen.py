@@ -200,7 +200,7 @@ class ModuleInfo:
                 continue
             if module == "zoneinfo":
                 self.imports[local] = (
-                    f'py_module_attr("zoneinfo", "{alias.name}")')
+                    f'py_module_attr_lit("zoneinfo", "{alias.name}")')
                 continue
             if (module, alias.name) in STUB_IMPORTS:
                 self.imports[local] = STUB_IMPORTS[(module, alias.name)]
@@ -230,6 +230,17 @@ class Scope:
         self.loop_depth = 0
         self.in_try = 0
         self.temp = 0
+        # 💡 引数名と、セル（共有変数）で持つローカル名。
+        # 💡 入れ子関数・lambda・try節から触られる変数だけを
+        # 💡 セルにし、それ以外は通常のRust変数で持つ
+        self.params = set()
+        self.cells = set()
+        # 💡 このスコープ自身のローカル（外側の同名変数と区別する）
+        self.own = set()
+        # 💡 メソッド直呼び用のクラス文脈（self引数名とメソッド一覧）
+        self.class_name = outer.class_name if outer else None
+        self.class_methods = outer.class_methods if outer else set()
+        self.self_param = outer.self_param if outer else None
 
     def new_temp(self):
         self.temp += 1
@@ -240,6 +251,19 @@ class Scope:
             return True
         if self.outer is not None:
             return self.outer.is_local(name)
+        return False
+
+    def is_cell(self, name):
+        """ローカル変数がセル持ちかどうか。"""
+        if name in self.own:
+            return name in self.cells
+        if self.outer is not None and self.outer.is_local(name):
+            # 💡 外側の変数への代入はnonlocal相当として扱う
+            return self.outer.is_cell(name)
+        if name in self.locals:
+            return name in self.cells
+        if self.outer is not None:
+            return self.outer.is_cell(name)
         return False
 
     def visible_locals(self):
@@ -274,6 +298,53 @@ def referenced_names(nodes):
             bare_raise = True
         stack.extend(ast.iter_child_nodes(node))
     return names, bare_raise
+
+
+def cell_names(body, locals_):
+    """セルで持つ必要があるローカル名の集合。
+
+    入れ子関数・lambda・try節（flowクロージャ）の中から
+    参照・代入される変数は、外側と共有するためセルにする。
+    それ以外は通常のRust変数で持ち、割り当てを避ける。
+    """
+    names = set()
+    stack = list(body)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.Lambda, ast.Try)):
+            referenced, _ = referenced_names([node])
+            names |= referenced
+        if isinstance(node, ast.ExceptHandler) and node.name:
+            names.add(node.name)
+        stack.extend(ast.iter_child_nodes(node))
+    return names & locals_
+
+
+def param_names(args):
+    """引数名の一覧（位置・キーワード専用・可変長）。"""
+    names = [arg.arg for arg in
+             args.posonlyargs + args.args + args.kwonlyargs]
+    if args.vararg:
+        names.append(args.vararg.arg)
+    if args.kwarg:
+        names.append(args.kwarg.arg)
+    return names
+
+
+def is_pure_literal(node):
+    """副作用のないリテラル式か（既定値の遅延評価用）。"""
+    if isinstance(node, ast.Constant):
+        return True
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return all(is_pure_literal(elt) for elt in node.elts)
+    if isinstance(node, ast.Dict):
+        return all(key is not None and is_pure_literal(key)
+                   and is_pure_literal(value)
+                   for key, value in zip(node.keys, node.values))
+    if isinstance(node, ast.UnaryOp) and \
+            isinstance(node.op, (ast.USub, ast.UAdd)):
+        return is_pure_literal(node.operand)
+    return False
 
 
 def declared_globals(body):
@@ -315,7 +386,7 @@ class Generator:
         if scope is not None and name in scope.globals_declared:
             return self.global_read(scope.module.name, name)
         if scope is not None and scope.is_local(name):
-            return f"v_{name}.get()"
+            return self.local_read(scope, name)
         module = scope.module if scope else None
         if module is not None:
             if name in module.functions:
@@ -373,6 +444,51 @@ class Generator:
                 return f"fn_{module_name}_{orig}"
         return None
 
+    def local_read(self, scope, name):
+        """ローカル変数の読み取り式（セルか通常変数かで分ける）。"""
+        if scope.is_cell(name):
+            return f"v_{name}.get()"
+        return f"v_{name}.clone()"
+
+    def self_method_target(self, scope, func):
+        """self.メソッド() の直接呼び出し先（無ければ None）。"""
+        if scope is None or scope.self_param is None:
+            return None
+        if not isinstance(func, ast.Attribute):
+            return None
+        if not isinstance(func.value, ast.Name):
+            return None
+        if func.value.id != scope.self_param:
+            return None
+        if func.attr not in scope.class_methods:
+            return None
+        return (f"fn_{scope.module.name}_{scope.class_name}_"
+                f"{func.attr}")
+
+    def construct_target(self, scope, func):
+        """クラス生成の直接形で使うクラス名（無ければ None）。"""
+        if isinstance(func, ast.Attribute):
+            if self.module_name_of(scope, func.value) == "ast_nodes":
+                return func.attr
+            return None
+        if not isinstance(func, ast.Name):
+            return None
+        name = func.id
+        if scope is not None and scope.is_local(name):
+            return None
+        module = scope.module if scope else None
+        if module is None:
+            return None
+        if name in module.classes:
+            return name
+        entry = module.imports.get(name)
+        if isinstance(entry, tuple) and entry[0] == "module":
+            _, module_name, orig = entry
+            target = self.modules.get(module_name)
+            if target is not None and orig in target.classes:
+                return orig
+        return None
+
     def capture_names(self, scope, nodes, exclude=()):
         """クロージャへ clone して渡す外側ローカル名。"""
         names, bare_raise = referenced_names(nodes)
@@ -406,7 +522,7 @@ class Generator:
         if isinstance(value, float):
             return f"py_float({value!r})"
         if isinstance(value, str):
-            return f"py_str({rust_string(value)})"
+            return f"py_str_lit({rust_string(value)})"
         raise ValueError(f"未対応の定数 {value!r}")
 
     def expr_Name(self, scope, node):
@@ -429,7 +545,7 @@ class Generator:
     def expr_Attribute(self, scope, node):
         module_name = self.module_name_of(scope, node.value)
         if module_name is not None:
-            return (f'py_module_attr("{module_name}", '
+            return (f'py_module_attr_lit("{module_name}", '
                     f'"{node.attr}")')
         return (f'py_get_attr({self.expr(scope, node.value)}, '
                 f'"{node.attr}")')
@@ -447,9 +563,13 @@ class Generator:
             if keyword.arg is None:
                 kw_extra.append(self.expr(scope, keyword.value))
             else:
-                kw_pairs.append(f"py_str({rust_string(keyword.arg)})")
-                kw_pairs.append(self.expr(scope, keyword.value))
-        kw = f"py_kw_dict(vec![{', '.join(kw_pairs)}])"
+                kw_pairs.append(
+                    f"({rust_string(keyword.arg)}, "
+                    f"{self.expr(scope, keyword.value)})")
+        if kw_pairs:
+            kw = f"py_kw_pairs(&[{', '.join(kw_pairs)}])"
+        else:
+            kw = "py_nil()"
         for extra in kw_extra:
             kw = f"py_merge_kw({kw}, {extra})"
         return f"&[{', '.join(pos)}], &{kw}"
@@ -459,6 +579,15 @@ class Generator:
         if fast is not None:
             return fast
         args = self.call_args(scope, node)
+        # 💡 self.メソッド() は属性取得を経由せず直接呼ぶ
+        method = self.self_method_target(scope, node.func)
+        if method is not None:
+            self_code = self.local_read(scope, scope.self_param)
+            return f"{method}({self_code}, {args})"
+        # 💡 クラス生成はクラス値を経由せず名前で直接作る
+        construct = self.construct_target(scope, node.func)
+        if construct is not None:
+            return f'py_construct_named("{construct}", {args})'
         direct = self.direct_call_target(scope, node.func)
         if direct is not None:
             return f"{direct}(py_nil(), {args})"
@@ -474,7 +603,23 @@ class Generator:
             attr = node.func.attr
             if self.module_name_of(scope, node.func.value) is not None:
                 return None
+            # 💡 selfのメソッドは直接呼び出しへ回す
+            if self.self_method_target(scope, node.func) is not None:
+                return None
             recv = self.expr(scope, node.func.value)
+            # 💡 既定値リテラルは必要なときだけ作る
+            if attr in ("get", "setdefault") and len(arg_code) == 2 \
+                    and is_pure_literal(node.args[1]) \
+                    and not isinstance(node.args[1], ast.Constant):
+                helper = ("py_dict_get_or" if attr == "get"
+                          else "py_set_default_or")
+                return (f"{helper}({recv}, {arg_code[0]}, "
+                        f"|| {arg_code[1]})")
+            if attr == "pop" and len(arg_code) == 2 \
+                    and is_pure_literal(node.args[1]) \
+                    and not isinstance(node.args[1], ast.Constant):
+                return (f"py_pop_or({recv}, {arg_code[0]}, "
+                        f"|| {arg_code[1]})")
             if attr in STRIP_MODES and len(arg_code) <= 1:
                 chars = arg_code[0] if arg_code else "py_nil()"
                 return (f"py_strip({recv}, {chars}, "
@@ -513,25 +658,46 @@ class Generator:
         if name == "len" and len(arg_code) == 1:
             return f"py_len({arg_code[0]})"
         if name == "str" and len(arg_code) <= 1:
-            return (f"py_string(py_str_of({arg_code[0]}))"
-                    if arg_code else 'py_str("")')
+            return (f"py_to_str_value({arg_code[0]})"
+                    if arg_code else 'py_str_lit("")')
         if name == "repr" and len(arg_code) == 1:
             return f"py_string(py_repr({arg_code[0]}))"
         if name == "bool" and len(arg_code) <= 1:
             return (f"py_bool(py_truthy(&{arg_code[0]}))"
                     if arg_code else "py_bool(false)")
         if name == "isinstance" and len(arg_code) == 2:
+            type_names = self.isinstance_type_names(scope, node.args[1])
+            if type_names is not None:
+                listed = ", ".join(rust_string(t) for t in type_names)
+                return (f"py_bool(py_is_instance_named("
+                        f"{arg_code[0]}, &[{listed}]))")
             return (f"py_bool(py_is_instance({arg_code[0]}, "
                     f"{arg_code[1]}))")
         if name == "hasattr" and len(arg_code) == 2:
+            attr = self.constant_str(node.args[1])
+            if attr is not None:
+                return (f"py_bool(py_has_attr(&{arg_code[0]}, "
+                        f"{rust_string(attr)}))")
             return f"py_has_attr_call({arg_code[0]}, {arg_code[1]})"
         if name == "getattr" and 2 <= len(arg_code) <= 3:
+            attr = self.constant_str(node.args[1])
+            if attr is not None and len(arg_code) == 2:
+                return (f"py_get_attr({arg_code[0]}, "
+                        f"{rust_string(attr)})")
+            if attr is not None and is_pure_literal(node.args[2]):
+                return (f"py_get_attr_or({arg_code[0]}, "
+                        f"{rust_string(attr)}, || {arg_code[2]})")
             if len(arg_code) == 3:
                 return (f"py_get_attr_call({arg_code[0]}, "
                         f"{arg_code[1]}, {arg_code[2]}, true)")
             return (f"py_get_attr_call({arg_code[0]}, {arg_code[1]}, "
                     f"py_nil(), false)")
         if name == "setattr" and len(arg_code) == 3:
+            attr = self.constant_str(node.args[1])
+            if attr is not None:
+                return (f"{{ py_set_attr({arg_code[0]}, "
+                        f"{rust_string(attr)}, {arg_code[2]}); "
+                        f"py_nil() }}")
             return (f"py_set_attr_call({arg_code[0]}, {arg_code[1]}, "
                     f"{arg_code[2]})")
         if name == "type" and len(arg_code) == 1:
@@ -543,19 +709,60 @@ class Generator:
             return f'py_builtin("{name}", {args})'
         return None
 
+    def constant_str(self, node):
+        """文字列定数ならその値（無ければ None）。"""
+        if isinstance(node, ast.Constant) and \
+                isinstance(node.value, str):
+            return node.value
+        return None
+
+    def isinstance_type_names(self, scope, node):
+        """isinstanceの型指定を型名一覧にする（無ければ None）。"""
+        if isinstance(node, ast.Tuple):
+            names = []
+            for elt in node.elts:
+                single = self.isinstance_type_names(scope, elt)
+                if single is None:
+                    return None
+                names.extend(single)
+            return names
+        if isinstance(node, ast.Attribute):
+            if self.module_name_of(scope, node.value) == "ast_nodes":
+                return [node.attr]
+            return None
+        if not isinstance(node, ast.Name):
+            return None
+        name = node.id
+        if scope is not None and scope.is_local(name):
+            return None
+        if name in TYPE_NAMES:
+            return [name]
+        module = scope.module if scope else None
+        if module is None:
+            return None
+        if name in module.classes:
+            return [name]
+        entry = module.imports.get(name)
+        if isinstance(entry, tuple) and entry[0] == "module":
+            _, module_name, orig = entry
+            target = self.modules.get(module_name)
+            if target is not None and orig in target.classes:
+                return [orig]
+        return None
+
     def expr_BinOp(self, scope, node):
-        op = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*",
-              ast.Div: "/", ast.FloorDiv: "//", ast.Mod: "%",
-              ast.Pow: "**", ast.BitAnd: "&", ast.BitOr: "|",
-              ast.BitXor: "^", ast.LShift: "<<",
-              ast.RShift: ">>"}[type(node.op)]
-        return (f'py_bin_op("{op}", {self.expr(scope, node.left)}, '
+        op = {ast.Add: 0, ast.Sub: 1, ast.Mult: 2,
+              ast.Div: 3, ast.FloorDiv: 4, ast.Mod: 5,
+              ast.Pow: 6, ast.BitAnd: 7, ast.BitOr: 8,
+              ast.BitXor: 9, ast.LShift: 10,
+              ast.RShift: 11}[type(node.op)]
+        return (f'py_bin_op({op}, {self.expr(scope, node.left)}, '
                 f'{self.expr(scope, node.right)})')
 
     def expr_UnaryOp(self, scope, node):
-        op = {ast.Not: "not", ast.USub: "-", ast.UAdd: "+",
-              ast.Invert: "~"}[type(node.op)]
-        return (f'py_unary_op("{op}", '
+        op = {ast.Not: 0, ast.USub: 1, ast.UAdd: 2,
+              ast.Invert: 3}[type(node.op)]
+        return (f'py_unary_op({op}, '
                 f'{self.expr(scope, node.operand)})')
 
     def expr_BoolOp(self, scope, node):
@@ -592,6 +799,12 @@ class Generator:
         return f"py_compare({left_code}, {right_code}) {symbol}"
 
     def expr_Compare(self, scope, node):
+        # 💡 定数の並びへの所属判定は集合を作らず比べる
+        if len(node.ops) == 1 and isinstance(
+                node.ops[0], (ast.In, ast.NotIn)):
+            literal = self.in_literal_code(scope, node)
+            if literal is not None:
+                return literal
         # 💡 比較結果は値として使うため PyValue に包む
         if len(node.ops) == 1:
             return "py_bool(" + self.compare_one(
@@ -612,34 +825,69 @@ class Generator:
         lines.append(" && ".join(parts))
         return "py_bool({ " + " ".join(lines) + " })"
 
+    def in_literal_code(self, scope, node):
+        """x in {定数,...} の構築なし判定（無ければ None）。"""
+        right = node.comparators[0]
+        if not isinstance(right, (ast.Set, ast.Tuple, ast.List)):
+            return None
+        if not right.elts:
+            return None
+        values = []
+        for elt in right.elts:
+            if not isinstance(elt, ast.Constant):
+                return None
+            values.append(elt.value)
+        left = self.expr(scope, node.left)
+        negate = "!" if isinstance(node.ops[0], ast.NotIn) else ""
+        if all(isinstance(v, str) for v in values):
+            listed = ", ".join(rust_string(v) for v in values)
+            return f"py_bool({negate}py_in_strs({left}, &[{listed}]))"
+        if all(isinstance(v, int) and not isinstance(v, bool)
+               for v in values):
+            listed = ", ".join(str(v) for v in values)
+            return f"py_bool({negate}py_in_ints({left}, &[{listed}]))"
+        return None
+
     def expr_IfExp(self, scope, node):
         return (f"{{ if py_truthy(&{self.expr(scope, node.test)}) "
                 f"{{ {self.expr(scope, node.body)} }} else "
                 f"{{ {self.expr(scope, node.orelse)} }} }}")
 
     def expr_JoinedStr(self, scope, node):
-        parts = []
+        # 💡 部品ごとにStringを作らず1本へ直接書き込む
+        if not node.values:
+            return 'py_str_lit("")'
+        if len(node.values) == 1:
+            only = node.values[0]
+            if isinstance(only, ast.Constant):
+                return f"py_str_lit({rust_string(only.value)})"
+            if isinstance(only, ast.FormattedValue) and \
+                    only.conversion == -1 and only.format_spec is None:
+                return f"py_to_str_value({self.expr(scope, only.value)})"
+        temp = scope.new_temp()
+        lines = ["{", f"let mut {temp} = String::new();"]
         for value in node.values:
             if isinstance(value, ast.Constant):
                 if value.value:
-                    parts.append(f"{rust_string(value.value)}.to_string()")
+                    lines.append(
+                        f"{temp}.push_str({rust_string(value.value)});")
             elif isinstance(value, ast.FormattedValue):
                 inner = self.expr(scope, value.value)
                 if value.conversion == ord("r"):
-                    parts.append(f"py_repr({inner})")
+                    lines.append(f"{temp}.push_str(&py_repr({inner}));")
                 elif value.format_spec is not None:
                     spec = "".join(
                         part.value for part in value.format_spec.values
                         if isinstance(part, ast.Constant))
-                    parts.append(
-                        f"py_format_spec({inner}, {rust_string(spec)})")
+                    lines.append(
+                        f"{temp}.push_str(&py_format_spec("
+                        f"{inner}, {rust_string(spec)}));")
                 else:
-                    parts.append(f"py_str_of({inner})")
-        if not parts:
-            return 'py_str("")'
-        if len(parts) == 1:
-            return f"py_string({parts[0]})"
-        return f"py_string([{', '.join(parts)}].concat())"
+                    lines.append(
+                        f"py_push_str_of(&mut {temp}, &{inner});")
+        lines.append(f"py_string({temp})")
+        lines.append("}")
+        return "\n".join(lines)
 
     def display_items(self, scope, elts):
         items = []
@@ -690,8 +938,21 @@ class Generator:
         for gen in node.generators:
             for name in target_names(gen.target):
                 inner.locals.add(name)
+                inner.cells.add(name)
+                inner.own.add(name)
+        if inner.self_param in inner.locals:
+            inner.self_param = None
+            inner.class_name = None
+            inner.class_methods = set()
         out = f"{inner.new_temp()}_out"
-        lines = ["{", f"let mut {out}: Vec<PyValue> = Vec::new();"]
+        first_temp = inner.new_temp()
+        # 💡 外側の反復対象は1回だけ評価し、容量の目安にも使う
+        lines = ["{",
+                 f"let {first_temp} = "
+                 f"{self.expr(scope, node.generators[0].iter)};",
+                 f"let mut {out}: Vec<PyValue> = "
+                 f"Vec::with_capacity(py_len_hint(&{first_temp})"
+                 f"{' * 2' if kind == 'dict' else ''});"]
         for name in sorted(inner.locals):
             lines.append(f"let v_{name} = PyCell::new(py_nil());")
         indent = ""
@@ -713,10 +974,14 @@ class Generator:
                 return
             gen = node.generators[index]
             temp = inner.new_temp()
-            iter_scope = inner if index else scope
-            lines.append(
-                f"{indent}for {temp} in "
-                f"py_iter(&{self.expr(iter_scope, gen.iter)}) {{")
+            if index == 0:
+                lines.append(
+                    f"{indent}for {temp} in "
+                    f"py_iter_of(&{first_temp}) {{")
+            else:
+                lines.append(
+                    f"{indent}for {temp} in "
+                    f"py_iter_of(&{self.expr(inner, gen.iter)}) {{")
             indent += "\t"
             lines.extend(self.assign_target(
                 inner, gen.target, temp, indent))
@@ -763,15 +1028,17 @@ class Generator:
 
     def expr_Lambda(self, scope, node):
         inner = Scope(scope.module, outer=scope)
-        params = [arg.arg for arg in
-                  node.args.posonlyargs + node.args.args +
-                  node.args.kwonlyargs]
+        params = param_names(node.args)
         for name in params:
             inner.locals.add(name)
-        if node.args.vararg:
-            inner.locals.add(node.args.vararg.arg)
-        if node.args.kwarg:
-            inner.locals.add(node.args.kwarg.arg)
+        inner.params = set(params)
+        inner.own = set(params)
+        inner.cells = cell_names([ast.Expr(value=node.body)],
+                                 inner.locals)
+        if inner.self_param in inner.params:
+            inner.self_param = None
+            inner.class_name = None
+            inner.class_methods = set()
         captures = self.capture_names(
             scope, [node.body] + list(node.args.defaults) +
             [d for d in node.args.kw_defaults if d],
@@ -788,7 +1055,9 @@ class Generator:
     def name_write(self, scope, name, value_code, indent):
         if scope is not None and name not in scope.globals_declared \
                 and scope.is_local(name):
-            return [f"{indent}v_{name}.set({value_code});"]
+            if scope.is_cell(name):
+                return [f"{indent}v_{name}.set({value_code});"]
+            return [f"{indent}v_{name} = {value_code};"]
         module = scope.module
         module.globals.add(name)
         return [f"{indent}{global_name(module.name, name)}"
@@ -892,18 +1161,23 @@ class Generator:
                                   self.expr(scope, node.value), indent)
 
     def stmt_AugAssign(self, scope, node, indent):
-        op = {ast.Add: "+=", ast.Sub: "-=", ast.Mult: "*=",
-              ast.Div: "/=", ast.FloorDiv: "//=", ast.Mod: "%=",
-              ast.BitAnd: "&=", ast.BitOr: "|=",
-              ast.BitXor: "^="}[type(node.op)]
+        op = {ast.Add: 0, ast.Sub: 1, ast.Mult: 2,
+              ast.Div: 3, ast.FloorDiv: 4, ast.Mod: 5,
+              ast.Pow: 6, ast.BitAnd: 7, ast.BitOr: 8,
+              ast.BitXor: 9, ast.LShift: 10,
+              ast.RShift: 11}[type(node.op)]
         value = self.expr(scope, node.value)
         target = node.target
         if isinstance(target, ast.Name):
             name = target.id
             if name not in scope.globals_declared and \
                     scope.is_local(name):
-                return [f'{indent}v_{name}.set(py_aug_op("{op}", '
-                        f'v_{name}.get(), {value}));']
+                read = self.local_read(scope, name)
+                if scope.is_cell(name):
+                    return [f'{indent}v_{name}.set(py_aug_op({op}, '
+                            f'{read}, {value}));']
+                return [f'{indent}v_{name} = py_aug_op({op}, '
+                        f'{read}, {value});']
             module = scope.module
             module.globals.add(name)
             temp = scope.new_temp()
@@ -911,7 +1185,7 @@ class Generator:
                 f"{indent}let {temp} = "
                 f"{self.global_read(module.name, name)};",
                 f"{indent}{global_name(module.name, name)}"
-                f'.with(|c| *c.borrow_mut() = py_aug_op("{op}", '
+                f'.with(|c| *c.borrow_mut() = py_aug_op({op}, '
                 f"{temp}, {value}));",
             ]
         if isinstance(target, ast.Attribute):
@@ -920,7 +1194,7 @@ class Generator:
             return [
                 f"{indent}let {temp} = {obj};",
                 f'{indent}let _ = py_set_attr({temp}.clone(), '
-                f'"{target.attr}", py_aug_op("{op}", '
+                f'"{target.attr}", py_aug_op({op}, '
                 f'py_get_attr({temp}, "{target.attr}"), {value}));',
             ]
         if isinstance(target, ast.Subscript):
@@ -934,7 +1208,7 @@ class Generator:
                 f"{indent}let {temp} = {container};",
                 f"{indent}let {itemp} = {index};",
                 f'{indent}let _ = py_set_index({temp}.clone(), '
-                f'{itemp}.clone(), py_aug_op("{op}", '
+                f'{itemp}.clone(), py_aug_op({op}, '
                 f'py_index({temp}, {itemp}), {value}));',
             ]
         raise ValueError("未対応の複合代入先")
@@ -969,7 +1243,7 @@ class Generator:
     def stmt_For(self, scope, node, indent):
         temp = scope.new_temp()
         lines = [f"{indent}for {temp} in "
-                 f"py_iter(&{self.expr(scope, node.iter)}) {{"]
+                 f"py_iter_of(&{self.expr(scope, node.iter)}) {{"]
         lines.extend(self.assign_target(scope, node.target, temp,
                                         indent + "\t"))
         scope.loop_depth += 1
@@ -1003,7 +1277,7 @@ class Generator:
 
     def stmt_Assert(self, scope, node, indent):
         message = self.expr(scope, node.msg) if node.msg \
-            else 'py_str("")'
+            else 'py_str_lit("")'
         return [f"{indent}if !py_truthy("
                 f"&{self.expr(scope, node.test)}) {{",
                 f"{indent}\tpy_throw(py_exc("
@@ -1070,7 +1344,7 @@ class Generator:
             if module == "datetime" and alias.name == "datetime":
                 value = 'py_type_value("datetime")'
             elif module == "zoneinfo":
-                value = f'py_module_attr("zoneinfo", "{alias.name}")'
+                value = f'py_module_attr_lit("zoneinfo", "{alias.name}")'
             elif (module, alias.name) in STUB_IMPORTS:
                 value = STUB_IMPORTS[(module, alias.name)]
             elif module == "":
@@ -1085,9 +1359,14 @@ class Generator:
         # 💡 入れ子関数。外側のローカルは clone したセルを捕まえる
         inner = Scope(scope.module, outer=scope)
         self.collect_locals(inner, node)
-        params = [arg.arg for arg in
-                  node.args.posonlyargs + node.args.args +
-                  node.args.kwonlyargs]
+        params = param_names(node.args)
+        inner.params = set(params)
+        inner.own = set(params)
+        inner.cells = cell_names(list(node.body), inner.locals)
+        if inner.self_param in inner.params:
+            inner.self_param = None
+            inner.class_name = None
+            inner.class_methods = set()
         captures = self.capture_names(
             scope, list(node.body) + list(node.args.defaults) +
             [d for d in node.args.kw_defaults if d],
@@ -1095,8 +1374,7 @@ class Generator:
         body = self.function_body(inner, node)
         closure = self.closure_expr(scope, node.name, node.args,
                                     body, captures)
-        lines = [f"{indent}v_{node.name}.set({closure});"]
-        return lines
+        return self.name_write(scope, node.name, closure, indent)
 
     def flow_closure(self, scope, body, indent, handler=None,
                      finally_=False):
@@ -1109,14 +1387,26 @@ class Generator:
         """
         inner = Scope(scope.module, outer=scope)
         inner.locals = set(scope.locals)
+        inner.params = set(scope.params)
+        inner.cells = set(scope.cells)
+        inner.own = set(scope.own)
         inner.globals_declared = set(scope.globals_declared)
         inner.in_try = scope.in_try + 1
         inner.loop_depth = 0
         exclude = []
         if handler is not None:
             inner.locals.add("_exc")
+            inner.cells.add("_exc")
+            inner.own.add("_exc")
             if handler.name:
                 inner.locals.add(handler.name)
+                inner.cells.add(handler.name)
+                if not scope.is_local(handler.name):
+                    inner.own.add(handler.name)
+                if handler.name == inner.self_param:
+                    inner.self_param = None
+                    inner.class_name = None
+                    inner.class_methods = set()
             exclude.append("_exc")
         captures = self.capture_names(scope, list(body),
                                       exclude=exclude)
@@ -1150,8 +1440,12 @@ class Generator:
                     f"\tlet v_{handler.name} = "
                     f"PyCell::new(py_nil());")
             if handler.name:
-                lines.append(
-                    f"\tv_{handler.name}.set(v__exc.get());")
+                if scope.is_local(handler.name):
+                    lines.append(
+                        f"\tv_{handler.name}.set(v__exc.get());")
+                else:
+                    lines.append(
+                        f"\tv_{handler.name}.set(v__exc.get());")
         elif not finally_:
             lines.append("move || -> (String, PyValue) {")
             lines.extend(renames)
@@ -1277,6 +1571,12 @@ class Generator:
             visit(stmt_node)
         scope.locals -= scope.globals_declared
 
+    def declare_local(self, scope, name, value_code):
+        """ローカル宣言（セルか通常変数かで分ける）。"""
+        if scope.is_cell(name):
+            return f"let v_{name} = PyCell::new({value_code});"
+        return f"let mut v_{name}: PyValue = {value_code};"
+
     def bind_params(self, scope, args, is_method=False):
         lines = []
         positional = args.posonlyargs + args.args
@@ -1286,57 +1586,79 @@ class Generator:
                 zip(positional, defaults)):
             if is_method and index == 0:
                 # 💡 メソッドのselfは呼び出し規約で別に渡る
-                lines.append(
-                    f"let v_{arg.arg} = PyCell::new(self_.clone());")
+                lines.append(self.declare_local(scope, arg.arg, "self_"))
+                continue
+            at = index - 1 if is_method else index
+            if default is not None and is_pure_literal(default) and \
+                    not isinstance(default, ast.Constant):
+                # 💡 リテラル既定値は渡されなかったときだけ作る
+                value = (
+                    f"if {at} < pos.len() {{ pos[{at}].clone() }} "
+                    f"else if let Some(found) = "
+                    f'py_kw_get(kw, "{arg.arg}") {{ found }} '
+                    f"else {{ {self.expr(scope, default)} }}")
+                lines.append(self.declare_local(scope, arg.arg, value))
                 continue
             default_code = self.expr(scope, default) if default \
                 else "py_missing()"
-            at = index - 1 if is_method else index
-            lines.append(
-                f"let v_{arg.arg} = PyCell::new(py_pos(pos, kw, "
-                f'{at}, "{arg.arg}", {default_code}));')
+            lines.append(self.declare_local(
+                scope, arg.arg,
+                f"py_pos(pos, kw, {at}, \"{arg.arg}\", "
+                f"{default_code})"))
         if args.vararg:
-            lines.append(
-                f"let v_{args.vararg.arg} = PyCell::new("
+            lines.append(self.declare_local(
+                scope, args.vararg.arg,
                 f"py_varargs(pos, "
-                f"{len(positional) - (1 if is_method else 0)}));")
+                f"{len(positional) - (1 if is_method else 0)})"))
         for arg, default in zip(args.kwonlyargs, args.kw_defaults):
+            if default is not None and is_pure_literal(default) and \
+                    not isinstance(default, ast.Constant):
+                value = (
+                    f"if let Some(found) = "
+                    f'py_kw_get(kw, "{arg.arg}") {{ found }} '
+                    f"else {{ {self.expr(scope, default)} }}")
+                lines.append(self.declare_local(scope, arg.arg, value))
+                continue
             default_code = self.expr(scope, default) if default \
                 else "py_missing()"
-            lines.append(
-                f"let v_{arg.arg} = PyCell::new(py_kw(kw, "
-                f'"{arg.arg}", {default_code}));')
+            lines.append(self.declare_local(
+                scope, arg.arg,
+                f'py_kw(kw, "{arg.arg}", {default_code})'))
         if args.kwarg:
             known = [arg.arg for arg in positional + args.kwonlyargs]
             known_code = ", ".join(rust_string(name) for name in known)
-            lines.append(
-                f"let v_{args.kwarg.arg} = PyCell::new("
-                f"py_kwargs(kw, &[{known_code}]));")
+            lines.append(self.declare_local(
+                scope, args.kwarg.arg,
+                f"py_kwargs(kw, &[{known_code}])"))
         return lines
 
     def function_body(self, scope, node, is_method=False):
         lines = self.bind_params(scope, node.args, is_method)
-        params = {arg.arg for arg in
-                  node.args.posonlyargs + node.args.args +
-                  node.args.kwonlyargs}
-        if node.args.vararg:
-            params.add(node.args.vararg.arg)
-        if node.args.kwarg:
-            params.add(node.args.kwarg.arg)
+        params = set(param_names(node.args))
         for name in sorted(scope.locals - params):
             # 💡 外側スコープの変数は再宣言せず捕まえたセルを使う
             # 💡 （nonlocal 相当。Go版と同じ扱い）
             if scope.outer is not None and scope.outer.is_local(name):
                 continue
-            lines.append(f"let v_{name} = PyCell::new(py_nil());")
+            lines.append(self.declare_local(scope, name, "py_nil()"))
         lines.extend(self.stmts(scope, node.body, ""))
         if not always_flow(node.body, in_try=False):
             lines.append("py_nil()")
         return lines
 
-    def function_def(self, module, node, rust_name, is_method=False):
+    def function_def(self, module, node, rust_name, is_method=False,
+                     class_name=None, class_methods=None):
         scope = Scope(module)
         self.collect_locals(scope, node)
+        scope.params = set(param_names(node.args))
+        scope.own = set(scope.locals)
+        scope.cells = cell_names(list(node.body), scope.locals)
+        if is_method and class_name is not None:
+            positional = node.args.posonlyargs + node.args.args
+            if positional:
+                scope.self_param = positional[0].arg
+                scope.class_name = class_name
+                scope.class_methods = set(class_methods or ())
         lines = ["#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]",
                  f"pub fn {rust_name}(self_: PyValue, pos: &[PyValue], "
                  f"kw: &PyValue) -> PyValue {{"]
@@ -1355,12 +1677,15 @@ class Generator:
                     module, node, f"fn_{module.name}_{node.name}"))
                 body_lines.append("")
             elif isinstance(node, ast.ClassDef):
+                methods = [item.name for item in node.body
+                           if isinstance(item, ast.FunctionDef)]
                 for item in node.body:
                     if isinstance(item, ast.FunctionDef):
                         body_lines.extend(self.function_def(
                             module, item,
                             f"fn_{module.name}_{node.name}_{item.name}",
-                            is_method=True))
+                            is_method=True, class_name=node.name,
+                            class_methods=methods))
                         body_lines.append("")
         # 💡 初期化: クラス登録とトップレベル文を順に実行する
         body_lines.append(

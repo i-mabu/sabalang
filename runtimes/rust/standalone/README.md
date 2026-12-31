@@ -22,9 +22,10 @@ Go単体版とバイト一致します。
 `sync` / `lsp` / `recompile` / `voice-sidecar` /
 `migrate-store` / `reference` / `import-store` / `--watch` は
 未対応で、明示エラーになります（Go単体版かPython版を使って
-ください）。`test` は検査＋コンパイル＋dry-runと
-`.test.json` 期待文字列の確認で、Go版・Python版の偽Discord
-ケース単位テストとは範囲が違います。
+ください）。`test` はGo版・Python版と同じ偽Discordの
+ケース単位テスト（check・ready・message・各コマンド等）で、
+`.test.json` の期待文字列もケースごとに確認します
+（examples全208件成功）。
 
 ## 💡 構成
 

@@ -13,7 +13,13 @@
   `voice-sidecar`・`migrate-store`・`reference`・
   `import-store`・`--watch` は未対応で明示エラーになる
   （Go単体版かPython版を使う）。リリース時は
-  `saba-rust-<os>-<arch>` をGitHub Releaseへ添付する
+  `saba-rust-<os>-<arch>` をGitHub Releaseへ添付する。
+  `test` は偽Discordのケース単位テストでexamples全208件が
+  成功し、コンパイラは割り当て削減でnightcalm 5体合計の
+  check・compileともGo単体版より速くなった。Rust実行系へ
+  メディア・外部実行・辞書置換等の組み込みとComponents V2
+  レイアウト評価も追加した（実接続でのメディア実ファイル
+  生成と外部実行はホスト側未対応で明示エラー）
 
 - ⚡ 単体バイナリのコンパイラ（`saba check` / `saba compile`）を
   高速化した。字句解析がソース全文へ1文字ずつ触るたびに全文を

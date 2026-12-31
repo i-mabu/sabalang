@@ -61,6 +61,92 @@ pub type PyHashMap<K, V> =
     HashMap<K, V, BuildHasherDefault<PyHasher>>;
 pub type PyHashSet<T> = HashSet<T, BuildHasherDefault<PyHasher>>;
 
+// 📌 文字列値（静的リテラルは割り当てなしで運ぶ）
+// 💡 生成コードの文字列定数は Lit のまま複製でき、
+// 💡 参照カウントの増減も割り当ても起きない
+#[derive(Clone)]
+pub enum PyStr {
+    Lit(&'static str),
+    Owned(Rc<str>),
+}
+
+impl PyStr {
+    // 💡 文字列として読む
+    pub fn as_str(&self) -> &str {
+        match self {
+            PyStr::Lit(text) => text,
+            PyStr::Owned(text) => text,
+        }
+    }
+
+    // 💡 動的な文字列から作る
+    pub fn owned(text: &str) -> PyStr {
+        PyStr::Owned(Rc::from(text))
+    }
+}
+
+impl std::ops::Deref for PyStr {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl PartialEq for PyStr {
+    fn eq(&self, other: &PyStr) -> bool {
+        // 💡 同じ実体なら内容比較を省く
+        match (self, other) {
+            (PyStr::Lit(a), PyStr::Lit(b)) => {
+                std::ptr::eq(a.as_ptr(), b.as_ptr()) && a.len() == b.len()
+                    || a == b
+            }
+            (PyStr::Owned(a), PyStr::Owned(b)) => {
+                Rc::ptr_eq(a, b) || a == b
+            }
+            _ => self.as_str() == other.as_str(),
+        }
+    }
+}
+
+impl Eq for PyStr {}
+
+impl PartialEq<str> for PyStr {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for PyStr {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl std::hash::Hash for PyStr {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
+impl std::fmt::Display for PyStr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::fmt::Debug for PyStr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self.as_str())
+    }
+}
+
+impl std::borrow::Borrow<str> for PyStr {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
 // 📌 Pythonの値
 #[derive(Clone)]
 pub enum PyValue {
@@ -68,7 +154,7 @@ pub enum PyValue {
     Bool(bool),
     Int(i64),
     Float(f64),
-    Str(Rc<str>),
+    Str(PyStr),
     List(Rc<RefCell<Vec<PyValue>>>),
     Tuple(Rc<Vec<PyValue>>),
     Dict(Rc<RefCell<PyDict>>),
@@ -76,8 +162,12 @@ pub enum PyValue {
     Node(Rc<RefCell<PyNode>>),
     Func(Rc<PyFunc>),
     Class(Rc<PyClass>),
-    Type(Rc<str>),
-    Module(Rc<str>),
+    Type(PyStr),
+    Module(PyStr),
+    // 💡 組み込み関数は名前だけで運ぶ（割り当てなし）
+    Builtin(&'static str),
+    // 💡 キーワード引数の並び（辞書を作らずに渡す）
+    Kw(Rc<[(&'static str, PyValue)]>),
     Regex(Rc<PyRegex>),
     Match(Rc<PyMatch>),
     Exc(Rc<PyExc>),
@@ -103,6 +193,8 @@ impl std::fmt::Debug for PyValue {
             PyValue::Class(v) => write!(f, "Class({})", v.name),
             PyValue::Type(v) => write!(f, "Type({v})"),
             PyValue::Module(v) => write!(f, "Module({v})"),
+            PyValue::Builtin(v) => write!(f, "Builtin({v})"),
+            PyValue::Kw(v) => write!(f, "Kw(len={})", v.len()),
             PyValue::Regex(v) => write!(f, "Regex({:?})", v.pattern),
             PyValue::Match(_) => write!(f, "Match"),
             PyValue::Exc(v) => write!(f, "Exc({})", v.type_name),
@@ -135,7 +227,7 @@ enum PyKey {
     Nil,
     // 💡 数値は f64 のビット列（-0.0 は 0.0 へそろえる）
     Num(u64),
-    Str(Rc<str>),
+    Str(PyStr),
     // 💡 タプルは型タグ＋長さ付きで符号化し、要素境界の衝突を避ける
     Tuple(String),
     // 💡 ノード等は同一性（Rcのポインタ）で区別する
@@ -170,6 +262,12 @@ fn py_key_of(value: &PyValue) -> PyKey {
         PyValue::Match(v) => PyKey::Ptr(Rc::as_ptr(v) as usize),
         PyValue::Exc(v) => PyKey::Ptr(Rc::as_ptr(v) as usize),
         PyValue::SabaError(v) => PyKey::Ptr(Rc::as_ptr(v) as usize),
+        PyValue::Builtin(name) => {
+            PyKey::Tuple(format!("\0builtin\0{name}"))
+        }
+        PyValue::Kw(v) => {
+            PyKey::Ptr(Rc::as_ptr(v) as *const () as usize)
+        }
         PyValue::Star(v) => py_key_of(v),
     }
 }
@@ -205,19 +303,42 @@ fn py_write_key_part(out: &mut String, key: &PyKey) {
     }
 }
 
+// 💡 キーとして等しいか（PyKeyを作らず直接比べる）
+fn py_key_eq(left: &PyValue, right: &PyValue) -> bool {
+    match (left, right) {
+        (PyValue::Str(a), PyValue::Str(b)) => a == b,
+        (PyValue::Nil, PyValue::Nil) => true,
+        _ => {
+            if let (Some(a), Some(b)) = (py_number(left), py_number(right))
+            {
+                return a == b;
+            }
+            py_key_of(left) == py_key_of(right)
+        }
+    }
+}
+
 impl PyDict {
     // 💡 空の辞書を作る
     pub fn new() -> PyDict {
         PyDict { keys: Vec::new(), values: Vec::new(), index: None }
     }
 
+    // 💡 容量を指定して辞書を作る
+    pub fn with_capacity(capacity: usize) -> PyDict {
+        PyDict {
+            keys: Vec::with_capacity(capacity),
+            values: Vec::with_capacity(capacity),
+            index: None,
+        }
+    }
+
     // 💡 キーの位置を探す。無ければ None
     pub fn find(&self, key: &PyValue) -> Option<usize> {
-        let k = py_key_of(key);
         if let Some(index) = &self.index {
-            return index.get(&k).copied();
+            return index.get(&py_key_of(key)).copied();
         }
-        self.keys.iter().position(|existing| py_key_of(existing) == k)
+        self.keys.iter().position(|existing| py_key_eq(existing, key))
     }
 
     // 💡 値を引く。無ければ None
@@ -225,9 +346,18 @@ impl PyDict {
         self.find(key).map(|at| self.values[at].clone())
     }
 
-    // 💡 文字列キーで値を引く
+    // 💡 文字列キーで値を引く（キー値を割り当てない）
     pub fn get_str(&self, key: &str) -> Option<PyValue> {
-        self.get(&py_str(key))
+        if let Some(index) = &self.index {
+            let probe = PyKey::Str(PyStr::owned(key));
+            return index.get(&probe).map(|at| self.values[*at].clone());
+        }
+        self.keys
+            .iter()
+            .position(|existing| {
+                matches!(existing, PyValue::Str(text) if &**text == key)
+            })
+            .map(|at| self.values[at].clone())
     }
 
     // 💡 挿入順を保って入れる
@@ -285,6 +415,11 @@ impl PySet {
         PySet { items: Vec::new(), seen: None }
     }
 
+    // 💡 容量を指定して集合を作る
+    pub fn with_capacity(capacity: usize) -> PySet {
+        PySet { items: Vec::with_capacity(capacity), seen: None }
+    }
+
     // 💡 集合へ足す（重複は無視）
     pub fn add(&mut self, value: PyValue) {
         if self.has(&value) {
@@ -308,11 +443,10 @@ impl PySet {
 
     // 💡 集合に含まれるか
     pub fn has(&self, value: &PyValue) -> bool {
-        let k = py_key_of(value);
         if let Some(seen) = &self.seen {
-            return seen.contains(&k);
+            return seen.contains(&py_key_of(value));
         }
-        self.items.iter().any(|item| py_key_of(item) == k)
+        self.items.iter().any(|item| py_key_eq(item, value))
     }
 
     // 💡 集合から消す（無ければ false）
@@ -323,7 +457,7 @@ impl PySet {
         if let Some(seen) = &mut self.seen {
             seen.remove(&py_key_of(value));
         }
-        if let Some(at) = self.items.iter().position(|item| py_eq(item.clone(), value.clone())) {
+        if let Some(at) = self.items.iter().position(|item| py_key_eq(item, value)) {
             self.items.remove(at);
         }
         true
@@ -337,26 +471,94 @@ impl PySet {
 }
 
 // 📌 構文木ノードとクラス・関数・型の値
+// 💡 項目は数が少ないため、ハッシュ表ではなく並びの線形探索で引く
+// 💡 （項目名は静的リテラルで、割り当てもハッシュも起きない）
 pub struct PyNode {
-    pub kind: String,
-    pub fields: PyHashMap<String, PyValue>,
+    pub kind: PyStr,
+    pub fields: Vec<(PyStr, PyValue)>,
     pub filename: PyValue,
     pub ext_name: String,
-    pub bound: PyHashMap<String, PyValue>,
+    pub bound: Vec<(PyStr, PyValue)>,
+}
+
+impl PyNode {
+    // 💡 項目を引く。無ければ None
+    pub fn field(&self, name: &str) -> Option<&PyValue> {
+        self.fields
+            .iter()
+            .find(|(key, _)| &**key == name)
+            .map(|(_, value)| value)
+    }
+
+    // 💡 項目があるか
+    pub fn has_field(&self, name: &str) -> bool {
+        self.field(name).is_some()
+    }
+
+    // 💡 項目へ入れる（既存は上書き、新規は末尾へ足す）
+    pub fn set_field(&mut self, name: &str, value: PyValue) {
+        if let Some((_, slot)) =
+            self.fields.iter_mut().find(|(key, _)| &**key == name)
+        {
+            *slot = value;
+            return;
+        }
+        self.fields.push((PyStr::owned(name), value));
+    }
+
+    // 💡 静的な項目名で入れる（生成・構築用、割り当てなし）
+    pub fn set_field_lit(&mut self, name: &'static str, value: PyValue) {
+        if let Some((_, slot)) =
+            self.fields.iter_mut().find(|(key, _)| &**key == name)
+        {
+            *slot = value;
+            return;
+        }
+        self.fields.push((PyStr::Lit(name), value));
+    }
+
+    // 💡 束縛メソッドの使い回しを引く
+    pub fn bound_method(&self, name: &str) -> Option<PyValue> {
+        self.bound
+            .iter()
+            .find(|(key, _)| &**key == name)
+            .map(|(_, value)| value.clone())
+    }
+
+    // 💡 束縛メソッドを覚える
+    pub fn set_bound(&mut self, name: &str, value: PyValue) {
+        if let Some((_, slot)) =
+            self.bound.iter_mut().find(|(key, _)| &**key == name)
+        {
+            *slot = value;
+            return;
+        }
+        self.bound.push((PyStr::owned(name), value));
+    }
 }
 
 // 💡 self_ は束縛メソッドの受け手（通常の関数では Nil）。
 // 💡 呼び出しのたびに引数用の構造体や self 差し込み用の
 // 💡 並びを確保しないための呼び出し規約。kw は Nil または Dict
 pub struct PyFunc {
-    pub name: String,
+    pub name: PyStr,
     pub self_: PyValue,
     pub f: Rc<dyn Fn(PyValue, &[PyValue], &PyValue) -> PyValue>,
 }
 
 pub struct PyClass {
-    pub name: String,
-    pub methods: PyHashMap<String, PyValue>,
+    pub name: PyStr,
+    pub methods: Vec<(PyStr, PyValue)>,
+}
+
+impl PyClass {
+    // 💡 メソッドを引く。無ければ None
+    pub fn method(&self, name: &str) -> Option<&PyValue> {
+        self.methods
+            .iter()
+            .find(|(key, _)| &**key == name)
+            .map(|(_, value)| value)
+    }
 }
 
 pub struct PyRegex {
@@ -422,16 +624,89 @@ pub fn py_float(value: f64) -> PyValue {
 }
 
 pub fn py_str(value: &str) -> PyValue {
-    PyValue::Str(Rc::from(value))
+    PyValue::Str(PyStr::owned(value))
+}
+
+// 💡 静的リテラル文字列（割り当てなし。生成コードの定数用）
+pub fn py_str_lit(value: &'static str) -> PyValue {
+    PyValue::Str(PyStr::Lit(value))
 }
 
 pub fn py_string(value: String) -> PyValue {
-    PyValue::Str(Rc::from(value.as_str()))
+    // 💡 Stringの確保をそのままRc<str>へ移し、写し直さない
+    PyValue::Str(PyStr::Owned(Rc::from(value.into_boxed_str())))
+}
+
+// 💡 文字列値へそろえる（既に文字列ならそのまま返す）
+pub fn py_to_str_value(value: PyValue) -> PyValue {
+    if matches!(value, PyValue::Str(_)) {
+        return value;
+    }
+    py_string(py_str_of(value))
+}
+
+// 💡 短い文字列の使い回し（識別子・1文字など繰り返し現れるもの）
+// 💡 上限を超えたら新規登録を止め、際限なく溜めない
+thread_local! {
+    static PY_INTERNED: RefCell<PyHashMap<Rc<str>, PyValue>> =
+        RefCell::new(PyHashMap::default());
+}
+
+const PY_INTERN_MAX: usize = 8192;
+const PY_INTERN_LEN: usize = 64;
+
+pub fn py_intern_str(text: &str) -> PyValue {
+    if text.len() > PY_INTERN_LEN {
+        return py_str(text);
+    }
+    PY_INTERNED.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(value) = cache.get(text) {
+            return value.clone();
+        }
+        let value = py_str(text);
+        if cache.len() < PY_INTERN_MAX {
+            if let PyValue::Str(PyStr::Owned(key)) = &value {
+                cache.insert(key.clone(), value.clone());
+            }
+        }
+        value
+    })
+}
+
+// 💡 1文字の値（ASCIIは静的表、それ以外は使い回し）
+pub fn py_char_value(r: char) -> PyValue {
+    if r.is_ascii_graphic() || matches!(r, ' ' | '\t' | '\n' | '\r' | '\0')
+    {
+        return py_str_lit(py_ascii_str(r as u8));
+    }
+    let mut buf = [0u8; 4];
+    py_intern_str(r.encode_utf8(&mut buf))
+}
+
+// 💡 ASCII1文字の静的文字列
+fn py_ascii_str(byte: u8) -> &'static str {
+    // 💡 制御文字は表で、それ以外は1文字リテラルの並びから引く
+    const PRINTABLE: &str = concat!(
+        " !\"#$%&'()*+,-./0123456789:;<=>?@",
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`",
+        "abcdefghijklmnopqrstuvwxyz{|}~",
+    );
+    match byte {
+        0 => "\0",
+        b'\t' => "\t",
+        b'\n' => "\n",
+        b'\r' => "\r",
+        0x20..=0x7e => {
+            &PRINTABLE[(byte - 0x20) as usize..(byte - 0x20) as usize + 1]
+        }
+        _ => "?",
+    }
 }
 
 // 💡 必須引数の目印
 pub fn py_missing() -> PyValue {
-    PyValue::Type(Rc::from("<missing>"))
+    PyValue::Type(PyStr::Lit("<missing>"))
 }
 
 // 💡 目印かどうか
@@ -442,7 +717,7 @@ fn py_is_missing(value: &PyValue) -> bool {
 // 💡 文字列として読む（文字列でなければ None）
 pub fn py_as_str(value: &PyValue) -> Option<&str> {
     match value {
-        PyValue::Str(v) => Some(v),
+        PyValue::Str(v) => Some(v.as_str()),
         _ => None,
     }
 }
@@ -466,16 +741,30 @@ impl PyCell {
 }
 
 // 📌 関数とクラスの構築
-// 💡 通常の関数（生成コードの関数定義）
+// 💡 通常の関数は関数ポインタごとに使い回す
+// 💡 （名前参照のたびに割り当てない）
+thread_local! {
+    static PY_FUNC_VALUES: RefCell<PyHashMap<usize, PyValue>> =
+        RefCell::new(PyHashMap::default());
+}
+
 pub fn py_func(
-    name: &str,
+    name: &'static str,
     f: fn(PyValue, &[PyValue], &PyValue) -> PyValue,
 ) -> PyValue {
-    PyValue::Func(Rc::new(PyFunc {
-        name: name.to_string(),
-        self_: PyValue::Nil,
-        f: Rc::new(f),
-    }))
+    PY_FUNC_VALUES.with(|values| {
+        let mut values = values.borrow_mut();
+        values
+            .entry(f as usize)
+            .or_insert_with(|| {
+                PyValue::Func(Rc::new(PyFunc {
+                    name: PyStr::Lit(name),
+                    self_: PyValue::Nil,
+                    f: Rc::new(f),
+                }))
+            })
+            .clone()
+    })
 }
 
 // 💡 クロージャ（捕捉変数を持つ関数）
@@ -484,7 +773,7 @@ pub fn py_func_closure(
     f: Rc<dyn Fn(PyValue, &[PyValue], &PyValue) -> PyValue>,
 ) -> PyValue {
     PyValue::Func(Rc::new(PyFunc {
-        name: name.to_string(),
+        name: PyStr::owned(name),
         self_: PyValue::Nil,
         f,
     }))
@@ -505,10 +794,12 @@ pub fn py_bound(func: &PyValue, self_: PyValue) -> PyValue {
 // 💡 クラス値を作る（メソッドは名前と関数の組）
 pub fn py_class(name: &str, methods: Vec<(&str, PyValue)>) -> PyValue {
     PyValue::Class(Rc::new(PyClass {
-        name: name.to_string(),
+        name: PyStr::owned(name),
         methods: methods
             .into_iter()
-            .map(|(method_name, func)| (method_name.to_string(), func))
+            .map(|(method_name, func)| {
+                (PyStr::owned(method_name), func)
+            })
             .collect(),
     }))
 }
@@ -529,9 +820,23 @@ pub fn py_register_class(name: &str, class: PyValue) {
 // 💡 登録済みクラスを引く
 // 💡 ast_nodes のクラスは登録されず、生成はフィールド表で行う
 // 💡 （Go版 pyClasses と同じ扱い）ため、未登録でも空クラスを返す
-pub fn py_class_value(name: &str) -> PyValue {
-    py_registered_class(name)
-        .unwrap_or_else(|| py_class(name, Vec::new()))
+pub fn py_class_value(name: &'static str) -> PyValue {
+    if let Some(class) = py_registered_class(name) {
+        return class;
+    }
+    // 💡 未登録クラス（ast_nodes等）も名前ごとに使い回す
+    PY_CLASS_VALUES.with(|values| {
+        let mut values = values.borrow_mut();
+        values
+            .entry(name)
+            .or_insert_with(|| py_class(name, Vec::new()))
+            .clone()
+    })
+}
+
+thread_local! {
+    static PY_CLASS_VALUES: RefCell<PyHashMap<&'static str, PyValue>> =
+        RefCell::new(PyHashMap::default());
 }
 
 // 💡 登録済みクラスを引く（未登録は None）
@@ -541,12 +846,21 @@ fn py_registered_class(name: &str) -> Option<PyValue> {
 
 // 💡 構文木ノードを作る
 pub fn py_node(kind: &str) -> PyValue {
+    py_node_with_capacity(PyStr::owned(kind), 0)
+}
+
+// 💡 静的な種別名でノードを作る（項目の容量も先に確保する）
+pub fn py_node_lit(kind: &'static str, capacity: usize) -> PyValue {
+    py_node_with_capacity(PyStr::Lit(kind), capacity)
+}
+
+fn py_node_with_capacity(kind: PyStr, capacity: usize) -> PyValue {
     PyValue::Node(Rc::new(RefCell::new(PyNode {
-        kind: kind.to_string(),
-        fields: PyHashMap::default(),
+        kind,
+        fields: Vec::with_capacity(capacity),
         filename: PyValue::Nil,
         ext_name: String::new(),
-        bound: PyHashMap::default(),
+        bound: Vec::new(),
     })))
 }
 
@@ -583,11 +897,43 @@ pub fn py_saba_error(message: String, line: PyValue, filename: PyValue) -> PyVal
 }
 
 // 📌 引数の受け渡し
-// 💡 kw から名前で引く（kw が Dict でなければ None）
-fn py_kw_get(kw: &PyValue, name: &str) -> Option<PyValue> {
+// 💡 キーワード引数の並びを作る（空なら Nil）
+pub fn py_kw_pairs(pairs: &[(&'static str, PyValue)]) -> PyValue {
+    if pairs.is_empty() {
+        return PyValue::Nil;
+    }
+    PyValue::Kw(Rc::from(pairs))
+}
+
+// 💡 kw から名前で引く（Kw並び・Dictのどちらでも引ける）
+pub fn py_kw_get(kw: &PyValue, name: &str) -> Option<PyValue> {
     match kw {
+        PyValue::Kw(pairs) => pairs
+            .iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| value.clone()),
         PyValue::Dict(dict) => dict.borrow().get_str(name),
         _ => None,
+    }
+}
+
+// 💡 kw の全項目を順に渡す（Kw並び・Dict共通）
+pub fn py_kw_each<F: FnMut(&str, &PyValue)>(kw: &PyValue, mut f: F) {
+    match kw {
+        PyValue::Kw(pairs) => {
+            for (key, value) in pairs.iter() {
+                f(key, value);
+            }
+        }
+        PyValue::Dict(dict) => {
+            let dict = dict.borrow();
+            for (i, key) in dict.keys.iter().enumerate() {
+                if let PyValue::Str(name) = key {
+                    f(name, &dict.values[i]);
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -633,17 +979,12 @@ pub fn py_varargs(pos: &[PyValue], from: usize) -> PyValue {
 // 💡 残りのキーワード引数を辞書で返す
 pub fn py_kwargs(kw: &PyValue, known: &[&str]) -> PyValue {
     let out = Rc::new(RefCell::new(PyDict::new()));
-    if let PyValue::Dict(dict) = kw {
-        let dict = dict.borrow();
-        for (i, key) in dict.keys.iter().enumerate() {
-            if let PyValue::Str(name) = key {
-                if known.contains(&&**name) {
-                    continue;
-                }
-            }
-            out.borrow_mut().set(key.clone(), dict.values[i].clone());
+    py_kw_each(kw, |name, value| {
+        if !known.contains(&name) {
+            out.borrow_mut()
+                .set(py_intern_str(name), value.clone());
         }
-    }
+    });
     PyValue::Dict(out)
 }
 
@@ -655,7 +996,7 @@ pub fn py_iter(value: &PyValue) -> Vec<PyValue> {
         PyValue::Tuple(items) => (**items).clone(),
         PyValue::Dict(dict) => dict.borrow().keys.clone(),
         PyValue::Set(set) => set.borrow().items.clone(),
-        PyValue::Str(text) => text.chars().map(|c| py_string(c.to_string())).collect(),
+        PyValue::Str(text) => text.chars().map(py_char_value).collect(),
         _ => py_raise_exc(
             "TypeError",
             format!("反復できない値です: {}", py_type_name(value)),
@@ -663,10 +1004,77 @@ pub fn py_iter(value: &PyValue) -> Vec<PyValue> {
     }
 }
 
+// 📌 ループ用反復子
+// 💡 for文・内包表記は並び全体を複製せず、添字で1つずつ読む
+// 💡 （Pythonと同じく、反復中の追加は後続で見える）
+pub struct PyIterOf {
+    value: PyValue,
+    index: usize,
+}
+
+pub fn py_iter_of(value: &PyValue) -> PyIterOf {
+    match value {
+        PyValue::List(_)
+        | PyValue::Tuple(_)
+        | PyValue::Dict(_)
+        | PyValue::Set(_)
+        | PyValue::Str(_) => PyIterOf {
+            value: value.clone(),
+            index: 0,
+        },
+        _ => py_raise_exc(
+            "TypeError",
+            format!("反復できない値です: {}", py_type_name(value)),
+        ),
+    }
+}
+
+// 💡 内包表記の容量見積もり（要素数が分かるものだけ）
+pub fn py_len_hint(value: &PyValue) -> usize {
+    match value {
+        PyValue::List(items) => items.borrow().len(),
+        PyValue::Tuple(items) => items.len(),
+        PyValue::Dict(dict) => dict.borrow().keys.len(),
+        PyValue::Set(set) => set.borrow().items.len(),
+        _ => 0,
+    }
+}
+
+impl Iterator for PyIterOf {
+    type Item = PyValue;
+
+    fn next(&mut self) -> Option<PyValue> {
+        let index = self.index;
+        let item = match &self.value {
+            PyValue::List(items) => {
+                items.borrow().get(index).cloned()
+            }
+            PyValue::Tuple(items) => items.get(index).cloned(),
+            PyValue::Dict(dict) => {
+                dict.borrow().keys.get(index).cloned()
+            }
+            PyValue::Set(set) => set.borrow().items.get(index).cloned(),
+            PyValue::Str(text) => {
+                // 💡 文字列は文字位置表で引く（全文走査を繰り返さない）
+                let text = text.clone();
+                return py_char_at(&text, index).map(|item| {
+                    self.index += 1;
+                    item
+                });
+            }
+            _ => None,
+        };
+        if item.is_some() {
+            self.index += 1;
+        }
+        item
+    }
+}
+
 // 💡 長さ（文字列は文字数）
 pub fn py_len(value: PyValue) -> PyValue {
     let len = match &value {
-        PyValue::Str(text) => text.chars().count(),
+        PyValue::Str(text) => py_char_len(text),
         PyValue::List(items) => items.borrow().len(),
         PyValue::Tuple(items) => items.len(),
         PyValue::Dict(dict) => dict.borrow().keys.len(),
@@ -707,10 +1115,13 @@ pub fn py_type_name(value: &PyValue) -> String {
         PyValue::Tuple(_) => "tuple".to_string(),
         PyValue::Dict(_) => "dict".to_string(),
         PyValue::Set(_) => "set".to_string(),
-        PyValue::Node(node) => node.borrow().kind.clone(),
+        PyValue::Node(node) => node.borrow().kind.to_string(),
         PyValue::SabaError(_) => "SabaError".to_string(),
         PyValue::Exc(exc) => exc.type_name.clone(),
-        PyValue::Func(_) => "function".to_string(),
+        PyValue::Func(_) | PyValue::Builtin(_) => {
+            "function".to_string()
+        }
+        PyValue::Kw(_) => "dict".to_string(),
         PyValue::Class(_) | PyValue::Type(_) => "type".to_string(),
         PyValue::Module(_) => "module".to_string(),
         PyValue::Regex(_) => "Pattern".to_string(),
@@ -740,13 +1151,19 @@ fn py_int_value(value: &PyValue) -> Option<i64> {
 
 // 📌 等価判定（Pythonの ==）
 pub fn py_eq(left: PyValue, right: PyValue) -> bool {
+    py_eq_ref(&left, &right)
+}
+
+// 💡 参照のまま比べる（複製を避ける）
+pub fn py_eq_ref(left: &PyValue, right: &PyValue) -> bool {
     if matches!(left, PyValue::Nil) || matches!(right, PyValue::Nil) {
-        return matches!(left, PyValue::Nil) && matches!(right, PyValue::Nil);
+        return matches!(left, PyValue::Nil)
+            && matches!(right, PyValue::Nil);
     }
-    if let Some(ln) = py_number(&left) {
-        return py_number(&right).map_or(false, |rn| ln == rn);
+    if let Some(ln) = py_number(left) {
+        return py_number(right).map_or(false, |rn| ln == rn);
     }
-    match (&left, &right) {
+    match (left, right) {
         (PyValue::Str(l), PyValue::Str(r)) => l == r,
         (PyValue::List(l), PyValue::List(r)) => {
             py_items_eq(&l.borrow(), &r.borrow())
@@ -759,7 +1176,8 @@ pub fn py_eq(left: PyValue, right: PyValue) -> bool {
                 return false;
             }
             l.keys.iter().enumerate().all(|(i, key)| {
-                r.get(key).map_or(false, |rv| py_eq(l.values[i].clone(), rv))
+                r.get(key)
+                    .map_or(false, |rv| py_eq_ref(&l.values[i], &rv))
             })
         }
         (PyValue::Set(l), PyValue::Set(r)) => {
@@ -780,9 +1198,10 @@ pub fn py_eq(left: PyValue, right: PyValue) -> bool {
             // 💡 構文木ノードは項目の等価で比べる（Python版と同じ）
             match ast_node_fields(&l.kind) {
                 Some(fields) => fields.iter().all(|name| {
-                    py_eq(
-                        l.fields.get(*name).cloned().unwrap_or(PyValue::Nil),
-                        r.fields.get(*name).cloned().unwrap_or(PyValue::Nil),
+                    let nil = PyValue::Nil;
+                    py_eq_ref(
+                        l.field(name).unwrap_or(&nil),
+                        r.field(name).unwrap_or(&nil),
                     )
                 }),
                 None => false,
@@ -790,7 +1209,8 @@ pub fn py_eq(left: PyValue, right: PyValue) -> bool {
         }
         (PyValue::Type(l), PyValue::Type(r)) => l == r,
         (PyValue::Module(l), PyValue::Module(r)) => l == r,
-        _ => py_is(left, right),
+        (PyValue::Builtin(l), PyValue::Builtin(r)) => l == r,
+        _ => py_is_ref(left, right),
     }
 }
 
@@ -800,12 +1220,17 @@ fn py_items_eq(left: &[PyValue], right: &[PyValue]) -> bool {
         && left
             .iter()
             .zip(right.iter())
-            .all(|(l, r)| py_eq(l.clone(), r.clone()))
+            .all(|(l, r)| py_eq_ref(l, r))
 }
 
 // 💡 同一性（Pythonの is）。小さい整数と真偽値と文字列は値で比べる
 pub fn py_is(left: PyValue, right: PyValue) -> bool {
-    match (&left, &right) {
+    py_is_ref(&left, &right)
+}
+
+// 💡 参照のまま同一性を比べる
+pub fn py_is_ref(left: &PyValue, right: &PyValue) -> bool {
+    match (left, right) {
         (PyValue::Nil, PyValue::Nil) => true,
         (PyValue::Bool(l), PyValue::Bool(r)) => l == r,
         (PyValue::Int(l), PyValue::Int(r)) => l == r,
@@ -818,8 +1243,10 @@ pub fn py_is(left: PyValue, right: PyValue) -> bool {
         (PyValue::Node(l), PyValue::Node(r)) => Rc::ptr_eq(l, r),
         (PyValue::Func(l), PyValue::Func(r)) => Rc::ptr_eq(l, r),
         (PyValue::Class(l), PyValue::Class(r)) => Rc::ptr_eq(l, r),
-        (PyValue::Type(l), PyValue::Type(r)) => Rc::ptr_eq(l, r),
-        (PyValue::Module(l), PyValue::Module(r)) => Rc::ptr_eq(l, r),
+        (PyValue::Type(l), PyValue::Type(r)) => l == r,
+        (PyValue::Module(l), PyValue::Module(r)) => l == r,
+        (PyValue::Builtin(l), PyValue::Builtin(r)) => l == r,
+        (PyValue::Kw(l), PyValue::Kw(r)) => Rc::ptr_eq(l, r),
         (PyValue::Regex(l), PyValue::Regex(r)) => Rc::ptr_eq(l, r),
         (PyValue::Match(l), PyValue::Match(r)) => Rc::ptr_eq(l, r),
         (PyValue::Exc(l), PyValue::Exc(r)) => Rc::ptr_eq(l, r),
@@ -830,7 +1257,12 @@ pub fn py_is(left: PyValue, right: PyValue) -> bool {
 
 // 📌 順序比較（Pythonの < など）。比べられなければ例外
 pub fn py_compare(left: PyValue, right: PyValue) -> i64 {
-    if let (Some(ln), Some(rn)) = (py_number(&left), py_number(&right)) {
+    py_compare_ref(&left, &right)
+}
+
+// 💡 参照のまま比べる
+pub fn py_compare_ref(left: &PyValue, right: &PyValue) -> i64 {
+    if let (Some(ln), Some(rn)) = (py_number(left), py_number(right)) {
         return if ln < rn {
             -1
         } else if ln > rn {
@@ -839,25 +1271,26 @@ pub fn py_compare(left: PyValue, right: PyValue) -> i64 {
             0
         };
     }
-    if let (PyValue::Str(l), PyValue::Str(r)) = (&left, &right) {
-        return match l.cmp(r) {
+    if let (PyValue::Str(l), PyValue::Str(r)) = (left, right) {
+        return match l.as_str().cmp(r.as_str()) {
             std::cmp::Ordering::Less => -1,
             std::cmp::Ordering::Equal => 0,
             std::cmp::Ordering::Greater => 1,
         };
     }
-    if let (PyValue::Tuple(l), PyValue::Tuple(r)) = (&left, &right) {
+    if let (PyValue::Tuple(l), PyValue::Tuple(r)) = (left, right) {
         return py_items_compare(l, r);
     }
-    if let (PyValue::List(l), PyValue::List(r)) = (&left, &right) {
-        return py_items_compare(&l.borrow().clone(), &r.borrow().clone());
+    if let (PyValue::List(l), PyValue::List(r)) = (left, right) {
+        // 💡 同じリスト同士でも共有借用で比べられる
+        return py_items_compare(&l.borrow(), &r.borrow());
     }
     py_raise_exc(
         "TypeError",
         format!(
             "比べられない値です: {} と {}",
-            py_type_name(&left),
-            py_type_name(&right)
+            py_type_name(left),
+            py_type_name(right)
         ),
     )
 }
@@ -865,8 +1298,8 @@ pub fn py_compare(left: PyValue, right: PyValue) -> i64 {
 // 💡 並び同士の辞書式比較
 fn py_items_compare(left: &[PyValue], right: &[PyValue]) -> i64 {
     for i in 0..left.len().min(right.len()) {
-        if !py_eq(left[i].clone(), right[i].clone()) {
-            return py_compare(left[i].clone(), right[i].clone());
+        if !py_eq_ref(&left[i], &right[i]) {
+            return py_compare_ref(&left[i], &right[i]);
         }
     }
     match left.len().cmp(&right.len()) {
@@ -886,22 +1319,57 @@ pub fn py_in(item: PyValue, container: PyValue) -> bool {
         PyValue::List(items) => items
             .borrow()
             .iter()
-            .any(|entry| py_eq(entry.clone(), item.clone())),
-        PyValue::Tuple(items) => items
-            .iter()
-            .any(|entry| py_eq(entry.clone(), item.clone())),
-        PyValue::Dict(dict) => dict.borrow().get(&item).is_some(),
+            .any(|entry| py_eq_ref(entry, &item)),
+        PyValue::Tuple(items) => {
+            items.iter().any(|entry| py_eq_ref(entry, &item))
+        }
+        PyValue::Dict(dict) => dict.borrow().find(&item).is_some(),
         PyValue::Set(set) => set.borrow().has(&item),
         _ => py_raise_exc("TypeError", "in の右辺に使えない値です".to_string()),
     }
 }
 
+// 💡 文字列定数の並びへの所属（集合リテラルを作らない）
+pub fn py_in_strs(item: PyValue, candidates: &[&str]) -> bool {
+    match &item {
+        PyValue::Str(text) => {
+            candidates.iter().any(|candidate| &**text == *candidate)
+        }
+        _ => false,
+    }
+}
+
+// 💡 整数定数の並びへの所属
+pub fn py_in_ints(item: PyValue, candidates: &[i64]) -> bool {
+    match py_number(&item) {
+        Some(number) => candidates
+            .iter()
+            .any(|candidate| number == *candidate as f64),
+        None => false,
+    }
+}
+
 // 📌 四則演算（Pythonの意味にそろえる）
-pub fn py_bin_op(op: &str, left: PyValue, right: PyValue) -> PyValue {
+// 💡 演算子は生成コードが渡す番号で受ける
+// 💡 （0:+ 1:- 2:* 3:/ 4:// 5:% 6:** 7:& 8:| 9:^ 10:<< 11:>>）
+const PY_OP_SYMBOLS: [&str; 12] = [
+    "+", "-", "*", "/", "//", "%", "**", "&", "|", "^", "<<", ">>",
+];
+
+pub fn py_bin_op(op: u8, left: PyValue, right: PyValue) -> PyValue {
     match op {
-        "+" => {
+        0 => {
             if let (PyValue::Str(l), PyValue::Str(r)) = (&left, &right) {
-                return py_string(format!("{l}{r}"));
+                if l.is_empty() {
+                    return right.clone();
+                }
+                if r.is_empty() {
+                    return left.clone();
+                }
+                let mut out = String::with_capacity(l.len() + r.len());
+                out.push_str(l);
+                out.push_str(r);
+                return py_string(out);
             }
             if let (PyValue::List(l), PyValue::List(r)) = (&left, &right) {
                 let mut out = l.borrow().clone();
@@ -914,18 +1382,20 @@ pub fn py_bin_op(op: &str, left: PyValue, right: PyValue) -> PyValue {
                 return PyValue::Tuple(Rc::new(out));
             }
         }
-        "*" => {
+        2 => {
             if let PyValue::Str(text) = &left {
                 if let Some(n) = py_int_value(&right) {
                     if n <= 0 {
-                        return py_str("");
+                        return py_str_lit("");
                     }
                     return py_string(text.repeat(n as usize));
                 }
             }
             if let PyValue::List(items) = &left {
                 if let Some(n) = py_int_value(&right) {
-                    let mut out = Vec::new();
+                    let mut out = Vec::with_capacity(
+                        items.borrow().len() * n.max(0) as usize,
+                    );
                     for _ in 0..n {
                         out.extend(items.borrow().iter().cloned());
                     }
@@ -933,12 +1403,12 @@ pub fn py_bin_op(op: &str, left: PyValue, right: PyValue) -> PyValue {
                 }
             }
         }
-        "%" => {
+        5 => {
             if let PyValue::Str(format) = &left {
                 return py_string(py_percent_format(format, &right));
             }
         }
-        "|" => {
+        8 => {
             if let (PyValue::Set(l), PyValue::Set(r)) = (&left, &right) {
                 let out = Rc::new(RefCell::new(PySet::new()));
                 for item in l.borrow().items.iter().chain(r.borrow().items.iter()) {
@@ -957,7 +1427,7 @@ pub fn py_bin_op(op: &str, left: PyValue, right: PyValue) -> PyValue {
                 return PyValue::Dict(out);
             }
         }
-        "&" => {
+        7 => {
             if let (PyValue::Set(l), PyValue::Set(r)) = (&left, &right) {
                 let out = Rc::new(RefCell::new(PySet::new()));
                 for item in &l.borrow().items {
@@ -968,7 +1438,7 @@ pub fn py_bin_op(op: &str, left: PyValue, right: PyValue) -> PyValue {
                 return PyValue::Set(out);
             }
         }
-        "-" => {
+        1 => {
             if let (PyValue::Set(l), PyValue::Set(r)) = (&left, &right) {
                 let out = Rc::new(RefCell::new(PySet::new()));
                 for item in &l.borrow().items {
@@ -987,7 +1457,7 @@ pub fn py_bin_op(op: &str, left: PyValue, right: PyValue) -> PyValue {
             format!(
                 "演算できない値です: {} {} {}",
                 py_type_name(&left),
-                op,
+                PY_OP_SYMBOLS[op as usize],
                 py_type_name(&right)
             ),
         );
@@ -997,22 +1467,22 @@ pub fn py_bin_op(op: &str, left: PyValue, right: PyValue) -> PyValue {
     let both_int = li.is_some() && ri.is_some();
     let (li, ri) = (li.unwrap_or(0), ri.unwrap_or(0));
     match op {
-        "+" => {
+        0 => {
             if both_int { py_int(li.wrapping_add(ri)) } else { py_float(ln + rn) }
         }
-        "-" => {
+        1 => {
             if both_int { py_int(li.wrapping_sub(ri)) } else { py_float(ln - rn) }
         }
-        "*" => {
+        2 => {
             if both_int { py_int(li.wrapping_mul(ri)) } else { py_float(ln * rn) }
         }
-        "/" => {
+        3 => {
             if rn == 0.0 {
                 py_raise_exc("ZeroDivisionError", "division by zero".to_string());
             }
             py_float(ln / rn)
         }
-        "//" => {
+        4 => {
             if rn == 0.0 {
                 py_raise_exc("ZeroDivisionError", "division by zero".to_string());
             }
@@ -1026,7 +1496,7 @@ pub fn py_bin_op(op: &str, left: PyValue, right: PyValue) -> PyValue {
                 py_float((ln / rn).floor())
             }
         }
-        "%" => {
+        5 => {
             if rn == 0.0 {
                 py_raise_exc("ZeroDivisionError", "modulo by zero".to_string());
             }
@@ -1040,21 +1510,21 @@ pub fn py_bin_op(op: &str, left: PyValue, right: PyValue) -> PyValue {
                 py_float(ln - (ln / rn).floor() * rn)
             }
         }
-        "**" => {
+        6 => {
             if both_int && ri >= 0 {
                 py_int((li as f64).powf(ri as f64) as i64)
             } else {
                 py_float(ln.powf(rn))
             }
         }
-        "&" if both_int => py_int(li & ri),
-        "|" if both_int => py_int(li | ri),
-        "^" if both_int => py_int(li ^ ri),
-        "<<" if both_int => {
+        7 if both_int => py_int(li & ri),
+        8 if both_int => py_int(li | ri),
+        9 if both_int => py_int(li ^ ri),
+        10 if both_int => {
             // 💡 Go版と同じく、範囲外のシフト量は 0 になる
             if ri < 0 || ri >= 64 { py_int(0) } else { py_int(li << ri) }
         }
-        ">>" if both_int => {
+        11 if both_int => {
             if ri < 0 {
                 py_int(0)
             } else if ri >= 64 {
@@ -1063,7 +1533,10 @@ pub fn py_bin_op(op: &str, left: PyValue, right: PyValue) -> PyValue {
                 py_int(li >> ri)
             }
         }
-        _ => py_raise_exc("TypeError", format!("演算できない値です: {op}")),
+        _ => py_raise_exc(
+            "TypeError",
+            format!("演算できない値です: {}", PY_OP_SYMBOLS[op as usize]),
+        ),
     }
 }
 
@@ -1109,11 +1582,11 @@ fn py_percent_format(format: &str, right: &PyValue) -> String {
     out
 }
 
-// 💡 単項演算
-pub fn py_unary_op(op: &str, value: PyValue) -> PyValue {
+// 💡 単項演算（0:not 1:- 2:+ 3:~）
+pub fn py_unary_op(op: u8, value: PyValue) -> PyValue {
     match op {
-        "not" => return py_bool(!py_truthy(&value)),
-        "-" => {
+        0 => return py_bool(!py_truthy(&value)),
+        1 => {
             if let Some(n) = py_int_value(&value) {
                 return py_int(n.wrapping_neg());
             }
@@ -1121,7 +1594,7 @@ pub fn py_unary_op(op: &str, value: PyValue) -> PyValue {
                 return py_float(-f);
             }
         }
-        "+" => {
+        2 => {
             if let Some(n) = py_int_value(&value) {
                 return py_int(n);
             }
@@ -1129,40 +1602,51 @@ pub fn py_unary_op(op: &str, value: PyValue) -> PyValue {
                 return py_float(f);
             }
         }
-        "~" => {
+        3 => {
             if let Some(n) = py_int_value(&value) {
                 return py_int(!n);
             }
         }
         _ => {}
     }
-    py_raise_exc("TypeError", format!("単項演算できない値です: {op}"))
+    py_raise_exc("TypeError", "単項演算できない値です".to_string())
 }
 
-// 💡 複合代入（リストの += はその場で伸ばす）
-pub fn py_aug_op(op: &str, current: PyValue, value: PyValue) -> PyValue {
-    if op == "+=" {
+// 💡 複合代入（リストの += はその場で伸ばす。番号は二項演算と同じ）
+pub fn py_aug_op(op: u8, current: PyValue, value: PyValue) -> PyValue {
+    if op == 0 {
         if let PyValue::List(items) = &current {
             items.borrow_mut().extend(py_iter(&value));
             return current;
         }
     }
-    if op == "|=" {
+    if op == 8 {
         if let PyValue::Set(set) = &current {
             for item in py_iter(&value) {
                 set.borrow_mut().add(item);
             }
             return current;
         }
-        if let (PyValue::Dict(dict), PyValue::Dict(other)) = (&current, &value) {
-            let other = other.borrow();
-            for (i, key) in other.keys.iter().enumerate() {
-                dict.borrow_mut().set(key.clone(), other.values[i].clone());
+        if let (PyValue::Dict(dict), PyValue::Dict(other)) =
+            (&current, &value)
+        {
+            // 💡 同じ辞書同士でも借用が衝突しないよう先に写す
+            let entries: Vec<(PyValue, PyValue)> = {
+                let other = other.borrow();
+                other
+                    .keys
+                    .iter()
+                    .cloned()
+                    .zip(other.values.iter().cloned())
+                    .collect()
+            };
+            for (key, entry) in entries {
+                dict.borrow_mut().set(key, entry);
             }
             return current;
         }
     }
-    py_bin_op(op.strip_suffix('=').unwrap_or(op), current, value)
+    py_bin_op(op, current, value)
 }
 
 
@@ -1171,61 +1655,117 @@ pub fn py_aug_op(op: &str, current: PyValue, value: PyValue) -> PyValue {
 // 💡 毎回全文を走査すると二乗になる。文字のバイト位置表を
 // 💡 文字列ごとに1回だけ作って使い回す。表は文字列本体への
 // 💡 参照を保持するので、同じ先頭ポインタ＋長さは同じ内容を指す
+// 💡 直近に使ったものを末尾に置き、探索は末尾から行う
 thread_local! {
-    static PY_STRING_CACHE: RefCell<Vec<(Rc<str>, Rc<Vec<usize>>)>> =
+    static PY_STRING_CACHE: RefCell<Vec<(PyStr, Vec<usize>)>> =
         RefCell::new(Vec::new());
 }
 
-// 💡 キャッシュ対象にする最小バイト数（小さい文字列はその場で作る）
+// 💡 キャッシュ対象にする最小バイト数（小さい文字列はその場で数える）
 const PY_STRING_CACHE_MIN: usize = 512;
 
-// 💡 文字位置表を引く
-fn py_char_offsets(text: &Rc<str>) -> Rc<Vec<usize>> {
-    if text.len() >= PY_STRING_CACHE_MIN {
-        let found = PY_STRING_CACHE.with(|cache| {
-            cache
-                .borrow()
-                .iter()
-                .find(|(cached, _)| {
-                    cached.len() == text.len()
-                        && Rc::as_ptr(cached) as *const u8
-                            == Rc::as_ptr(text) as *const u8
-                })
-                .map(|(_, offsets)| offsets.clone())
-        });
-        if let Some(offsets) = found {
-            return offsets;
-        }
-    }
-    let mut offsets: Vec<usize> =
-        text.char_indices().map(|(at, _)| at).collect();
-    offsets.push(text.len());
-    let offsets = Rc::new(offsets);
-    if text.len() >= PY_STRING_CACHE_MIN {
-        PY_STRING_CACHE.with(|cache| {
-            let mut cache = cache.borrow_mut();
-            if cache.len() >= 4 {
-                cache.remove(0);
+// 💡 文字列の同一性キー（先頭ポインタ＋長さ）
+fn py_str_identity(text: &PyStr) -> (usize, usize) {
+    (text.as_ptr() as usize, text.len())
+}
+
+// 💡 文字位置表を借りて使う（表自体の複製はしない）
+fn py_with_offsets<T, F: FnOnce(&[usize]) -> T>(text: &PyStr, f: F) -> T {
+    let identity = py_str_identity(text);
+    PY_STRING_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some((cached, offsets)) = cache.last() {
+            if py_str_identity(cached) == identity {
+                return f(offsets);
             }
-            cache.push((text.clone(), offsets.clone()));
-        });
+        }
+        if let Some(at) = cache
+            .iter()
+            .rposition(|(cached, _)| py_str_identity(cached) == identity)
+        {
+            // 💡 直近使用を末尾へ寄せ、次回は先頭の比較で当てる
+            let entry = cache.remove(at);
+            cache.push(entry);
+            return f(&cache.last().unwrap().1);
+        }
+        let mut offsets: Vec<usize> =
+            text.char_indices().map(|(at, _)| at).collect();
+        offsets.push(text.len());
+        if cache.len() >= 4 {
+            cache.remove(0);
+        }
+        cache.push((text.clone(), offsets));
+        f(&cache.last().unwrap().1)
+    })
+}
+
+// 💡 文字数（大きい文字列は位置表で数える）
+pub fn py_char_len(text: &PyStr) -> usize {
+    if text.len() < PY_STRING_CACHE_MIN {
+        return text.chars().count();
     }
-    offsets
+    py_with_offsets(text, |offsets| offsets.len() - 1)
+}
+
+// 💡 添字の文字を引く。範囲外は None
+pub fn py_char_at(text: &PyStr, index: usize) -> Option<PyValue> {
+    if text.len() < PY_STRING_CACHE_MIN {
+        return text.chars().nth(index).map(py_char_value);
+    }
+    let range = py_with_offsets(text, |offsets| {
+        if index + 1 >= offsets.len() {
+            None
+        } else {
+            Some((offsets[index], offsets[index + 1]))
+        }
+    })?;
+    text[range.0..range.1]
+        .chars()
+        .next()
+        .map(py_char_value)
 }
 
 // 📌 添字アクセス
 pub fn py_index(container: PyValue, index: PyValue) -> PyValue {
     match &container {
         PyValue::Str(text) => {
-            let offsets = py_char_offsets(text);
-            let at = py_index_int(&index, offsets.len() - 1);
-            py_str(&text[offsets[at]..offsets[at + 1]])
+            let Some(n) = py_int_value(&index) else {
+                py_raise_exc(
+                    "TypeError",
+                    "添字は整数にしてください".to_string(),
+                );
+            };
+            if text.len() < PY_STRING_CACHE_MIN {
+                let found = if n >= 0 {
+                    text.chars().nth(n as usize)
+                } else {
+                    text.chars().rev().nth((-n - 1) as usize)
+                };
+                return match found {
+                    Some(r) => py_char_value(r),
+                    None => py_raise_exc(
+                        "IndexError",
+                        "index out of range".to_string(),
+                    ),
+                };
+            }
+            let range = py_with_offsets(text, |offsets| {
+                let at = py_index_int(&index, offsets.len() - 1);
+                (offsets[at], offsets[at + 1])
+            });
+            text[range.0..range.1]
+                .chars()
+                .next()
+                .map(py_char_value)
+                .unwrap_or_else(|| py_str_lit(""))
         }
         PyValue::List(items) => {
             let items = items.borrow();
             items[py_index_int(&index, items.len())].clone()
         }
-        PyValue::Tuple(items) => items[py_index_int(&index, items.len())].clone(),
+        PyValue::Tuple(items) => {
+            items[py_index_int(&index, items.len())].clone()
+        }
         PyValue::Dict(dict) => match dict.borrow().get(&index) {
             Some(value) => value,
             None => py_panic_exc("KeyError", vec![index]),
@@ -1299,25 +1839,42 @@ pub fn py_slice(
         }
     }
     if let PyValue::Str(text) = &container {
-        let offsets = py_char_offsets(text);
-        let (start, stop) =
-            py_slice_bounds((offsets.len() - 1) as i64, &lo, &hi, stride);
+        let size = py_char_len(text) as i64;
+        let (start, stop) = py_slice_bounds(size, &lo, &hi, stride);
         if stride == 1 {
             if start >= stop {
-                return py_str("");
+                return py_str_lit("");
             }
-            return py_str(&text[offsets[start as usize]..offsets[stop as usize]]);
+            // 💡 文字位置をバイト位置へ直す（大きい文字列は位置表）
+            let byte_at = |at: i64| -> usize {
+                if text.len() < PY_STRING_CACHE_MIN {
+                    if at >= size {
+                        text.len()
+                    } else {
+                        text.char_indices()
+                            .nth(at as usize)
+                            .map(|(byte, _)| byte)
+                            .unwrap_or(text.len())
+                    }
+                } else {
+                    py_with_offsets(text, |offsets| offsets[at as usize])
+                }
+            };
+            let slice = &text[byte_at(start)..byte_at(stop)];
+            // 💡 識別子など短い切り出しは使い回す
+            return py_intern_str(slice);
         }
+        let chars: Vec<char> = text.chars().collect();
         let mut out = String::new();
         let mut i = start;
         if stride > 0 {
             while i < stop {
-                out.push_str(&text[offsets[i as usize]..offsets[i as usize + 1]]);
+                out.push(chars[i as usize]);
                 i += stride;
             }
         } else {
             while i > stop {
-                out.push_str(&text[offsets[i as usize]..offsets[i as usize + 1]]);
+                out.push(chars[i as usize]);
                 i += stride;
             }
         }
@@ -1416,7 +1973,35 @@ pub fn py_str_of(value: PyValue) -> String {
         }
         PyValue::Type(name) => format!("<class '{name}'>"),
         PyValue::Class(class) => format!("<class '{}'>", class.name),
+        PyValue::Builtin(name) => {
+            format!("<built-in function {name}>")
+        }
+        PyValue::Kw(_) => "{}".to_string(),
         _ => py_repr(value),
+    }
+}
+
+// 💡 文字列として借りる（文字列でなければ文字列化して所有する）
+pub fn py_str_cow<'a>(value: &'a PyValue) -> std::borrow::Cow<'a, str> {
+    match value {
+        PyValue::Str(text) => std::borrow::Cow::Borrowed(text.as_str()),
+        _ => std::borrow::Cow::Owned(py_str_of(value.clone())),
+    }
+}
+
+// 💡 文字列化して直接書き込む（中間のStringを作らない）
+pub fn py_push_str_of(out: &mut String, value: &PyValue) {
+    use std::fmt::Write as _;
+    match value {
+        PyValue::Str(text) => out.push_str(text),
+        PyValue::Nil => out.push_str("None"),
+        PyValue::Bool(v) => {
+            out.push_str(if *v { "True" } else { "False" })
+        }
+        PyValue::Int(v) => {
+            let _ = write!(out, "{v}");
+        }
+        _ => out.push_str(&py_str_of(value.clone())),
     }
 }
 
@@ -1498,8 +2083,7 @@ pub fn py_repr(value: PyValue) -> String {
                             format!(
                                 "{name}={}",
                                 py_repr(
-                                    node.fields
-                                        .get(*name)
+                                    node.field(name)
                                         .cloned()
                                         .unwrap_or(PyValue::Nil)
                                 )
@@ -1557,21 +2141,25 @@ fn py_sorted(
     key_fn: Option<PyValue>,
     reverse: bool,
 ) -> Vec<PyValue> {
+    if key_fn.is_none() {
+        let mut items = items;
+        items.sort_by(|a, b| {
+            let ordering = py_compare_ref(a, b).cmp(&0);
+            if reverse { ordering.reverse() } else { ordering }
+        });
+        return items;
+    }
+    let key_fn = key_fn.unwrap();
     let mut entries: Vec<(PyValue, PyValue)> = items
         .into_iter()
         .map(|item| {
-            let key = match &key_fn {
-                Some(func) => {
-                    py_call(func.clone(), &[item.clone()], &PyValue::Nil)
-                }
-                None => item.clone(),
-            };
+            let key =
+                py_call(key_fn.clone(), &[item.clone()], &PyValue::Nil);
             (item, key)
         })
         .collect();
     entries.sort_by(|a, b| {
-        let cmp = py_compare(a.1.clone(), b.1.clone());
-        let ordering = cmp.cmp(&0);
+        let ordering = py_compare_ref(&a.1, &b.1).cmp(&0);
         if reverse { ordering.reverse() } else { ordering }
     });
     entries.into_iter().map(|(item, _)| item).collect()
@@ -1580,7 +2168,7 @@ fn py_sorted(
 // 💡 オブジェクトの識別子（Pythonの id）
 pub fn py_id(value: PyValue) -> PyValue {
     let id = match &value {
-        PyValue::Str(v) => Rc::as_ptr(v) as *const u8 as usize,
+        PyValue::Str(v) => v.as_ptr() as usize,
         PyValue::List(v) => Rc::as_ptr(v) as usize,
         PyValue::Tuple(v) => Rc::as_ptr(v) as usize,
         PyValue::Dict(v) => Rc::as_ptr(v) as usize,
@@ -1588,8 +2176,10 @@ pub fn py_id(value: PyValue) -> PyValue {
         PyValue::Node(v) => Rc::as_ptr(v) as usize,
         PyValue::Func(v) => Rc::as_ptr(v) as usize,
         PyValue::Class(v) => Rc::as_ptr(v) as usize,
-        PyValue::Type(v) => Rc::as_ptr(v) as *const u8 as usize,
-        PyValue::Module(v) => Rc::as_ptr(v) as *const u8 as usize,
+        PyValue::Type(v) => v.as_ptr() as usize,
+        PyValue::Module(v) => v.as_ptr() as usize,
+        PyValue::Builtin(v) => v.as_ptr() as usize,
+        PyValue::Kw(v) => Rc::as_ptr(v) as *const () as usize,
         PyValue::Regex(v) => Rc::as_ptr(v) as usize,
         PyValue::Match(v) => Rc::as_ptr(v) as usize,
         PyValue::Exc(v) => Rc::as_ptr(v) as usize,
@@ -1607,6 +2197,10 @@ pub fn py_id(value: PyValue) -> PyValue {
 // 📌 生成コード用の入れ物生成
 // 💡 リストリテラル（Star展開を含む）
 pub fn py_list_of(items: Vec<PyValue>) -> PyValue {
+    // 💡 Star展開が無ければ並びをそのまま使う
+    if !items.iter().any(|item| matches!(item, PyValue::Star(_))) {
+        return PyValue::List(Rc::new(RefCell::new(items)));
+    }
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         match item {
@@ -1619,6 +2213,9 @@ pub fn py_list_of(items: Vec<PyValue>) -> PyValue {
 
 // 💡 タプルリテラル（Star展開を含む）
 pub fn py_tuple_of(items: Vec<PyValue>) -> PyValue {
+    if !items.iter().any(|item| matches!(item, PyValue::Star(_))) {
+        return PyValue::Tuple(Rc::new(items));
+    }
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         match item {
@@ -1631,7 +2228,8 @@ pub fn py_tuple_of(items: Vec<PyValue>) -> PyValue {
 
 // 💡 集合リテラル（Star展開を含む）
 pub fn py_set_of(items: Vec<PyValue>) -> PyValue {
-    let out = Rc::new(RefCell::new(PySet::new()));
+    let out =
+        Rc::new(RefCell::new(PySet::with_capacity(items.len())));
     for item in items {
         match item {
             PyValue::Star(inner) => {
@@ -1647,7 +2245,9 @@ pub fn py_set_of(items: Vec<PyValue>) -> PyValue {
 
 // 💡 辞書リテラル（キーと値の交互、**展開は Star で渡す）
 pub fn py_dict_of(pairs: Vec<PyValue>) -> PyValue {
-    let out = Rc::new(RefCell::new(PyDict::new()));
+    let out = Rc::new(RefCell::new(PyDict::with_capacity(
+        pairs.len() / 2,
+    )));
     let mut i = 0;
     while i < pairs.len() {
         match &pairs[i] {
@@ -1695,15 +2295,19 @@ pub fn py_expand_args(pos: &[PyValue]) -> Vec<PyValue> {
 
 // 💡 キーワード展開を混ぜる
 pub fn py_merge_kw(kw: PyValue, extra: PyValue) -> PyValue {
-    let out = match kw {
-        PyValue::Dict(dict) => dict,
-        _ => Rc::new(RefCell::new(PyDict::new())),
-    };
+    let out = Rc::new(RefCell::new(PyDict::new()));
+    py_kw_each(&kw, |name, value| {
+        out.borrow_mut().set(py_intern_str(name), value.clone());
+    });
     if let PyValue::Dict(dict) = &extra {
         let dict = dict.borrow();
         for (i, key) in dict.keys.iter().enumerate() {
             out.borrow_mut().set(key.clone(), dict.values[i].clone());
         }
+    } else {
+        py_kw_each(&extra, |name, value| {
+            out.borrow_mut().set(py_intern_str(name), value.clone());
+        });
     }
     PyValue::Dict(out)
 }
@@ -1940,14 +2544,14 @@ fn py_add_commas(text: &str) -> String {
 // 💡 indent=2)）とバイト単位でそろえるための書き出し
 // 💡 Pythonの json.dumps 既定（区切りは ", " と ": "）
 pub fn py_json_text(value: PyValue) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(4096);
     py_write_json(&mut out, &value, -1, 0);
     out
 }
 
 // 💡 Pythonの json.dumps(indent=2) と同じ形
 pub fn py_json_indent(value: PyValue) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(65536);
     py_write_json(&mut out, &value, 2, 0);
     out
 }
@@ -1959,9 +2563,9 @@ fn py_write_json(out: &mut String, value: &PyValue, indent: i64, depth: i64) {
         PyValue::Bool(v) => out.push_str(if *v { "true" } else { "false" }),
         PyValue::Int(v) => out.push_str(&v.to_string()),
         PyValue::Float(v) => out.push_str(&py_float_str(*v)),
-        PyValue::Str(v) => out.push_str(&py_json_string(v)),
+        PyValue::Str(v) => py_write_json_string(out, v),
         PyValue::List(items) => {
-            py_write_json_array(out, &items.borrow().clone(), indent, depth)
+            py_write_json_array(out, &items.borrow(), indent, depth)
         }
         PyValue::Tuple(items) => py_write_json_array(out, items, indent, depth),
         PyValue::Dict(dict) => {
@@ -1977,17 +2581,25 @@ fn py_write_json(out: &mut String, value: &PyValue, indent: i64, depth: i64) {
                 }
                 if indent >= 0 {
                     out.push('\n');
-                    out.push_str(&" ".repeat((indent * (depth + 1)) as usize));
+                    py_write_indent(out, indent * (depth + 1));
                 } else if i > 0 {
                     out.push(' ');
                 }
-                out.push_str(&py_json_string(&py_str_of(key.clone())));
+                match key {
+                    PyValue::Str(text) => {
+                        py_write_json_string(out, text)
+                    }
+                    _ => py_write_json_string(
+                        out,
+                        &py_str_of(key.clone()),
+                    ),
+                }
                 out.push_str(": ");
                 py_write_json(out, &dict.values[i], indent, depth + 1);
             }
             if indent >= 0 {
                 out.push('\n');
-                out.push_str(&" ".repeat((indent * depth) as usize));
+                py_write_indent(out, indent * depth);
             }
             out.push('}');
         }
@@ -2016,7 +2628,7 @@ fn py_write_json_array(
         }
         if indent >= 0 {
             out.push('\n');
-            out.push_str(&" ".repeat((indent * (depth + 1)) as usize));
+            py_write_indent(out, indent * (depth + 1));
         } else if i > 0 {
             out.push(' ');
         }
@@ -2024,35 +2636,124 @@ fn py_write_json_array(
     }
     if indent >= 0 {
         out.push('\n');
-        out.push_str(&" ".repeat((indent * depth) as usize));
+        py_write_indent(out, indent * depth);
     }
     out.push(']');
 }
 
-// 💡 文字列をJSON文字列へ（ensure_ascii=False と同じ逃がし方）
-fn py_json_string(text: &str) -> String {
-    let mut out = String::from("\"");
-    for r in text.chars() {
-        match r {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            _ if (r as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", r as u32));
-            }
-            _ => out.push(r),
-        }
+// 💡 字下げを書き込む（確保なし）
+fn py_write_indent(out: &mut String, width: i64) {
+    const SPACES: &str = "                                ";
+    let mut rest = width.max(0) as usize;
+    while rest > 0 {
+        let take = rest.min(SPACES.len());
+        out.push_str(&SPACES[..take]);
+        rest -= take;
     }
+}
+
+// 💡 文字列をJSON文字列へ（ensure_ascii=False と同じ逃がし方）
+fn py_write_json_string(out: &mut String, text: &str) {
     out.push('"');
-    out
+    // 💡 逃がしが要らない区間はまとめて写す
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    for (at, byte) in bytes.iter().enumerate() {
+        let escape = match byte {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0x08 => "\\b",
+            0x0c => "\\f",
+            0x00..=0x1f => {
+                out.push_str(&text[start..at]);
+                out.push_str(&format!("\\u{:04x}", byte));
+                start = at + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        out.push_str(&text[start..at]);
+        out.push_str(escape);
+        start = at + 1;
+    }
+    out.push_str(&text[start..]);
+    out.push('"');
 }
 // 📌 構文木ノードの項目と既定値
 // 💡 Python版 ast_nodes.py の _fields / 既定値をそのまま写した表
 // 💡 ノード種別ごとの項目名（順序つき）
+// 💡 ノード種別名の静的文字列（生成時の割り当て回避）
+fn ast_node_kind_name(name: &str) -> Option<&'static str> {
+    match name {
+        "ActionStmt" => Some("ActionStmt"),
+        "Assign" => Some("Assign"),
+        "Binary" => Some("Binary"),
+        "BotDecl" => Some("BotDecl"),
+        "Break" => Some("Break"),
+        "ButtonDecl" => Some("ButtonDecl"),
+        "Call" => Some("Call"),
+        "ChoiceDecl" => Some("ChoiceDecl"),
+        "Command" => Some("Command"),
+        "CommandGroup" => Some("CommandGroup"),
+        "Continue" => Some("Continue"),
+        "Defer" => Some("Defer"),
+        "DisableComponents" => Some("DisableComponents"),
+        "EditMessage" => Some("EditMessage"),
+        "EmbedDecl" => Some("EmbedDecl"),
+        "EmbedField" => Some("EmbedField"),
+        "ExprStmt" => Some("ExprStmt"),
+        "ExternalCommandDecl" => Some("ExternalCommandDecl"),
+        "Followup" => Some("Followup"),
+        "For" => Some("For"),
+        "FunctionDecl" => Some("FunctionDecl"),
+        "Handler" => Some("Handler"),
+        "HistoryDecl" => Some("HistoryDecl"),
+        "If" => Some("If"),
+        "Index" => Some("Index"),
+        "LayoutDecl" => Some("LayoutDecl"),
+        "LayoutItem" => Some("LayoutItem"),
+        "Let" => Some("Let"),
+        "ListLiteral" => Some("ListLiteral"),
+        "Literal" => Some("Literal"),
+        "Log" => Some("Log"),
+        "ModalDecl" => Some("ModalDecl"),
+        "ModalField" => Some("ModalField"),
+        "Option" => Some("Option"),
+        "PageDecl" => Some("PageDecl"),
+        "PayloadDecl" => Some("PayloadDecl"),
+        "PollDecl" => Some("PollDecl"),
+        "Program" => Some("Program"),
+        "Property" => Some("Property"),
+        "PurgeMessages" => Some("PurgeMessages"),
+        "RecordLiteral" => Some("RecordLiteral"),
+        "Remind" => Some("Remind"),
+        "ReminderDecl" => Some("ReminderDecl"),
+        "Reply" => Some("Reply"),
+        "Reset" => Some("Reset"),
+        "Return" => Some("Return"),
+        "ScheduleDecl" => Some("ScheduleDecl"),
+        "SelectDecl" => Some("SelectDecl"),
+        "SelectOptionDecl" => Some("SelectOptionDecl"),
+        "Send" => Some("Send"),
+        "ShowModal" => Some("ShowModal"),
+        "Stop" => Some("Stop"),
+        "StoreDecl" => Some("StoreDecl"),
+        "StoreField" => Some("StoreField"),
+        "StringTemplate" => Some("StringTemplate"),
+        "Throw" => Some("Throw"),
+        "Try" => Some("Try"),
+        "Typing" => Some("Typing"),
+        "Unary" => Some("Unary"),
+        "Update" => Some("Update"),
+        "Var" => Some("Var"),
+        "While" => Some("While"),
+        _ => None,
+    }
+}
+
 fn ast_node_fields(kind: &str) -> Option<&'static [&'static str]> {
     Some(match kind {
         "ActionStmt" => &["kind", "args", "line", "options", "payload"],
@@ -2126,64 +2827,64 @@ fn ast_node_default(kind: &str, name: &str) -> Option<PyValue> {
     Some(match (kind, name) {
         ("ActionStmt", "options") => py_dict_of(vec![]),
         ("ActionStmt", "payload") => py_nil(),
-        ("Assign", "op") => py_str("="),
+        ("Assign", "op") => py_str_lit("="),
         ("BotDecl", "prefix") => py_nil(),
-        ("BotDecl", "sync_mode") => py_str("global"),
+        ("BotDecl", "sync_mode") => py_str_lit("global"),
         ("BotDecl", "sync_guild_ids") => py_list_of(vec![]),
-        ("BotDecl", "presence_status") => py_str(""),
-        ("BotDecl", "presence_activity") => py_str(""),
-        ("BotDecl", "presence_text") => py_str(""),
-        ("BotDecl", "presence_url") => py_str(""),
+        ("BotDecl", "presence_status") => py_str_lit(""),
+        ("BotDecl", "presence_activity") => py_str_lit(""),
+        ("BotDecl", "presence_text") => py_str_lit(""),
+        ("BotDecl", "presence_url") => py_str_lit(""),
         ("BotDecl", "voice_recording") => py_bool(false),
-        ("BotDecl", "timezone_name") => py_str("Asia/Tokyo"),
-        ("BotDecl", "shard_mode") => py_str(""),
+        ("BotDecl", "timezone_name") => py_str_lit("Asia/Tokyo"),
+        ("BotDecl", "shard_mode") => py_str_lit(""),
         ("BotDecl", "shard_count") => py_nil(),
         ("BotDecl", "shard_ids") => py_list_of(vec![]),
-        ("BotDecl", "log_level") => py_str("info"),
-        ("BotDecl", "log_format") => py_str("text"),
+        ("BotDecl", "log_level") => py_str_lit("info"),
+        ("BotDecl", "log_format") => py_str_lit("text"),
         ("BotDecl", "http_allow_hosts") => py_list_of(vec![]),
         ("BotDecl", "http_allow_local") => py_list_of(vec![]),
         ("BotDecl", "http_allow_http") => py_bool(false),
         ("BotDecl", "http_timeout") => py_float(5.0),
         ("BotDecl", "http_max_bytes") => py_int(262144),
-        ("BotDecl", "reminder_restart") => py_str("fire"),
+        ("BotDecl", "reminder_restart") => py_str_lit("fire"),
         ("BotDecl", "env_allow") => py_list_of(vec![]),
         ("BotDecl", "env_override") => py_list_of(vec![]),
         ("BotDecl", "guild_leave") => py_bool(false),
         ("BotDecl", "owner_ids") => py_list_of(vec![]),
-        ("BotDecl", "owner_env") => py_str(""),
+        ("BotDecl", "owner_env") => py_str_lit(""),
         ("BotDecl", "speech_max_chars") => py_int(200),
-        ("BotDecl", "speech_on_exceed") => py_str("error"),
+        ("BotDecl", "speech_on_exceed") => py_str_lit("error"),
         ("BotDecl", "execution_log") => py_bool(false),
         ("BotDecl", "external_commands") => py_list_of(vec![]),
-        ("ButtonDecl", "style") => py_str("primary"),
+        ("ButtonDecl", "style") => py_str_lit("primary"),
         ("ButtonDecl", "url") => py_nil(),
         ("ButtonDecl", "emoji") => py_nil(),
         ("ButtonDecl", "disabled") => py_bool(false),
         ("ButtonDecl", "persistent") => py_bool(false),
         ("ChoiceDecl", "name_localizations") => py_dict_of(vec![]),
-        ("Command", "description") => py_str(""),
+        ("Command", "description") => py_str_lit(""),
         ("Command", "options") => py_list_of(vec![]),
         ("Command", "body") => py_list_of(vec![]),
         ("Command", "permissions") => py_list_of(vec![]),
         ("Command", "bot_permissions") => py_list_of(vec![]),
         ("Command", "bot_owner_only") => py_bool(false),
         ("Command", "guild_only") => py_bool(false),
-        ("Command", "kind") => py_str("slash"),
+        ("Command", "kind") => py_str_lit("slash"),
         ("Command", "path") => py_tuple_of(vec![]),
         ("Command", "contexts") => py_nil(),
         ("Command", "installs") => py_nil(),
         ("Command", "guild_ids") => py_list_of(vec![]),
         ("Command", "cooldown_seconds") => py_nil(),
-        ("Command", "cooldown_scope") => py_str("user"),
+        ("Command", "cooldown_scope") => py_str_lit("user"),
         ("Command", "cooldown_rate") => py_int(1),
         ("Command", "name_localizations") => py_dict_of(vec![]),
         ("Command", "description_localizations") => py_dict_of(vec![]),
         ("Command", "aliases") => py_list_of(vec![]),
         ("Command", "prefix") => py_nil(),
         ("Command", "channel_ids") => py_list_of(vec![]),
-        ("Command", "channel_env") => py_str(""),
-        ("CommandGroup", "description") => py_str(""),
+        ("Command", "channel_env") => py_str_lit(""),
+        ("CommandGroup", "description") => py_str_lit(""),
         ("CommandGroup", "commands") => py_list_of(vec![]),
         ("CommandGroup", "groups") => py_list_of(vec![]),
         ("CommandGroup", "permissions") => py_list_of(vec![]),
@@ -2194,13 +2895,13 @@ fn ast_node_default(kind: &str, name: &str) -> Option<PyValue> {
         ("CommandGroup", "installs") => py_nil(),
         ("CommandGroup", "guild_ids") => py_list_of(vec![]),
         ("CommandGroup", "cooldown_seconds") => py_nil(),
-        ("CommandGroup", "cooldown_scope") => py_str("user"),
+        ("CommandGroup", "cooldown_scope") => py_str_lit("user"),
         ("CommandGroup", "cooldown_rate") => py_int(1),
         ("CommandGroup", "name_localizations") => py_dict_of(vec![]),
         ("CommandGroup", "description_localizations") => py_dict_of(vec![]),
         ("CommandGroup", "path") => py_tuple_of(vec![]),
         ("CommandGroup", "channel_ids") => py_list_of(vec![]),
-        ("CommandGroup", "channel_env") => py_str(""),
+        ("CommandGroup", "channel_env") => py_str_lit(""),
         ("Defer", "ephemeral") => py_bool(false),
         ("Defer", "thinking") => py_bool(false),
         ("EditMessage", "payload") => py_nil(),
@@ -2233,18 +2934,18 @@ fn ast_node_default(kind: &str, name: &str) -> Option<PyValue> {
         ("LayoutItem", "selects") => py_list_of(vec![]),
         ("LayoutItem", "accessory") => py_nil(),
         ("LayoutItem", "options") => py_dict_of(vec![]),
-        ("Log", "level") => py_str("info"),
-        ("ModalDecl", "title") => py_str(""),
+        ("Log", "level") => py_str_lit("info"),
+        ("ModalDecl", "title") => py_str_lit(""),
         ("ModalDecl", "fields") => py_list_of(vec![]),
-        ("ModalField", "label") => py_str(""),
-        ("ModalField", "style") => py_str("short"),
+        ("ModalField", "label") => py_str_lit(""),
+        ("ModalField", "style") => py_str_lit("short"),
         ("ModalField", "required") => py_bool(false),
-        ("ModalField", "placeholder") => py_str(""),
-        ("ModalField", "default") => py_str(""),
+        ("ModalField", "placeholder") => py_str_lit(""),
+        ("ModalField", "default") => py_str_lit(""),
         ("ModalField", "min_length") => py_nil(),
         ("ModalField", "max_length") => py_nil(),
-        ("ModalField", "kind") => py_str("text"),
-        ("ModalField", "description") => py_str(""),
+        ("ModalField", "kind") => py_str_lit("text"),
+        ("ModalField", "description") => py_str_lit(""),
         ("ModalField", "options") => py_list_of(vec![]),
         ("ModalField", "min_values") => py_nil(),
         ("ModalField", "max_values") => py_nil(),
@@ -2252,7 +2953,7 @@ fn ast_node_default(kind: &str, name: &str) -> Option<PyValue> {
         ("ModalField", "default_expr") => py_nil(),
         ("ModalField", "max_size") => py_nil(),
         ("ModalField", "extensions") => py_list_of(vec![]),
-        ("Option", "description") => py_str(""),
+        ("Option", "description") => py_str_lit(""),
         ("Option", "required") => py_bool(false),
         ("Option", "default") => py_nil(),
         ("Option", "has_default") => py_bool(false),
@@ -2314,9 +3015,9 @@ fn ast_node_default(kind: &str, name: &str) -> Option<PyValue> {
         ("ReminderDecl", "guild_only") => py_bool(false),
         ("Reply", "payload") => py_nil(),
         ("Reply", "options") => py_dict_of(vec![]),
-        ("ScheduleDecl", "kind") => py_str("interval"),
-        ("ScheduleDecl", "time_text") => py_str(""),
-        ("ScheduleDecl", "timezone_name") => py_str("Asia/Tokyo"),
+        ("ScheduleDecl", "kind") => py_str_lit("interval"),
+        ("ScheduleDecl", "time_text") => py_str_lit(""),
+        ("ScheduleDecl", "timezone_name") => py_str_lit("Asia/Tokyo"),
         ("ScheduleDecl", "interval_seconds") => py_int(0),
         ("ScheduleDecl", "per_guild") => py_bool(true),
         ("ScheduleDecl", "permissions") => py_list_of(vec![]),
@@ -2328,7 +3029,7 @@ fn ast_node_default(kind: &str, name: &str) -> Option<PyValue> {
         ("SelectDecl", "max_values") => py_int(1),
         ("SelectDecl", "disabled") => py_bool(false),
         ("SelectDecl", "persistent") => py_bool(false),
-        ("SelectDecl", "kind") => py_str("string"),
+        ("SelectDecl", "kind") => py_str_lit("string"),
         ("SelectDecl", "channel_types") => py_list_of(vec![]),
         ("SelectDecl", "default") => py_nil(),
         ("SelectOptionDecl", "description") => py_nil(),
