@@ -498,3 +498,69 @@ jobs:
           test "$status" -ne 0
           echo "$output" | grep -q "DISCORD_TOKEN"
 
+  # 📌 Rust関連が変わったときだけ4プラットフォーム確認を回す
+  # 💡 毎回のpush/PRで4OS分のreleaseビルドを回すと重いため、
+  # 💡 変更パスで絞る。比較元が取れないときは安全側で実行する
+  changes:
+    name: changed paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      rust-binaries: ${{ steps.filter.outputs.rust-binaries }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # 💡 PRの分岐点やpush直前のコミットまで辿れるようにする
+          fetch-depth: 0
+      - id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          # 💡 比較元を決める（新規ブランチ・タグ・force push等で
+          # 💡 取れない場合は、漏らさないよう実行側へ倒す）
+          base=""
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            base="$PR_BASE_SHA"
+          elif [ -n "$PUSH_BEFORE_SHA" ] && \
+              [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+            base="$PUSH_BEFORE_SHA"
+          fi
+          if [ -z "$base" ] || \
+              ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            echo "比較元が取れないため4プラットフォーム確認を実行します"
+            echo "rust-binaries=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # 💡 PRはマージ先との分岐点から、pushは直前から比べる
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            range="$base...HEAD"
+          else
+            range="$base..HEAD"
+          fi
+          changed="$(git diff --name-only "$range")"
+          echo "changed files:"
+          printf '%s\n' "$changed"
+          # 💡 単体バイナリは runtimes/rust 配下を丸ごと取り込むため
+          # 💡 その配下と、ビルド定義自体の変更で実行する
+          if printf '%s\n' "$changed" | grep -Eq \
+              '^(runtimes/rust/|\.github/workflows/(ci|release|rust-binaries)\.yml$)'; then
+            echo "rust-binaries=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "rust-binaries=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # 📦 Rust単体バイナリをReleaseと同じ定義で4プラットフォーム確認する
+  # 💡 成果物は残さず、テスト・releaseビルド・実機smokeだけ回す。
+  # 💡 古い実行のキャンセルはワークフロー全体のconcurrencyで効く
+  rust-binaries:
+    needs: changes
+    if: needs.changes.outputs.rust-binaries == 'true'
+    uses: ./.github/workflows/rust-binaries.yml
+    with:
+      upload-artifact: false
+      run-tests: true
+    permissions:
+      contents: read

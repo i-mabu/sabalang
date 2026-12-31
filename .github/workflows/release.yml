@@ -14,62 +14,14 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # 📦 Rust単体バイナリは各OSランナーでネイティブビルドする
-  # 💡 クロスリンカを用意せず、テストも実機で回す。
-  # 💡 資産名はGo版と揃えて saba-rust-<os>-<arch>[.exe]
+  # 📦 Rust単体バイナリ4種はCIと共通の定義で作り、成果物を受け取る
   rust-binaries:
-    name: Rust binary (${{ matrix.asset }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            asset: saba-rust-linux-amd64
-            binary: saba
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            asset: saba-rust-linux-arm64
-            binary: saba
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            asset: saba-rust-windows-amd64.exe
-            binary: saba.exe
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            asset: saba-rust-darwin-arm64
-            binary: saba
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      # 💡 警告ゼロを維持する（生成コード含む）
-      - name: Test and build Rust standalone binary
-        working-directory: runtimes/rust/standalone
-        env:
-          RUSTFLAGS: "-D warnings"
-        run: |
-          cargo test --locked --release --target ${{ matrix.target }}
-          cargo build --locked --release --target ${{ matrix.target }}
-
-      - name: Stage and smoke-test asset
-        shell: bash
-        run: |
-          mkdir -p dist
-          cp "runtimes/rust/standalone/target/${{ matrix.target }}/release/${{ matrix.binary }}" \
-            "dist/${{ matrix.asset }}"
-          "./dist/${{ matrix.asset }}" --version
-          ls -l dist
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.asset }}
-          path: dist/${{ matrix.asset }}
-          if-no-files-found: error
+    uses: ./.github/workflows/rust-binaries.yml
+    with:
+      upload-artifact: true
+      run-tests: true
+    permissions:
+      contents: read
 
   release:
     needs: rust-binaries

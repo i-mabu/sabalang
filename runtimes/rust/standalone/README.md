@@ -5,7 +5,11 @@
 リリース時はGo単体版と同じ4プラットフォーム
 （linux/amd64・linux/arm64・windows/amd64・darwin/arm64）分を
 各OSランナーでネイティブビルドし、`saba-rust-<os>-<arch>`
-としてGitHub Releaseへ添付します。
+としてGitHub Releaseへ添付します。同じ4プラットフォームの
+テスト・releaseビルド・実機smokeは、CI（push/PR）でも
+`runtimes/rust/` 配下かビルド定義が変わったときに回ります
+（定義は `.github/workflows/rust-binaries.yml` でReleaseと共通、
+手動実行でも確認できます）。
 
 ## 💡 使い方
 
