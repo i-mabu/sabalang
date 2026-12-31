@@ -23,6 +23,7 @@ import time
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
+from . import __version__
 from .errors import SabaError
 from .numfmt import (
     canonical_json_dumps, canonical_json_loads,
@@ -417,7 +418,7 @@ def prepare_request(method: str, url: str,
             "してください。", line, filename)
     headers = _clean_headers(opts.get("headers"), line, filename)
     headers.update(_env_headers(opts, line, filename))
-    headers.setdefault("User-Agent", "SabaLang/0.37.1")
+    headers.setdefault("User-Agent", f"SabaLang/{__version__}")
     headers.setdefault("Accept", "application/json, text/plain, */*")
     body: bytes | None = None
     if "json" in opts and "body" in opts:
