@@ -1,10 +1,10 @@
 // 📌 discord.js接続（実接続）
 // 💡 トークンはランタイムだけが環境変数DISCORD_TOKENから読み、
-// 💡 プログラムからは見えない。Gatewayイベント、
-// 💡 オートコンプリート、per_guild schedule、添付、
-// 💡 action/host_call実行まで配線する。
-// 💡 内部はdiscord.jsの動的な形を扱うため型検査を止め、
-// 💡 公開APIの型は各export署名で示す。
+// プログラムからは見えない。Gatewayイベント、
+// オートコンプリート、per_guild schedule、添付、
+// action/host_call実行まで配線する。
+// 内部はdiscord.jsの動的な形を扱うため型検査を止め、
+// 公開APIの型は各export署名で示す。
 // @ts-nocheck
 import {mkdirSync, statSync, writeFileSync} from 'node:fs';
 import {dirname, resolve, sep} from 'node:path';
@@ -48,11 +48,6 @@ export function messageSendFlags(
   return flags || undefined;
 }
 
-// 🔐 Discord CDN由来の添付URLかを判定する正規表現
-const DISCORD_CDN_URL_RE = new RegExp(
-  "^https://(cdn\\.discordapp\\.com|media\\.discordapp\\.net" +
-  "|media\\.discordcdn\\.net|images-ext-\\d+\\.discordapp\\.net)/",
-);
 
 // 📌 discord.js接続まわり（文脈レコード・ホスト・実行器）
 // 💡 権限ビットと名前の対応（discord.jsのPermissionFlagsBits準拠）
@@ -606,7 +601,7 @@ export function discordMessagePayload(action, {
         return {attachment: resolved.path, name: spoilerName};
       }
       const url = String(record.url ?? "");
-      if (!DISCORD_CDN_URL_RE.test(url)) {
+      if (!/^https:\/\/(cdn\.discordapp\.com|media\.discordapp\.net|media\.discordcdn\.net|images-ext-\d+\.discordapp\.net)\//.test(url)) {
         throw sabaError(
           "添付できるのはlocal_fileかDiscordの添付だけです。", 1);
       }
@@ -1455,7 +1450,7 @@ async function downloadAttachment(args, baseDir) {
   const url = String(raw && typeof raw === "object"
     ? raw.url : raw ?? "");
   const dest = String(args[1] ?? "");
-  if (!DISCORD_CDN_URL_RE.test(url)) {
+  if (!/^https:\/\/(cdn\.discordapp\.com|media\.discordapp\.net|media\.discordcdn\.net|images-ext-\d+\.discordapp\.net)\//.test(url)) {
     throw sabaError(
       "ダウンロードできるのはDiscordの添付だけです。", 1);
   }
@@ -1475,6 +1470,7 @@ async function downloadAttachment(args, baseDir) {
     filename: resolved.filename, url: dest,
     local_path: dest, size: bytes.length, spoiler: false};
 }
+
 
 // 📌 discord.js接続（実接続時のみ読み込む）
 // 💡 depsでモックclient等を注入でき、実ネットワークなしで検証できる
@@ -1632,14 +1628,7 @@ export async function runDiscord(
     }
   };
   // 💡 音声を使うBotだけ、イベント開始時に状態を取り直す
-  const voiceActionPattern = [
-    "join_voice", "leave_voice", "play", "speak",
-    "pause_playback", "resume_playback", "stop_playback",
-    "start_recording", "stop_recording", "tts_speakers",
-    "transcribe_file", "delete_recording",
-    "playback_end", "recording_end", "transcription",
-  ].join("|");
-  const usesVoice = new RegExp(`"(${voiceActionPattern})"`).test(
+  const usesVoice = /"(join_voice|leave_voice|play|speak|pause_playback|resume_playback|stop_playback|start_recording|stop_recording|tts_speakers|transcribe_file|delete_recording|playback_end|recording_end|transcription)"/.test(
     JSON.stringify(ir));
   const refreshVoiceStatus = async (base) => {
     if (!usesVoice) return;
@@ -2204,3 +2193,4 @@ export async function runDiscord(
   }
   return {client, vm, state};
 }
+

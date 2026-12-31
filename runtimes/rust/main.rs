@@ -3910,7 +3910,7 @@ impl Vm {
                 }
                 if target.is_object() {
                     // 💡 実フィールド（voice.queue_count等）を優先し、
-                    // 💡 無いときだけ *_count を一覧の件数として補う
+                    // 無いときだけ *_count を一覧の件数として補う
                     if let Some(value) = target.get(&name) {
                         return Ok(value);
                     }
@@ -8513,7 +8513,7 @@ impl Vm {
     }
 
     // 💡 store列挙・集計。Python実接続と同じ意味論で、範囲・項目・
-    // 💡 shared振り分け・現在サーバー絞り込みを行う
+    // shared振り分け・現在サーバー絞り込みを行う
     fn store_aggregate(
         &self,
         name: &str,

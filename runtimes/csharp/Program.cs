@@ -1,20 +1,20 @@
 // 📌 中間表現のC#実行系
 // 💡 Java方式: .sabaを一度IR（JSON）へコンパイルし、
-// 💡 この実行系が同じIRを読む。外部依存はなく、
-// 💡 .NET標準ライブラリ（System.Text.Json、ClientWebSocket、
-// 💡 HttpClient）だけでdry-run実行とDiscord実接続
-// 💡 （Gateway＋REST API）までを通す。Discord.Netは使わない
-// 💡 （依存の固定・監査の負担を避ける判断。README参照）。
+// この実行系が同じIRを読む。外部依存はなく、
+// .NET標準ライブラリ（System.Text.Json、ClientWebSocket、
+// HttpClient）だけでdry-run実行とDiscord実接続
+// （Gateway＋REST API）までを通す。Discord.Netは使わない
+// （依存の固定・監査の負担を避ける判断。README参照）。
 // 💡 安全機構（命令数上限・メンション無効化・未知版拒否）は
-// 💡 他実行系と共通。任意コード実行、無制限のファイル／
-// 💡 ネットワーク、プロセス起動、環境変数の読み取りへの
-// 💡 逃げ道は作らない。読む環境変数はホスト指定の
-// 💡 SABA_IR_STORE_PATH／SABA_SHARED_STORE_PATHと、実接続時のみ
-// 💡 ランタイムだけが読むDISCORD_TOKENだけ。IR v5のenv/httpは
-// 💡 bot宣言の許可範囲だけで扱い、秘密名は拒否する。
-// 💡 使い方:
-// 💡   dotnet run --project runtimes/csharp -- bot.ir.json --dry-run
-// 💡   DISCORD_TOKEN=... dotnet run --project runtimes/csharp -- bot.ir.json
+// 他実行系と共通。任意コード実行、無制限のファイル／
+// ネットワーク、プロセス起動、環境変数の読み取りへの
+// 逃げ道は作らない。読む環境変数はホスト指定の
+// SABA_IR_STORE_PATH／SABA_SHARED_STORE_PATHと、実接続時のみ
+// ランタイムだけが読むDISCORD_TOKENだけ。IR v5のenv/httpは
+// bot宣言の許可範囲だけで扱い、秘密名は拒否する。
+// 使い方:
+//   dotnet run --project runtimes/csharp -- bot.ir.json --dry-run
+//   DISCORD_TOKEN=... dotnet run --project runtimes/csharp -- bot.ir.json
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -547,6 +547,7 @@ internal static class Util
         builder.Append('"');
     }
 
+
     // 💡 JSON文字列を読む（孤立サロゲートも落とさない）
     private static string JsonElementString(JsonElement element)
     {
@@ -1041,7 +1042,7 @@ internal sealed partial class Vm
     }
 
     // 💡 実接続で1イベント分の実行を始める（命令数上限は
-    // 💡 イベントごとに数え直す。dry-runは全体で数える）
+    // イベントごとに数え直す。dry-runは全体で数える）
     public void BeginRun()
     {
         Actions.Clear();
@@ -1109,8 +1110,8 @@ internal sealed partial class Vm
             }
         }
         // 💡 storeは実行系が保持する。保存先はホストが
-        // 💡 環境変数で指定した場合だけで、プログラムからは
-        // 💡 場所が見えない
+        // 環境変数で指定した場合だけで、プログラムからは
+        // 場所が見えない
         _storePath = string.IsNullOrEmpty(storePath)
             ? null
             : storePath;
@@ -4138,7 +4139,7 @@ internal static partial class Program
         if (!dryRun)
         {
             // 💡 トークンはランタイムだけが環境変数から読む。
-            // 💡 プログラム（IR）からは見えず、ログにも出さない
+            // プログラム（IR）からは見えず、ログにも出さない
             string? token = Environment.GetEnvironmentVariable(
                 "DISCORD_TOKEN");
             if (string.IsNullOrWhiteSpace(token))
