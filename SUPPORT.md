@@ -1,6 +1,6 @@
 # 📌 サポート
 
-[English](SUPPORT.en.md) | [日本語](SUPPORT.md)
+[日本語](SUPPORT.md) | [English](SUPPORT.en.md)
 
 まず次の順番で確認してください。
 

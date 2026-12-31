@@ -1,6 +1,6 @@
 # 📌 つまずき対処
 
-[English](TROUBLESHOOTING.en.md) | [日本語](TROUBLESHOOTING.md)
+[日本語](TROUBLESHOOTING.md) | [English](TROUBLESHOOTING.en.md)
 
 [はじめに](GETTING_STARTED.md) | [日本語マニュアル](README.md) | [サポート](SUPPORT.md)
 

@@ -1,6 +1,6 @@
 # 📌 Getting started
 
-[English](GETTING_STARTED.en.md) | [日本語](GETTING_STARTED.md)
+[日本語](GETTING_STARTED.md) | [English](GETTING_STARTED.en.md)
 
 SabaLang is a beginner-friendly language for writing Discord bots
 inside a safety mechanism. It does not provide arbitrary code

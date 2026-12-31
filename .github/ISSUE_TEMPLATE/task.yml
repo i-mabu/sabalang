@@ -1,5 +1,5 @@
-name: Task / 作業
-description: A unit of work / 作業項目（1イシュー1話題。大きな作業は小さい話題へ分けてください）
+name: 作業 / Task
+description: 作業項目（1イシュー1話題。大きな作業は小さい話題へ分けてください） / A unit of work
 labels: [task]
 body:
   - type: markdown
@@ -19,19 +19,19 @@ body:
   - type: textarea
     id: purpose
     attributes:
-      label: Purpose / 目的
-      description: Why this work, and what is in scope for this one topic / なぜ行うか、この話題の範囲
+      label: 目的 / Purpose
+      description: なぜ行うか、この話題の範囲 / Why this work, and what is in scope for this one topic
     validations:
       required: true
   - type: textarea
     id: work
     attributes:
-      label: Work / 作業内容
+      label: 作業内容 / Work
     validations:
       required: true
   - type: textarea
     id: done
     attributes:
-      label: Done when / 完了条件
+      label: 完了条件 / Done when
     validations:
       required: true

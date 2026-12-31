@@ -6,6 +6,10 @@ SabaLang本体とVS Code拡張を公開するための手順です。
 チャットへ書かず、GitHub Secretsと各サービスの画面だけで
 扱います。
 
+次版のリリースノート下書きと公開前チェックは
+[docs/release-notes-next.md](docs/release-notes-next.md) にあります。
+下書きの時点ではタグ付け・公開を行いません。
+
 ## PyPI（本体）
 
 公開後は導入が1コマンドになります。

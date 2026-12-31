@@ -1,6 +1,6 @@
 # 📌 Sample index
 
-[English](README.en.md) | [日本語](README.md)
+[日本語](README.md) | [English](README.en.md)
 
 An index for finding samples by purpose. Every file can be checked
 as-is with `saba check` and `saba test`. Samples with an expectation

@@ -1,6 +1,6 @@
 # 📌 Support
 
-[English](SUPPORT.en.md) | [日本語](SUPPORT.md)
+[日本語](SUPPORT.md) | [English](SUPPORT.en.md)
 
 Start with these pages, in order:
 

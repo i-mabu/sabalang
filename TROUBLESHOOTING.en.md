@@ -1,6 +1,6 @@
 # 📌 Troubleshooting
 
-[English](TROUBLESHOOTING.en.md) | [日本語](TROUBLESHOOTING.md)
+[日本語](TROUBLESHOOTING.md) | [English](TROUBLESHOOTING.en.md)
 
 First, run these offline checks. `saba doctor` never prints the
 token value.

@@ -1,6 +1,6 @@
 # 📌 Security policy
 
-[English](SECURITY.en.md) | [日本語](SECURITY.md)
+[日本語](SECURITY.md) | [English](SECURITY.en.md)
 
 ## Supported versions
 

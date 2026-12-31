@@ -1,6 +1,6 @@
 # 📌 はじめに（最短手順）
 
-[English](GETTING_STARTED.en.md) | [日本語](GETTING_STARTED.md)
+[日本語](GETTING_STARTED.md) | [English](GETTING_STARTED.en.md)
 
 SabaLangは、安全機構の上でDiscordbotを書くための初心者向け言語です。
 任意のコード実行や無制限のファイル・ネットワーク操作はできません。
