@@ -123,7 +123,10 @@ fake-Discord tests (`test`), `doctor`, `sync`, `format`, `lsp`,
 `recompile`, `reference`, `import-store`, `--watch` hot reload,
 and the voice sidecar (`voice-sidecar`, localhost-only with bearer
 authentication required; DAVE-encrypted calls still need the
-Python sidecar). The SQLite store can be read and migrated to the
+Python sidecar — the Rust build implements the DAVE core (MLS,
+frame encryption, and the session state machine) but does not
+wire it to a voice transport yet, and it is not verified against
+real Discord). The SQLite store can be read and migrated to the
 JSON store with `saba migrate-store` in the standalone binary;
 writing to SQLite needs a Linux cgo build with libsqlite3.
 
@@ -137,8 +140,16 @@ the same CLI commands, including `sync` / `lsp` / `recompile` /
 `import-store` / `--watch`. The generated IR is byte-identical
 to the Python and Go builds. The Rust voice sidecar provides
 the transfer layer, speaker list, transcription, recording
-deletion, and status checks; joining a voice channel returns
-an explicit DAVE error and directs you to the Python sidecar.
+deletion, and status checks. Its DAVE core (MLS ciphersuite 2,
+TreeKEM, Welcome/commit handling, frame encryption, and the
+voice-gateway session state machine) is implemented and covered
+by RFC test vectors and mock-gateway tests, but the voice
+transport (voice gateway WebSocket, UDP/RTP, Opus, transport
+encryption) is not wired up and real-Discord interoperability
+is unverified, so joining a voice channel still returns an
+explicit error and directs you to the Python sidecar. The
+hand-written P-256 arithmetic is not constant-time and is meant
+for per-call ephemeral keys only.
 On a real connection it also generates/processes media files
 (PNG/BMP/GIF/JPEG/WebP read/write with in-tree codecs;
 baseline JPEG and lossless WebP (VP8L) are supported, while

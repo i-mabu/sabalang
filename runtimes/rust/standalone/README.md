@@ -28,8 +28,12 @@ DISCORD_TOKEN=<redacted>
 `recompile` / `voice-sidecar` / `migrate-store` / `reference` /
 `import-store` / `--watch` です。生成IRはPython版・
 Go単体版とバイト一致します。音声サイドカーは転送層・話者一覧・
-文字起こし・録音削除・状態確認までで、VC参加はDAVE未対応の
-明示エラーでPython版サイドカーを案内します。`test` はGo版・
+文字起こし・録音削除・状態確認までです。DAVEコア（MLS・
+フレーム暗号化・セッション状態機械、`src/dave/`）は実装済みで
+RFCテストベクタとモックゲートウェイのテストで検証していますが、
+音声トランスポート未配線・実Discord未検証のため、VC参加は
+明示エラーでPython版サイドカーを案内します。自前実装のP-256
+演算は定数時間ではなく通話ごとの使い捨て鍵前提です。`test` はGo版・
 Python版と同じ偽Discordの
 ケース単位テスト（check・ready・message・各コマンド等）で、
 `.test.json` の期待文字列もケースごとに確認します
@@ -50,8 +54,12 @@ Python版と同じ偽Discordの
 - `src/cli.rs`: loader（import解決）とサブコマンド入口
 - `src/cli_*.rs`: sync・watch、reference・LSP、SQLite移行・
   import、recompile、音声サイドカー等の追加CLI
+- `src/dave/`: DAVEコア（暗号基盤・MLS・フレーム暗号化・
+  セッション状態機械）。音声トランスポートへは未配線
 - 依存は実接続側と同じ最小構成（tungstenite・ureq・serde_json・
-  rustls ring）で、`Cargo.lock` で固定する
+  rustls ring）で、`Cargo.lock` で固定する。ringはrustls経由で
+  既に依存グラフにあるものを直接依存化し、DAVEコアの
+  SHA-256/HMAC/AES-GCM/乱数に使う（新規クレートは増やさない）
 
 Python版コンパイラを変更したら再生成して差分を確認します。
 

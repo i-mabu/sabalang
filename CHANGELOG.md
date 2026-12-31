@@ -29,6 +29,26 @@
   JSONでは `null`。IRファイル自体は従来表記を保ち生成IRの
   バイト一致は変わらない。`scripts/dry_run_parity.py` は
   数値表記を吸収せず生JSONテキストで厳密比較する
+- 🔐 Rust単体バイナリへDAVE（Discord音声E2EE）のコアを実装した。
+  MLS 1.0 ciphersuite 2（P-256 ECDH/ECDSA・AES-128-GCM・
+  SHA-256、HPKE、TreeKEM、external_senders・Add/Remove提案・
+  PublicMessage・Welcome/Commit処理）、フレーム暗号化
+  （切り詰めタグ・ULEB128 nonce・非暗号化範囲・supplemental
+  data、Opus/VP8/VP9、無音パケット素通し、nonce再使用拒否、
+  epoch authenticator表示）、音声ゲートウェイop 21〜31の
+  セッション状態機械（pending commit・transition・旧epoch鍵の
+  10秒保持・不正Commit/Welcome時のop 31とリセット）までを
+  純Rustで担う。依存は増やさず、rustls経由で既にあるringを
+  直接依存化してSHA-256/HMAC/AES-GCM/乱数に使う。P-256演算は
+  自前実装で定数時間ではなく、通話ごとの使い捨て鍵前提。
+  検証はRFC 9180/9420系テストベクタとモックゲートウェイの
+  単体テストで行い、実Discord確認は未実施。音声トランスポート
+  （音声ゲートウェイWebSocket・UDP/RTP・Opus・転送暗号化）は
+  未配線のため、`join_voice` は従来どおり明示エラー（503）で
+  Python版サイドカー（discord.py＋davey）を案内する。
+  KeyRatchet導出式・送信nonce開始値・GroupInfo暗号化のAAD・
+  full nonceのバイト順・ProposalRef revoke形式は実相互運用で
+  要確認
 
 - 🔧 Python版・Go単体版のIR dry-runをRust単体版へそろえた。
   必須オプションは宣言した型どおりのダミー値（choices・
@@ -52,8 +72,9 @@
   `reference`・`import-store`・`--watch` も単体化した。
   examples全25件とnightcalm 5体で生成IRがPython版と
   バイト一致する。音声サイドカーは転送層・話者一覧・
-  文字起こし・録音削除・状態確認までで、VC参加はDAVE未対応の
-  明示エラーでPython版サイドカーを案内する。リリース時はGo版と同じ
+  文字起こし・録音削除・状態確認までで、VC参加はDAVEコア
+  実装済みでも音声トランスポート未配線のため明示エラーで
+  Python版サイドカーを案内する。リリース時はGo版と同じ
   4プラットフォーム（linux/amd64・linux/arm64・
   windows/amd64・darwin/arm64）分の
   `saba-rust-<os>-<arch>` を各OSランナーでビルドして

@@ -51,4 +51,8 @@ mod compiler {
     }
 }
 
+// 📌 DAVE（MLS E2EE）コア
+#[allow(dead_code)]
+mod dave;
+
 include!("cli.rs");
