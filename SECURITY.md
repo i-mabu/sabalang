@@ -1,5 +1,7 @@
 # 📌 セキュリティポリシー
 
+![SabaLang 説明画像：鯖と吹き出し・音声波形・盾](assets/sabalang-docs.jpg)
+
 [日本語](SECURITY.md) | [English](SECURITY.en.md)
 
 ## 対象バージョン

@@ -1,5 +1,7 @@
 # 📌 はじめに（最短手順）
 
+![SabaLang の流れ図：書く、確かめる、変換する、動かす](assets/sabalang-flow.jpg)
+
 [日本語](GETTING_STARTED.md) | [English](GETTING_STARTED.en.md)
 
 SabaLangは、安全機構の上でDiscordbotを書くための初心者向け言語です。

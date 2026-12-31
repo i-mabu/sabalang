@@ -1,5 +1,7 @@
 # 📌 Getting started
 
+![SabaLang illustration: mackerel with a speech bubble, audio waveform, and shield](assets/sabalang-docs.jpg)
+
 [日本語](GETTING_STARTED.md) | [English](GETTING_STARTED.en.md)
 
 SabaLang is a beginner-friendly language for writing Discord bots

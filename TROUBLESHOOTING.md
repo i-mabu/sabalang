@@ -1,5 +1,7 @@
 # 📌 つまずき対処
 
+![SabaLang 説明画像：鯖と吹き出し・音声波形・盾](assets/sabalang-docs.jpg)
+
 [日本語](TROUBLESHOOTING.md) | [English](TROUBLESHOOTING.en.md)
 
 [はじめに](GETTING_STARTED.md) | [日本語マニュアル](README.md) | [サポート](SUPPORT.md)
