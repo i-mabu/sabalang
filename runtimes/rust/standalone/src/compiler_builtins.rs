@@ -3973,6 +3973,13 @@ fn py_extension_of(filename: &str) -> String {
         Some(at) => &name[at + 1..],
         None => &name,
     };
+    // 🔐 Windowsの代替データストリームと末尾ドット・空白を
+    // 🔐 実ファイル名側へ丸めて判定する（paths.pyと同じ）
+    let name = match name.find(':') {
+        Some(at) => &name[..at],
+        None => name,
+    };
+    let name = name.trim_end_matches(['.', ' ']);
     match name.rfind('.') {
         Some(at) => format!(".{}", name[at + 1..].to_lowercase()),
         None => String::new(),
@@ -4008,11 +4015,15 @@ pub fn py_validate_relative_path(
         .filter(|part| !part.is_empty() && *part != ".")
         .collect();
     let has_parent = parts.contains(&"..");
+    let has_trailing = parts
+        .iter()
+        .any(|part| part.ends_with('.') || part.ends_with(' '));
     if parts.is_empty()
         || cleaned.starts_with('/')
         || cleaned.starts_with('~')
         || has_parent
-        || parts[0].contains(':')
+        || cleaned.contains(':')
+        || has_trailing
     {
         fail(format!(
             "{what} のパスはBotフォルダ内の相対パスにしてください\

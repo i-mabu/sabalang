@@ -584,7 +584,7 @@ def frame_image_bytes(data: bytes, source_name: str, output_name: str,
     title = _frame_text(options.get("title"), "title")
     author = _frame_text(options.get("author"), "author")
     try:
-        from PIL import Image, ImageDraw, ImageFilter, ImageFont
+        from PIL import Image, ImageDraw, ImageFont
     except ImportError:
         Image = None  # type: ignore[assignment]
     if (title or author) and Image is None:

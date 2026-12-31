@@ -7,7 +7,6 @@ global-exclude *.pyc
 global-exclude __pycache__
 # 💡 再コンパイル生成に使う実行系テンプレート
 graft runtimes
-# 💡 VS Code拡張と開発用スクリプト
-graft editors
+# 💡 開発用スクリプト（VS Code拡張は別リポジトリへ分離済み）
 graft scripts
 include .editorconfig .gitattributes
