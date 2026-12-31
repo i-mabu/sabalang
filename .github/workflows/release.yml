@@ -53,10 +53,13 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           python - <<'PY'
-          import os, tomllib
-          version = tomllib.load(open("pyproject.toml", "rb"))["project"]["version"]
+          import os, re
+          # 💡 版数の正本は __init__.py の __version__（pyprojectはdynamic）
+          version = re.search(
+              r'__version__ = "([^"]+)"',
+              open("src/sabalang/__init__.py").read()).group(1)
           tag = os.environ["TAG"]
-          assert tag == f"v{version}", f"tag {tag} != pyproject version {version}"
+          assert tag == f"v{version}", f"tag {tag} != __version__ {version}"
           # 💡 Rust単体バイナリの版もタグと揃っていること
           cargo = tomllib.load(
               open("runtimes/rust/standalone/Cargo.toml", "rb"))

@@ -33,21 +33,6 @@
   READMEは導入と最小例だけを残し、詳しい仕様を `docs/` へ
   分けた（日本語マニュアルが正本、英語ガイドも同様に分割）
 
-## [0.38.0] - 2026-12-31
-
-- 🧪 Rust単体バイナリのCI（4プラットフォーム）で、ffmpegが無い
-  ランナーでは録音テストが、Windowsでは`/bin/cat`・`/bin/sh`前提の
-  `run_external`テストが落ちていた問題を直した。ffmpegが無い環境では
-  録音区間だけを省略し（再生・映像と同じ扱い）、`run_external`区間は
-  Unix以外で省略する。CIとReleaseの共通定義ではテスト前にffmpegを
-  用意し、録音区間も実際に検証する。あわせて、Windowsでも
-  SQLite書き込みに対応したのに `import-store` だけUnix限定の
-  まま残っていたため、Windowsでもコンパイル・書き込みできる
-  ようにした
-
-- docs・CONTRIBUTING・SECURITY等へ説明画像と流れ図を追加しました。
-- READMEへ生成バナー画像を追加しました。
-
 - 🧹 外部レビューの保守指摘（コード分割・長い関数・同期
   SQLite・広いexcept）へ対応した。実接続の `run_bot`
   （約4,660行）を共有状態 `BotContext` 経由の部品
@@ -63,6 +48,22 @@
   残すようにした（残りは報告・再送出する隔離境界）。
   動作・IR・公開APIは不変で、分割前後のAST等価と
   examples 208件・dry-run一致で確認した
+
+## [0.38.0] - 2026-12-31
+
+- 🧪 Rust単体バイナリのCI（4プラットフォーム）で、ffmpegが無い
+  ランナーでは録音テストが、Windowsでは`/bin/cat`・`/bin/sh`前提の
+  `run_external`テストが落ちていた問題を直した。ffmpegが無い環境では
+  録音区間だけを省略し（再生・映像と同じ扱い）、`run_external`区間は
+  Unix以外で省略する。CIとReleaseの共通定義ではテスト前にffmpegを
+  用意し、録音区間も実際に検証する。あわせて、Windowsでも
+  SQLite書き込みに対応したのに `import-store` だけUnix限定の
+  まま残っていたため、Windowsでもコンパイル・書き込みできる
+  ようにした
+
+- docs・CONTRIBUTING・SECURITY等へ説明画像と流れ図を追加しました。
+- READMEへ生成バナー画像を追加しました。
+
 
 - 🧩 Node/TypeScript/C#/Java実行系の新IR残差をそろえた。
   Components V2 `layout` の評価と実送信・編集、メディア
