@@ -8,24 +8,33 @@ SabaLangの音声操作（VC参加・再生・読み上げ・録音・文字起�
 
 ## 方式の決定と比較
 
-採用方式は、**共通の音声サイドカーへの委譲**です。各実行系は
+採用方式は、**共通仕様の音声サイドカーへの委譲**です。各実行系は
 音声操作を正規形へそろえ、localhost限定・bearerトークン必須の
-HTTP JSONで、Python製サイドカー（`saba voice-sidecar`）へ送ります。
-サイドカーは既存の `discord_adapter` の音声部品
-（`voice_manager.VoiceManager`）、VOICEVOX互換の読み上げ
-（`tts.py`）、whisper互換の文字起こし（`stt.py`）を再利用します。
-DAVE（Discordの音声暗号化）は discord.py と davey が処理し、
-受信時の復号補助もサイドカー側に集約します。
+HTTP JSONでサイドカーへ送ります。サイドカー実装は3つあります。
+Python版（`saba voice-sidecar`）は既存の `discord_adapter` の
+音声部品（`voice_manager.VoiceManager`）、VOICEVOX互換の読み上げ
+（`tts.py`）、whisper互換の文字起こし（`stt.py`）を再利用し、
+DAVE（Discordの音声暗号化）は discord.py と davey が処理します。
+Go単体版サイドカーは音声トランスポート（音声Gateway v8・
+UDP/RTP・転送暗号化・resume）を自前実装しますが、DAVEと映像は
+未実装で明示エラー（503、Rust単体版かPython版への案内付き）です。
+Rust単体版サイドカー（`saba-rust voice-sidecar`）はDAVEコア
+（MLS・フレーム暗号化・セッション状態機械）と音声トランスポートを
+配線済みでDAVE必須の通話へも参加でき、通常VC映像
+（`start_video` / `stop_video`）も送れます。検証はRFCテスト
+ベクタとモックGateway/UDPまでで、実Discordとの相互運用・表示は
+未確認です。Go／Rust単体バイナリとそのサイドカーはUnreleasedで、
+v0.37.1には含まれません（次回リリースで配布予定）。
 
 | 観点 | 各言語のネイティブ音声ライブラリ | 共通サイドカー（採用） |
 |---|---|---|
-| 実装量 | 7言語それぞれに送受信・Opus・暗号化・録音の実装が要る | 音声はPython1実装。実行系はHTTP委譲だけ |
-| DAVE対応 | 言語ごとに成熟度がばらつき、未対応・実験的のものがある | discord.py + davey の実証済み経路に集約 |
+| 実装量 | 7言語それぞれに送受信・Opus・暗号化・録音の実装が要る | 音声はサイドカー実装（Python／Go／Rust）へ集約。実行系はHTTP委譲だけ |
+| DAVE対応 | 言語ごとに成熟度がばらつき、未対応・実験的のものがある | Python版はdiscord.py + davey、Rust単体版は自前コア（実Discord未確認）、Go版は未実装で明示エラー |
 | 安全機構 | speech上限・録音opt-in・告知・パス制限を7回再実装し、ずれやすい | 正規化は実行系、最終検証はサイドカーの二重検査 |
 | VOICEVOX / whisper | 接続コードが言語ごとに重複する | `tts.py` / `stt.py` をそのまま再利用 |
-| 依存と監査 | 音声依存が7言語分増え、固定と脆弱性監査も7倍 | 追加依存はPython側だけ。実行系は標準HTTPで足りる |
+| 依存と監査 | 音声依存が7言語分増え、固定と脆弱性監査も7倍 | 追加依存はサイドカー側だけ。実行系は標準HTTPで足りる |
 | 性能・低負担 | 言語によっては重い音声依存を引き込む | localhost HTTPの往復は音声処理に対して無視できる。実行系本体は軽いまま |
-| 欠点 | 言語単体で完結する | Pythonプロセスが1つ増える。同一BotのGateway接続が実行系とサイドカーで2本になる。音声ファイル置き場の共有が要る |
+| 欠点 | 言語単体で完結する | サイドカープロセスが1つ増える。同一BotのGateway接続が実行系とサイドカーで2本になる。音声ファイル置き場の共有が要る |
 
 欠点への対処は次のとおりです。音声参加はサイドカーだけが行い、
 実行系本体はVCへ参加しません（参加状態はサイドカーへ問い合わせます）。
@@ -425,8 +434,10 @@ saba voice-sidecar
 | `SABA_STT_URL` / `SABA_STT_COMMAND` 等 | 文字起こしエンジン（既存仕様） |
 | `SABA_TTS_MAX_CHARS` | 読み上げ上限の上書き（実行系側で検査） |
 
-ffmpeg、discord.py の音声依存（PyNaCl、davey）、録音する場合は
-discord-ext-voice-recv が必要です。不足時は日本語エラーで案内します。
+再生・映像変換にはffmpegが必要です。Python版サイドカーでは
+加えてdiscord.py の音声依存（PyNaCl、davey）、録音する場合は
+discord-ext-voice-recv が必要です（Go／Rust単体版サイドカーは
+discord.py等を要りません）。不足時は日本語エラーで案内します。
 
 ## 制限と未確認事項
 
@@ -464,7 +475,7 @@ discord-ext-voice-recv が必要です。不足時は日本語エラーで案内
 
 ## 他実行系の実装チェックリスト
 
-- [ ] 音声9操作を正規形へそろえ、dry-runで記録する
+- [ ] 音声11操作（映像2操作含む）を正規形へそろえ、dry-runで記録する
 - [ ] `speak` の整形・上限・分割と、告知送信の前置き
 - [ ] `voice.*` 状態の写しと遷移、dry-run固定文脈と実行順
 - [ ] 音声系組み込み3件の host_call と決定的な戻り値

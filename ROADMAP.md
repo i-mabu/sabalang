@@ -495,3 +495,22 @@ nightcalm 試作の残件と水無瀬組試作の言語側不足（#9）の
 - 実接続確認済み: 水無瀬組試作の omikuji / game / profile /
   ranking / quiz / frame 等。未確認: nightcalm試作の実接続、
   VC再生・録音の実接続、永続部品の再起動後動作
+
+## 🚧 Unreleased（単体バイナリ・Rust DAVE／映像／メディア）
+
+- Go／Rust単体バイナリ（コンパイラ＋実行系、全CLI）、
+  Rust単体版サイドカーのDAVEコア＋音声トランスポート配線と
+  通常VC映像、メディア（JPEGロスレス・精度2〜16bit、
+  WebPロッシー符号化、複合絵文字）、SQLite書き込みの
+  安全化（integrity_check・退避コピー・取引、Rust版Windowsの
+  winsqlite3.dll、Go版macOS cgo）はUnreleasedで、
+  v0.37.1には含まれず次回リリースで配布予定
+- 未対応は明示エラー: Go版サイドカーのDAVE・映像、
+  Python版サイドカーの映像、算術符号・階層型JPEG、
+  純Go/RustのSQLiteファイル形式writer（意図的に未実装）、
+  Go Live専用の画面共有ストリーム（対象外）。配布する
+  Go単体バイナリはcgo無効のためSQLite書き込みも明示エラー
+  （読み取り・JSON移行は可）
+- 実Discord未確認: Rust版DAVE必須通話・通常VC映像・
+  メディア実ファイル・Components V2送信。検証はRFCテスト
+  ベクタとモックGateway/UDP/HTTP・生成ファイル確認まで

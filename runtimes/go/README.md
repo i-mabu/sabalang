@@ -251,9 +251,11 @@ storeの保存先ファイルは、ホストが環境変数
   日時組み込み（now / date_parts / format_datetime /
   add_days / weekday / duration_text 等）。append / push は
   リスト自体を返し、元のリストも更新されます。
-- IRへ変換できない構文（Components V2レイアウト、添付
-  ファイル、Discord操作の文など）はコンパイル時に
-  日本語エラーになります。Python版ではそのまま実行できます。
+- Components V2レイアウト・外部コマンド実行・メディア
+  組み込みは対応済みです（実Discordでの表示・送信の目視確認は
+  残件）。IRへ変換できない構文（Discord操作の文など）は
+  コンパイル時に日本語エラーになります。Python版では
+  そのまま実行できます。
 
 ## 💡 IR v5ホスト境界
 
@@ -282,8 +284,9 @@ storeの保存先ファイルは、ホストが環境変数
   （kind / name / args / options）で記録します。speakはIRの
   speech_max_chars / speech_on_exceed宣言、録音と
   join_voice listenはvoice_recording宣言が必須で、無い場合は
-  日本語エラーで止まります。実接続では共通音声サイドカー
-  （VOICEVOX / whisper / DAVE担当）へ委譲します。環境変数
+  日本語エラーで止まります。実接続では共通仕様の音声
+  サイドカー（Python／Go／Rust実装。DAVEはPython版と
+  Rust単体版だけ、映像はRust単体版だけ）へ委譲します。環境変数
   SABA_VOICE_SIDECAR_URL（localhostのURLのみ）と
   SABA_VOICE_SIDECAR_TOKEN（bearerトークン）の両方が必須で、
   未設定・外部ホスト指定・サイドカーの拒否・接続失敗は
