@@ -105,7 +105,29 @@ jobs:
         working-directory: runtimes/rust/standalone
         env:
           RUSTFLAGS: "-D warnings"
-        run: cargo test --locked --release --target ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -o pipefail
+          if ! cargo test --locked --release \
+              --target ${{ matrix.target }} 2>&1 | \
+              tee "$RUNNER_TEMP/cargo-test.txt"; then
+            # 💡 ログを開かなくても失敗したテスト名と理由が読めるようにする
+            "$(command -v python3 || command -v python)" - <<'PYEOF'
+          import os, pathlib
+          text = pathlib.Path(
+              os.environ["RUNNER_TEMP"], "cargo-test.txt"
+          ).read_text(encoding="utf-8", errors="replace")
+          lines = text.splitlines()
+          picked = [l for l in lines if l.startswith("---- ")
+                    or "panicked at" in l
+                    or l.startswith("test result: FAILED")]
+          tail = "\n".join(picked + lines[-30:])
+          esc = (tail.replace("%", "%25").replace("\r", "%0D")
+                 .replace("\n", "%0A"))
+          print(f"::error::{esc}")
+          PYEOF
+            exit 1
+          fi
 
       - name: Build Rust standalone binary
         working-directory: runtimes/rust/standalone
