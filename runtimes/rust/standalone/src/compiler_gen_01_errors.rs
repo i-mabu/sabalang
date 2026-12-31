@@ -1,14 +1,16 @@
 // 📌 Python版コンパイラの移植（生成コード）
 // 💡 src/sabalang/errors.py と同じ手順。手で直さず
 // 💡 runtimes/rust/standalone/gen/compiler_gen.py で再生成すること
+// 💡 Pythonのローカルは冒頭で全てnil宣言するため、
+// 💡 未使用代入等の警告は生成関数ごとに許可している
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_errors__normalize(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_name: PyValue = py_pos(pos, kw, 0, "name", py_missing());
 	return py_replace(py_replace(py_lower(py_strip(v_name.clone(), py_nil(), 0)), py_str_lit("-"), py_str_lit("_"), py_nil()), py_str_lit(" "), py_str_lit("_"), py_nil());
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_errors__singular(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_name: PyValue = py_pos(pos, kw, 0, "name", py_missing());
 	let mut v_part: PyValue = py_nil();
@@ -32,7 +34,7 @@ pub fn fn_errors__singular(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyV
 	return py_join(py_str_lit("_"), v_parts.clone());
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_errors__edit_distance(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_left: PyValue = py_pos(pos, kw, 0, "left", py_missing());
 	let mut v_right: PyValue = py_pos(pos, kw, 1, "right", py_missing());
@@ -76,7 +78,7 @@ py_list_of(tmp1_out)
 	return py_index(py_index(v_dist.clone(), py_unary_op(1, py_int(1))), py_unary_op(1, py_int(1)));
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_errors__score(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_name: PyValue = py_pos(pos, kw, 0, "name", py_missing());
 	let mut v_candidate: PyValue = py_pos(pos, kw, 1, "candidate", py_missing());
@@ -129,7 +131,7 @@ pub fn fn_errors__score(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValu
 	return v_score.clone();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_errors_suggestion_suffix(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_name: PyValue = py_pos(pos, kw, 0, "name", py_missing());
 	let mut v_candidates: PyValue = py_pos(pos, kw, 1, "candidates", py_missing());
@@ -186,7 +188,7 @@ py_string(tmp2)
 };
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_errors_SabaError___init__(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_message: PyValue = py_pos(pos, kw, 0, "message", py_missing());
@@ -199,7 +201,7 @@ pub fn fn_errors_SabaError___init__(self_: PyValue, pos: &[PyValue], kw: &PyValu
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_errors_SabaError_format(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	if py_truthy(&{ let tmp1 = py_get_attr(v_self.clone(), "filename"); if !py_truthy(&tmp1) { tmp1 } else { py_bool(!py_is(py_get_attr(v_self.clone(), "line"), py_nil())) } }) {
@@ -234,13 +236,13 @@ py_string(tmp4)
 	return py_get_attr(v_self.clone(), "message");
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_errors_SabaError___str__(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	return fn_errors_SabaError_format(v_self.clone(), &[], &py_nil());
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn py_init_errors() {
 	let _ = py_register_class("SabaError", py_class("SabaError", vec![("__init__", py_func("__init__", fn_errors_SabaError___init__)), ("format", py_func("format", fn_errors_SabaError_format)), ("__str__", py_func("__str__", fn_errors_SabaError___str__))]));
 }

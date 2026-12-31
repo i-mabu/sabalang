@@ -1,11 +1,13 @@
 // 📌 Python版コンパイラの移植（生成コード）
 // 💡 src/sabalang/lexer.py と同じ手順。手で直さず
 // 💡 runtimes/rust/standalone/gen/compiler_gen.py で再生成すること
+// 💡 Pythonのローカルは冒頭で全てnil宣言するため、
+// 💡 未使用代入等の警告は生成関数ごとに許可している
 
 thread_local! { static G_LEXER__ONE_CHAR: std::cell::RefCell<PyValue> = std::cell::RefCell::new(py_nil()); }
 thread_local! { static G_LEXER__TWO_CHAR: std::cell::RefCell<PyValue> = std::cell::RefCell::new(py_nil()); }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_lexer_tokenize(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_source: PyValue = py_pos(pos, kw, 0, "source", py_missing());
 	let v_filename = PyCell::new(py_pos(pos, kw, 1, "filename", py_nil()));
@@ -148,7 +150,7 @@ py_string(tmp12)
 	return v_tokens.clone();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn py_init_lexer() {
 	let _ = py_register_class("Token", py_class("Token", vec![]));
 	G_LEXER__TWO_CHAR.with(|c| *c.borrow_mut() = py_set_of(vec![py_str_lit("=="), py_str_lit("!="), py_str_lit("<="), py_str_lit(">="), py_str_lit("+="), py_str_lit("-=")]));

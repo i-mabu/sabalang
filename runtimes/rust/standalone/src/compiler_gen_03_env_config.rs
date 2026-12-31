@@ -1,6 +1,8 @@
 // 📌 Python版コンパイラの移植（生成コード）
 // 💡 src/sabalang/env_config.py と同じ手順。手で直さず
 // 💡 runtimes/rust/standalone/gen/compiler_gen.py で再生成すること
+// 💡 Pythonのローカルは冒頭で全てnil宣言するため、
+// 💡 未使用代入等の警告は生成関数ごとに許可している
 
 thread_local! { static G_ENV_CONFIG_BOT_OWNER_NOTICE: std::cell::RefCell<PyValue> = std::cell::RefCell::new(py_nil()); }
 thread_local! { static G_ENV_CONFIG_BOT_PERMISSION_NOTICE: std::cell::RefCell<PyValue> = std::cell::RefCell::new(py_nil()); }
@@ -12,13 +14,13 @@ thread_local! { static G_ENV_CONFIG__SECRET_NAMES: std::cell::RefCell<PyValue> =
 thread_local! { static G_ENV_CONFIG__SECRET_PARTS: std::cell::RefCell<PyValue> = std::cell::RefCell::new(py_nil()); }
 thread_local! { static G_ENV_CONFIG__USER_ID: std::cell::RefCell<PyValue> = std::cell::RefCell::new(py_nil()); }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_env_config_valid_env_name(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_name: PyValue = py_pos(pos, kw, 0, "name", py_missing());
 	return py_bool(py_truthy(&py_call(py_get_attr(G_ENV_CONFIG__ENV_NAME.with(|c| c.borrow().clone()), "match"), &[v_name.clone()], &py_nil())));
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_env_config_is_secret_env_name(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_name: PyValue = py_pos(pos, kw, 0, "name", py_missing());
 	let mut v_parts: PyValue = py_nil();
@@ -29,7 +31,7 @@ pub fn fn_env_config_is_secret_env_name(self_: PyValue, pos: &[PyValue], kw: &Py
 	return py_bool(py_truthy(&py_bin_op(7, v_parts.clone(), G_ENV_CONFIG__SECRET_PARTS.with(|c| c.borrow().clone()))));
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_env_config_env_name_problem(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_name: PyValue = py_pos(pos, kw, 0, "name", py_missing());
 	if py_truthy(&py_unary_op(0, fn_env_config_valid_env_name(py_nil(), &[v_name.clone()], &py_nil()))) {
@@ -53,7 +55,7 @@ py_string(tmp2)
 	return py_nil();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_env_config_allowed_env_names(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_program: PyValue = py_pos(pos, kw, 0, "program", py_missing());
 	let mut v_bot: PyValue = py_nil();
@@ -64,7 +66,7 @@ pub fn fn_env_config_allowed_env_names(self_: PyValue, pos: &[PyValue], kw: &PyV
 	return py_builtin("set", &[py_get_attr(v_bot.clone(), "env_allow")], &py_nil());
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_env_config_env_value(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_program: PyValue = py_pos(pos, kw, 0, "program", py_missing());
 	let mut v_name: PyValue = py_pos(pos, kw, 1, "name", py_missing());
@@ -80,7 +82,7 @@ pub fn fn_env_config_env_value(self_: PyValue, pos: &[PyValue], kw: &PyValue) ->
 	return { if py_truthy(&py_bool(py_is(v_value.clone(), py_nil()))) { py_nil() } else { py_to_str_value(v_value.clone()) } };
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_env_config_parse_env_list(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_value: PyValue = py_pos(pos, kw, 0, "value", py_missing());
 	return {
@@ -96,7 +98,7 @@ py_list_of(tmp1_out)
 };
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_env_config_owner_configured(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_program: PyValue = py_pos(pos, kw, 0, "program", py_missing());
 	let mut v_bot: PyValue = py_nil();
@@ -104,7 +106,7 @@ pub fn fn_env_config_owner_configured(self_: PyValue, pos: &[PyValue], kw: &PyVa
 	return py_bool(py_truthy(&{ let tmp1 = v_bot.clone(); if !py_truthy(&tmp1) { tmp1 } else { { let tmp2 = py_get_attr(v_bot.clone(), "owner_ids"); if py_truthy(&tmp2) { tmp2 } else { py_get_attr(v_bot.clone(), "owner_env") } } } }));
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_env_config_resolve_owner_ids(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_program: PyValue = py_pos(pos, kw, 0, "program", py_missing());
 	let mut v_environ: PyValue = py_pos(pos, kw, 1, "environ", py_missing());
@@ -139,7 +141,7 @@ py_set_of(tmp1_out)
 	return v_found.clone();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_env_config_is_bot_owner_id(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_program: PyValue = py_pos(pos, kw, 0, "program", py_missing());
 	let mut v_user_id: PyValue = py_pos(pos, kw, 1, "user_id", py_missing());
@@ -152,7 +154,7 @@ pub fn fn_env_config_is_bot_owner_id(self_: PyValue, pos: &[PyValue], kw: &PyVal
 	return py_bool(py_in(v_text.clone(), fn_env_config_resolve_owner_ids(py_nil(), &[v_program.clone(), v_environ.clone()], &py_nil())));
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_env_config_override_env_names(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_program: PyValue = py_pos(pos, kw, 0, "program", py_missing());
 	let mut v_bot: PyValue = py_nil();
@@ -163,12 +165,12 @@ pub fn fn_env_config_override_env_names(self_: PyValue, pos: &[PyValue], kw: &Py
 	return py_builtin("set", &[py_get_attr(v_bot.clone(), "env_override")], &py_nil());
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_env_config_empty_env_override(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	return py_dict_of(vec![py_str_lit("has_set"), py_bool(false), py_str_lit("set"), py_str_lit(""), py_str_lit("add"), py_list_of(vec![]), py_str_lit("remove"), py_list_of(vec![])]);
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_env_config_normalize_env_override(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_raw: PyValue = py_pos(pos, kw, 0, "raw", py_missing());
 	let mut v_add: PyValue = py_nil();
@@ -228,7 +230,7 @@ py_list_of(tmp1_out)
 	return py_dict_of(vec![py_str_lit("has_set"), v_has_set.clone(), py_str_lit("set"), v_value.clone(), py_str_lit("add"), v_add.clone(), py_str_lit("remove"), v_remove.clone()]);
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_env_config_effective_env_list(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_base: PyValue = py_pos(pos, kw, 0, "base", py_missing());
 	let mut v_state: PyValue = py_pos(pos, kw, 1, "state", py_missing());
@@ -256,7 +258,7 @@ py_list_of(tmp1_out)
 	return v_result.clone();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn py_init_env_config() {
 	G_ENV_CONFIG__ENV_NAME.with(|c| *c.borrow_mut() = py_call(py_module_attr_lit("re", "compile"), &[py_str_lit("^[A-Z_][A-Z0-9_]*$")], &py_nil()));
 	G_ENV_CONFIG__USER_ID.with(|c| *c.borrow_mut() = py_call(py_module_attr_lit("re", "compile"), &[py_str_lit("^[0-9]{17,20}$")], &py_nil()));

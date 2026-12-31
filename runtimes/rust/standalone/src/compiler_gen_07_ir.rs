@@ -1,12 +1,14 @@
 // 📌 Python版コンパイラの移植（生成コード）
 // 💡 src/sabalang/ir.py と同じ手順。手で直さず
 // 💡 runtimes/rust/standalone/gen/compiler_gen.py で再生成すること
+// 💡 Pythonのローカルは冒頭で全てnil宣言するため、
+// 💡 未使用代入等の警告は生成関数ごとに許可している
 
 thread_local! { static G_IR_IR_FORMAT: std::cell::RefCell<PyValue> = std::cell::RefCell::new(py_nil()); }
 thread_local! { static G_IR_IR_VERSION: std::cell::RefCell<PyValue> = std::cell::RefCell::new(py_nil()); }
 thread_local! { static G_IR_SUPPORTED_IR_VERSIONS: std::cell::RefCell<PyValue> = std::cell::RefCell::new(py_nil()); }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_ir__unsupported(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_node: PyValue = py_pos(pos, kw, 0, "node", py_missing());
 	let mut v_label: PyValue = py_nil();
@@ -26,7 +28,7 @@ py_string(tmp2)
 }, v_line.clone()], &py_nil());
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_ir__option_value(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_value: PyValue = py_pos(pos, kw, 0, "value", py_missing());
 	if py_truthy(&{ let tmp1 = py_bool(py_is(v_value.clone(), py_nil())); if py_truthy(&tmp1) { tmp1 } else { py_bool(py_is_instance_named(v_value.clone(), &["str", "int", "float", "bool"])) } }) {
@@ -62,7 +64,7 @@ py_list_of(tmp1_out)
 	return fn_ir__expr(py_nil(), &[v_value.clone()], &py_nil());
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_ir__options(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_options: PyValue = py_pos(pos, kw, 0, "options", py_missing());
 	return {
@@ -81,7 +83,7 @@ py_dict_of(tmp1_out)
 };
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_ir__expr(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_expr: PyValue = py_pos(pos, kw, 0, "expr", py_missing());
 	let mut v_func: PyValue = py_nil();
@@ -175,7 +177,7 @@ py_list_of(tmp1_out)
 	return py_raise_value(fn_ir__unsupported(py_nil(), &[v_expr.clone()], &py_nil()));
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_ir__embed(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_embed: PyValue = py_pos(pos, kw, 0, "embed", py_missing());
 	return py_dict_of(vec![py_str_lit("line"), py_get_attr(v_embed.clone(), "line"), py_str_lit("items"), {
@@ -204,19 +206,19 @@ py_list_of(tmp1_out)
 }]);
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_ir__button(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_button: PyValue = py_pos(pos, kw, 0, "button", py_missing());
 	return py_dict_of(vec![py_str_lit("id"), py_get_attr(v_button.clone(), "id"), py_str_lit("label"), fn_ir__expr(py_nil(), &[py_get_attr(v_button.clone(), "label")], &py_nil()), py_str_lit("style"), py_get_attr(v_button.clone(), "style"), py_str_lit("url"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_button.clone(), "url"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_button.clone(), "url")], &py_nil()) } else { py_nil() } }, py_str_lit("emoji"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_button.clone(), "emoji"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_button.clone(), "emoji")], &py_nil()) } else { py_nil() } }, py_str_lit("disabled"), py_get_attr(v_button.clone(), "disabled"), py_str_lit("persistent"), py_get_attr(v_button.clone(), "persistent"), py_str_lit("line"), py_get_attr(v_button.clone(), "line")]);
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_ir__select_option(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_o: PyValue = py_pos(pos, kw, 0, "o", py_missing());
 	return py_dict_of(vec![py_str_lit("value"), fn_ir__expr(py_nil(), &[py_get_attr(v_o.clone(), "value")], &py_nil()), py_str_lit("label"), fn_ir__expr(py_nil(), &[py_get_attr(v_o.clone(), "label")], &py_nil()), py_str_lit("description"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_o.clone(), "description"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_o.clone(), "description")], &py_nil()) } else { py_nil() } }, py_str_lit("emoji"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_o.clone(), "emoji"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_o.clone(), "emoji")], &py_nil()) } else { py_nil() } }, py_str_lit("default"), py_get_attr(v_o.clone(), "default"), py_str_lit("line"), py_get_attr(v_o.clone(), "line")]);
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_ir__select(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_select: PyValue = py_pos(pos, kw, 0, "select", py_missing());
 	return py_dict_of(vec![py_str_lit("id"), py_get_attr(v_select.clone(), "id"), py_str_lit("kind"), py_get_attr(v_select.clone(), "kind"), py_str_lit("placeholder"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_select.clone(), "placeholder"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_select.clone(), "placeholder")], &py_nil()) } else { py_nil() } }, py_str_lit("options"), {
@@ -231,7 +233,7 @@ py_list_of(tmp1_out)
 }, py_str_lit("min_values"), py_get_attr(v_select.clone(), "min_values"), py_str_lit("max_values"), py_get_attr(v_select.clone(), "max_values"), py_str_lit("disabled"), py_get_attr(v_select.clone(), "disabled"), py_str_lit("persistent"), py_get_attr(v_select.clone(), "persistent"), py_str_lit("channel_types"), py_builtin("list", &[py_get_attr(v_select.clone(), "channel_types")], &py_nil()), py_str_lit("default"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_select.clone(), "default"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_select.clone(), "default")], &py_nil()) } else { py_nil() } }, py_str_lit("line"), py_get_attr(v_select.clone(), "line")]);
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_ir__layout_item(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_item: PyValue = py_pos(pos, kw, 0, "item", py_missing());
 	let mut v_accessory: PyValue = py_nil();
@@ -276,7 +278,7 @@ py_list_of(tmp1_out)
 }, py_str_lit("accessory"), v_accessory_ir.clone(), py_str_lit("options"), fn_ir__options(py_nil(), &[py_get_attr(v_item.clone(), "options")], &py_nil())]);
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_ir__layout(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_layout: PyValue = py_pos(pos, kw, 0, "layout", py_missing());
 	if py_truthy(&py_bool(py_is(v_layout.clone(), py_nil()))) {
@@ -294,7 +296,7 @@ py_list_of(tmp1_out)
 }]);
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_ir__poll(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_poll: PyValue = py_pos(pos, kw, 0, "poll", py_missing());
 	if py_truthy(&py_bool(py_is(v_poll.clone(), py_nil()))) {
@@ -317,7 +319,7 @@ py_list_of(tmp1_out)
 }, py_str_lit("duration_hours"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_poll.clone(), "duration_hours"), py_nil()))) { fn_ir__expr(py_nil(), &[py_get_attr(v_poll.clone(), "duration_hours")], &py_nil()) } else { py_nil() } }, py_str_lit("multiple"), py_get_attr(v_poll.clone(), "multiple"), py_str_lit("line"), py_get_attr(v_poll.clone(), "line")]);
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_ir__payload(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_stmt: PyValue = py_pos(pos, kw, 0, "stmt", py_missing());
 	let mut v_options: PyValue = py_nil();
@@ -456,7 +458,7 @@ py_list_of(tmp1_out)
 }, py_str_lit("clear_attachments"), py_bool(py_truthy(&py_get_attr(v_payload.clone(), "clear_attachments")))]);
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_ir__stmt(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_stmt: PyValue = py_pos(pos, kw, 0, "stmt", py_missing());
 	if py_truthy(&py_bool(py_is_instance_named(v_stmt.clone(), &["Reply"]))) {
@@ -627,7 +629,7 @@ py_list_of(tmp1_out)
 	return py_raise_value(fn_ir__unsupported(py_nil(), &[v_stmt.clone()], &py_nil()));
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_ir__option(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_o: PyValue = py_pos(pos, kw, 0, "o", py_missing());
 	return py_dict_of(vec![py_str_lit("name"), py_get_attr(v_o.clone(), "name"), py_str_lit("type"), py_get_attr(v_o.clone(), "type_name"), py_str_lit("description"), py_get_attr(v_o.clone(), "description"), py_str_lit("required"), py_get_attr(v_o.clone(), "required"), py_str_lit("default"), { if py_truthy(&py_get_attr(v_o.clone(), "has_default")) { py_get_attr(v_o.clone(), "default") } else { py_nil() } }, py_str_lit("has_default"), py_get_attr(v_o.clone(), "has_default"), py_str_lit("minimum"), py_get_attr(v_o.clone(), "minimum"), py_str_lit("maximum"), py_get_attr(v_o.clone(), "maximum"), py_str_lit("min_length"), py_get_attr(v_o.clone(), "min_length"), py_str_lit("max_length"), py_get_attr(v_o.clone(), "max_length"), py_str_lit("choices"), {
@@ -642,7 +644,7 @@ py_list_of(tmp1_out)
 }, py_str_lit("autocomplete"), py_get_attr(v_o.clone(), "autocomplete"), py_str_lit("max_size"), py_get_attr(v_o.clone(), "max_size"), py_str_lit("extensions"), py_builtin("list", &[py_get_attr(v_o.clone(), "extensions")], &py_nil()), py_str_lit("name_localizations"), py_builtin("dict", &[py_get_attr(v_o.clone(), "name_localizations")], &py_nil()), py_str_lit("description_localizations"), py_builtin("dict", &[py_get_attr(v_o.clone(), "description_localizations")], &py_nil())]);
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_ir__command(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_cmd: PyValue = py_pos(pos, kw, 0, "cmd", py_missing());
 	return py_dict_of(vec![py_str_lit("name"), py_get_attr(v_cmd.clone(), "name"), py_str_lit("path"), { if py_truthy(&py_get_attr(v_cmd.clone(), "path")) { py_builtin("list", &[py_get_attr(v_cmd.clone(), "path")], &py_nil()) } else { py_list_of(vec![py_get_attr(v_cmd.clone(), "name")]) } }, py_str_lit("description"), py_get_attr(v_cmd.clone(), "description"), py_str_lit("line"), py_get_attr(v_cmd.clone(), "line"), py_str_lit("permissions"), py_builtin("list", &[py_get_attr(v_cmd.clone(), "permissions")], &py_nil()), py_str_lit("bot_permissions"), py_builtin("list", &[py_get_attr(v_cmd.clone(), "bot_permissions")], &py_nil()), py_str_lit("bot_owner_only"), py_get_attr(v_cmd.clone(), "bot_owner_only"), py_str_lit("guild_only"), py_get_attr(v_cmd.clone(), "guild_only"), py_str_lit("kind"), py_get_attr(v_cmd.clone(), "kind"), py_str_lit("aliases"), py_builtin("list", &[py_get_attr(v_cmd.clone(), "aliases")], &py_nil()), py_str_lit("prefix"), py_get_attr(v_cmd.clone(), "prefix"), py_str_lit("contexts"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_cmd.clone(), "contexts"), py_nil()))) { py_builtin("list", &[py_get_attr(v_cmd.clone(), "contexts")], &py_nil()) } else { py_nil() } }, py_str_lit("installs"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_cmd.clone(), "installs"), py_nil()))) { py_builtin("list", &[py_get_attr(v_cmd.clone(), "installs")], &py_nil()) } else { py_nil() } }, py_str_lit("guild_ids"), py_builtin("list", &[py_get_attr(v_cmd.clone(), "guild_ids")], &py_nil()), py_str_lit("cooldown_seconds"), py_get_attr(v_cmd.clone(), "cooldown_seconds"), py_str_lit("cooldown_scope"), py_get_attr(v_cmd.clone(), "cooldown_scope"), py_str_lit("cooldown_rate"), py_get_attr(v_cmd.clone(), "cooldown_rate"), py_str_lit("name_localizations"), py_builtin("dict", &[py_get_attr(v_cmd.clone(), "name_localizations")], &py_nil()), py_str_lit("description_localizations"), py_builtin("dict", &[py_get_attr(v_cmd.clone(), "description_localizations")], &py_nil()), py_str_lit("channel_ids"), py_builtin("list", &[py_get_attr(v_cmd.clone(), "channel_ids")], &py_nil()), py_str_lit("channel_env"), py_get_attr(v_cmd.clone(), "channel_env"), py_str_lit("options"), {
@@ -666,7 +668,7 @@ py_list_of(tmp1_out)
 }]);
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_ir__group(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_group: PyValue = py_pos(pos, kw, 0, "group", py_missing());
 	return py_dict_of(vec![py_str_lit("name"), py_get_attr(v_group.clone(), "name"), py_str_lit("path"), { if py_truthy(&py_get_attr(v_group.clone(), "path")) { py_builtin("list", &[py_get_attr(v_group.clone(), "path")], &py_nil()) } else { py_list_of(vec![py_get_attr(v_group.clone(), "name")]) } }, py_str_lit("description"), py_get_attr(v_group.clone(), "description"), py_str_lit("line"), py_get_attr(v_group.clone(), "line"), py_str_lit("permissions"), py_builtin("list", &[py_get_attr(v_group.clone(), "permissions")], &py_nil()), py_str_lit("bot_permissions"), py_builtin("list", &[py_get_attr(v_group.clone(), "bot_permissions")], &py_nil()), py_str_lit("bot_owner_only"), py_get_attr(v_group.clone(), "bot_owner_only"), py_str_lit("guild_only"), py_get_attr(v_group.clone(), "guild_only"), py_str_lit("contexts"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_group.clone(), "contexts"), py_nil()))) { py_builtin("list", &[py_get_attr(v_group.clone(), "contexts")], &py_nil()) } else { py_nil() } }, py_str_lit("installs"), { if py_truthy(&py_bool(!py_is(py_get_attr(v_group.clone(), "installs"), py_nil()))) { py_builtin("list", &[py_get_attr(v_group.clone(), "installs")], &py_nil()) } else { py_nil() } }, py_str_lit("guild_ids"), py_builtin("list", &[py_get_attr(v_group.clone(), "guild_ids")], &py_nil()), py_str_lit("channel_ids"), py_builtin("list", &[py_get_attr(v_group.clone(), "channel_ids")], &py_nil()), py_str_lit("channel_env"), py_get_attr(v_group.clone(), "channel_env"), py_str_lit("cooldown_seconds"), py_get_attr(v_group.clone(), "cooldown_seconds"), py_str_lit("cooldown_scope"), py_get_attr(v_group.clone(), "cooldown_scope"), py_str_lit("cooldown_rate"), py_get_attr(v_group.clone(), "cooldown_rate"), py_str_lit("commands"), {
@@ -690,7 +692,7 @@ py_list_of(tmp1_out)
 }]);
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_ir_compile_program(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_program: PyValue = py_pos(pos, kw, 0, "program", py_missing());
 	let mut v_cmd: PyValue = py_nil();
@@ -907,7 +909,7 @@ py_list_of(tmp1_out)
 }]);
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn py_init_ir() {
 	G_IR_IR_FORMAT.with(|c| *c.borrow_mut() = py_str_lit("sabalang-ir"));
 	G_IR_IR_VERSION.with(|c| *c.borrow_mut() = py_int(5));

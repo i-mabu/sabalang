@@ -1,6 +1,8 @@
 // 📌 Python版コンパイラの移植（生成コード）
 // 💡 src/sabalang/parser.py と同じ手順。手で直さず
 // 💡 runtimes/rust/standalone/gen/compiler_gen.py で再生成すること
+// 💡 Pythonのローカルは冒頭で全てnil宣言するため、
+// 💡 未使用代入等の警告は生成関数ごとに許可している
 
 thread_local! { static G_PARSER_BOT_SETTING_NAMES: std::cell::RefCell<PyValue> = std::cell::RefCell::new(py_nil()); }
 thread_local! { static G_PARSER_DECLARATION_NAMES: std::cell::RefCell<PyValue> = std::cell::RefCell::new(py_nil()); }
@@ -9,7 +11,7 @@ thread_local! { static G_PARSER_RESERVED: std::cell::RefCell<PyValue> = std::cel
 thread_local! { static G_PARSER_STATEMENT_NAMES: std::cell::RefCell<PyValue> = std::cell::RefCell::new(py_nil()); }
 thread_local! { static G_PARSER__PRIMITIVES: std::cell::RefCell<PyValue> = std::cell::RefCell::new(py_nil()); }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser___init__(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_tokens: PyValue = py_pos(pos, kw, 0, "tokens", py_missing());
@@ -20,13 +22,13 @@ pub fn fn_parser_Parser___init__(self_: PyValue, pos: &[PyValue], kw: &PyValue) 
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser_peek(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	return py_index(py_get_attr(v_self.clone(), "tokens"), py_get_attr(v_self.clone(), "pos"));
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser_advance(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_token: PyValue = py_nil();
@@ -38,7 +40,7 @@ pub fn fn_parser_Parser_advance(self_: PyValue, pos: &[PyValue], kw: &PyValue) -
 	return v_token.clone();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser_error(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_message: PyValue = py_pos(pos, kw, 0, "message", py_missing());
@@ -47,7 +49,7 @@ pub fn fn_parser_Parser_error(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> 
 	return py_construct_named("SabaError", &[v_message.clone(), py_get_attr(v_token.clone(), "line"), py_get_attr(v_self.clone(), "filename")], &py_nil());
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser_skip_separators(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	while py_truthy(&{ let tmp1 = py_bool(py_eq(py_get_attr(fn_parser_Parser_peek(v_self.clone(), &[], &py_nil()), "kind"), py_str_lit("NEWLINE"))); if py_truthy(&tmp1) { tmp1 } else { fn_parser_Parser__is_symbol(v_self.clone(), &[py_str_lit(";")], &py_nil()) } }) {
@@ -56,7 +58,7 @@ pub fn fn_parser_Parser_skip_separators(self_: PyValue, pos: &[PyValue], kw: &Py
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser__is_symbol(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_value: PyValue = py_pos(pos, kw, 0, "value", py_missing());
@@ -65,7 +67,7 @@ pub fn fn_parser_Parser__is_symbol(self_: PyValue, pos: &[PyValue], kw: &PyValue
 	return { let tmp1 = py_bool(py_eq(py_get_attr(v_token.clone(), "kind"), py_str_lit("SYMBOL"))); if !py_truthy(&tmp1) { tmp1 } else { py_bool(py_eq(py_get_attr(v_token.clone(), "value"), v_value.clone())) } };
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser__is_ident(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_value: PyValue = py_pos(pos, kw, 0, "value", py_missing());
@@ -74,7 +76,7 @@ pub fn fn_parser_Parser__is_ident(self_: PyValue, pos: &[PyValue], kw: &PyValue)
 	return { let tmp1 = py_bool(py_eq(py_get_attr(v_token.clone(), "kind"), py_str_lit("IDENT"))); if !py_truthy(&tmp1) { tmp1 } else { py_bool(py_eq(py_get_attr(v_token.clone(), "value"), v_value.clone())) } };
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser__peek_at(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_offset: PyValue = py_pos(pos, kw, 0, "offset", py_missing());
@@ -83,7 +85,7 @@ pub fn fn_parser_Parser__peek_at(self_: PyValue, pos: &[PyValue], kw: &PyValue) 
 	return py_index(py_get_attr(v_self.clone(), "tokens"), v_index.clone());
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser__next_is_symbol(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_value: PyValue = py_pos(pos, kw, 0, "value", py_missing());
@@ -92,7 +94,7 @@ pub fn fn_parser_Parser__next_is_symbol(self_: PyValue, pos: &[PyValue], kw: &Py
 	return { let tmp1 = py_bool(py_eq(py_get_attr(v_token.clone(), "kind"), py_str_lit("SYMBOL"))); if !py_truthy(&tmp1) { tmp1 } else { py_bool(py_eq(py_get_attr(v_token.clone(), "value"), v_value.clone())) } };
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser_expect_symbol(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_value: PyValue = py_pos(pos, kw, 0, "value", py_missing());
@@ -110,7 +112,7 @@ py_string(tmp2)
 	return fn_parser_Parser_advance(v_self.clone(), &[], &py_nil());
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser_expect_ident(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_what: PyValue = py_pos(pos, kw, 0, "what", py_missing());
@@ -127,7 +129,7 @@ py_string(tmp2)
 	return fn_parser_Parser_advance(v_self.clone(), &[], &py_nil());
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser_expect_new_name(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_what: PyValue = py_pos(pos, kw, 0, "what", py_missing());
@@ -146,7 +148,7 @@ py_string(tmp2)
 	return v_token.clone();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser_parse_program(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_program: PyValue = py_nil();
@@ -160,7 +162,7 @@ pub fn fn_parser_Parser_parse_program(self_: PyValue, pos: &[PyValue], kw: &PyVa
 	return v_program.clone();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser__parse_top_level(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_program: PyValue = py_pos(pos, kw, 0, "program", py_missing());
@@ -266,7 +268,7 @@ pub fn fn_parser_Parser__parse_top_level(self_: PyValue, pos: &[PyValue], kw: &P
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser__parse_extension(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_program: PyValue = py_pos(pos, kw, 0, "program", py_missing());
@@ -300,7 +302,7 @@ py_string(tmp2)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser_parse_bot(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_activity: PyValue = py_nil();
@@ -473,7 +475,7 @@ pub fn fn_parser_Parser_parse_bot(self_: PyValue, pos: &[PyValue], kw: &PyValue)
 	return v_decl.clone();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser__parse_sharding(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_decl: PyValue = py_pos(pos, kw, 0, "decl", py_missing());
@@ -521,7 +523,7 @@ pub fn fn_parser_Parser__parse_sharding(self_: PyValue, pos: &[PyValue], kw: &Py
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser__parse_logging(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_decl: PyValue = py_pos(pos, kw, 0, "decl", py_missing());
@@ -551,7 +553,7 @@ pub fn fn_parser_Parser__parse_logging(self_: PyValue, pos: &[PyValue], kw: &PyV
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser__parse_http_settings(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_decl: PyValue = py_pos(pos, kw, 0, "decl", py_missing());
@@ -607,7 +609,7 @@ pub fn fn_parser_Parser__parse_http_settings(self_: PyValue, pos: &[PyValue], kw
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser__parse_env_settings(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_decl: PyValue = py_pos(pos, kw, 0, "decl", py_missing());
@@ -637,7 +639,7 @@ pub fn fn_parser_Parser__parse_env_settings(self_: PyValue, pos: &[PyValue], kw:
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser__parse_speech_settings(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_decl: PyValue = py_pos(pos, kw, 0, "decl", py_missing());
@@ -673,7 +675,7 @@ pub fn fn_parser_Parser__parse_speech_settings(self_: PyValue, pos: &[PyValue], 
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser__parse_external_commands(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_decl: PyValue = py_pos(pos, kw, 0, "decl", py_missing());
@@ -733,7 +735,7 @@ py_string(tmp3)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser__fixed_value(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_value: PyValue = py_pos(pos, kw, 0, "value", py_missing());
@@ -790,7 +792,7 @@ py_list_of(tmp1_out)
 	return py_raise_value(fn_parser_Parser_error(v_self.clone(), &[py_str_lit("default には固定の値が必要です（例: default 0、default {}、default {a: 1}）。")], &py_nil()));
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser__parse_string_list(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_what: PyValue = py_pos(pos, kw, 0, "what", py_missing());
@@ -803,7 +805,7 @@ pub fn fn_parser_Parser__parse_string_list(self_: PyValue, pos: &[PyValue], kw: 
 	return v_values.clone();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser__expect_enum_name(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_what: PyValue = py_pos(pos, kw, 0, "what", py_missing());
@@ -816,7 +818,7 @@ pub fn fn_parser_Parser__expect_enum_name(self_: PyValue, pos: &[PyValue], kw: &
 	return v_name.clone();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser__parse_ident_list(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_what: PyValue = py_pos(pos, kw, 0, "what", py_missing());
@@ -829,7 +831,7 @@ pub fn fn_parser_Parser__parse_ident_list(self_: PyValue, pos: &[PyValue], kw: &
 	return v_values.clone();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser__parse_presence_tail(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_start: PyValue = py_pos(pos, kw, 0, "start", py_missing());
@@ -854,7 +856,7 @@ pub fn fn_parser_Parser__parse_presence_tail(self_: PyValue, pos: &[PyValue], kw
 	return py_tuple_of(vec![v_status.clone(), v_activity.clone(), v_text.clone(), v_url.clone()]);
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser_parse_handler(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_declared: PyValue = py_nil();
@@ -873,7 +875,7 @@ pub fn fn_parser_Parser_parse_handler(self_: PyValue, pos: &[PyValue], kw: &PyVa
 	return py_construct_named("Handler", &[], &py_kw_pairs(&[("event", v_event_name.clone()), ("body", py_index(v_declared.clone(), py_int(4))), ("line", py_get_attr(v_start.clone(), "line")), ("target_id", v_target_id.clone()), ("permissions", py_index(v_declared.clone(), py_int(0))), ("bot_permissions", py_index(v_declared.clone(), py_int(1))), ("guild_only", py_index(v_declared.clone(), py_int(2))), ("bot_owner_only", py_index(v_declared.clone(), py_int(3)))]));
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser_parse_declared_block(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_body: PyValue = py_nil();
@@ -920,7 +922,7 @@ pub fn fn_parser_Parser_parse_declared_block(self_: PyValue, pos: &[PyValue], kw
 	return py_tuple_of(vec![v_permissions.clone(), v_bot_permissions.clone(), v_guild_only.clone(), v_bot_owner_only.clone(), v_body.clone()]);
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser_parse_modal(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_modal: PyValue = py_nil();
@@ -959,7 +961,7 @@ pub fn fn_parser_Parser_parse_modal(self_: PyValue, pos: &[PyValue], kw: &PyValu
 	return v_modal.clone();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser_parse_modal_field(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let v_self = PyCell::new(self_);
 	let v_field_decl = PyCell::new(py_nil());
@@ -1079,7 +1081,7 @@ py_string(tmp12)
 	return v_field_decl.get();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser__expect_string(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_what: PyValue = py_pos(pos, kw, 0, "what", py_missing());
@@ -1096,7 +1098,7 @@ py_string(tmp2)
 	return fn_parser_Parser_advance(v_self.clone(), &[], &py_nil());
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser_parse_store(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v__: PyValue = py_nil();
@@ -1163,7 +1165,7 @@ pub fn fn_parser_Parser_parse_store(self_: PyValue, pos: &[PyValue], kw: &PyValu
 	return v_decl.clone();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser_parse_schedule(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_decl: PyValue = py_nil();
@@ -1271,7 +1273,7 @@ pub fn fn_parser_Parser_parse_schedule(self_: PyValue, pos: &[PyValue], kw: &PyV
 	return v_decl.clone();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser__parse_params(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_what: PyValue = py_pos(pos, kw, 0, "what", py_missing());
@@ -1303,7 +1305,7 @@ pub fn fn_parser_Parser__parse_params(self_: PyValue, pos: &[PyValue], kw: &PyVa
 	return v_params.clone();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser_parse_function(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_declared: PyValue = py_nil();
@@ -1317,7 +1319,7 @@ pub fn fn_parser_Parser_parse_function(self_: PyValue, pos: &[PyValue], kw: &PyV
 	return py_construct_named("FunctionDecl", &[], &py_kw_pairs(&[("name", py_to_str_value(py_get_attr(v_name.clone(), "value"))), ("params", v_params.clone()), ("body", py_index(v_declared.clone(), py_int(4))), ("line", py_get_attr(v_start.clone(), "line")), ("permissions", py_index(v_declared.clone(), py_int(0))), ("bot_permissions", py_index(v_declared.clone(), py_int(1))), ("guild_only", py_index(v_declared.clone(), py_int(2))), ("bot_owner_only", py_index(v_declared.clone(), py_int(3)))]));
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser_parse_reminder(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_declared: PyValue = py_nil();
@@ -1334,7 +1336,7 @@ pub fn fn_parser_Parser_parse_reminder(self_: PyValue, pos: &[PyValue], kw: &PyV
 	return py_construct_named("ReminderDecl", &[], &py_kw_pairs(&[("name", py_to_str_value(py_get_attr(v_name.clone(), "value"))), ("params", v_params.clone()), ("body", py_index(v_declared.clone(), py_int(4))), ("line", py_get_attr(v_start.clone(), "line")), ("permissions", py_index(v_declared.clone(), py_int(0))), ("bot_permissions", py_index(v_declared.clone(), py_int(1))), ("guild_only", py_index(v_declared.clone(), py_int(2))), ("bot_owner_only", py_index(v_declared.clone(), py_int(3)))]));
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser_parse_history(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_decl: PyValue = py_nil();
@@ -1401,7 +1403,7 @@ pub fn fn_parser_Parser_parse_history(self_: PyValue, pos: &[PyValue], kw: &PyVa
 	return v_decl.clone();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser__parse_command_name(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_what: PyValue = py_pos(pos, kw, 0, "what", py_missing());
@@ -1434,7 +1436,7 @@ pub fn fn_parser_Parser__parse_command_name(self_: PyValue, pos: &[PyValue], kw:
 	return v_command_name.clone();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser__parse_locale(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_locale: PyValue = py_nil();
@@ -1460,7 +1462,7 @@ pub fn fn_parser_Parser__parse_locale(self_: PyValue, pos: &[PyValue], kw: &PyVa
 	return v_locale.clone();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser__parse_localization(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_target: PyValue = py_pos(pos, kw, 0, "target", py_missing());
@@ -1497,7 +1499,7 @@ py_string(tmp7)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser__parse_cooldown(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_target: PyValue = py_pos(pos, kw, 0, "target", py_missing());
@@ -1535,7 +1537,7 @@ pub fn fn_parser_Parser__parse_cooldown(self_: PyValue, pos: &[PyValue], kw: &Py
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser__parse_command_header(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_target: PyValue = py_pos(pos, kw, 0, "target", py_missing());
@@ -1644,7 +1646,7 @@ pub fn fn_parser_Parser__parse_command_header(self_: PyValue, pos: &[PyValue], k
 	return py_bool(false);
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser_parse_command(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_in_group: PyValue = py_pos(pos, kw, 0, "in_group", py_bool(false));
@@ -1656,7 +1658,7 @@ pub fn fn_parser_Parser_parse_command(self_: PyValue, pos: &[PyValue], kw: &PyVa
 	return v_command.clone();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser__parse_command_body(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_command: PyValue = py_pos(pos, kw, 0, "command", py_missing());
@@ -1713,7 +1715,7 @@ pub fn fn_parser_Parser__parse_command_body(self_: PyValue, pos: &[PyValue], kw:
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser_parse_command_group(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_depth: PyValue = py_pos(pos, kw, 0, "depth", py_int(1));
@@ -1748,7 +1750,7 @@ pub fn fn_parser_Parser_parse_command_group(self_: PyValue, pos: &[PyValue], kw:
 	return v_group.clone();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser_parse_context_menu(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_command: PyValue = py_nil();
@@ -1773,7 +1775,7 @@ py_string(tmp1)
 	return v_command.clone();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser_parse_prefix_command(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_command: PyValue = py_nil();
@@ -1784,7 +1786,7 @@ pub fn fn_parser_Parser_parse_prefix_command(self_: PyValue, pos: &[PyValue], kw
 	return v_command.clone();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser_parse_option(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_key: PyValue = py_nil();
@@ -1943,7 +1945,7 @@ py_string(tmp10)
 	return v_option.clone();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser__parse_choices(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_choice: PyValue = py_nil();
@@ -1995,14 +1997,14 @@ pub fn fn_parser_Parser__parse_choices(self_: PyValue, pos: &[PyValue], kw: &PyV
 	return v_choices.clone();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser__parse_allow_mentions(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let _ = fn_parser_Parser_advance(v_self.clone(), &[], &py_nil());
 	return fn_parser_Parser__parse_ident_list(v_self.clone(), &[py_str_lit("メンション種別")], &py_nil());
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser__parse_trailing_options(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_key: PyValue = py_nil();
@@ -2048,7 +2050,7 @@ pub fn fn_parser_Parser__parse_trailing_options(self_: PyValue, pos: &[PyValue],
 	return v_options.clone();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser_parse_payload(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_kind: PyValue = py_nil();
@@ -2161,7 +2163,7 @@ pub fn fn_parser_Parser_parse_payload(self_: PyValue, pos: &[PyValue], kw: &PyVa
 	return v_payload.clone();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser_parse_poll(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_answer_start: PyValue = py_nil();
@@ -2227,7 +2229,7 @@ pub fn fn_parser_Parser_parse_poll(self_: PyValue, pos: &[PyValue], kw: &PyValue
 	return v_poll.clone();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser_parse_layout(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_layout: PyValue = py_nil();
@@ -2240,7 +2242,7 @@ pub fn fn_parser_Parser_parse_layout(self_: PyValue, pos: &[PyValue], kw: &PyVal
 	return v_layout.clone();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser__parse_layout_items(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_start: PyValue = py_pos(pos, kw, 0, "start", py_missing());
@@ -2259,7 +2261,7 @@ pub fn fn_parser_Parser__parse_layout_items(self_: PyValue, pos: &[PyValue], kw:
 	return v_items.clone();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser__parse_layout_item(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_image: PyValue = py_nil();
@@ -2410,7 +2412,7 @@ pub fn fn_parser_Parser__parse_layout_item(self_: PyValue, pos: &[PyValue], kw: 
 	return py_raise_value(fn_parser_Parser_error(v_self.clone(), &[py_str_lit("layout の中には container、text、separator、section、gallery、action_row だけ書けます。"), v_token.clone()], &py_nil()));
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser_parse_embed(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_embed: PyValue = py_nil();
@@ -2479,7 +2481,7 @@ py_string(tmp6)
 	return v_embed.clone();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser__parse_button(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_button: PyValue = py_nil();
@@ -2514,7 +2516,7 @@ pub fn fn_parser_Parser__parse_button(self_: PyValue, pos: &[PyValue], kw: &PyVa
 	return v_button.clone();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser_parse_buttons(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_buttons: PyValue = py_nil();
@@ -2538,7 +2540,7 @@ pub fn fn_parser_Parser_parse_buttons(self_: PyValue, pos: &[PyValue], kw: &PyVa
 	return v_buttons.clone();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser__parse_select_option(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_default: PyValue = py_nil();
@@ -2568,7 +2570,7 @@ pub fn fn_parser_Parser__parse_select_option(self_: PyValue, pos: &[PyValue], kw
 	return py_construct_named("SelectOptionDecl", &[], &py_kw_pairs(&[("value", v_value.clone()), ("label", v_label.clone()), ("line", py_get_attr(v_option_start.clone(), "line")), ("description", v_description.clone()), ("emoji", v_emoji.clone()), ("default", v_default.clone())]));
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser_parse_select(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_key: PyValue = py_nil();
@@ -2637,7 +2639,7 @@ py_string(tmp8)
 	return v_select.clone();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser_parse_pages(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_page: PyValue = py_nil();
@@ -2682,7 +2684,7 @@ pub fn fn_parser_Parser_parse_pages(self_: PyValue, pos: &[PyValue], kw: &PyValu
 	return v_pages.clone();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser_parse_block(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_body: PyValue = py_nil();
@@ -2701,7 +2703,7 @@ pub fn fn_parser_Parser_parse_block(self_: PyValue, pos: &[PyValue], kw: &PyValu
 	return v_body.clone();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser_parse_statement(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_body: PyValue = py_nil();
@@ -2984,7 +2986,7 @@ py_string(tmp12)
 	return py_raise_value(fn_parser_Parser_error(v_self.clone(), &[py_bin_op(0, py_str_lit("文の先頭では let、if、reply、followup、defer、send、update、edit_message、typing、purge_messages、show_modal、disable、log、stop、reset、return、for、while、try、throw、remind、管理操作、音声操作、呼び出し、または代入が必要です。"), v_suggestion.clone()), v_token.clone()], &py_nil()));
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser__parse_remind(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_start: PyValue = py_pos(pos, kw, 0, "start", py_missing());
@@ -3032,7 +3034,7 @@ pub fn fn_parser_Parser__parse_remind(self_: PyValue, pos: &[PyValue], kw: &PyVa
 	return py_raise_value(fn_parser_Parser_error(v_self.clone(), &[py_str_lit("remind の後ろには in 数値 単位 か at 日時が必要です（例: remind water in 10 minutes）。"), v_start.clone()], &py_nil()));
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser_parse_action_statement(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_activity: PyValue = py_nil();
@@ -3160,7 +3162,7 @@ py_string(tmp11)
 	return py_construct_named("ActionStmt", &[], &py_kw_pairs(&[("kind", v_kind.clone()), ("args", v_args.clone()), ("line", py_get_attr(v_start.clone(), "line")), ("options", v_options.clone()), ("payload", v_payload.clone())]));
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser__parse_permission_list(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_start: PyValue = py_pos(pos, kw, 0, "start", py_missing());
@@ -3181,13 +3183,13 @@ py_list_of(tmp1_out)
 }), ("line", py_get_attr(v_start.clone(), "line"))]));
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser_parse_expression(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	return fn_parser_Parser_parse_or(v_self.clone(), &[], &py_nil());
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser_parse_or(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_left: PyValue = py_nil();
@@ -3202,7 +3204,7 @@ pub fn fn_parser_Parser_parse_or(self_: PyValue, pos: &[PyValue], kw: &PyValue) 
 	return v_left.clone();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser_parse_and(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_left: PyValue = py_nil();
@@ -3217,7 +3219,7 @@ pub fn fn_parser_Parser_parse_and(self_: PyValue, pos: &[PyValue], kw: &PyValue)
 	return v_left.clone();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser_parse_comparison(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_left: PyValue = py_nil();
@@ -3249,7 +3251,7 @@ pub fn fn_parser_Parser_parse_comparison(self_: PyValue, pos: &[PyValue], kw: &P
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser_parse_additive(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_left: PyValue = py_nil();
@@ -3264,7 +3266,7 @@ pub fn fn_parser_Parser_parse_additive(self_: PyValue, pos: &[PyValue], kw: &PyV
 	return v_left.clone();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser_parse_multiplicative(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_left: PyValue = py_nil();
@@ -3279,7 +3281,7 @@ pub fn fn_parser_Parser_parse_multiplicative(self_: PyValue, pos: &[PyValue], kw
 	return v_left.clone();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser_parse_unary(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_token: PyValue = py_nil();
@@ -3295,7 +3297,7 @@ pub fn fn_parser_Parser_parse_unary(self_: PyValue, pos: &[PyValue], kw: &PyValu
 	return fn_parser_Parser_parse_postfix(v_self.clone(), &[], &py_nil());
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser_parse_postfix(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_args: PyValue = py_nil();
@@ -3347,7 +3349,7 @@ pub fn fn_parser_Parser_parse_postfix(self_: PyValue, pos: &[PyValue], kw: &PyVa
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser_parse_primary(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_expr: PyValue = py_nil();
@@ -3459,7 +3461,7 @@ py_string(tmp3)
 	return py_raise_value(fn_parser_Parser_error(v_self.clone(), &[py_str_lit("値が必要です。"), v_token.clone()], &py_nil()));
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser__parse_send_expression(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_channel: PyValue = py_nil();
@@ -3491,7 +3493,7 @@ pub fn fn_parser_Parser__parse_send_expression(self_: PyValue, pos: &[PyValue], 
 	return py_call(v_cls.clone(), &[], &py_kw_pairs(&[("value", v_value.clone()), ("ephemeral", v_ephemeral.clone()), ("line", py_get_attr(v_token.clone(), "line")), ("options", fn_parser_Parser__parse_trailing_options(v_self.clone(), &[], &py_nil()))]));
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser__plain_string(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_token: PyValue = py_pos(pos, kw, 0, "token", py_missing());
@@ -3503,7 +3505,7 @@ pub fn fn_parser_Parser__plain_string(self_: PyValue, pos: &[PyValue], kw: &PyVa
 	return py_replace(py_replace(v_text.clone(), py_str_lit("\u{0}{"), py_str_lit("{"), py_nil()), py_str_lit("\u{0}}"), py_str_lit("}"), py_nil());
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser__string_template(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_token: PyValue = py_pos(pos, kw, 0, "token", py_missing());
@@ -3594,7 +3596,7 @@ py_list_of(tmp1_out)
 	return py_construct_named("StringTemplate", &[], &py_kw_pairs(&[("parts", v_parts.clone()), ("line", py_get_attr(v_token.clone(), "line"))]));
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser__parse_inner_expression(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let v_self = PyCell::new(self_);
 	let mut v_inner: PyValue = py_pos(pos, kw, 0, "inner", py_missing());
@@ -3634,7 +3636,7 @@ pub fn fn_parser_Parser__parse_inner_expression(self_: PyValue, pos: &[PyValue],
 	return v_expr.get();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_Parser__fix_lines(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_node: PyValue = py_pos(pos, kw, 0, "node", py_missing());
@@ -3687,7 +3689,7 @@ pub fn fn_parser_Parser__fix_lines(self_: PyValue, pos: &[PyValue], kw: &PyValue
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser__tag_filename(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_node: PyValue = py_pos(pos, kw, 0, "node", py_missing());
 	let mut v_filename: PyValue = py_pos(pos, kw, 1, "filename", py_missing());
@@ -3739,7 +3741,7 @@ py_list_of(tmp1_out)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_parser_parse_source(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_source: PyValue = py_pos(pos, kw, 0, "source", py_missing());
 	let mut v_filename: PyValue = py_pos(pos, kw, 1, "filename", py_nil());
@@ -3754,7 +3756,7 @@ pub fn fn_parser_parse_source(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> 
 	return v_program.clone();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn py_init_parser() {
 	let _ = py_register_class("Parser", py_class("Parser", vec![("__init__", py_func("__init__", fn_parser_Parser___init__)), ("peek", py_func("peek", fn_parser_Parser_peek)), ("advance", py_func("advance", fn_parser_Parser_advance)), ("error", py_func("error", fn_parser_Parser_error)), ("skip_separators", py_func("skip_separators", fn_parser_Parser_skip_separators)), ("_is_symbol", py_func("_is_symbol", fn_parser_Parser__is_symbol)), ("_is_ident", py_func("_is_ident", fn_parser_Parser__is_ident)), ("_peek_at", py_func("_peek_at", fn_parser_Parser__peek_at)), ("_next_is_symbol", py_func("_next_is_symbol", fn_parser_Parser__next_is_symbol)), ("expect_symbol", py_func("expect_symbol", fn_parser_Parser_expect_symbol)), ("expect_ident", py_func("expect_ident", fn_parser_Parser_expect_ident)), ("expect_new_name", py_func("expect_new_name", fn_parser_Parser_expect_new_name)), ("parse_program", py_func("parse_program", fn_parser_Parser_parse_program)), ("_parse_top_level", py_func("_parse_top_level", fn_parser_Parser__parse_top_level)), ("_parse_extension", py_func("_parse_extension", fn_parser_Parser__parse_extension)), ("parse_bot", py_func("parse_bot", fn_parser_Parser_parse_bot)), ("_parse_sharding", py_func("_parse_sharding", fn_parser_Parser__parse_sharding)), ("_parse_logging", py_func("_parse_logging", fn_parser_Parser__parse_logging)), ("_parse_http_settings", py_func("_parse_http_settings", fn_parser_Parser__parse_http_settings)), ("_parse_env_settings", py_func("_parse_env_settings", fn_parser_Parser__parse_env_settings)), ("_parse_speech_settings", py_func("_parse_speech_settings", fn_parser_Parser__parse_speech_settings)), ("_parse_external_commands", py_func("_parse_external_commands", fn_parser_Parser__parse_external_commands)), ("_fixed_value", py_func("_fixed_value", fn_parser_Parser__fixed_value)), ("_parse_string_list", py_func("_parse_string_list", fn_parser_Parser__parse_string_list)), ("_expect_enum_name", py_func("_expect_enum_name", fn_parser_Parser__expect_enum_name)), ("_parse_ident_list", py_func("_parse_ident_list", fn_parser_Parser__parse_ident_list)), ("_parse_presence_tail", py_func("_parse_presence_tail", fn_parser_Parser__parse_presence_tail)), ("parse_handler", py_func("parse_handler", fn_parser_Parser_parse_handler)), ("parse_declared_block", py_func("parse_declared_block", fn_parser_Parser_parse_declared_block)), ("parse_modal", py_func("parse_modal", fn_parser_Parser_parse_modal)), ("parse_modal_field", py_func("parse_modal_field", fn_parser_Parser_parse_modal_field)), ("_expect_string", py_func("_expect_string", fn_parser_Parser__expect_string)), ("parse_store", py_func("parse_store", fn_parser_Parser_parse_store)), ("parse_schedule", py_func("parse_schedule", fn_parser_Parser_parse_schedule)), ("_parse_params", py_func("_parse_params", fn_parser_Parser__parse_params)), ("parse_function", py_func("parse_function", fn_parser_Parser_parse_function)), ("parse_reminder", py_func("parse_reminder", fn_parser_Parser_parse_reminder)), ("parse_history", py_func("parse_history", fn_parser_Parser_parse_history)), ("_parse_command_name", py_func("_parse_command_name", fn_parser_Parser__parse_command_name)), ("_parse_locale", py_func("_parse_locale", fn_parser_Parser__parse_locale)), ("_parse_localization", py_func("_parse_localization", fn_parser_Parser__parse_localization)), ("_parse_cooldown", py_func("_parse_cooldown", fn_parser_Parser__parse_cooldown)), ("_parse_command_header", py_func("_parse_command_header", fn_parser_Parser__parse_command_header)), ("parse_command", py_func("parse_command", fn_parser_Parser_parse_command)), ("_parse_command_body", py_func("_parse_command_body", fn_parser_Parser__parse_command_body)), ("parse_command_group", py_func("parse_command_group", fn_parser_Parser_parse_command_group)), ("parse_context_menu", py_func("parse_context_menu", fn_parser_Parser_parse_context_menu)), ("parse_prefix_command", py_func("parse_prefix_command", fn_parser_Parser_parse_prefix_command)), ("parse_option", py_func("parse_option", fn_parser_Parser_parse_option)), ("_parse_choices", py_func("_parse_choices", fn_parser_Parser__parse_choices)), ("_parse_allow_mentions", py_func("_parse_allow_mentions", fn_parser_Parser__parse_allow_mentions)), ("_parse_trailing_options", py_func("_parse_trailing_options", fn_parser_Parser__parse_trailing_options)), ("parse_payload", py_func("parse_payload", fn_parser_Parser_parse_payload)), ("parse_poll", py_func("parse_poll", fn_parser_Parser_parse_poll)), ("parse_layout", py_func("parse_layout", fn_parser_Parser_parse_layout)), ("_parse_layout_items", py_func("_parse_layout_items", fn_parser_Parser__parse_layout_items)), ("_parse_layout_item", py_func("_parse_layout_item", fn_parser_Parser__parse_layout_item)), ("parse_embed", py_func("parse_embed", fn_parser_Parser_parse_embed)), ("_parse_button", py_func("_parse_button", fn_parser_Parser__parse_button)), ("parse_buttons", py_func("parse_buttons", fn_parser_Parser_parse_buttons)), ("_parse_select_option", py_func("_parse_select_option", fn_parser_Parser__parse_select_option)), ("parse_select", py_func("parse_select", fn_parser_Parser_parse_select)), ("parse_pages", py_func("parse_pages", fn_parser_Parser_parse_pages)), ("parse_block", py_func("parse_block", fn_parser_Parser_parse_block)), ("parse_statement", py_func("parse_statement", fn_parser_Parser_parse_statement)), ("_parse_remind", py_func("_parse_remind", fn_parser_Parser__parse_remind)), ("parse_action_statement", py_func("parse_action_statement", fn_parser_Parser_parse_action_statement)), ("_parse_permission_list", py_func("_parse_permission_list", fn_parser_Parser__parse_permission_list)), ("parse_expression", py_func("parse_expression", fn_parser_Parser_parse_expression)), ("parse_or", py_func("parse_or", fn_parser_Parser_parse_or)), ("parse_and", py_func("parse_and", fn_parser_Parser_parse_and)), ("parse_comparison", py_func("parse_comparison", fn_parser_Parser_parse_comparison)), ("parse_additive", py_func("parse_additive", fn_parser_Parser_parse_additive)), ("parse_multiplicative", py_func("parse_multiplicative", fn_parser_Parser_parse_multiplicative)), ("parse_unary", py_func("parse_unary", fn_parser_Parser_parse_unary)), ("parse_postfix", py_func("parse_postfix", fn_parser_Parser_parse_postfix)), ("parse_primary", py_func("parse_primary", fn_parser_Parser_parse_primary)), ("_parse_send_expression", py_func("_parse_send_expression", fn_parser_Parser__parse_send_expression)), ("_plain_string", py_func("_plain_string", fn_parser_Parser__plain_string)), ("_string_template", py_func("_string_template", fn_parser_Parser__string_template)), ("_parse_inner_expression", py_func("_parse_inner_expression", fn_parser_Parser__parse_inner_expression)), ("_fix_lines", py_func("_fix_lines", fn_parser_Parser__fix_lines))]));
 	G_PARSER_RESERVED.with(|c| *c.borrow_mut() = py_set_of(vec![py_str_lit("bot"), py_str_lit("intents"), py_str_lit("on"), py_str_lit("command"), py_str_lit("description"), py_str_lit("option"), py_str_lit("required"), py_str_lit("default"), py_str_lit("min"), py_str_lit("max"), py_str_lit("let"), py_str_lit("if"), py_str_lit("else"), py_str_lit("reply"), py_str_lit("send"), py_str_lit("log"), py_str_lit("stop"), py_str_lit("ephemeral"), py_str_lit("true"), py_str_lit("false"), py_str_lit("and"), py_str_lit("or"), py_str_lit("not"), py_str_lit("contains"), py_str_lit("embed"), py_str_lit("buttons"), py_str_lit("button"), py_str_lit("select"), py_str_lit("modal"), py_str_lit("field"), py_str_lit("content"), py_str_lit("title"), py_str_lit("update"), py_str_lit("show_modal"), py_str_lit("disable"), py_str_lit("pages"), py_str_lit("page"), py_str_lit("persistent"), py_str_lit("owner_only"), py_str_lit("style"), py_str_lit("url"), py_str_lit("emoji"), py_str_lit("disabled"), py_str_lit("placeholder"), py_str_lit("label"), py_str_lit("paragraph"), py_str_lit("short"), py_str_lit("min_length"), py_str_lit("max_length"), py_str_lit("footer"), py_str_lit("color"), py_str_lit("thumbnail"), py_str_lit("image"), py_str_lit("inline"), py_str_lit("min_values"), py_str_lit("max_values"), py_str_lit("permission"), py_str_lit("bot_permission"), py_str_lit("bot_owner_only"), py_str_lit("guild_only"), py_str_lit("none"), py_str_lit("exists"), py_str_lit("components"), py_str_lit("store"), py_str_lit("schedule"), py_str_lit("reset"), py_str_lit("fn"), py_str_lit("return"), py_str_lit("for"), py_str_lit("in"), py_str_lit("break"), py_str_lit("continue"), py_str_lit("history"), py_str_lit("limit"), py_str_lit("guild_store"), py_str_lit("member_store"), py_str_lit("global_store"), py_str_lit("command_group"), py_str_lit("context_menu"), py_str_lit("prefix_command"), py_str_lit("defer"), py_str_lit("followup"), py_str_lit("edit_message"), py_str_lit("while"), py_str_lit("try"), py_str_lit("catch"), py_str_lit("finally"), py_str_lit("throw"), py_str_lit("import"), py_str_lit("extension"), py_str_lit("reminder"), py_str_lit("remind")]));

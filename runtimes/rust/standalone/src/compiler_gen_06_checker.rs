@@ -1,6 +1,8 @@
 // 📌 Python版コンパイラの移植（生成コード）
 // 💡 src/sabalang/checker.py と同じ手順。手で直さず
 // 💡 runtimes/rust/standalone/gen/compiler_gen.py で再生成すること
+// 💡 Pythonのローカルは冒頭で全てnil宣言するため、
+// 💡 未使用代入等の警告は生成関数ごとに許可している
 
 thread_local! { static G_CHECKER_ACTION_PERMISSIONS: std::cell::RefCell<PyValue> = std::cell::RefCell::new(py_nil()); }
 thread_local! { static G_CHECKER_AUDIO_EXTENSIONS: std::cell::RefCell<PyValue> = std::cell::RefCell::new(py_nil()); }
@@ -31,7 +33,7 @@ thread_local! { static G_CHECKER__TOKEN_LIKE: std::cell::RefCell<PyValue> = std:
 thread_local! { static G_CHECKER__TYPE_NAMES_JA: std::cell::RefCell<PyValue> = std::cell::RefCell::new(py_nil()); }
 thread_local! { static G_CHECKER__CONTEXT: std::cell::RefCell<PyValue> = std::cell::RefCell::new(py_nil()); }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker__available_timezones(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_available_timezones: PyValue = py_nil();
 	if py_truthy(&py_bool(py_is(G_CHECKER__TIMEZONES.with(|c| c.borrow().clone()), py_nil()))) {
@@ -41,7 +43,7 @@ pub fn fn_checker__available_timezones(self_: PyValue, pos: &[PyValue], kw: &PyV
 	return G_CHECKER__TIMEZONES.with(|c| c.borrow().clone());
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker__modal_value_type(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_field_decl: PyValue = py_pos(pos, kw, 0, "field_decl", py_missing());
 	let mut v_max_values: PyValue = py_nil();
@@ -57,7 +59,7 @@ pub fn fn_checker__modal_value_type(self_: PyValue, pos: &[PyValue], kw: &PyValu
 	return { if py_truthy(&py_bool(py_eq(v_max_values.clone(), py_int(1)))) { v_single.clone() } else { py_str_lit("list") } };
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker__literal_number(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_expr: PyValue = py_pos(pos, kw, 0, "expr", py_missing());
 	let mut v_left: PyValue = py_nil();
@@ -80,7 +82,7 @@ pub fn fn_checker__literal_number(self_: PyValue, pos: &[PyValue], kw: &PyValue)
 	return py_nil();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker___init__(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_program: PyValue = py_pos(pos, kw, 0, "program", py_missing());
@@ -101,7 +103,7 @@ pub fn fn_checker_Checker___init__(self_: PyValue, pos: &[PyValue], kw: &PyValue
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker_error(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_message: PyValue = py_pos(pos, kw, 0, "message", py_missing());
@@ -109,7 +111,7 @@ pub fn fn_checker_Checker_error(self_: PyValue, pos: &[PyValue], kw: &PyValue) -
 	return py_construct_named("SabaError", &[v_message.clone(), v_line.clone(), { let tmp2 = py_get_attr(v_self.clone(), "_current_filename"); if py_truthy(&tmp2) { tmp2 } else { py_get_attr(py_get_attr(v_self.clone(), "program"), "filename") } }], &py_nil());
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker_check(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_bot: PyValue = py_nil();
@@ -303,7 +305,7 @@ py_string(tmp29)
 	return py_construct_named("CheckResult", &[], &py_kw_pairs(&[("warnings", py_get_attr(v_self.clone(), "warnings"))]));
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_declared_body(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let v_self = PyCell::new(self_);
 	let v_decl = PyCell::new(py_pos(pos, kw, 0, "decl", py_missing()));
@@ -357,7 +359,7 @@ pub fn fn_checker_Checker__check_declared_body(self_: PyValue, pos: &[PyValue], 
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_stores(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let v_self = PyCell::new(self_);
 	let mut v_decl: PyValue = py_nil();
@@ -476,7 +478,7 @@ py_string(tmp15)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_histories(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_decl: PyValue = py_nil();
@@ -499,7 +501,7 @@ py_string(tmp3)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_functions(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let v_self = PyCell::new(self_);
 	let mut v_builtin_names: PyValue = py_nil();
@@ -595,7 +597,7 @@ py_string(tmp12)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__inject_store_scope(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_scope: PyValue = py_pos(pos, kw, 0, "scope", py_missing());
@@ -611,7 +613,7 @@ pub fn fn_checker_Checker__inject_store_scope(self_: PyValue, pos: &[PyValue], k
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_schedules(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_context: PyValue = py_nil();
@@ -666,7 +668,7 @@ py_string(tmp5)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_reminders(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_decl: PyValue = py_nil();
@@ -747,7 +749,7 @@ py_string(tmp13)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_modals(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_field_decl: PyValue = py_nil();
@@ -801,7 +803,7 @@ py_string(tmp14)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_modal_field(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_field_decl: PyValue = py_pos(pos, kw, 0, "field_decl", py_missing());
@@ -981,7 +983,7 @@ py_string(tmp43)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_component_handlers(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_seen_handlers: PyValue = py_pos(pos, kw, 0, "seen_handlers", py_missing());
@@ -1049,7 +1051,7 @@ py_string(tmp10)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_bot_settings(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_bot: PyValue = py_pos(pos, kw, 0, "bot", py_missing());
@@ -1319,7 +1321,7 @@ py_list_of(tmp1_out)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_presence_values(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_status: PyValue = py_pos(pos, kw, 0, "status", py_missing());
@@ -1352,7 +1354,7 @@ pub fn fn_checker_Checker__check_presence_values(self_: PyValue, pos: &[PyValue]
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_prefix_text(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_prefix: PyValue = py_pos(pos, kw, 0, "prefix", py_missing());
@@ -1376,7 +1378,7 @@ py_list_of(tmp1_out)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_all_commands(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_alias: PyValue = py_nil();
@@ -1469,7 +1471,7 @@ py_string(tmp14)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_command_name(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_name: PyValue = py_pos(pos, kw, 0, "name", py_missing());
@@ -1480,7 +1482,7 @@ pub fn fn_checker_Checker__check_command_name(self_: PyValue, pos: &[PyValue], k
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_group(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_group: PyValue = py_pos(pos, kw, 0, "group", py_missing());
@@ -1551,7 +1553,7 @@ py_string(tmp10)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_command_settings(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_target: PyValue = py_pos(pos, kw, 0, "target", py_missing());
@@ -1682,7 +1684,7 @@ py_string(tmp19)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_localizations(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_target: PyValue = py_pos(pos, kw, 0, "target", py_missing());
@@ -1748,7 +1750,7 @@ py_string(tmp10)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_command(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_command: PyValue = py_pos(pos, kw, 0, "command", py_missing());
@@ -1927,7 +1929,7 @@ py_string(tmp22)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_option(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_command: PyValue = py_pos(pos, kw, 0, "command", py_missing());
@@ -2100,7 +2102,7 @@ py_string(tmp33)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_default(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_option: PyValue = py_pos(pos, kw, 0, "option", py_missing());
@@ -2149,7 +2151,7 @@ py_set_of(tmp1_out)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_declared_permissions(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_decl: PyValue = py_pos(pos, kw, 0, "decl", py_missing());
@@ -2163,7 +2165,7 @@ pub fn fn_checker_Checker__check_declared_permissions(self_: PyValue, pos: &[PyV
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_permissions(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_permissions: PyValue = py_pos(pos, kw, 0, "permissions", py_missing());
@@ -2209,7 +2211,7 @@ py_string(tmp7)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__require_permission(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_action: PyValue = py_pos(pos, kw, 0, "action", py_missing());
@@ -2247,7 +2249,7 @@ py_string(tmp6)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__require_voice_intent(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_line: PyValue = py_pos(pos, kw, 0, "line", py_missing());
@@ -2263,7 +2265,7 @@ py_string(tmp3)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_body(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_body: PyValue = py_pos(pos, kw, 0, "body", py_missing());
@@ -2299,7 +2301,7 @@ pub fn fn_checker_Checker__check_body(self_: PyValue, pos: &[PyValue], kw: &PyVa
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_statement(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let v_self = PyCell::new(self_);
 	let v_stmt = PyCell::new(py_pos(pos, kw, 0, "stmt", py_missing()));
@@ -2862,7 +2864,7 @@ py_string(tmp69)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_assign(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_stmt: PyValue = py_pos(pos, kw, 0, "stmt", py_missing());
@@ -2977,7 +2979,7 @@ py_string(tmp10)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_permission_list(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_expr: PyValue = py_pos(pos, kw, 0, "expr", py_missing());
@@ -3035,7 +3037,7 @@ py_string(tmp8)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_leave_guild(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_stmt: PyValue = py_pos(pos, kw, 0, "stmt", py_missing());
@@ -3100,7 +3102,7 @@ py_string(tmp7)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_action(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_stmt: PyValue = py_pos(pos, kw, 0, "stmt", py_missing());
@@ -3596,7 +3598,7 @@ py_list_of(tmp1_out)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_datetime_text(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let v_self = PyCell::new(self_);
 	let mut v_text: PyValue = py_pos(pos, kw, 0, "text", py_missing());
@@ -3650,7 +3652,7 @@ py_string(tmp12)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_asset_path(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_text: PyValue = py_pos(pos, kw, 0, "text", py_missing());
@@ -3686,7 +3688,7 @@ py_string(tmp8)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_string_list_literal(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_key: PyValue = py_pos(pos, kw, 0, "key", py_missing());
@@ -3746,7 +3748,7 @@ py_string(tmp13)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_audio_path(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_text: PyValue = py_pos(pos, kw, 0, "text", py_missing());
@@ -3765,7 +3767,7 @@ pub fn fn_checker_Checker__check_audio_path(self_: PyValue, pos: &[PyValue], kw:
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__require_declared(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_permission: PyValue = py_pos(pos, kw, 0, "permission", py_missing());
@@ -3789,7 +3791,7 @@ py_string(tmp3)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_media_send(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let v_self = PyCell::new(self_);
 	let mut v_attachments: PyValue = py_pos(pos, kw, 0, "attachments", py_missing());
@@ -3885,7 +3887,7 @@ py_string(tmp13)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_media_url(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_kind: PyValue = py_pos(pos, kw, 0, "kind", py_missing());
@@ -3910,7 +3912,7 @@ py_string(tmp2)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_send_options(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_options: PyValue = py_pos(pos, kw, 0, "options", py_missing());
@@ -3968,7 +3970,7 @@ py_string(tmp4)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_purge(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_channel_expr: PyValue = py_pos(pos, kw, 0, "channel_expr", py_missing());
@@ -4053,7 +4055,7 @@ py_string(tmp16)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_payload(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_payload: PyValue = py_pos(pos, kw, 0, "payload", py_missing());
@@ -4176,7 +4178,7 @@ pub fn fn_checker_Checker__check_payload(self_: PyValue, pos: &[PyValue], kw: &P
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_button(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_button: PyValue = py_pos(pos, kw, 0, "button", py_missing());
@@ -4226,7 +4228,7 @@ py_string(tmp2)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_select(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_select: PyValue = py_pos(pos, kw, 0, "select", py_missing());
@@ -4324,7 +4326,7 @@ py_string(tmp13)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_select_options(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_options: PyValue = py_pos(pos, kw, 0, "options", py_missing());
@@ -4402,7 +4404,7 @@ py_string(tmp14)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_poll(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_poll: PyValue = py_pos(pos, kw, 0, "poll", py_missing());
@@ -4456,7 +4458,7 @@ pub fn fn_checker_Checker__check_poll(self_: PyValue, pos: &[PyValue], kw: &PyVa
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_layout(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let v_self = PyCell::new(self_);
 	let mut v_layout: PyValue = py_pos(pos, kw, 0, "layout", py_missing());
@@ -4668,7 +4670,7 @@ py_nil()
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_url(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_expr: PyValue = py_pos(pos, kw, 0, "expr", py_missing());
@@ -4689,7 +4691,7 @@ py_string(tmp3)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_embed(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_embed: PyValue = py_pos(pos, kw, 0, "embed", py_missing());
@@ -4775,7 +4777,7 @@ py_string(tmp10)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_text_expr(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_expr: PyValue = py_pos(pos, kw, 0, "expr", py_missing());
@@ -4797,7 +4799,7 @@ py_string(tmp2)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__require_literal(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_expr: PyValue = py_pos(pos, kw, 0, "expr", py_missing());
@@ -4814,7 +4816,7 @@ py_string(tmp2)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_expr(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_expr: PyValue = py_pos(pos, kw, 0, "expr", py_missing());
@@ -5087,7 +5089,7 @@ py_string(tmp32)
 	return py_raise_value(fn_checker_Checker_error(v_self.clone(), &[py_str_lit("知らない式です。"), py_get_attr_or(v_expr.clone(), "line", || py_int(1))], &py_nil()));
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_call(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let v_self = PyCell::new(self_);
 	let v_expr = PyCell::new(py_pos(pos, kw, 0, "expr", py_missing()));
@@ -5422,7 +5424,7 @@ py_string(tmp58)
 	return py_raise_value(fn_checker_Checker_error(v_self.get(), &[py_str_lit("この形の呼び出しは使えません。"), py_get_attr(v_expr.get(), "line")], &py_nil()));
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_permission_name_literal(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_expr: PyValue = py_pos(pos, kw, 0, "expr", py_missing());
@@ -5466,7 +5468,7 @@ py_string(tmp4)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_community_builtin(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let v_self = PyCell::new(self_);
 	let v_name = PyCell::new(py_pos(pos, kw, 0, "name", py_missing()));
@@ -6212,7 +6214,7 @@ py_string(tmp143)
 	return { if py_truthy(&py_bool(py_eq(v_name.get(), py_str_lit("create_role")))) { py_str_lit("role") } else { py_str_lit("channel") } };
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_builtin(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let v_self = PyCell::new(self_);
 	let v_name = PyCell::new(py_pos(pos, kw, 0, "name", py_missing()));
@@ -7048,7 +7050,7 @@ py_string(tmp92)
 	return py_nil();
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_http_builtin(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let v_self = PyCell::new(self_);
 	let v_name = PyCell::new(py_pos(pos, kw, 0, "name", py_missing()));
@@ -7165,7 +7167,7 @@ py_nil()
 	return py_str_lit("record");
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_media_builtin(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let v_self = PyCell::new(self_);
 	let v_name = PyCell::new(py_pos(pos, kw, 0, "name", py_missing()));
@@ -7606,7 +7608,7 @@ py_string(tmp39)
 }, py_get_attr(v_expr.get(), "line")], &py_nil()));
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_message_builtin(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let v_self = PyCell::new(self_);
 	let mut v_name: PyValue = py_pos(pos, kw, 0, "name", py_missing());
@@ -7749,7 +7751,7 @@ py_string(tmp17)
 	return py_str_lit("list");
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_history_limit(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_arg: PyValue = py_pos(pos, kw, 0, "arg", py_missing());
@@ -7768,7 +7770,7 @@ pub fn fn_checker_Checker__check_history_limit(self_: PyValue, pos: &[PyValue], 
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_history_options(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_arg: PyValue = py_pos(pos, kw, 0, "arg", py_missing());
@@ -7795,7 +7797,7 @@ py_string(tmp4)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__check_binary(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_expr: PyValue = py_pos(pos, kw, 0, "expr", py_missing());
@@ -7879,7 +7881,7 @@ py_string(tmp24)
 	return py_str_lit("number");
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_Checker__warn_token_like(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_self: PyValue = self_;
 	let mut v_text: PyValue = py_pos(pos, kw, 0, "text", py_missing());
@@ -7908,13 +7910,13 @@ py_string(tmp3)
 	py_nil()
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn fn_checker_check_program(self_: PyValue, pos: &[PyValue], kw: &PyValue) -> PyValue {
 	let mut v_program: PyValue = py_pos(pos, kw, 0, "program", py_missing());
 	return py_call(py_get_attr(py_construct_named("Checker", &[v_program.clone()], &py_nil()), "check"), &[], &py_nil());
 }
 
-#[allow(unused_variables, unused_mut, dead_code, non_snake_case, unused_braces)]
+#[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, unused_braces)]
 pub fn py_init_checker() {
 	let _ = py_register_class("CheckResult", py_class("CheckResult", vec![]));
 	let _ = py_register_class("Checker", py_class("Checker", vec![("__init__", py_func("__init__", fn_checker_Checker___init__)), ("error", py_func("error", fn_checker_Checker_error)), ("check", py_func("check", fn_checker_Checker_check)), ("_check_declared_body", py_func("_check_declared_body", fn_checker_Checker__check_declared_body)), ("_check_stores", py_func("_check_stores", fn_checker_Checker__check_stores)), ("_check_histories", py_func("_check_histories", fn_checker_Checker__check_histories)), ("_check_functions", py_func("_check_functions", fn_checker_Checker__check_functions)), ("_inject_store_scope", py_func("_inject_store_scope", fn_checker_Checker__inject_store_scope)), ("_check_schedules", py_func("_check_schedules", fn_checker_Checker__check_schedules)), ("_check_reminders", py_func("_check_reminders", fn_checker_Checker__check_reminders)), ("_check_modals", py_func("_check_modals", fn_checker_Checker__check_modals)), ("_check_modal_field", py_func("_check_modal_field", fn_checker_Checker__check_modal_field)), ("_check_component_handlers", py_func("_check_component_handlers", fn_checker_Checker__check_component_handlers)), ("_check_bot_settings", py_func("_check_bot_settings", fn_checker_Checker__check_bot_settings)), ("_check_presence_values", py_func("_check_presence_values", fn_checker_Checker__check_presence_values)), ("_check_prefix_text", py_func("_check_prefix_text", fn_checker_Checker__check_prefix_text)), ("_check_all_commands", py_func("_check_all_commands", fn_checker_Checker__check_all_commands)), ("_check_command_name", py_func("_check_command_name", fn_checker_Checker__check_command_name)), ("_check_group", py_func("_check_group", fn_checker_Checker__check_group)), ("_check_command_settings", py_func("_check_command_settings", fn_checker_Checker__check_command_settings)), ("_check_localizations", py_func("_check_localizations", fn_checker_Checker__check_localizations)), ("_check_command", py_func("_check_command", fn_checker_Checker__check_command)), ("_check_option", py_func("_check_option", fn_checker_Checker__check_option)), ("_check_default", py_func("_check_default", fn_checker_Checker__check_default)), ("_check_declared_permissions", py_func("_check_declared_permissions", fn_checker_Checker__check_declared_permissions)), ("_check_permissions", py_func("_check_permissions", fn_checker_Checker__check_permissions)), ("_require_permission", py_func("_require_permission", fn_checker_Checker__require_permission)), ("_require_voice_intent", py_func("_require_voice_intent", fn_checker_Checker__require_voice_intent)), ("_check_body", py_func("_check_body", fn_checker_Checker__check_body)), ("_check_statement", py_func("_check_statement", fn_checker_Checker__check_statement)), ("_check_assign", py_func("_check_assign", fn_checker_Checker__check_assign)), ("_check_permission_list", py_func("_check_permission_list", fn_checker_Checker__check_permission_list)), ("_check_leave_guild", py_func("_check_leave_guild", fn_checker_Checker__check_leave_guild)), ("_check_action", py_func("_check_action", fn_checker_Checker__check_action)), ("_check_datetime_text", py_func("_check_datetime_text", fn_checker_Checker__check_datetime_text)), ("_check_asset_path", py_func("_check_asset_path", fn_checker_Checker__check_asset_path)), ("_check_string_list_literal", py_func("_check_string_list_literal", fn_checker_Checker__check_string_list_literal)), ("_check_audio_path", py_func("_check_audio_path", fn_checker_Checker__check_audio_path)), ("_require_declared", py_func("_require_declared", fn_checker_Checker__require_declared)), ("_check_media_send", py_func("_check_media_send", fn_checker_Checker__check_media_send)), ("_check_media_url", py_func("_check_media_url", fn_checker_Checker__check_media_url)), ("_check_send_options", py_func("_check_send_options", fn_checker_Checker__check_send_options)), ("_check_purge", py_func("_check_purge", fn_checker_Checker__check_purge)), ("_check_payload", py_func("_check_payload", fn_checker_Checker__check_payload)), ("_check_button", py_func("_check_button", fn_checker_Checker__check_button)), ("_check_select", py_func("_check_select", fn_checker_Checker__check_select)), ("_check_select_options", py_func("_check_select_options", fn_checker_Checker__check_select_options)), ("_check_poll", py_func("_check_poll", fn_checker_Checker__check_poll)), ("_check_layout", py_func("_check_layout", fn_checker_Checker__check_layout)), ("_check_url", py_func("_check_url", fn_checker_Checker__check_url)), ("_check_embed", py_func("_check_embed", fn_checker_Checker__check_embed)), ("_check_text_expr", py_func("_check_text_expr", fn_checker_Checker__check_text_expr)), ("_require_literal", py_func("_require_literal", fn_checker_Checker__require_literal)), ("_check_expr", py_func("_check_expr", fn_checker_Checker__check_expr)), ("_check_call", py_func("_check_call", fn_checker_Checker__check_call)), ("_check_permission_name_literal", py_func("_check_permission_name_literal", fn_checker_Checker__check_permission_name_literal)), ("_check_community_builtin", py_func("_check_community_builtin", fn_checker_Checker__check_community_builtin)), ("_check_builtin", py_func("_check_builtin", fn_checker_Checker__check_builtin)), ("_check_http_builtin", py_func("_check_http_builtin", fn_checker_Checker__check_http_builtin)), ("_check_media_builtin", py_func("_check_media_builtin", fn_checker_Checker__check_media_builtin)), ("_check_message_builtin", py_func("_check_message_builtin", fn_checker_Checker__check_message_builtin)), ("_check_history_limit", py_func("_check_history_limit", fn_checker_Checker__check_history_limit)), ("_check_history_options", py_func("_check_history_options", fn_checker_Checker__check_history_options)), ("_check_binary", py_func("_check_binary", fn_checker_Checker__check_binary)), ("_warn_token_like", py_func("_warn_token_like", fn_checker_Checker__warn_token_like))]));
