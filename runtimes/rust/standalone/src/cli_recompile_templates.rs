@@ -25,6 +25,8 @@ const RECOMPILE_TEMPLATES: &[(&str, &[u8])] = &[
     ("rust/discord/Cargo.lock", include_bytes!("../../discord/Cargo.lock")),
     ("rust/discord/src/main.rs", include_bytes!("../../discord/src/main.rs")),
     ("rust/discord/src/host.rs", include_bytes!("../../discord/src/host.rs")),
+    ("rust/discord/src/host_extras.rs", include_bytes!("../../discord/src/host_extras.rs")),
+    ("rust/discord/src/host_font.bin", include_bytes!("../../discord/src/host_font.bin")),
     ("go/builtins.go", include_bytes!("../../../go/builtins.go")),
     ("go/cli_import_store.go", include_bytes!("../../../go/cli_import_store.go")),
     ("go/cli_lsp.go", include_bytes!("../../../go/cli_lsp.go")),

@@ -109,9 +109,14 @@ Rust単体バイナリも同じ4プラットフォーム分
 Python版・Go版とバイト一致します。Rust版音声サイドカーは
 転送層・話者一覧・文字起こし・録音削除・状態確認に対応し、
 VC参加はDAVE未対応の明示エラーでPython版サイドカーを案内します。
-実接続ではメディア実ファイル生成・加工（PNG・BMP・GIFの読み書き。
-JPEG・WebPはimage_infoの寸法取得のみで画素加工・出力は
-明示エラー）、許可リスト制run_externalのシェルなし実行、
+実接続ではメディア実ファイル生成・加工（PNG・BMP・GIF・JPEG・
+WebPの読み書きを自前コーデックで対応。JPEGはベースライン、
+WebPはロスレス（VP8L）に対応し、プログレッシブJPEGと
+ロッシーWebP（VP8）は明示エラー。GIF・WebPのアニメーションは
+フレーム・遅延・ループを加工後も保持し、make_image・
+frame_imageの文字はASCIIとJIS第一水準漢字を収めた埋め込み
+ビットマップフォントで描画）、許可リスト制run_externalの
+シェルなし実行、
 Components V2送信にも対応します。
 
 ### Python版

@@ -7921,7 +7921,7 @@ mod tests {
         assert!(layout_components(&bad).is_err());
     }
 
-    // 🧪 画像コーデック往復とJPEG / WebP寸法だけ対応
+    // 🧪 画像コーデック往復（PNG・BMP・GIF・JPEG・WebP）
     #[test]
     fn media_codecs_roundtrip() {
         // 💡 256色超・半透明を含む画像
@@ -7970,21 +7970,201 @@ mod tests {
                 zlib_inflate(&packed, data.len()).expect("inflate");
             assert_eq!(unpacked, data);
         }
-        // 💡 JPEG / WebPは寸法だけ読めて画素加工は明示エラー
+        // 💡 JPEG / WebPの寸法取得と壊れた入力の明示エラー
         let jpeg: Vec<u8> = vec![
             0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x01, 0xe0,
             0x02, 0x80, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01,
             0x03, 0x11, 0x01, 0xff, 0xd9,
         ];
         assert_eq!(jpeg_size(&jpeg), Some((640, 480)));
-        assert!(matches!(media_decode(&jpeg), Err(e) if e.contains("JPEG")));
+        assert!(media_decode(&jpeg).is_err());
         let mut webp = b"RIFF\x16\x00\x00\x00WEBPVP8X".to_vec();
         webp.extend_from_slice(&[10, 0, 0, 0, 0, 0, 0, 0]);
         webp.extend_from_slice(&[0xff, 0x01, 0x00, 0x63, 0x00, 0x00]);
         assert_eq!(webp_size(&webp), Some((512, 100)));
-        assert!(matches!(media_decode(&webp), Err(e) if e.contains("WebP")));
-        assert!(media_encode(&image, "webp").is_err());
-        assert!(media_encode(&image, "jpg").is_err());
+        assert!(media_decode(&webp).is_err());
+        // 💡 JPEG往復（品質90・4:2:0、平均誤差が小さい）
+        let encoded = media_encode(&image, "jpg").expect("jpeg");
+        assert!(encoded.starts_with(&[0xff, 0xd8]));
+        let decoded = media_decode(&encoded).expect("jpeg decode");
+        assert_eq!((decoded.width, decoded.height), (64, 48));
+        let mut total = 0f64;
+        for (a, b) in decoded.pixels.iter().zip(image.pixels.iter())
+        {
+            for channel in 0..3 {
+                total +=
+                    (a[channel] as f64 - b[channel] as f64).abs();
+            }
+        }
+        assert!(total / (64.0 * 48.0 * 3.0) < 8.0);
+        // 💡 プログレッシブJPEGは明示エラー
+        let mut progressive = encoded.clone();
+        let sof = progressive
+            .windows(2)
+            .position(|window| window == [0xff, 0xc0])
+            .expect("sof");
+        progressive[sof + 1] = 0xc2;
+        assert!(matches!(
+            media_decode(&progressive),
+            Err(e) if e.contains("プログレッシブ")
+        ));
+        // 💡 WebP（VP8L）往復はalpha含め完全一致
+        let encoded = media_encode(&image, "webp").expect("webp");
+        assert!(encoded.starts_with(b"RIFF"));
+        let decoded = media_decode(&encoded).expect("webp decode");
+        assert_eq!(decoded.pixels, image.pixels);
+        // 💡 ロッシーWebP（VP8）は明示エラー
+        let mut lossy = b"RIFF\x16\x00\x00\x00WEBPVP8 ".to_vec();
+        lossy.extend_from_slice(&[10, 0, 0, 0]);
+        lossy.extend_from_slice(&[0; 10]);
+        assert!(matches!(
+            media_decode(&lossy),
+            Err(e) if e.contains("ロッシー")
+        ));
+        // 💡 既知サンプル（Pillow生成のJPEG・WebP）も読める
+        let sample_jpeg: Vec<u8> = vec![
+            255,216,255,224,0,16,74,70,73,70,0,1,1,0,0,1,
+            0,1,0,0,255,219,0,67,0,5,3,4,4,4,3,5,
+            4,4,4,5,5,5,6,7,12,8,7,7,7,7,15,11,
+            11,9,12,17,15,18,18,17,15,17,17,19,22,28,23,19,
+            20,26,21,17,17,24,33,24,26,29,29,31,31,31,19,23,
+            34,36,34,30,36,28,30,31,30,255,219,0,67,1,5,5,
+            5,7,6,7,14,8,8,14,30,20,17,20,30,30,30,30,
+            30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,
+            30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,
+            30,30,30,30,30,30,30,30,30,30,30,30,30,30,255,192,
+            0,17,8,0,16,0,16,3,1,34,0,2,17,1,3,17,
+            1,255,196,0,21,0,1,1,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,6,5,255,196,0,34,16,0,2,1,
+            3,4,2,3,0,0,0,0,0,0,0,0,0,1,2,3,
+            4,5,17,0,6,7,65,18,81,33,34,113,255,196,0,21,
+            1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,5,6,255,196,0,31,17,0,1,3,4,3,1,0,0,
+            0,0,0,0,0,0,0,0,3,1,2,17,0,4,5,6,
+            19,33,34,145,255,218,0,12,3,1,0,2,17,3,17,0,
+            63,0,63,195,28,65,183,183,14,217,154,227,118,154,225,21,
+            68,117,109,10,173,60,136,170,84,34,16,72,100,39,57,99,
+            223,173,90,220,188,119,109,177,94,225,163,181,154,137,97,104,
+            22,66,103,101,102,242,44,195,160,62,48,6,154,108,84,185,
+            89,173,230,134,146,24,12,79,41,148,151,82,78,72,3,162,
+            61,13,46,138,205,81,116,170,74,154,168,147,204,40,79,170,
+            144,49,146,123,253,212,237,198,107,42,204,177,12,83,72,22,
+            97,179,243,170,67,77,220,109,22,220,60,78,247,9,53,255,
+            217,
+        ];
+        let decoded =
+            media_decode(&sample_jpeg).expect("sample jpeg");
+        assert_eq!((decoded.width, decoded.height), (16, 16));
+        let center = decoded.get(6, 6);
+        assert!(center[0] > 200 && center[1] > 150);
+        let sample_webp: Vec<u8> = vec![
+
+            82,73,70,70,96,0,0,0,87,69,66,80,86,80,56,76,
+            84,0,0,0,47,23,64,4,0,137,47,48,68,244,63,32,
+            44,0,130,240,255,237,33,162,255,105,40,138,36,53,26,5,
+            104,69,10,74,49,113,229,206,219,76,219,54,190,195,164,176,
+            7,109,76,140,180,141,52,86,121,103,226,253,211,167,49,1,
+            136,204,22,174,98,255,168,171,119,45,212,22,190,204,55,210,
+            237,69,84,146,109,198,231,1,
+        ];
+        let decoded =
+            media_decode(&sample_webp).expect("sample webp");
+        assert_eq!((decoded.width, decoded.height), (24, 18));
+        assert_eq!(decoded.get(10, 8), [255, 200, 40, 255]);
+        assert_eq!(decoded.get(23, 17), [230, 238, 24, 255]);
+    }
+
+    // 🧪 アニメーション保持と文字描画
+    #[test]
+    fn media_animation_and_text() {
+        // 💡 3フレーム・遅延・ループ付きアニメーションを作る
+        let mut frames = Vec::new();
+        for (index, color) in [
+            [255, 0, 0, 255],
+            [0, 200, 0, 255],
+            [0, 0, 255, 255],
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut frame =
+                RgbaImage::filled(40, 30, [0, 0, 0, 0]);
+            for y in 5..20 {
+                for x in 5 + index * 10..20 + index * 10 {
+                    frame.set(x as i64, y as i64, *color);
+                }
+            }
+            frames.push(MediaFrame {
+                image: frame,
+                delay_ms: [100, 250, 40][index],
+            });
+        }
+        let animation = AnimatedImage {
+            width: 40,
+            height: 30,
+            frames,
+            loop_count: Some(0),
+        };
+        // 💡 GIF往復でフレーム・遅延・ループ・透明を保つ
+        let encoded = gif_encode_animated(&animation);
+        let decoded = gif_decode_all(&encoded).expect("gif anim");
+        assert_eq!(decoded.frames.len(), 3);
+        assert_eq!(decoded.loop_count, Some(0));
+        for (a, b) in
+            animation.frames.iter().zip(decoded.frames.iter())
+        {
+            assert_eq!(a.delay_ms, b.delay_ms);
+            assert_eq!(a.image.pixels, b.image.pixels);
+        }
+        // 💡 WebP往復でも同じ
+        let encoded = webp_encode_animated(&animation);
+        let decoded =
+            webp_decode_all(&encoded).expect("webp anim");
+        assert_eq!(decoded.frames.len(), 3);
+        assert_eq!(decoded.loop_count, Some(0));
+        for (a, b) in
+            animation.frames.iter().zip(decoded.frames.iter())
+        {
+            assert_eq!(a.delay_ms, b.delay_ms);
+            assert_eq!(a.image.pixels, b.image.pixels);
+        }
+        // 💡 加工してもフレームと遅延を保つ
+        let options = obj(vec![("grayscale", Value::Bool(true))]);
+        let mut processed = animation.clone();
+        for frame in processed.frames.iter_mut() {
+            frame.image =
+                media_process(frame.image.clone(), &options)
+                    .expect("process");
+        }
+        assert_eq!(processed.frames.len(), 3);
+        assert_eq!(processed.frames[1].delay_ms, 250);
+        assert_eq!(
+            processed.frames[0].image.get(10, 10)[0],
+            processed.frames[0].image.get(10, 10)[1]
+        );
+        // 💡 文字描画（日本語・ASCII・未収録は豆腐）
+        assert!(media_glyph('夜').is_some());
+        assert!(media_glyph('あ').is_some());
+        assert!(media_glyph('A').is_some());
+        let mut canvas =
+            RgbaImage::filled(240, 40, [255, 255, 255, 255]);
+        let width = media_draw_text(
+            &mut canvas,
+            4,
+            4,
+            "夜凪テストABC123",
+            2,
+            [0, 0, 0],
+        );
+        assert_eq!(width, (16 * 5 + 8 * 6) * 2);
+        let dark = canvas
+            .pixels
+            .iter()
+            .filter(|pixel| pixel[0] < 128)
+            .count();
+        assert!(dark > 200, "dark {}", dark);
+        let (fitted, scale) = media_fit_text("夜凪テスト", 4, 64);
+        assert!(media_text_width(&fitted) * scale <= 64);
     }
 
     // 🧪 メディア実ファイル・run_external・モックREST送信
@@ -8081,20 +8261,69 @@ mod tests {
                 field(&info, "width").as_num(),
                 field(&framed, "width").as_num()
             );
-            // 💡 フォルダ外・JPEG出力は明示エラー
+            // 💡 フォルダ外は明示エラー、JPEG出力はできる
             assert!(media_live(
                 "make_image",
                 &[text_value("../escape.png")],
             )
             .is_err());
-            assert!(media_live(
+            let jpeg_out = media_live(
                 "process_image",
                 &[
                     text_value("card.png"),
                     text_value("out.jpg"),
                 ],
             )
-            .is_err());
+            .expect("jpeg out");
+            assert_eq!(
+                field_text(&jpeg_out, "content_type"),
+                "image/jpeg"
+            );
+            // 💡 アニメーションGIFを加工してもフレームを保つ
+            let mut anim_frames = Vec::new();
+            for (index, color) in
+                [[255, 0, 0, 255], [0, 0, 255, 255]]
+                    .iter()
+                    .enumerate()
+            {
+                let mut frame =
+                    RgbaImage::filled(20, 20, [0, 0, 0, 0]);
+                for y in 2..18 {
+                    for x in 2 + index * 8..12 + index * 8 {
+                        frame.set(x as i64, y as i64, *color);
+                    }
+                }
+                anim_frames.push(MediaFrame {
+                    image: frame,
+                    delay_ms: 120,
+                });
+            }
+            fs::write(
+                dir.join("anim.gif"),
+                gif_encode_animated(&AnimatedImage {
+                    width: 20,
+                    height: 20,
+                    frames: anim_frames,
+                    loop_count: Some(0),
+                }),
+            )
+            .expect("anim gif");
+            media_live(
+                "process_image",
+                &[
+                    text_value("anim.gif"),
+                    text_value("anim.webp"),
+                    obj(vec![("width", Value::Num(10.0))]),
+                ],
+            )
+            .expect("anim process");
+            let anim_bytes =
+                fs::read(dir.join("anim.webp")).expect("anim webp");
+            let anim_decoded =
+                webp_decode_all(&anim_bytes).expect("anim decode");
+            assert_eq!(anim_decoded.frames.len(), 2);
+            assert_eq!(anim_decoded.frames[0].delay_ms, 120);
+            assert_eq!(anim_decoded.width, 10);
 
             // 💡 run_external: 許可リスト・入出力・上限・環境
             env::set_var("SABA_TEST_SECRET", "漏れてはいけない");
