@@ -77,10 +77,6 @@ fn obj(pairs: Vec<(&str, Value)>) -> Value {
     )
 }
 
-// 💡 文字列の値
-fn text(value: &str) -> Value {
-    Value::Str(value.to_string())
-}
 
 // 💡 項目を文字列で読む（なければ空文字）
 fn field_text(value: &Value, key: &str) -> String {
