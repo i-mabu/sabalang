@@ -7930,7 +7930,7 @@ mod tests {
     // 🧪 外部生成ファイルの相互運用確認用（手動実行のみ）
     // 💡 SABA_MEDIA_FIXTUREの画像を復号し、隣へPPMを書く
     #[test]
-    #[ignore]
+    #[ignore = "手動実行のみ: SABA_MEDIA_FIXTURE=<画像> cargo test -- --ignored media_fixture_dump"]
     fn media_fixture_dump() {
         let path = env::var("SABA_MEDIA_FIXTURE")
             .expect("SABA_MEDIA_FIXTURE");
@@ -7952,7 +7952,7 @@ mod tests {
     // 🧪 VP8符号化の相互運用確認用（手動実行のみ）
     // 💡 SABA_VP8_DUMPのパスへ写真的な絵のロッシーWebPを書く
     #[test]
-    #[ignore]
+    #[ignore = "手動実行のみ: SABA_VP8_DUMP=<出力.webp> cargo test -- --ignored media_vp8_dump"]
     fn media_vp8_dump() {
         let path =
             env::var("SABA_VP8_DUMP").expect("SABA_VP8_DUMP");

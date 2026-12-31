@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+- 🔐 依存関係の監査を広げた。Rust依存を互換範囲で更新し
+  （ureq 3.6.1、serde_json 1.0.158等、実接続・単体バイナリ
+  両ロック）、単体バイナリ側の `Cargo.lock` をDependabotと
+  CIの `cargo audit` の対象へ加え、TypeScript実行系の
+  `npm audit` もCIでmoderate以上を失敗させるようにした。
+  既知のmoderate 2件（Pillow 13.0.0のCVE-2026-137940と
+  PyNaCl 1.5.0のCVE-2025-69277）は2026-12-31に再確認し、
+  前者は修正版13.1.0が未公開、後者はdiscord.py[voice]の
+  PyNaCl<1.6上限と両立しないため固定を継続する。対象API
+  （ImageMath、ed25519点検証）を使い始めたらテストで
+  止まるようにした
+
 - 🖼️ Rust単体バイナリのメディア対応を広げた。JPEGは
   ロスレス予測（SOF3、予測子1〜7・ポイント変換・
   リスタート時の予測リセット・任意の標本化率、ffmpeg等の
