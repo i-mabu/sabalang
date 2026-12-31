@@ -43,6 +43,22 @@ var permissionBits = map[string]uint{
 	"create_polls": 49,
 }
 
+var secretEnvParts = map[string]bool{
+	"TOKEN": true, "SECRET": true, "PASSWORD": true,
+	"PASSWD": true, "PRIVATE": true, "CREDENTIAL": true,
+	"CREDENTIALS": true, "KEY": true, "AUTH": true,
+	"SESSION": true, "COOKIE": true, "BEARER": true,
+	"DSN": true, "OAUTH": true, "JWT": true,
+}
+
+var registrationContextNumbers = map[string]int{
+	"guild": 0, "bot_dm": 1, "private_channel": 2,
+}
+
+var registrationInstallNumbers = map[string]int{
+	"guild": 0, "user": 1,
+}
+
 // 📌 実行者と文脈（制限判定の入力）
 type actorContext struct {
 	userID    string
@@ -89,19 +105,26 @@ func isSecretEnvName(name string) bool {
 		"POSTGRES_URL", "POSTGRESQL_URL":
 		return true
 	}
-	parts := map[string]bool{
-		"TOKEN": true, "SECRET": true, "PASSWORD": true,
-		"PASSWD": true, "PRIVATE": true, "CREDENTIAL": true,
-		"CREDENTIALS": true, "KEY": true, "AUTH": true,
-		"SESSION": true, "COOKIE": true, "BEARER": true,
-		"DSN": true, "OAUTH": true, "JWT": true}
 	for _, part := range strings.Split(
 		strings.ToUpper(name), "_") {
-		if parts[part] {
+		if secretEnvParts[part] {
 			return true
 		}
 	}
 	return false
+}
+
+// 💡 空でないASCII数字だけの文字列か
+func isASCIIDigits(value string) bool {
+	if value == "" {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		if value[i] < '0' || value[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // 💡 ユーザーIDらしい形か（17〜20桁の数字、Python版と同じ）
@@ -109,9 +132,20 @@ func isUserID(value string) bool {
 	if len(value) < 17 || len(value) > 20 {
 		return false
 	}
-	for _, r := range value {
-		if r < '0' || r > '9' {
-			return false
+	return isASCIIDigits(value)
+}
+
+// 💡 ビット集合に指定権限がすべて含まれるか（administratorは全許可）
+func hasAllPermissions(bits uint64, groups ...[]interface{}) bool {
+	if bits&(1<<3) != 0 {
+		return true
+	}
+	for _, perms := range groups {
+		for _, pv := range perms {
+			bit, known := permissionBits[toText(pv)]
+			if !known || bits&(1<<bit) == 0 {
+				return false
+			}
 		}
 	}
 	return true
@@ -285,34 +319,30 @@ func (c *discordClient) commandNotice(
 	channelIDs := list(cmd, "channel_ids")
 	channelEnv := str(cmd, "channel_env")
 	if len(channelIDs) > 0 || channelEnv != "" {
-		allowed := map[string]bool{}
-		for _, v := range channelIDs {
-			allowed[toText(v)] = true
-		}
+		allowed := false
+		envOverride := false
 		if channelEnv != "" && !isSecretEnvName(channelEnv) {
-			envIDs := []string{}
+			sawDigitID := false
 			for _, id := range envList(channelEnv) {
-				digits := id != ""
-				for _, r := range id {
-					if r < '0' || r > '9' {
-						digits = false
+				if isASCIIDigits(id) {
+					sawDigitID = true
+					if id == actor.channelID {
+						allowed = true
 					}
 				}
-				if digits {
-					envIDs = append(envIDs, id)
-				}
 			}
-			if len(envIDs) > 0 {
-				allowed = map[string]bool{}
-				for _, id := range envIDs {
-					allowed[id] = true
-				}
+			if sawDigitID {
+				envOverride = true
 			} else if strings.TrimSpace(
 				os.Getenv(channelEnv)) != "" {
-				allowed = map[string]bool{}
+				envOverride = true
+				allowed = false
 			}
 		}
-		if !allowed[actor.channelID] {
+		if !envOverride {
+			allowed = containsText(channelIDs, actor.channelID)
+		}
+		if !allowed {
 			return "このコマンドは決められたチャンネルでだけ使えます。"
 		}
 	}
@@ -324,16 +354,8 @@ func (c *discordClient) commandNotice(
 		}
 		bits, err := strconv.ParseUint(
 			strings.TrimSpace(actor.permissions), 10, 64)
-		if err != nil {
+		if err != nil || !hasAllPermissions(bits, permissions) {
 			return "このコマンドを使う権限がありません。"
-		}
-		if bits&(1<<3) == 0 {
-			for _, pv := range permissions {
-				bit, known := permissionBits[toText(pv)]
-				if !known || bits&(1<<bit) == 0 {
-					return "このコマンドを使う権限がありません。"
-				}
-			}
 		}
 	}
 	// 🔐 Botオーナー限定
@@ -344,25 +366,16 @@ func (c *discordClient) commandNotice(
 	// 🔐 Bot側権限（Python版と同じくpermissionsと
 	// 🔐 bot_permissionsの両方をBotが持つこと。
 	// 🔐 DM・判定材料なしは通す。administratorは全許可）
-	required := append(list(cmd, "permissions"),
-		list(cmd, "bot_permissions")...)
-	if actor.guildID != "" && len(required) > 0 &&
+	botPermissions := list(cmd, "bot_permissions")
+	if actor.guildID != "" &&
+		(len(permissions) > 0 || len(botPermissions) > 0) &&
 		actor.hasBotPerms {
 		bits, err := strconv.ParseUint(
 			strings.TrimSpace(actor.botPermissions), 10, 64)
-		if err != nil {
+		if err != nil || !hasAllPermissions(
+			bits, permissions, botPermissions) {
 			return "Botに必要な権限がありません。" +
 				"Botの権限とロール順位を確認してください。"
-		}
-		if bits&(1<<3) == 0 {
-			for _, pv := range required {
-				bit, known := permissionBits[toText(pv)]
-				if !known || bits&(1<<bit) == 0 {
-					return "Botに必要な権限がありません。" +
-						"Botの権限とロール順位を" +
-						"確認してください。"
-				}
-			}
 		}
 	}
 	// 💡 クールダウン（最後に数える）
@@ -439,12 +452,10 @@ func defaultMemberPermissions(cmd map[string]interface{}) string {
 // 💡 contexts・installs・guild_onlyを登録用フィールドへ反映する
 func applyRegistrationRestrictions(
 	entry, cmd map[string]interface{}) {
-	contextNumbers := map[string]int{
-		"guild": 0, "bot_dm": 1, "private_channel": 2}
 	if contexts, ok := cmd["contexts"].([]interface{}); ok {
 		values := []interface{}{}
 		for _, cv := range contexts {
-			if num, known := contextNumbers[toText(cv)]; known {
+			if num, known := registrationContextNumbers[toText(cv)]; known {
 				values = append(values, num)
 			}
 		}
@@ -452,11 +463,10 @@ func applyRegistrationRestrictions(
 	} else if cmd["guild_only"] == true {
 		entry["contexts"] = []interface{}{0}
 	}
-	installNumbers := map[string]int{"guild": 0, "user": 1}
 	if installs, ok := cmd["installs"].([]interface{}); ok {
 		values := []interface{}{}
 		for _, iv := range installs {
-			if num, known := installNumbers[toText(iv)]; known {
+			if num, known := registrationInstallNumbers[toText(iv)]; known {
 				values = append(values, num)
 			}
 		}

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -193,25 +194,27 @@ func dryRunContext() map[string]interface{} {
 // 💡 メッセージ系アクションを記録し、戻り値レコードを作る
 func (vm *VM) emitMessage(action *ordered) error {
 	vm.messageCounter++
-	var channelID interface{}
-	if v, exists := objectGet(action, "channel"); exists {
-		channelID = v
-	}
+	channelID := action.vals["channel"]
 	var embeds interface{} = []interface{}{}
-	if v := action.get("embeds"); v != nil {
+	if v := action.vals["embeds"]; v != nil {
 		embeds = v
 	}
 	var attachments interface{} = []interface{}{}
-	if payload := obj(action.get("payload")); payload != nil {
+	if payload := obj(action.vals["payload"]); payload != nil {
 		if v := payload["attachments"]; v != nil {
 			attachments = v
 		}
 	}
-	record := newOrdered(
-		"id", fmt.Sprintf("dry-run-message-%d", vm.messageCounter),
-		"content", action.get("text"),
-		"channel_id", channelID,
-		"embeds", embeds, "attachments", attachments)
+	capSize := 5
+	if vm.testFake {
+		capSize = 11
+	}
+	record := newOrderedCap(capSize)
+	record.set("id", "dry-run-message-"+strconv.Itoa(vm.messageCounter))
+	record.set("content", action.vals["text"])
+	record.set("channel_id", channelID)
+	record.set("embeds", embeds)
+	record.set("attachments", attachments)
 	if vm.testFake {
 		// 💡 偽Discordの履歴へ載せる形にそろえる（fake.py
 		// 💡 _sent_message。ephemeralは履歴へ入れない）
@@ -226,8 +229,12 @@ func (vm *VM) emitMessage(action *ordered) error {
 		record.set("layout", action.get("layout"))
 		var poll interface{}
 		if rawPoll := obj(action.get("poll")); rawPoll != nil {
+			rawAnswers := listOf(rawPoll["answers"])
 			answers := []interface{}{}
-			for i, av := range listOf(rawPoll["answers"]) {
+			if len(rawAnswers) > 0 {
+				answers = make([]interface{}, 0, len(rawAnswers))
+			}
+			for i, av := range rawAnswers {
 				answer := obj(av)
 				answers = append(answers, newOrdered(
 					"text", answer["text"],

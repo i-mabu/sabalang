@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // 💡 命令数上限は全実行系で共通の10000
@@ -48,10 +49,26 @@ type ordered struct {
 }
 
 // 💡 キーと値の並びから順序付きオブジェクトを作る
+// 💡 容量を指定して順序付きオブジェクトを作る
+func newOrderedCap(capacity int) *ordered {
+	if capacity <= 0 {
+		return &ordered{vals: map[string]interface{}{}}
+	}
+	return &ordered{
+		keys: make([]string, 0, capacity),
+		vals: make(map[string]interface{}, capacity),
+	}
+}
+
+// 💡 キーと値の並びから順序付きオブジェクトを作る
 func newOrdered(pairs ...interface{}) *ordered {
-	o := &ordered{vals: map[string]interface{}{}}
+	o := newOrderedCap(len(pairs) / 2)
 	for i := 0; i+1 < len(pairs); i += 2 {
-		o.set(toText(pairs[i]), pairs[i+1])
+		key, ok := pairs[i].(string)
+		if !ok {
+			key = toText(pairs[i])
+		}
+		o.set(key, pairs[i+1])
 	}
 	return o
 }
@@ -183,13 +200,17 @@ func writeJSONValue(buf *bytes.Buffer, v interface{}) error {
 	case float32:
 		return writeJSONValue(buf, float64(typed))
 	case int:
-		fmt.Fprintf(buf, "%d", typed)
+		var scratch [24]byte
+		buf.Write(strconv.AppendInt(scratch[:0], int64(typed), 10))
 	case int64:
-		fmt.Fprintf(buf, "%d", typed)
+		var scratch [24]byte
+		buf.Write(strconv.AppendInt(scratch[:0], typed, 10))
 	case int32:
-		fmt.Fprintf(buf, "%d", typed)
+		var scratch [24]byte
+		buf.Write(strconv.AppendInt(scratch[:0], int64(typed), 10))
 	case uint64:
-		fmt.Fprintf(buf, "%d", typed)
+		var scratch [24]byte
+		buf.Write(strconv.AppendUint(scratch[:0], typed, 10))
 	case json.Number:
 		if strings.ContainsAny(string(typed), ".eE") {
 			number, err := typed.Float64()
@@ -245,17 +266,27 @@ func writeJSONValue(buf *bytes.Buffer, v interface{}) error {
 		}
 		return writeJSONArray(buf, typed)
 	case []*ordered:
-		items := make([]interface{}, len(typed))
+		buf.WriteByte('[')
 		for i, item := range typed {
-			items[i] = item
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			if err := writeJSONValue(buf, item); err != nil {
+				return err
+			}
 		}
-		return writeJSONArray(buf, items)
+		buf.WriteByte(']')
 	case []string:
-		items := make([]interface{}, len(typed))
+		buf.WriteByte('[')
 		for i, item := range typed {
-			items[i] = item
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			if err := writeJSONString(buf, item); err != nil {
+				return err
+			}
 		}
-		return writeJSONArray(buf, items)
+		buf.WriteByte(']')
 	case map[string]interface{}:
 		if typed == nil {
 			buf.WriteString("null")
@@ -311,13 +342,70 @@ func writeJSONArray(buf *bytes.Buffer,
 
 // 💡 文字列をHTML符号化なしでJSON文字列として書き足す
 func writeJSONString(buf *bytes.Buffer, text string) error {
-	var inner bytes.Buffer
-	enc := json.NewEncoder(&inner)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(text); err != nil {
-		return err
+	const hex = "0123456789abcdef"
+	buf.WriteByte('"')
+	start := 0
+	for i := 0; i < len(text); {
+		if b := text[i]; b < utf8.RuneSelf {
+			if b >= 0x20 && b != '\\' && b != '"' {
+				i++
+				continue
+			}
+			if start < i {
+				buf.WriteString(text[start:i])
+			}
+			switch b {
+			case '\\', '"':
+				buf.WriteByte('\\')
+				buf.WriteByte(b)
+			case '\b':
+				buf.WriteString(`\b`)
+			case '\f':
+				buf.WriteString(`\f`)
+			case '\n':
+				buf.WriteString(`\n`)
+			case '\r':
+				buf.WriteString(`\r`)
+			case '\t':
+				buf.WriteString(`\t`)
+			default:
+				buf.WriteString(`\u00`)
+				buf.WriteByte(hex[b>>4])
+				buf.WriteByte(hex[b&0x0f])
+			}
+			i++
+			start = i
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(text[i:])
+		if r == utf8.RuneError && size == 1 {
+			if start < i {
+				buf.WriteString(text[start:i])
+			}
+			buf.WriteString(`\ufffd`)
+			i += size
+			start = i
+			continue
+		}
+		if r == '\u2028' || r == '\u2029' {
+			if start < i {
+				buf.WriteString(text[start:i])
+			}
+			if r == '\u2028' {
+				buf.WriteString(`\u2028`)
+			} else {
+				buf.WriteString(`\u2029`)
+			}
+			i += size
+			start = i
+			continue
+		}
+		i += size
 	}
-	buf.Write(bytes.TrimRight(inner.Bytes(), "\n"))
+	if start < len(text) {
+		buf.WriteString(text[start:])
+	}
+	buf.WriteByte('"')
 	return nil
 }
 
@@ -329,17 +417,13 @@ func (o *ordered) MarshalJSON() ([]byte, error) {
 		if i > 0 {
 			buf.WriteByte(',')
 		}
-		keyJSON, err := marshalJSONValue(key)
-		if err != nil {
+		if err := writeJSONString(&buf, key); err != nil {
 			return nil, err
 		}
-		buf.Write(keyJSON)
 		buf.WriteByte(':')
-		valueJSON, err := marshalJSONValue(o.vals[key])
-		if err != nil {
+		if err := writeJSONValue(&buf, o.vals[key]); err != nil {
 			return nil, err
 		}
-		buf.Write(valueJSON)
 	}
 	buf.WriteByte('}')
 	return buf.Bytes(), nil
@@ -441,25 +525,42 @@ func toText(v interface{}) string {
 	case float64:
 		return jsNumberText(t)
 	case int:
-		return fmt.Sprintf("%d", t)
+		return strconv.Itoa(t)
 	case int64:
-		return fmt.Sprintf("%d", t)
+		return strconv.FormatInt(t, 10)
 	case string:
 		return t
 	case *listValue:
-		parts := make([]string, len(t.items))
-		for i, item := range t.items {
-			if item != nil {
-				parts[i] = toText(item)
-			}
-		}
-		return strings.Join(parts, ",")
+		return joinListText(t.items)
 	case []interface{}:
-		return toText(&listValue{items: t})
+		return joinListText(t)
 	default:
 		// 💡 レコードの文字列化はNode.jsと同じ表記にする
 		return "[object Object]"
 	}
+}
+
+// 💡 リスト要素をカンマ区切り文字列へ変換する
+func joinListText(items []interface{}) string {
+	if len(items) == 0 {
+		return ""
+	}
+	if len(items) == 1 {
+		if items[0] == nil {
+			return ""
+		}
+		return toText(items[0])
+	}
+	var b strings.Builder
+	for i, item := range items {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		if item != nil {
+			b.WriteString(toText(item))
+		}
+	}
+	return b.String()
 }
 
 // 💡 数値の正準表記（JSのString(number)と同じ形）
@@ -477,6 +578,9 @@ func jsNumberText(t float64) string {
 	}
 	if t == 0 {
 		return "0"
+	}
+	if t == math.Trunc(t) && t >= -(1<<53) && t <= (1<<53) {
+		return strconv.FormatInt(int64(t), 10)
 	}
 	sign := ""
 	if t < 0 {
@@ -751,16 +855,25 @@ func parseIndexKey(key string) (int, error) {
 }
 
 func neutralize(text string, allow ...[]interface{}) string {
-	allowed := map[string]bool{}
+	if !strings.ContainsRune(text, '@') {
+		return text
+	}
+	allowEveryone := false
+	allowHere := false
 	if len(allow) > 0 {
 		for _, v := range allow[0] {
-			allowed[toText(v)] = true
+			switch toText(v) {
+			case "everyone":
+				allowEveryone = true
+			case "here":
+				allowHere = true
+			}
 		}
 	}
-	if !allowed["everyone"] {
+	if !allowEveryone {
 		text = strings.ReplaceAll(text, "@everyone", "@ everyone")
 	}
-	if !allowed["here"] && !allowed["everyone"] {
+	if !allowHere && !allowEveryone {
 		text = strings.ReplaceAll(text, "@here", "@ here")
 	}
 	return text
@@ -1008,7 +1121,7 @@ func (vm *VM) updateVoiceStatus(guildID string,
 		return
 	}
 	status := vm.voiceStatusFor(guildID, nil)
-	for _, key := range initialVoiceStatus().keys {
+	for _, key := range voiceStatusKeys {
 		if value, exists := record[key]; exists {
 			status.set(key, wrapLists(cloneValue(value)))
 		}
@@ -1029,7 +1142,8 @@ func (vm *VM) updateVoiceStatus(guildID string,
 
 func (vm *VM) scope(
 	context map[string]interface{}) (map[string]interface{}, error) {
-	scope := map[string]interface{}{}
+	scope := make(map[string]interface{},
+		len(context)+len(vm.ir.Stores)+2)
 	for k, v := range context {
 		scope[k] = v
 	}
@@ -1205,44 +1319,13 @@ func (vm *VM) payload(raw interface{},
 		return nil, nil
 	}
 	allow := list(payload, "allow_mentions")
-	embeds := []interface{}{}
-	for _, ev := range list(payload, "embeds") {
-		embed := obj(ev)
-		item := newOrdered()
-		for _, iv := range list(embed, "items") {
-			parts, _ := iv.([]interface{})
-			if len(parts) < 2 {
-				continue
-			}
-			v, err := vm.expr(obj(parts[1]), scope)
-			if err != nil {
-				return nil, err
-			}
-			if text, ok := v.(string); ok {
-				v = neutralize(text, allow)
-			}
-			item.set(toText(parts[0]), v)
-		}
-		fields := []interface{}{}
-		for _, fv := range list(embed, "fields") {
-			f := obj(fv)
-			name, err := vm.textExpr(f["name"], scope, allow)
-			if err != nil {
-				return nil, err
-			}
-			value, err := vm.textExpr(f["value"], scope, allow)
-			if err != nil {
-				return nil, err
-			}
-			fields = append(fields, newOrdered(
-				"name", name, "value", value,
-				"inline", f["inline"] == true))
-		}
-		item.set("fields", fields)
-		embeds = append(embeds, item)
+	embeds, err := vm.evalEmbeds(list(payload, "embeds"), scope, allow)
+	if err != nil {
+		return nil, err
 	}
-	buttons := []interface{}{}
-	for _, bv := range list(payload, "buttons") {
+	rawButtons := list(payload, "buttons")
+	buttons := make([]interface{}, 0, len(rawButtons))
+	for _, bv := range rawButtons {
 		b := obj(bv)
 		label, err := vm.textExpr(b["label"], scope, allow)
 		if err != nil {
@@ -1266,8 +1349,9 @@ func (vm *VM) payload(raw interface{},
 			"disabled", b["disabled"] == true,
 			"persistent", b["persistent"] == true))
 	}
-	selects := []interface{}{}
-	for _, sv := range list(payload, "selects") {
+	rawSelects := list(payload, "selects")
+	selects := make([]interface{}, 0, len(rawSelects))
+	for _, sv := range rawSelects {
 		sel := obj(sv)
 		kind := str(sel, "kind")
 		if kind == "" {
@@ -1278,8 +1362,9 @@ func (vm *VM) payload(raw interface{},
 		if err != nil {
 			return nil, err
 		}
-		options := []interface{}{}
-		for _, ov := range list(sel, "options") {
+		rawOptions := list(sel, "options")
+		options := make([]interface{}, 0, len(rawOptions))
+		for _, ov := range rawOptions {
 			o := obj(ov)
 			value, err := vm.exprOrNil(o["value"], scope)
 			if err != nil {
@@ -1334,8 +1419,9 @@ func (vm *VM) payload(raw interface{},
 		if err != nil {
 			return nil, err
 		}
-		answers := []interface{}{}
-		for _, av := range list(rawPoll, "answers") {
+		rawAnswers := list(rawPoll, "answers")
+		answers := make([]interface{}, 0, len(rawAnswers))
+		for _, av := range rawAnswers {
 			a := obj(av)
 			text, err := vm.textExpr(a["text"], scope, allow)
 			if err != nil {
@@ -1366,16 +1452,18 @@ func (vm *VM) payload(raw interface{},
 	if err != nil {
 		return nil, err
 	}
-	stickers := []interface{}{}
-	for _, stv := range list(payload, "stickers") {
+	rawStickers := list(payload, "stickers")
+	stickers := make([]interface{}, 0, len(rawStickers))
+	for _, stv := range rawStickers {
 		v, err := vm.expr(obj(stv), scope)
 		if err != nil {
 			return nil, err
 		}
 		stickers = append(stickers, v)
 	}
-	mediaURLs := []interface{}{}
-	for _, mv := range list(payload, "media_urls") {
+	rawMediaURLs := list(payload, "media_urls")
+	mediaURLs := make([]interface{}, 0, len(rawMediaURLs))
+	for _, mv := range rawMediaURLs {
 		pair, _ := mv.([]interface{})
 		if len(pair) < 2 {
 			continue
@@ -1387,39 +1475,40 @@ func (vm *VM) payload(raw interface{},
 		mediaURLs = append(mediaURLs,
 			[]interface{}{pair[0], toText(v)})
 	}
-	targets := []interface{}{}
-	for _, tv := range list(payload, "allow_targets") {
+	rawTargets := list(payload, "allow_targets")
+	targets := make([]interface{}, 0, len(rawTargets))
+	for _, tv := range rawTargets {
 		v, err := vm.expr(obj(tv), scope)
 		if err != nil {
 			return nil, err
 		}
 		targets = append(targets, v)
 	}
-	pages := []interface{}{}
-	for _, pv := range list(payload, "pages") {
+	rawPages := list(payload, "pages")
+	pages := make([]interface{}, 0, len(rawPages))
+	for _, pv := range rawPages {
 		page := obj(pv)
 		pageContent, err := vm.textExpr(
 			page["content"], scope, allow)
 		if err != nil {
 			return nil, err
 		}
-		// 💡 ページ内Embedはpayload評価を再利用する
-		inner, err := vm.payload(map[string]interface{}{
-			"embeds":         page["embeds"],
-			"allow_mentions": allow}, scope)
+		pageEmbeds, err := vm.evalEmbeds(
+			list(page, "embeds"), scope, allow)
 		if err != nil {
 			return nil, err
 		}
 		pages = append(pages, newOrdered(
 			"content", pageContent,
-			"embeds", inner.get("embeds")))
+			"embeds", pageEmbeds))
 	}
 	layout, err := vm.layoutEval(payload["layout"], scope, allow)
 	if err != nil {
 		return nil, err
 	}
-	attachments := []interface{}{}
-	for _, av := range list(payload, "attachments") {
+	rawAttachments := list(payload, "attachments")
+	attachments := make([]interface{}, 0, len(rawAttachments))
+	for _, av := range rawAttachments {
 		v, err := vm.expr(obj(av), scope)
 		if err != nil {
 			return nil, err
@@ -1448,6 +1537,51 @@ func (vm *VM) payload(raw interface{},
 	return result, nil
 }
 
+// 💡 Embed配列を評価する（payloadとページ内Embedで共用）
+func (vm *VM) evalEmbeds(rawEmbeds []interface{},
+	scope map[string]interface{},
+	allow []interface{}) ([]interface{}, error) {
+	embeds := make([]interface{}, 0, len(rawEmbeds))
+	for _, ev := range rawEmbeds {
+		embed := obj(ev)
+		rawItems := list(embed, "items")
+		item := newOrderedCap(len(rawItems) + 1)
+		for _, iv := range rawItems {
+			parts, _ := iv.([]interface{})
+			if len(parts) < 2 {
+				continue
+			}
+			v, err := vm.expr(obj(parts[1]), scope)
+			if err != nil {
+				return nil, err
+			}
+			if text, ok := v.(string); ok {
+				v = neutralize(text, allow)
+			}
+			item.set(toText(parts[0]), v)
+		}
+		rawFields := list(embed, "fields")
+		fields := make([]interface{}, 0, len(rawFields))
+		for _, fv := range rawFields {
+			f := obj(fv)
+			name, err := vm.textExpr(f["name"], scope, allow)
+			if err != nil {
+				return nil, err
+			}
+			value, err := vm.textExpr(f["value"], scope, allow)
+			if err != nil {
+				return nil, err
+			}
+			fields = append(fields, newOrdered(
+				"name", name, "value", value,
+				"inline", f["inline"] == true))
+		}
+		item.set("fields", fields)
+		embeds = append(embeds, item)
+	}
+	return embeds, nil
+}
+
 // 💡 メッセージ系アクションを組み立てる（selects・pollも直下へ載せる）
 func (vm *VM) messageAction(kind string,
 	stmt map[string]interface{},
@@ -1457,8 +1591,8 @@ func (vm *VM) messageAction(kind string,
 		return nil, err
 	}
 	text := ""
-	if payload != nil && payload.get("content") != nil {
-		text = toText(payload.get("content"))
+	if payload != nil && payload.vals["content"] != nil {
+		text = toText(payload.vals["content"])
 	} else if stmt["value"] != nil {
 		v, err := vm.expr(obj(stmt["value"]), scope)
 		if err != nil {
@@ -1466,37 +1600,55 @@ func (vm *VM) messageAction(kind string,
 		}
 		var allow []interface{}
 		if payload != nil {
-			allow = listOf(payload.get("allow_mentions"))
+			allow = listOf(payload.vals["allow_mentions"])
 		}
 		text = neutralize(toText(v), allow)
 	}
-	action := newOrdered("kind", kind, "text", text)
+	capacity := 3
+	if payload != nil {
+		capacity = 10
+	}
+	action := newOrderedCap(capacity)
+	action.set("kind", kind)
+	action.set("text", text)
 	if payload != nil {
 		action.set("payload", payload)
-		action.set("embeds", payload.get("embeds"))
-		action.set("buttons", payload.get("buttons"))
-		action.set("selects", payload.get("selects"))
-		action.set("poll", payload.get("poll"))
-		action.set("pages", payload.get("pages"))
-		if payload.get("layout") != nil {
-			action.set("layout", payload.get("layout"))
+		action.set("embeds", payload.vals["embeds"])
+		action.set("buttons", payload.vals["buttons"])
+		action.set("selects", payload.vals["selects"])
+		action.set("poll", payload.vals["poll"])
+		action.set("pages", payload.vals["pages"])
+		if layout := payload.vals["layout"]; layout != nil {
+			action.set("layout", layout)
 		}
 	}
 	return action, nil
 }
 
+var modalFieldKeyOrder = []string{
+	"name", "label", "style", "required",
+	"placeholder", "default", "min_length", "max_length",
+	"kind", "description", "options", "min_values",
+	"max_values", "channel_types", "default_expr",
+	"max_size", "extensions",
+}
+
+var modalFieldKnownKeys = func() map[string]bool {
+	known := make(map[string]bool, len(modalFieldKeyOrder))
+	for _, key := range modalFieldKeyOrder {
+		known[key] = true
+	}
+	return known
+}()
+
 // 💡 モーダル項目をIRのキー順（name・label・style…）で並べ直す
 func modalFields(modal map[string]interface{}) []interface{} {
-	keys := []string{"name", "label", "style", "required",
-		"placeholder", "default", "min_length", "max_length",
-		"kind", "description", "options", "min_values",
-		"max_values", "channel_types", "default_expr",
-		"max_size", "extensions"}
-	fields := []interface{}{}
-	for _, fv := range list(modal, "fields") {
+	rawFields := list(modal, "fields")
+	fields := make([]interface{}, 0, len(rawFields))
+	for _, fv := range rawFields {
 		f := obj(fv)
-		item := newOrdered()
-		for _, key := range keys {
+		item := newOrderedCap(len(f))
+		for _, key := range modalFieldKeyOrder {
 			if v, exists := f[key]; exists {
 				item.set(key, v)
 			}
@@ -1504,13 +1656,7 @@ func modalFields(modal map[string]interface{}) []interface{} {
 		// 💡 知らないキーは落とさず後ろへ足す
 		var extra []string
 		for key := range f {
-			found := false
-			for _, known := range keys {
-				if key == known {
-					found = true
-				}
-			}
-			if !found {
+			if !modalFieldKnownKeys[key] {
 				extra = append(extra, key)
 			}
 		}
@@ -2559,12 +2705,13 @@ func (vm *VM) runCommand(name string,
 	}
 	for _, ov := range list(cmd, "options") {
 		o := obj(ov)
-		if v, ok := options[str(o, "name")]; ok {
-			scope[str(o, "name")] = v
+		optName := str(o, "name")
+		if v, ok := options[optName]; ok {
+			scope[optName] = v
 		} else if o["has_default"] == true {
-			scope[str(o, "name")] = o["default"]
+			scope[optName] = o["default"]
 		} else {
-			scope[str(o, "name")] = nil
+			scope[optName] = nil
 		}
 	}
 	if err := vm.runBody(list(cmd, "body"), scope); err != nil {
@@ -3087,7 +3234,7 @@ func runDryRun(vm *VM) error {
 	} {
 		eventCtx := ctx
 		if event == "voice_state" {
-			eventCtx = map[string]interface{}{}
+			eventCtx = make(map[string]interface{}, len(ctx)+2)
 			for k, v := range ctx {
 				eventCtx[k] = v
 			}
@@ -3098,7 +3245,7 @@ func runDryRun(vm *VM) error {
 				"video", false, "suppress", false,
 				"requested_to_speak_at", "")
 			eventCtx["before"] = voiceState
-			after := newOrdered()
+			after := newOrderedCap(len(voiceState.keys))
 			for _, key := range voiceState.keys {
 				after.set(key, voiceState.get(key))
 			}
@@ -3141,7 +3288,7 @@ func runDryRun(vm *VM) error {
 		if event != "button" && event != "select" {
 			continue
 		}
-		values := map[string]interface{}{}
+		values := make(map[string]interface{}, len(ctx)+6)
 		for k, v := range ctx {
 			values[k] = v
 		}
@@ -3160,11 +3307,13 @@ func runDryRun(vm *VM) error {
 		}
 	}
 	for _, modal := range ir.Modals {
-		values := map[string]interface{}{}
+		modalValues := dryRunModalValues(modal, ctx)
+		values := make(map[string]interface{},
+			len(ctx)+len(modalValues))
 		for k, v := range ctx {
 			values[k] = v
 		}
-		for name, value := range dryRunModalValues(modal, ctx) {
+		for name, value := range modalValues {
 			values[name] = value
 		}
 		if err := vm.runHandler(

@@ -153,14 +153,27 @@ func channelSummary(value interface{}) interface{} {
 		"members", members)
 }
 
+var voiceStatusKeys = []string{
+	"connected", "playing", "paused", "channel", "queue_count",
+	"current", "recording", "transcribing", "listening",
+	"streaming", "stream",
+}
+
 // 📌 音声状態の初期値（voice.connected 等の正規形）
 func initialVoiceStatus() *ordered {
-	return newOrdered(
-		"connected", false, "playing", false, "paused", false,
-		"channel", nil, "queue_count", float64(0),
-		"current", "", "recording", false,
-		"transcribing", false, "listening", false,
-		"streaming", false, "stream", "")
+	status := newOrderedCap(len(voiceStatusKeys))
+	status.set("connected", false)
+	status.set("playing", false)
+	status.set("paused", false)
+	status.set("channel", nil)
+	status.set("queue_count", float64(0))
+	status.set("current", "")
+	status.set("recording", false)
+	status.set("transcribing", false)
+	status.set("listening", false)
+	status.set("streaming", false)
+	status.set("stream", "")
+	return status
 }
 
 // 💡 正規アクション1件を音声状態の写しへ反映する

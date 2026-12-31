@@ -14,6 +14,9 @@ import (
 	"unicode"
 )
 
+// 💡 lines組み込みで使い回す改行パターン
+var lineBreakPattern = regexp.MustCompile(`\r\n|\r|\n`)
+
 // 💡 純粋な組み込みの名前一覧（打ち間違い候補にも使う）
 var pureBuiltinNames = []string{
 	"trim", "strip", "lower", "upper", "title_case",
@@ -213,8 +216,7 @@ func (vm *VM) pureBuiltin(name string,
 		}
 	case "lines":
 		if argc == 1 {
-			parts := regexp.MustCompile(`\r\n|\r|\n`).
-				Split(t(args[0]), -1)
+			parts := lineBreakPattern.Split(t(args[0]), -1)
 			return stringList(parts, 10000), true, nil
 		}
 	case "words":
