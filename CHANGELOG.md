@@ -102,13 +102,17 @@
   メディア・外部実行・辞書置換等の組み込みとComponents V2
   レイアウト評価も追加した。実接続ホスト側も実装し、
   メディア実ファイル生成・加工（PNG・BMP・GIF・JPEG・WebPの
-  読み書きを自前コーデックで対応。JPEGはベースラインDCTの
-  復号・符号化（プログレッシブ等は明示エラー）、WebPは
-  ロスレスVP8Lの復号・符号化（ロッシーVP8は明示エラー）。
+  読み書きを自前コーデックで対応。JPEGはベースライン・
+  拡張逐次・プログレッシブDCT（スペクトル選択・逐次近似・
+  リスタートマーカー含む）の復号と符号化（ロスレス・算術
+  符号・12bit等は明示エラー）、WebPはロスレスVP8Lと
+  ロッシーVP8キーフレーム（セグメンテーション・ループ
+  フィルタ・ALPH含む）の復号とロスレス符号化に対応する。
   GIF・WebPのアニメーションは全フレーム・遅延・ループを
   加工・合成・額縁でも保持する。make_imageのtextと
-  frame_imageのtitle・authorはASCII・かな・JIS第一水準漢字を
-  収めた埋め込みビットマップフォント（Noto Sans CJK由来、
+  frame_imageのtitle・authorはASCII・かな・JIS第二水準まで
+  の漢字・カラー絵文字を収めた埋め込みビットマップ
+  フォント（Noto Sans CJKとNoto Color Emoji由来、
   SIL Open Font License 1.1）で描画する）、bot宣言
   external_commandsの許可リストだけをシェルなし・
   入出力上限・タイムアウト・最小環境変数で実行する

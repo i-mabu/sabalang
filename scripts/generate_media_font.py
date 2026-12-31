@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 # 📌 Rust実行系メディア文字描画用の埋め込みビットマップフォント生成
 # 💡 Noto Sans CJK JP（SIL Open Font License 1.1）から16x16・
-# 💡 4階調（2bit）のグリフを抽出し、zlib圧縮して
+# 💡 4階調（2bit）のグリフと、Noto Color Emoji（同ライセンス）
+# 💡 から16x16・RGBA4444のカラーグリフを抽出し、zlib圧縮して
 # 💡 runtimes/rust/discord/src/host_font.bin へ書く
-# 💡 収録範囲はASCII・Latin-1・半角カナ・JIS X 0208第一水準まで
-# 💡 （記号・かな・第一水準漢字）と一部の約物。範囲外の文字は
-# 💡 実行系が豆腐（□）で描く
-# 💡 使い方: python3 scripts/generate_media_font.py [フォントTTCパス]
+# 💡 収録範囲はASCII・Latin-1・半角カナ・JIS X 0208第一・
+# 💡 第二水準（記号・かな・漢字）と一部の約物、単体で描ける
+# 💡 絵文字。範囲外の文字は実行系が豆腐（□）で描く
+# 💡 使い方: python3 scripts/generate_media_font.py
+# 💡   [CJKフォントTTCパス] [絵文字フォントTTFパス]
 # 💡 Pillowが必要。生成物だけをリポジトリへ入れるため、通常の
 # 💡 ビルド・実行ではこのスクリプトもフォント実体も要らない
 
@@ -19,6 +21,8 @@ from PIL import Image, ImageDraw, ImageFont
 
 # 💡 既定のフォント置き場所（Debian/Ubuntuのfonts-noto-cjk）
 DEFAULT_FONT = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"
+# 💡 既定の絵文字フォント置き場所（Debian/Ubuntuのfonts-noto-color-emoji）
+DEFAULT_EMOJI_FONT = "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf"
 # 💡 TTC内の面番号（0=JP、5=Mono JP）
 FACE_FULL = 0
 FACE_MONO = 5
@@ -38,8 +42,8 @@ def charset() -> dict[int, bool]:
     # 💡 半角カナは半角
     for code in range(0xFF61, 0xFFA0):
         chars[code] = False
-    # 💡 JIS X 0208の区1〜47（記号・かな・第一水準漢字）は全角
-    for ku in range(1, 48):
+    # 💡 JIS X 0208の区1〜84（記号・かな・第一・第二水準漢字）は全角
+    for ku in range(1, 85):
         for ten in range(1, 95):
             raw = bytes([ku + 0xA0, ten + 0xA0])
             try:
@@ -76,8 +80,57 @@ def render(font: ImageFont.FreeTypeFont, char: str, width: int) -> bytes:
     return bytes(packed)
 
 
+def emoji_codes(font_path: str) -> list[int]:
+    """絵文字フォントが単体で描けるコードポイント一覧を作る。"""
+    try:
+        from fontTools.ttLib import TTFont
+
+        cmap = TTFont(font_path).getBestCmap()
+        codes = list(cmap)
+    except Exception:
+        # 💡 fontToolsが無い場合は候補範囲を全部試す
+        codes = list(range(0x203C, 0x32A0)) + list(
+            range(0x1F000, 0x1FB00)
+        )
+    selected = []
+    for code in codes:
+        if not (
+            0x203C <= code <= 0x3299 or 0x1F000 <= code <= 0x1FAFF
+        ):
+            continue
+        # 💡 肌色修飾子・地域表示子・結合キーは単体では描かない
+        if (
+            0x1F3FB <= code <= 0x1F3FF
+            or 0x1F1E6 <= code <= 0x1F1FF
+            or code == 0x20E3
+        ):
+            continue
+        selected.append(code)
+    return sorted(selected)
+
+
+def render_emoji(font: ImageFont.FreeTypeFont, char: str) -> bytes:
+    """絵文字1文字を16x16・RGBA4444のビットマップへ描く。"""
+    image = Image.new("RGBA", (136, 128), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    draw.text((0, 0), char, font=font, embedded_color=True)
+    small = image.crop((4, 0, 132, 128)).resize(
+        (CELL, CELL), Image.LANCZOS
+    )
+    packed = bytearray()
+    for y in range(CELL):
+        for x in range(CELL):
+            red, green, blue, alpha = small.getpixel((x, y))
+            packed.append((red & 0xF0) | (green >> 4))
+            packed.append((blue & 0xF0) | (alpha >> 4))
+    return bytes(packed)
+
+
 def main() -> None:
     font_path = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_FONT
+    emoji_path = (
+        sys.argv[2] if len(sys.argv) > 2 else DEFAULT_EMOJI_FONT
+    )
     full = ImageFont.truetype(font_path, CELL, index=FACE_FULL)
     mono = ImageFont.truetype(font_path, CELL, index=FACE_MONO)
     chars = charset()
@@ -91,11 +144,31 @@ def main() -> None:
         )
         if wide and bitmap == notdef and code != 0xFFFD:
             continue
-        entries.append((code, wide, bitmap))
+        entries.append((code, 2 if wide else 1, bitmap))
+    # 💡 絵文字はカラーグリフ（種別3）として足す
+    # 💡 既にモノクロ収録済みの文字はそちらを優先する
+    try:
+        emoji = ImageFont.truetype(emoji_path, 109)
+    except OSError:
+        emoji = None
+        print(f"emoji font not found: {emoji_path} (skipped)")
+    if emoji is not None:
+        known = {code for code, _, _ in entries}
+        emoji_notdef = render_emoji(emoji, "\U0010FFFF")
+        for code in emoji_codes(emoji_path):
+            if code in known:
+                continue
+            bitmap = render_emoji(emoji, chr(code))
+            if bitmap == emoji_notdef:
+                continue
+            if not any(bitmap):
+                continue
+            entries.append((code, 3, bitmap))
+        entries.sort(key=lambda entry: entry[0])
     out = bytearray()
     out += struct.pack("<I", len(entries))
-    for code, wide, _ in entries:
-        out += struct.pack("<IB", code, 2 if wide else 1)
+    for code, kind, _ in entries:
+        out += struct.pack("<IB", code, kind)
     for _, _, bitmap in entries:
         out += bitmap
     packed = zlib.compress(bytes(out), 9)
