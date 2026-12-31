@@ -106,7 +106,11 @@ Rust単体バイナリ（`saba-rust-<os>-<arch>`）もあります。
 バイト一致します。`sync` / `lsp` / `recompile` /
 `voice-sidecar` / `migrate-store` / `reference` /
 `import-store` / `--watch` は未対応で、明示エラーになります
-（Go単体版かPython版を使ってください）。
+（Go単体版かPython版を使ってください）。実接続では
+メディア実ファイル生成・加工（PNG・BMP・GIFの読み書き。
+JPEG・WebPはimage_infoの寸法取得のみで画素加工・出力は
+明示エラー）、許可リスト制run_externalのシェルなし実行、
+Components V2送信にも対応します。
 
 ### Python版
 

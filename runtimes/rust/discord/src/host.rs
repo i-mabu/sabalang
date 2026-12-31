@@ -2661,7 +2661,7 @@ fn execute_action_free(
         }
         "remind" => Ok((String::new(), String::new())),
         "reply" | "followup" | "update" => {
-            let body = message_body(action);
+            let body = message_body(action, kind == "update")?;
             let ephemeral = bool_field(action, "ephemeral");
             if target.interaction.is_some() {
                 let app_id = state.borrow().app_id.clone();
@@ -2827,7 +2827,7 @@ fn execute_action_free(
                     let response = send_message_files(
                         &state.borrow().rest,
                         &format!("/channels/{}/messages", channel),
-                        &message_body(action),
+                        &message_body(action, false)?,
                         action,
                     )?;
                     cache_message_raw(&response);
@@ -2854,7 +2854,7 @@ fn execute_action_free(
                     message_id
                 ));
             }
-            let body = message_body(action);
+            let body = message_body(action, true)?;
             remove_flags(&body, 4096);
             let response = send_message_files_method(
                 &state.borrow().rest,
@@ -3072,6 +3072,20 @@ impl HostBoundary for LiveHost {
         args: &[Value],
         context: &Value,
     ) -> VmResult<Option<Value>> {
+        // 💡 メディア実ファイルと外部コマンドはRESTを使わない
+        if is_media_builtin(name) {
+            return match media_live(name, args) {
+                Ok(value) => Ok(Some(value)),
+                Err(message) => fail(message),
+            };
+        }
+        if name == "run_external" {
+            let bot = field(&vm.ir, "bot");
+            return match run_external_live(&bot, args) {
+                Ok(value) => Ok(Some(value)),
+                Err(message) => fail(message),
+            };
+        }
         let target = self.take_target();
         // 💡 招待追跡の記録はVMのstore（__invites__）へ永続化する
         let invites = vm.invites();
@@ -5862,30 +5876,83 @@ fn action_call_live(
                         .to_string(),
                 );
             }
-            let content = payload
-                .map(|payload| field_text(payload, "content"))
-                .unwrap_or_default();
-            let body = obj(vec![
-                ("content", text_value(&content)),
+            let payload_value =
+                payload.cloned().unwrap_or(Value::Null);
+            // 💡 layout等がある場合は通常送信と同じボディにする
+            let rich = payload_value.get("layout").is_some()
+                || !list_field(&payload_value, "embeds").is_empty()
+                || !list_field(&payload_value, "buttons").is_empty()
+                || !list_field(&payload_value, "selects").is_empty()
+                || !list_field(&payload_value, "attachments")
+                    .is_empty();
+            let action = obj(vec![
+                ("kind", text_value("send")),
                 (
-                    "allowed_mentions",
-                    obj(vec![("parse", Value::list(Vec::new()))]),
+                    "text",
+                    text_value(&field_text(
+                        &payload_value,
+                        "content",
+                    )),
                 ),
+                ("payload", payload_value.clone()),
+                ("embeds", field(&payload_value, "embeds")),
+                ("buttons", field(&payload_value, "buttons")),
+                ("selects", field(&payload_value, "selects")),
+                ("poll", field(&payload_value, "poll")),
+                ("pages", field(&payload_value, "pages")),
             ]);
+            let body = if rich {
+                message_body(&action, false)?
+            } else {
+                obj(vec![
+                    (
+                        "content",
+                        text_value(&field_text(
+                            &payload_value,
+                            "content",
+                        )),
+                    ),
+                    (
+                        "allowed_mentions",
+                        obj(vec![(
+                            "parse",
+                            Value::list(Vec::new()),
+                        )]),
+                    ),
+                ])
+            };
             for key in ["username", "avatar_url"] {
                 if options.get(key).is_some() {
                     body.set(key, text_value(&field_text(options, key)));
                 }
             }
-            state.borrow().rest.request(
-                "POST",
-                &format!(
-                    "/webhooks/{}/{}?wait=true",
-                    path_escape(&webhook_id),
-                    path_escape(&token)
-                ),
-                Some(&body),
-            )?;
+            // 💡 WebhookのComponents V2はwith_componentsが必須
+            let query = if action_layout(&action).is_some() {
+                "?wait=true&with_components=true"
+            } else {
+                "?wait=true"
+            };
+            let path = format!(
+                "/webhooks/{}/{}{}",
+                path_escape(&webhook_id),
+                path_escape(&token),
+                query
+            );
+            let files = attachment_files(&action)?;
+            if files.is_empty() {
+                state.borrow().rest.request(
+                    "POST",
+                    &path,
+                    Some(&body),
+                )?;
+            } else {
+                state.borrow().rest.request_multipart(
+                    "POST",
+                    &path,
+                    &body,
+                    &files,
+                )?;
+            }
             Ok(())
         }
         "join_thread" => do_req(
@@ -7439,3 +7506,6 @@ impl Bot {
         );
     }
 }
+
+// 📌 メディア実ファイル・外部コマンドの実接続実装
+include!("host_extras.rs");

@@ -135,7 +135,12 @@ available. It combines the compiler and the Rust runtime
 Go builds. `sync` / `lsp` / `recompile` / `voice-sidecar` /
 `migrate-store` / `reference` / `import-store` / `--watch` are
 not supported yet and fail with an explicit error (use the Go
-standalone binary or the Python package for those).
+standalone binary or the Python package for those). On a real
+connection it also generates/processes media files (PNG/BMP/GIF
+read/write; JPEG/WebP are size-only via `image_info`, with no
+pixel decode or JPEG/WebP output), runs allowlisted
+`run_external` commands without a shell, and sends
+Components V2 layouts.
 
 ### Python package
 

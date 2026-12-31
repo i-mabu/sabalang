@@ -18,8 +18,17 @@
   成功し、コンパイラは割り当て削減でnightcalm 5体合計の
   check・compileともGo単体版より速くなった。Rust実行系へ
   メディア・外部実行・辞書置換等の組み込みとComponents V2
-  レイアウト評価も追加した（実接続でのメディア実ファイル
-  生成と外部実行はホスト側未対応で明示エラー）
+  レイアウト評価も追加した。実接続ホスト側も実装し、
+  メディア実ファイル生成・加工（PNG・BMP・GIFの読み書き。
+  JPEG・WebPは寸法取得のみで画素加工・出力は明示エラー、
+  GIFは先頭フレームのみ、文字描画なし）、bot宣言
+  external_commandsの許可リストだけをシェルなし・
+  入出力上限・タイムアウト・最小環境変数で実行する
+  run_external、Components V2（container / text /
+  separator / section / thumbnail / gallery / action row）
+  のREST送信（編集・Webhook含む）に対応した。検証は
+  モックHTTPと生成ファイル確認で行い、実Discord目視は
+  未実施
 
 - ⚡ 単体バイナリのコンパイラ（`saba check` / `saba compile`）を
   高速化した。字句解析がソース全文へ1文字ずつ触るたびに全文を

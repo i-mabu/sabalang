@@ -937,220 +937,426 @@ fn embed_json(embed: &Value) -> Value {
     out
 }
 
+// 💡 ボタン1件をDiscord形式へ
+fn button_json(button: &Value) -> Value {
+    let style = match field_text(button, "style").as_str() {
+        "secondary" => 2,
+        "success" => 3,
+        "danger" => 4,
+        "link" => 5,
+        _ => 1,
+    };
+    let item = obj(vec![
+        ("type", Value::Num(2.0)),
+        ("style", Value::Num(style as f64)),
+        ("label", text_value(&field_text(button, "label"))),
+        (
+            "disabled",
+            Value::Bool(bool_field(button, "disabled")),
+        ),
+    ]);
+    let url = field_text(button, "url");
+    if style == 5 && !url.is_empty() {
+        item.set("url", text_value(&url));
+    } else {
+        item.set(
+            "custom_id",
+            text_value(&field_text(button, "id")),
+        );
+    }
+    if let Some(emoji) = emoji_json(&field(button, "emoji")) {
+        item.set("emoji", emoji);
+    }
+    item
+}
+
+// 💡 選択メニュー1件をDiscord形式へ
+// 💡 kindはstring / user / role / mentionable / channel
+fn select_json(select: &Value, kind: &str) -> Value {
+    let type_code = match kind {
+        "user" => 5,
+        "role" => 6,
+        "mentionable" => 7,
+        "channel" => 8,
+        _ => 3,
+    };
+    let min_values = field(select, "min_values");
+    let max_values = field(select, "max_values");
+    let item = obj(vec![
+        ("type", Value::Num(type_code as f64)),
+        (
+            "custom_id",
+            text_value(&field_text(select, "id")),
+        ),
+        (
+            "min_values",
+            if matches!(min_values, Value::Null) {
+                Value::Num(1.0)
+            } else {
+                min_values
+            },
+        ),
+        (
+            "max_values",
+            if matches!(max_values, Value::Null) {
+                Value::Num(1.0)
+            } else {
+                max_values
+            },
+        ),
+        (
+            "disabled",
+            Value::Bool(bool_field(select, "disabled")),
+        ),
+    ]);
+    let placeholder = field_text(select, "placeholder");
+    if !placeholder.is_empty() {
+        item.set("placeholder", text_value(&placeholder));
+    }
+    if kind == "string" || kind.is_empty() {
+        let options: Vec<Value> = list_field(select, "options")
+            .iter()
+            .map(|option| {
+                let entry = obj(vec![
+                    (
+                        "label",
+                        text_value(&field_text(option, "label")),
+                    ),
+                    (
+                        "value",
+                        text_value(&to_text(&field(option, "value"))),
+                    ),
+                    (
+                        "default",
+                        Value::Bool(bool_field(option, "default")),
+                    ),
+                ]);
+                let description =
+                    field_text(option, "description");
+                if !description.is_empty() {
+                    entry.set(
+                        "description",
+                        text_value(&description),
+                    );
+                }
+                if let Some(emoji) =
+                    emoji_json(&field(option, "emoji"))
+                {
+                    entry.set("emoji", emoji);
+                }
+                entry
+            })
+            .collect();
+        if !options.is_empty() {
+            item.set("options", Value::list(options));
+        }
+    }
+    if kind == "channel" {
+        let channel_types: HashMap<&str, i64> = [
+            ("text", 0),
+            ("dm", 1),
+            ("voice", 2),
+            ("group_dm", 3),
+            ("category", 4),
+            ("news", 5),
+            ("announcement", 5),
+            ("thread", 11),
+            ("public_thread", 11),
+            ("private_thread", 12),
+            ("stage", 13),
+            ("directory", 14),
+            ("forum", 15),
+            ("media", 16),
+        ]
+        .into_iter()
+        .collect();
+        let types: Vec<Value> =
+            list_field(select, "channel_types")
+                .iter()
+                .filter_map(|name| {
+                    channel_types
+                        .get(to_text(name).as_str())
+                        .map(|code| Value::Num(*code as f64))
+                })
+                .collect();
+        if !types.is_empty() {
+            item.set("channel_types", Value::list(types));
+        }
+    }
+    // 💡 既定値はuser/role/channel系だけdefault_valuesへ
+    // 💡 layout側はdefault_values、通常側はdefaultに入る
+    let default = match select.get("default_values") {
+        Some(values) if values.is_list() && !values.items().is_empty() => {
+            values
+        }
+        _ => field(select, "default"),
+    };
+    if kind != "string"
+        && !kind.is_empty()
+        && !matches!(default, Value::Null)
+    {
+        let values = if default.is_list() {
+            default.items()
+        } else {
+            vec![default]
+        };
+        let entries: Vec<Value> = values
+            .iter()
+            .map(|value| {
+                let id = if value.is_object() {
+                    field_text(value, "id")
+                } else {
+                    to_text(value)
+                };
+                // 💡 mentionableは対象の種類が分かればそれを使う
+                let declared = if value.is_object() {
+                    let kind_text = field_text(value, "type");
+                    if kind_text.is_empty() {
+                        field_text(value, "kind")
+                    } else {
+                        kind_text
+                    }
+                } else {
+                    String::new()
+                };
+                let default_type = match declared.as_str() {
+                    "user" | "role" | "channel" => declared.as_str(),
+                    _ => match kind {
+                        "role" => "role",
+                        "channel" => "channel",
+                        _ => "user",
+                    },
+                };
+                obj(vec![
+                    ("id", text_value(&id)),
+                    ("type", text_value(default_type)),
+                ])
+            })
+            .filter(|entry| is_id(&field_text(entry, "id")))
+            .collect();
+        if !entries.is_empty() {
+            item.set("default_values", Value::list(entries));
+        }
+    }
+    item
+}
+
 // 💡 ボタン・選択メニューをコンポーネント行へ
 fn components_json(action: &Value) -> Vec<Value> {
     let mut rows: Vec<Value> = Vec::new();
-    let styles: HashMap<&str, i64> = [
-        ("primary", 1),
-        ("secondary", 2),
-        ("success", 3),
-        ("danger", 4),
-        ("link", 5),
-    ]
-    .into_iter()
-    .collect();
     let buttons = list_field(action, "buttons");
     for chunk in buttons.chunks(5) {
-        let mut row: Vec<Value> = Vec::new();
-        for button in chunk {
-            let style_name = field_text(button, "style");
-            let style = styles
-                .get(style_name.as_str())
-                .cloned()
-                .unwrap_or(1);
-            let item = obj(vec![
-                ("type", Value::Num(2.0)),
-                ("style", Value::Num(style as f64)),
-                (
-                    "label",
-                    text_value(&field_text(button, "label")),
-                ),
-                (
-                    "disabled",
-                    Value::Bool(bool_field(button, "disabled")),
-                ),
-            ]);
-            let url = field_text(button, "url");
-            if style == 5 && !url.is_empty() {
-                item.set("url", text_value(&url));
-            } else {
-                item.set(
-                    "custom_id",
-                    text_value(&field_text(button, "id")),
-                );
-            }
-            if let Some(emoji) =
-                emoji_json(&field(button, "emoji"))
-            {
-                item.set("emoji", emoji);
-            }
-            row.push(item);
-        }
+        let row: Vec<Value> =
+            chunk.iter().map(button_json).collect();
         rows.push(obj(vec![
             ("type", Value::Num(1.0)),
             ("components", Value::list(row)),
         ]));
     }
-    let select_types: HashMap<&str, i64> = [
-        ("string", 3),
-        ("user", 5),
-        ("role", 6),
-        ("mentionable", 7),
-        ("channel", 8),
-    ]
-    .into_iter()
-    .collect();
-    let channel_types: HashMap<&str, i64> = [
-        ("text", 0),
-        ("voice", 2),
-        ("category", 4),
-        ("news", 5),
-        ("announcement", 5),
-        ("thread", 11),
-        ("forum", 15),
-        ("stage", 13),
-    ]
-    .into_iter()
-    .collect();
-    let selects = list_field(action, "selects");
-    for select in &selects {
+    for select in &list_field(action, "selects") {
         let kind = field_text(select, "kind");
-        let item = obj(vec![
-            (
-                "type",
-                Value::Num(
-                    select_types
-                        .get(kind.as_str())
-                        .cloned()
-                        .unwrap_or(3) as f64,
-                ),
-            ),
-            (
-                "custom_id",
-                text_value(&field_text(select, "id")),
-            ),
-            (
-                "min_values",
-                field(select, "min_values"),
-            ),
-            (
-                "max_values",
-                field(select, "max_values"),
-            ),
-            (
-                "disabled",
-                Value::Bool(bool_field(select, "disabled")),
-            ),
-        ]);
-        let placeholder = field_text(select, "placeholder");
-        if !placeholder.is_empty() {
-            item.set("placeholder", text_value(&placeholder));
-        }
-        if kind == "string" || kind.is_empty() {
-            let options: Vec<Value> =
-                list_field(select, "options")
-                    .iter()
-                    .map(|option| {
-                        let entry = obj(vec![
-                            (
-                                "label",
-                                text_value(&field_text(
-                                    option, "label",
-                                )),
-                            ),
-                            (
-                                "value",
-                                text_value(&to_text(&field(
-                                    option, "value",
-                                ))),
-                            ),
-                            (
-                                "default",
-                                Value::Bool(bool_field(
-                                    option, "default",
-                                )),
-                            ),
-                        ]);
-                        let description =
-                            field_text(option, "description");
-                        if !description.is_empty() {
-                            entry.set(
-                                "description",
-                                text_value(&description),
-                            );
-                        }
-                        if let Some(emoji) =
-                            emoji_json(&field(option, "emoji"))
-                        {
-                            entry.set("emoji", emoji);
-                        }
-                        entry
-                    })
-                    .collect();
-            if !options.is_empty() {
-                item.set("options", Value::list(options));
-            }
-        }
-        if kind == "channel" {
-            let types: Vec<Value> =
-                list_field(select, "channel_types")
-                    .iter()
-                    .filter_map(|name| {
-                        channel_types
-                            .get(to_text(name).as_str())
-                            .map(|code| Value::Num(*code as f64))
-                    })
-                    .collect();
-            if !types.is_empty() {
-                item.set("channel_types", Value::list(types));
-            }
-        }
-        // 💡 既定値はuser/role/channel系だけdefault_valuesへ
-        let default = field(select, "default");
-        if kind != "string" && !matches!(default, Value::Null) {
-            let values = if default.is_list() {
-                default.items()
-            } else {
-                vec![default]
-            };
-            let default_type = match kind.as_str() {
-                "user" => "user",
-                "role" => "role",
-                _ => "channel",
-            };
-            let entries: Vec<Value> = values
-                .iter()
-                .map(|value| {
-                    let id = if value.is_object() {
-                        field_text(value, "id")
-                    } else {
-                        to_text(value)
-                    };
-                    obj(vec![
-                        ("id", text_value(&id)),
-                        ("type", text_value(default_type)),
-                    ])
-                })
-                .filter(|entry| {
-                    is_id(&field_text(entry, "id"))
-                })
-                .collect();
-            if !entries.is_empty() {
-                item.set("default_values", Value::list(entries));
-            }
-        }
         rows.push(obj(vec![
             ("type", Value::Num(1.0)),
-            ("components", Value::list(vec![item])),
+            (
+                "components",
+                Value::list(vec![select_json(select, &kind)]),
+            ),
         ]));
     }
     rows
 }
 
+// 📌 Components V2レイアウトをDiscordのcomponents JSONへ
+// 💡 種別番号: section 9 / text 10 / thumbnail 11 / gallery 12 /
+// 💡 separator 14 / container 17（Go版layoutComponentsと同じ）
+fn layout_components(layout: &Value) -> Result<Vec<Value>, String> {
+    fn walk(item: &Value) -> Result<Value, String> {
+        let kind = field_text(item, "kind");
+        match kind.as_str() {
+            "container" => {
+                let mut children: Vec<Value> = Vec::new();
+                for child in list_field(item, "children") {
+                    children.push(walk(&child)?);
+                }
+                let out = obj(vec![
+                    ("type", Value::Num(17.0)),
+                    ("components", Value::list(children)),
+                    (
+                        "spoiler",
+                        Value::Bool(bool_field(item, "spoiler")),
+                    ),
+                ]);
+                if let Some(color) = field(item, "color").as_num() {
+                    out.set(
+                        "accent_color",
+                        Value::Num(color as i64 as f64),
+                    );
+                }
+                Ok(out)
+            }
+            "text" => Ok(obj(vec![
+                ("type", Value::Num(10.0)),
+                (
+                    "content",
+                    text_value(&field_text(item, "content")),
+                ),
+            ])),
+            "separator" => Ok(obj(vec![
+                ("type", Value::Num(14.0)),
+                (
+                    "divider",
+                    Value::Bool(
+                        !matches!(
+                            field(item, "visible"),
+                            Value::Bool(false)
+                        ),
+                    ),
+                ),
+                (
+                    "spacing",
+                    Value::Num(
+                        if field_text(item, "spacing") == "large" {
+                            2.0
+                        } else {
+                            1.0
+                        },
+                    ),
+                ),
+            ])),
+            "section" => {
+                let mut children: Vec<Value> = Vec::new();
+                for child in list_field(item, "children") {
+                    children.push(walk(&child)?);
+                }
+                let accessory = field(item, "accessory");
+                let accessory_data =
+                    if field_text(&accessory, "kind") == "button" {
+                        button_json(&accessory)
+                    } else {
+                        walk(&accessory)?
+                    };
+                Ok(obj(vec![
+                    ("type", Value::Num(9.0)),
+                    ("components", Value::list(children)),
+                    ("accessory", accessory_data),
+                ]))
+            }
+            "thumbnail" => {
+                let out = obj(vec![
+                    ("type", Value::Num(11.0)),
+                    (
+                        "media",
+                        obj(vec![(
+                            "url",
+                            text_value(&field_text(item, "url")),
+                        )]),
+                    ),
+                    (
+                        "spoiler",
+                        Value::Bool(bool_field(item, "spoiler")),
+                    ),
+                ]);
+                let description = field(item, "description");
+                if !matches!(description, Value::Null) {
+                    out.set(
+                        "description",
+                        text_value(&to_text(&description)),
+                    );
+                }
+                Ok(out)
+            }
+            "gallery" => {
+                let mut items: Vec<Value> = Vec::new();
+                for child in list_field(item, "children") {
+                    let entry = obj(vec![
+                        (
+                            "media",
+                            obj(vec![(
+                                "url",
+                                text_value(&field_text(
+                                    &child, "url",
+                                )),
+                            )]),
+                        ),
+                        (
+                            "spoiler",
+                            Value::Bool(bool_field(
+                                &child, "spoiler",
+                            )),
+                        ),
+                    ]);
+                    let description = field(&child, "description");
+                    if !matches!(description, Value::Null) {
+                        entry.set(
+                            "description",
+                            text_value(&to_text(&description)),
+                        );
+                    }
+                    items.push(entry);
+                }
+                Ok(obj(vec![
+                    ("type", Value::Num(12.0)),
+                    ("items", Value::list(items)),
+                ]))
+            }
+            "action_row" => {
+                let mut children: Vec<Value> = Vec::new();
+                for button in list_field(item, "buttons") {
+                    children.push(button_json(&button));
+                }
+                for select in list_field(item, "selects") {
+                    let kind = field_text(&select, "select_kind");
+                    let kind = if kind.is_empty() {
+                        "string".to_string()
+                    } else {
+                        kind
+                    };
+                    children.push(select_json(&select, &kind));
+                }
+                Ok(obj(vec![
+                    ("type", Value::Num(1.0)),
+                    ("components", Value::list(children)),
+                ]))
+            }
+            _ => Err(format!(
+                "知らない layout 部品 {} です。",
+                kind
+            )),
+        }
+    }
+    let mut components: Vec<Value> = Vec::new();
+    for item in list_field(layout, "items") {
+        components.push(walk(&item)?);
+    }
+    Ok(components)
+}
+
+// 💡 アクションのlayoutを取り出す（payload優先、直下も見る）
+fn action_layout(action: &Value) -> Option<Value> {
+    let payload = field(action, "payload");
+    for candidate in [
+        payload.get("layout"),
+        action.get("layout"),
+    ] {
+        if let Some(layout) = candidate {
+            if layout.is_object() {
+                return Some(layout);
+            }
+        }
+    }
+    None
+}
+
 // 💡 メッセージ系アクションを送信ボディへ
-fn message_body(action: &Value) -> Value {
+// 💡 layout（Components V2）はcontent / embeds / poll /
+// 💡 stickerと併用できないため、layout側だけを送る
+fn message_body(
+    action: &Value,
+    for_edit: bool,
+) -> Result<Value, String> {
     let payload = field(action, "payload");
     let body = Value::empty_object();
+    let layout = action_layout(action);
     // 💡 pagesは最初のページ表示まで（落ちない形）
     let pages = list_field(action, "pages");
     let (page_content, page_embeds) = match pages.first() {
@@ -1172,33 +1378,47 @@ fn message_body(action: &Value) -> Value {
         })
         .filter(|url| !url.is_empty())
         .collect();
-    if !media.is_empty() {
+    if layout.is_none() && !media.is_empty() {
         content = [content, media.join("\n")]
             .into_iter()
             .filter(|part| !part.is_empty())
             .collect::<Vec<String>>()
             .join("\n");
     }
-    if !content.is_empty() {
-        body.set("content", text_value(&content));
+    if layout.is_none() {
+        if !content.is_empty() || for_edit {
+            body.set("content", text_value(&content));
+        }
+    } else if for_edit {
+        // 💡 編集でComponents V2へ替える場合は旧本文・Embedを消す
+        body.set("content", Value::Null);
     }
-    let embeds = if page_embeds.is_empty() {
+    let embeds = if layout.is_some() {
+        Vec::new()
+    } else if page_embeds.is_empty() {
         list_field(action, "embeds")
     } else {
         page_embeds
     };
-    if !embeds.is_empty() {
+    if !embeds.is_empty() || (for_edit && layout.is_some()) {
         body.set(
             "embeds",
             Value::list(embeds.iter().map(embed_json).collect()),
         );
     }
-    let components = components_json(action);
-    if !components.is_empty() {
+    let components = match &layout {
+        Some(layout) => layout_components(layout)?,
+        None => components_json(action),
+    };
+    if !components.is_empty() || for_edit {
         body.set("components", Value::list(components));
     }
+    if layout.is_some() {
+        // 💡 IS_COMPONENTS_V2
+        add_flags(&body, 32768);
+    }
     let poll = field(action, "poll");
-    if poll.is_object() {
+    if layout.is_none() && !for_edit && poll.is_object() {
         let answers: Vec<Value> = list_field(&poll, "answers")
             .iter()
             .map(|answer| {
@@ -1261,7 +1481,7 @@ fn message_body(action: &Value) -> Value {
         .filter(|id| is_id(id))
         .map(|id| text_value(&id))
         .collect();
-    if !stickers.is_empty() {
+    if layout.is_none() && !stickers.is_empty() {
         body.set("sticker_ids", Value::list(stickers));
     }
     // 🔐 メンションは許可宣言がない限り無効化する
@@ -1310,7 +1530,7 @@ fn message_body(action: &Value) -> Value {
     if bool_field(&payload, "silent") {
         add_flags(&body, 4096);
     }
-    body
+    Ok(body)
 }
 
 // 💡 flagsへビットを足す（ephemeral等と合成する）
@@ -2721,7 +2941,7 @@ impl Bot {
                     }
                     "remind" => Ok(()),
                     "reply" | "followup" | "update" => {
-                        let body = message_body(&action);
+                        let body = message_body(&action, kind == "update")?;
                         let ephemeral =
                             bool_field(&action, "ephemeral");
                         if let Some(interaction) =
@@ -2818,7 +3038,7 @@ impl Bot {
                                         "/channels/{}/messages",
                                         channel
                                     ),
-                                    &message_body(&action),
+                                    &message_body(&action, false)?,
                                     &action,
                                 )?;
                                 Ok(())
@@ -2848,7 +3068,7 @@ impl Bot {
                                 message_id
                             ));
                         }
-                        let body = message_body(&action);
+                        let body = message_body(&action, true)?;
                         // 🔕 編集では通知抑制フラグは付けない
                         remove_flags(&body, 4096);
                         send_message_files_method(
@@ -5925,7 +6145,7 @@ mod tests {
 
     #[test]
     fn silent_true_sets_suppress_notifications() {
-        let body = message_body(&action(Some(true)));
+        let body = message_body(&action(Some(true)), false).expect("body");
         assert_eq!(field(&body, "flags").as_num(), Some(4096.0));
     }
 
@@ -5946,7 +6166,7 @@ mod tests {
     #[test]
     fn silent_default_has_no_flags() {
         for silent in [None, Some(false)] {
-            let body = message_body(&action(silent));
+            let body = message_body(&action(silent), false).expect("body");
             assert!(body.get("flags").is_none());
         }
     }
@@ -6316,7 +6536,7 @@ mod tests {
 
     #[test]
     fn ephemeral_and_silent_flags_combine() {
-        let body = message_body(&action(Some(true)));
+        let body = message_body(&action(Some(true)), false).expect("body");
         add_flags(&body, 64);
         assert_eq!(field(&body, "flags").as_num(), Some(4160.0));
         // 💡 編集時は通知抑制だけ外れてephemeralが残る
@@ -7436,6 +7656,656 @@ mod tests {
         assert!(!deferred.claim_first_response());
         assert!(deferred.deferred);
         assert!(deferred.auto_deferred);
+    }
+
+    // 🧪 Components V2レイアウト変換（全種別・送信/編集）
+    #[test]
+    fn layout_components_v2_body() {
+        let layout = obj(vec![
+            ("kind", text_value("layout")),
+            (
+                "items",
+                Value::list(vec![obj(vec![
+                    ("kind", text_value("container")),
+                    ("color", Value::Num(0x5865f2 as f64)),
+                    ("spoiler", Value::Bool(true)),
+                    (
+                        "children",
+                        Value::list(vec![
+                            obj(vec![
+                                ("kind", text_value("text")),
+                                ("content", text_value("# 見出し")),
+                            ]),
+                            obj(vec![
+                                ("kind", text_value("separator")),
+                                ("visible", Value::Bool(false)),
+                                ("spacing", text_value("large")),
+                            ]),
+                            obj(vec![
+                                ("kind", text_value("section")),
+                                (
+                                    "children",
+                                    Value::list(vec![obj(vec![
+                                        ("kind", text_value("text")),
+                                        (
+                                            "content",
+                                            text_value("説明"),
+                                        ),
+                                    ])]),
+                                ),
+                                (
+                                    "accessory",
+                                    obj(vec![
+                                        (
+                                            "kind",
+                                            text_value("thumbnail"),
+                                        ),
+                                        (
+                                            "url",
+                                            text_value(
+                                                "attachment://card.png",
+                                            ),
+                                        ),
+                                        (
+                                            "description",
+                                            text_value("カード"),
+                                        ),
+                                        (
+                                            "spoiler",
+                                            Value::Bool(false),
+                                        ),
+                                    ]),
+                                ),
+                            ]),
+                            obj(vec![
+                                ("kind", text_value("gallery")),
+                                (
+                                    "children",
+                                    Value::list(vec![obj(vec![
+                                        ("kind", text_value("image")),
+                                        (
+                                            "url",
+                                            text_value(
+                                                "https://example.com/a.png",
+                                            ),
+                                        ),
+                                        ("description", Value::Null),
+                                        (
+                                            "spoiler",
+                                            Value::Bool(true),
+                                        ),
+                                    ])]),
+                                ),
+                            ]),
+                            obj(vec![
+                                ("kind", text_value("action_row")),
+                                (
+                                    "buttons",
+                                    Value::list(vec![
+                                        obj(vec![
+                                            (
+                                                "kind",
+                                                text_value("button"),
+                                            ),
+                                            ("id", text_value("ok")),
+                                            (
+                                                "label",
+                                                text_value("OK"),
+                                            ),
+                                            (
+                                                "style",
+                                                text_value("primary"),
+                                            ),
+                                            ("url", Value::Null),
+                                            ("emoji", Value::Null),
+                                            (
+                                                "disabled",
+                                                Value::Bool(false),
+                                            ),
+                                        ]),
+                                        obj(vec![
+                                            (
+                                                "kind",
+                                                text_value("button"),
+                                            ),
+                                            ("id", Value::Null),
+                                            (
+                                                "label",
+                                                text_value("開く"),
+                                            ),
+                                            (
+                                                "style",
+                                                text_value("link"),
+                                            ),
+                                            (
+                                                "url",
+                                                text_value(
+                                                    "https://example.com",
+                                                ),
+                                            ),
+                                            ("emoji", Value::Null),
+                                            (
+                                                "disabled",
+                                                Value::Bool(false),
+                                            ),
+                                        ]),
+                                    ]),
+                                ),
+                                (
+                                    "selects",
+                                    Value::list(vec![obj(vec![
+                                        ("kind", text_value("select")),
+                                        (
+                                            "select_kind",
+                                            text_value("user"),
+                                        ),
+                                        ("id", text_value("pick")),
+                                        (
+                                            "placeholder",
+                                            text_value("選ぶ"),
+                                        ),
+                                        (
+                                            "options",
+                                            Value::list(Vec::new()),
+                                        ),
+                                        (
+                                            "channel_types",
+                                            Value::list(Vec::new()),
+                                        ),
+                                        (
+                                            "default_values",
+                                            Value::list(vec![
+                                                text_value(
+                                                    "123456789012345678",
+                                                ),
+                                            ]),
+                                        ),
+                                        (
+                                            "min_values",
+                                            Value::Num(1.0),
+                                        ),
+                                        (
+                                            "max_values",
+                                            Value::Num(1.0),
+                                        ),
+                                        (
+                                            "disabled",
+                                            Value::Bool(false),
+                                        ),
+                                    ])]),
+                                ),
+                            ]),
+                        ]),
+                    ),
+                ])]),
+            ),
+        ]);
+        let action = obj(vec![
+            ("kind", text_value("send")),
+            ("text", text_value("本文は送られない")),
+            (
+                "payload",
+                obj(vec![
+                    ("layout", layout.clone()),
+                    ("silent", Value::Bool(true)),
+                    (
+                        "allow_mentions",
+                        Value::list(Vec::new()),
+                    ),
+                ]),
+            ),
+            ("layout", layout),
+        ]);
+        let body = message_body(&action, false).expect("body");
+        // 💡 IS_COMPONENTS_V2 | SUPPRESS_NOTIFICATIONS
+        assert_eq!(
+            field(&body, "flags").as_num(),
+            Some((32768 + 4096) as f64)
+        );
+        assert!(body.get("content").is_none());
+        assert!(body.get("embeds").is_none());
+        let json = to_serde(&body).to_string();
+        for needle in [
+            "\"type\":17",
+            "\"type\":10",
+            "\"type\":14",
+            "\"divider\":false",
+            "\"spacing\":2",
+            "\"type\":9",
+            "\"type\":11",
+            "\"type\":12",
+            "\"type\":1",
+            "\"type\":2",
+            "\"type\":5",
+            "\"accent_color\":5793266",
+            "\"custom_id\":\"ok\"",
+            "\"url\":\"https://example.com\"",
+            "\"default_values\":[{\"id\":\"123456789012345678\",\"type\":\"user\"}]",
+            "\"allowed_mentions\":{\"parse\":[]}",
+        ] {
+            assert!(json.contains(needle), "{} in {}", needle, json);
+        }
+        // 💡 編集時は旧content / embedsを消す形にする
+        let edit = message_body(&action, true).expect("edit body");
+        assert!(matches!(field(&edit, "content"), Value::Null));
+        assert_eq!(list_field(&edit, "embeds").len(), 0);
+        assert_eq!(
+            field(&edit, "flags").as_num(),
+            Some((32768 + 4096) as f64)
+        );
+        // 💡 知らない部品は明示エラー
+        let bad = obj(vec![
+            ("kind", text_value("layout")),
+            (
+                "items",
+                Value::list(vec![obj(vec![(
+                    "kind",
+                    text_value("mystery"),
+                )])]),
+            ),
+        ]);
+        assert!(layout_components(&bad).is_err());
+    }
+
+    // 🧪 画像コーデック往復とJPEG / WebP寸法だけ対応
+    #[test]
+    fn media_codecs_roundtrip() {
+        // 💡 256色超・半透明を含む画像
+        let mut image = RgbaImage::filled(64, 48, [0, 0, 0, 255]);
+        for y in 0..48 {
+            for x in 0..64 {
+                image.set(
+                    x as i64,
+                    y as i64,
+                    [
+                        (x * 4) as u8,
+                        (y * 5) as u8,
+                        ((x + y) * 2) as u8,
+                        if x < 4 { 0 } else { 255 },
+                    ],
+                );
+            }
+        }
+        let png = png_encode(&image);
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let decoded = png_decode(&png).expect("png decode");
+        assert_eq!((decoded.width, decoded.height), (64, 48));
+        assert_eq!(decoded.get(10, 10), image.get(10, 10));
+        assert_eq!(decoded.get(0, 0)[3], 0);
+        let bmp = bmp_encode(&image);
+        let decoded = bmp_decode(&bmp).expect("bmp decode");
+        assert_eq!((decoded.width, decoded.height), (64, 48));
+        assert_eq!(decoded.get(10, 10)[..3], image.get(10, 10)[..3]);
+        let gif = gif_encode(&image);
+        assert!(gif.starts_with(b"GIF89a"));
+        let decoded = gif_decode(&gif).expect("gif decode");
+        assert_eq!((decoded.width, decoded.height), (64, 48));
+        assert_eq!(decoded.get(0, 0)[3], 0);
+        // 💡 zlib往復（圧縮が効く列と効かない列）
+        let mut state: u64 = 0x1234_5678;
+        let mut random = Vec::new();
+        for _ in 0..200_000 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1);
+            random.push((state >> 33) as u8);
+        }
+        for data in [vec![b'a'; 100_000], random] {
+            let packed = zlib_deflate(&data);
+            let unpacked =
+                zlib_inflate(&packed, data.len()).expect("inflate");
+            assert_eq!(unpacked, data);
+        }
+        // 💡 JPEG / WebPは寸法だけ読めて画素加工は明示エラー
+        let jpeg: Vec<u8> = vec![
+            0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x01, 0xe0,
+            0x02, 0x80, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01,
+            0x03, 0x11, 0x01, 0xff, 0xd9,
+        ];
+        assert_eq!(jpeg_size(&jpeg), Some((640, 480)));
+        assert!(matches!(media_decode(&jpeg), Err(e) if e.contains("JPEG")));
+        let mut webp = b"RIFF\x16\x00\x00\x00WEBPVP8X".to_vec();
+        webp.extend_from_slice(&[10, 0, 0, 0, 0, 0, 0, 0]);
+        webp.extend_from_slice(&[0xff, 0x01, 0x00, 0x63, 0x00, 0x00]);
+        assert_eq!(webp_size(&webp), Some((512, 100)));
+        assert!(matches!(media_decode(&webp), Err(e) if e.contains("WebP")));
+        assert!(media_encode(&image, "webp").is_err());
+        assert!(media_encode(&image, "jpg").is_err());
+    }
+
+    // 🧪 メディア実ファイル・run_external・モックREST送信
+    // 💡 環境変数を使うため1テストにまとめて競合を避ける
+    #[test]
+    fn live_host_media_external_and_mock_send() {
+        let dir = std::env::temp_dir().join(format!(
+            "saba-host-test-{}",
+            process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let previous = env::var_os("SABA_AUDIO_DIR");
+        env::set_var("SABA_AUDIO_DIR", &dir);
+        let result = std::panic::catch_unwind(|| {
+            // 💡 make_imageで実ファイル生成
+            let made = media_live(
+                "make_image",
+                &[
+                    text_value("card.png"),
+                    obj(vec![
+                        ("width", Value::Num(120.0)),
+                        ("height", Value::Num(80.0)),
+                        ("color", text_value("#123456")),
+                        ("text", text_value("テスト")),
+                    ]),
+                ],
+            )
+            .expect("make_image");
+            assert_eq!(field_text(&made, "path"), "card.png");
+            assert!(field(&made, "size").as_num().unwrap_or(0.0) > 0.0);
+            let bytes = fs::read(dir.join("card.png")).expect("file");
+            assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+            assert_eq!(png_size(&bytes), Some((120, 80)));
+            // 💡 上書き禁止・process・overlay・frame・info
+            assert!(media_live(
+                "make_image",
+                &[text_value("card.png")],
+            )
+            .is_err());
+            let processed = media_live(
+                "process_image",
+                &[
+                    text_value("card.png"),
+                    text_value("small.gif"),
+                    obj(vec![
+                        ("width", Value::Num(60.0)),
+                        ("height", Value::Num(40.0)),
+                        ("grayscale", Value::Bool(true)),
+                    ]),
+                ],
+            )
+            .expect("process_image");
+            assert_eq!(field(&processed, "width").as_num(), Some(60.0));
+            let overlaid = media_live(
+                "overlay_image",
+                &[
+                    text_value("card.png"),
+                    text_value("small.gif"),
+                    text_value("over.bmp"),
+                    obj(vec![
+                        ("x", Value::Num(5.0)),
+                        ("y", Value::Num(5.0)),
+                    ]),
+                ],
+            )
+            .expect("overlay_image");
+            assert_eq!(
+                field_text(&overlaid, "content_type"),
+                "image/bmp"
+            );
+            let framed = media_live(
+                "frame_image",
+                &[
+                    text_value("card.png"),
+                    text_value("framed.png"),
+                    obj(vec![
+                        ("style", text_value("金")),
+                        ("title", text_value("題")),
+                    ]),
+                ],
+            )
+            .expect("frame_image");
+            assert!(
+                field(&framed, "width").as_num().unwrap_or(0.0) > 120.0
+            );
+            let info = media_live(
+                "image_info",
+                &[text_value("framed.png")],
+            )
+            .expect("image_info");
+            assert_eq!(field_text(&info, "format"), "png");
+            assert_eq!(
+                field(&info, "width").as_num(),
+                field(&framed, "width").as_num()
+            );
+            // 💡 フォルダ外・JPEG出力は明示エラー
+            assert!(media_live(
+                "make_image",
+                &[text_value("../escape.png")],
+            )
+            .is_err());
+            assert!(media_live(
+                "process_image",
+                &[
+                    text_value("card.png"),
+                    text_value("out.jpg"),
+                ],
+            )
+            .is_err());
+
+            // 💡 run_external: 許可リスト・入出力・上限・環境
+            env::set_var("SABA_TEST_SECRET", "漏れてはいけない");
+            let bot = obj(vec![(
+                "external_commands",
+                Value::list(vec![
+                    obj(vec![
+                        ("name", text_value("cat")),
+                        ("command", text_value("/bin/cat")),
+                        ("timeout_seconds", Value::Num(5.0)),
+                        ("max_output_bytes", Value::Num(8.0)),
+                        ("max_input_bytes", Value::Num(1024.0)),
+                    ]),
+                    obj(vec![
+                        ("name", text_value("sh")),
+                        ("command", text_value("/bin/sh")),
+                        ("timeout_seconds", Value::Num(5.0)),
+                        ("max_output_bytes", Value::Num(65536.0)),
+                        ("max_input_bytes", Value::Num(1024.0)),
+                    ]),
+                    obj(vec![
+                        ("name", text_value("missing")),
+                        (
+                            "command",
+                            text_value("/no/such/saba-command"),
+                        ),
+                        ("timeout_seconds", Value::Num(5.0)),
+                        ("max_output_bytes", Value::Num(65536.0)),
+                        ("max_input_bytes", Value::Num(1024.0)),
+                    ]),
+                ]),
+            )]);
+            let echoed = run_external_live(
+                &bot,
+                &[
+                    text_value("cat"),
+                    Value::list(Vec::new()),
+                    obj(vec![("input", text_value("123456789"))]),
+                ],
+            )
+            .expect("cat");
+            assert_eq!(field(&echoed, "exit_code").as_num(), Some(0.0));
+            assert!(bool_field(&echoed, "truncated"));
+            assert_eq!(field_text(&echoed, "stdout"), "12345678");
+            let env_check = run_external_live(
+                &bot,
+                &[
+                    text_value("sh"),
+                    Value::list(vec![
+                        text_value("-c"),
+                        text_value(
+                            "printf '%s|%s' \"$SABA_TEST_SECRET\" \"$PATH\"; exit 3",
+                        ),
+                    ]),
+                ],
+            )
+            .expect("sh");
+            assert_eq!(
+                field(&env_check, "exit_code").as_num(),
+                Some(3.0)
+            );
+            let stdout = field_text(&env_check, "stdout");
+            assert!(stdout.starts_with('|'), "{}", stdout);
+            assert!(!stdout.contains("漏れてはいけない"));
+            assert!(run_external_live(
+                &bot,
+                &[text_value("rm"), Value::list(Vec::new())],
+            )
+            .expect_err("未許可")
+            .contains("許可されていません"));
+            assert!(run_external_live(
+                &bot,
+                &[text_value("missing"), Value::list(Vec::new())],
+            )
+            .expect_err("不在")
+            .contains("見つかりません"));
+            assert!(run_external_live(
+                &bot,
+                &[
+                    text_value("sh"),
+                    Value::list(vec![
+                        text_value("-c"),
+                        text_value("sleep 2"),
+                    ]),
+                    obj(vec![("timeout_seconds", Value::Num(0.2))]),
+                ],
+            )
+            .expect_err("timeout")
+            .contains("時間内"));
+            env::remove_var("SABA_TEST_SECRET");
+
+            // 💡 モックHTTPへComponents V2＋添付を実送信する
+            use std::io::{Read as _, Write as _};
+            let listener =
+                std::net::TcpListener::bind("127.0.0.1:0")
+                    .expect("mock");
+            let port = listener.local_addr().expect("addr").port();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) =
+                    listener.accept().expect("accept");
+                let mut raw: Vec<u8> = Vec::new();
+                let mut buffer = [0u8; 8192];
+                loop {
+                    let count =
+                        stream.read(&mut buffer).expect("read");
+                    if count == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buffer[..count]);
+                    let head = String::from_utf8_lossy(&raw)
+                        .to_string();
+                    if let Some(pos) = head.find("\r\n\r\n") {
+                        let length: usize = head[..pos]
+                            .lines()
+                            .find_map(|line| {
+                                line.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .and_then(|value| {
+                                        value.trim().parse().ok()
+                                    })
+                            })
+                            .unwrap_or(0);
+                        if raw.len() - (pos + 4) >= length {
+                            break;
+                        }
+                    }
+                }
+                let reply = "{\"id\":\"999999999999999999\",\
+                             \"channel_id\":\"123456789012345678\"}";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: \
+                     application/json\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{}",
+                    reply.len(),
+                    reply
+                );
+                stream
+                    .write_all(response.as_bytes())
+                    .expect("reply");
+                raw
+            });
+            let mut rest = Rest::new("dummy-token".to_string());
+            rest.base = format!("http://127.0.0.1:{}", port);
+            let state = Rc::new(RefCell::new(LiveState::new(rest)));
+            let mut target = Target::none(Value::empty_object());
+            target.channel_id =
+                Some("123456789012345678".to_string());
+            let layout = obj(vec![
+                ("kind", text_value("layout")),
+                (
+                    "items",
+                    Value::list(vec![obj(vec![
+                        ("kind", text_value("gallery")),
+                        (
+                            "children",
+                            Value::list(vec![obj(vec![
+                                ("kind", text_value("image")),
+                                (
+                                    "url",
+                                    text_value(
+                                        "attachment://card.png",
+                                    ),
+                                ),
+                                ("description", Value::Null),
+                                ("spoiler", Value::Bool(false)),
+                            ])]),
+                        ),
+                    ])]),
+                ),
+            ]);
+            let action = obj(vec![
+                ("kind", text_value("send")),
+                ("channel", text_value("123456789012345678")),
+                (
+                    "payload",
+                    obj(vec![
+                        ("layout", layout),
+                        (
+                            "attachments",
+                            Value::list(vec![made.clone()]),
+                        ),
+                        (
+                            "allow_mentions",
+                            Value::list(Vec::new()),
+                        ),
+                    ]),
+                ),
+            ]);
+            let (channel, message) =
+                execute_action_free(&state, &mut target, &action)
+                    .expect("mock send");
+            assert_eq!(channel, "123456789012345678");
+            assert_eq!(message, "999999999999999999");
+            let raw = server.join().expect("server");
+            let text = String::from_utf8_lossy(&raw).to_string();
+            assert!(
+                text.starts_with(
+                    "POST /channels/123456789012345678/messages"
+                ),
+                "{}",
+                &text[..text.len().min(200)]
+            );
+            assert!(text.contains("payload_json"), "{}", text);
+            assert!(text.contains("\"flags\":32768"), "{}", text);
+            assert!(text.contains("\"type\":12"), "{}", text);
+            assert!(
+                text.contains("attachment://card.png"),
+                "{}",
+                text
+            );
+            assert!(text.contains("card.png"), "{}", text);
+            // 💡 添付の実バイト列（PNG署名）が入っている
+            assert!(
+                raw.windows(8)
+                    .any(|window| window == b"\x89PNG\r\n\x1a\n")
+            );
+        });
+        match previous {
+            Some(value) => env::set_var("SABA_AUDIO_DIR", value),
+            None => env::remove_var("SABA_AUDIO_DIR"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
     }
 
 }
