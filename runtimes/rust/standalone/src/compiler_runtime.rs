@@ -1522,7 +1522,7 @@ pub fn py_bin_op(op: u8, left: PyValue, right: PyValue) -> PyValue {
         9 if both_int => py_int(li ^ ri),
         10 if both_int => {
             // 💡 Go版と同じく、範囲外のシフト量は 0 になる
-            if ri < 0 || ri >= 64 { py_int(0) } else { py_int(li << ri) }
+            if !(0..64).contains(&ri) { py_int(0) } else { py_int(li << ri) }
         }
         11 if both_int => {
             if ri < 0 {
@@ -2153,8 +2153,11 @@ fn py_sorted(
     let mut entries: Vec<(PyValue, PyValue)> = items
         .into_iter()
         .map(|item| {
-            let key =
-                py_call(key_fn.clone(), &[item.clone()], &PyValue::Nil);
+            let key = py_call(
+                key_fn.clone(),
+                std::slice::from_ref(&item),
+                &PyValue::Nil,
+            );
             (item, key)
         })
         .collect();

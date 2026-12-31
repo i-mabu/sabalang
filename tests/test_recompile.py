@@ -15,7 +15,11 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from sabalang.errors import SabaError  # noqa: E402
 from sabalang.loader import load_program  # noqa: E402
-from sabalang.recompile import TARGETS, normalize_target, recompile  # noqa: E402
+from sabalang.recompile import (  # noqa: E402
+    TARGETS,
+    normalize_target,
+    recompile,
+)
 
 
 def _program(name="ir-bot.saba"):

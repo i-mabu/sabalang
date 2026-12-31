@@ -188,7 +188,7 @@ impl JVal {
                 value
                     .items()
                     .iter()
-                    .map(|item| JVal::from_value(item))
+                    .map(JVal::from_value)
                     .collect(),
             ),
             Value::Object(_) => JVal::Object(

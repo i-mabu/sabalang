@@ -25,7 +25,7 @@ func TestWriteJSONStringMatchesEncodingJSON(t *testing.T) {
 		}
 		samples = append(samples, string([]byte{byte(b)}))
 	}
-	// \b・\f は Node.js の JSON.stringify（およびGo 1.25+のencoding/json）と一致させる
+	// 💡 \b・\f は Node.js の JSON.stringify（およびGo 1.25+のencoding/json）と一致させる
 	var bf bytes.Buffer
 	if err := writeJSONString(&bf, "\b\f"); err != nil {
 		t.Fatalf("writeJSONString(\\b\\f) error: %v", err)
@@ -50,7 +50,7 @@ func TestWriteJSONStringMatchesEncodingJSON(t *testing.T) {
 				s, got.Bytes(), wantBytes)
 		}
 	}
-	// 不正なUTF-8はGoの版により \ufffd 表記と生の置換文字が分かれるため復号結果で一致を確認
+	// 💡 不正なUTF-8はGoの版により \ufffd 表記と生の置換文字が分かれるため復号結果で一致を確認
 	invalid := string([]byte{'a', 0xff, 'b', 0xc3, 0x28, 'c', 0xe2, 0x80})
 	var gotInvalid bytes.Buffer
 	if err := writeJSONString(&gotInvalid, invalid); err != nil {
@@ -208,9 +208,9 @@ func TestCommandNoticeDoesNotMutatePermissionsBackingArray(t *testing.T) {
 		guildID:        "1",
 		channelID:      "3",
 		context:        "guild",
-		permissions:    "2048", // send_messages
+		permissions:    "2048", // 💡 send_messages
 		hasPerms:       true,
-		botPermissions: "10240", // send_messages | manage_messages
+		botPermissions: "10240", // 💡 send_messages | manage_messages
 		hasBotPerms:    true,
 	}
 	if notice := client.commandNotice(cmd, actor); notice != "" {

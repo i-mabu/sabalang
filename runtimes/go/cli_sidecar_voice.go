@@ -827,7 +827,7 @@ func (conn *voiceConnection) handshake(
 			continue
 		}
 		switch op {
-		case 8: // Hello
+		case 8: // 💡 Hello
 			helloSeen = true
 			interval := time.Duration(
 				asFloat(data["heartbeat_interval"])) *
@@ -836,7 +836,7 @@ func (conn *voiceConnection) handshake(
 				interval = 5 * time.Second
 			}
 			go conn.heartbeatLoop(interval)
-		case 2: // Ready
+		case 2: // 💡 Ready
 			conn.ssrc = uint32(asFloat(data["ssrc"]))
 			udpIP = str(data, "ip")
 			udpPort = int(asFloat(data["port"]))
@@ -869,7 +869,7 @@ func (conn *voiceConnection) handshake(
 				selectProtocol); err != nil {
 				return voiceConnectFailedError()
 			}
-		case 4: // Session Description
+		case 4: // 💡 Session Description
 			if version := int(asFloat(
 				data["dave_protocol_version"])); version > 0 {
 				conn.daveRequired = true
@@ -889,7 +889,7 @@ func (conn *voiceConnection) handshake(
 			_ = helloSeen
 			conn.currentWS().setReadDeadline(time.Time{})
 			return nil
-		case 21, 22, 24, 25: // DAVE系（JSONで来る分）
+		case 21, 22, 24, 25: // 💡 DAVE系（JSONで来る分）
 			conn.daveRequired = true
 			return sidecarDaveRequiredError()
 		}
@@ -1069,7 +1069,7 @@ func (conn *voiceConnection) readLoop() {
 			continue
 		}
 		switch op {
-		case 5: // Speaking（他参加者のSSRC対応付け）
+		case 5: // 💡 Speaking（他参加者のSSRC対応付け）
 			ssrc := uint32(asFloat(data["ssrc"]))
 			userID := str(data, "user_id")
 			if ssrc != 0 && userID != "" {
@@ -1135,10 +1135,10 @@ func (conn *voiceConnection) tryResume() bool {
 			continue
 		}
 		switch op {
-		case 9: // Resumed
+		case 9: // 💡 Resumed
 			ws.setReadDeadline(time.Time{})
 			return true
-		case 8: // Hello
+		case 8: // 💡 Hello
 			continue
 		case 5:
 			ssrc := uint32(asFloat(data["ssrc"]))

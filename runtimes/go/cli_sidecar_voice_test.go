@@ -276,7 +276,7 @@ func newVoiceTestEnv(t *testing.T) *voiceTestEnv {
 			op := int(asFloat(packet["op"]))
 			data := obj(packet["d"])
 			switch op {
-			case 0: // Identify
+			case 0: // 💡 Identify
 				env.mu.Lock()
 				env.voiceIdentify = data
 				closeCode := env.closeCode
@@ -294,7 +294,7 @@ func newVoiceTestEnv(t *testing.T) *voiceTestEnv {
 						"ssrc": 4242, "ip": "127.0.0.1",
 						"port": env.udp.port(), "modes": modes,
 						"heartbeat_interval": 5000}})
-			case 1: // Select Protocol
+			case 1: // 💡 Select Protocol
 				env.mu.Lock()
 				env.selectProto = data
 				env.mu.Unlock()
@@ -307,12 +307,12 @@ func newVoiceTestEnv(t *testing.T) *voiceTestEnv {
 						"mode":                  obj(data["data"])["mode"],
 						"secret_key":            key,
 						"dave_protocol_version": env.daveVersion}})
-			case 5: // Speaking
+			case 5: // 💡 Speaking
 				env.mu.Lock()
 				env.speaking = append(env.speaking,
 					int(asFloat(data["speaking"])))
 				env.mu.Unlock()
-			case 3: // Heartbeat
+			case 3: // 💡 Heartbeat
 				mock.sendJSON(map[string]interface{}{
 					"op": 6, "d": data["t"]})
 			}
@@ -340,7 +340,7 @@ func newVoiceTestEnv(t *testing.T) *voiceTestEnv {
 			op := int(asFloat(packet["op"]))
 			data := obj(packet["d"])
 			switch op {
-			case 2: // Identify
+			case 2: // 💡 Identify
 				env.mu.Lock()
 				env.identify = data
 				env.mu.Unlock()
@@ -363,10 +363,10 @@ func newVoiceTestEnv(t *testing.T) *voiceTestEnv {
 									}},
 							},
 						}})
-			case 1: // Heartbeat
+			case 1: // 💡 Heartbeat
 				mock.sendJSON(map[string]interface{}{
 					"op": 11, "d": nil})
-			case 4: // Voice State Update
+			case 4: // 💡 Voice State Update
 				env.mu.Lock()
 				env.op4 = append(env.op4, data)
 				env.mu.Unlock()

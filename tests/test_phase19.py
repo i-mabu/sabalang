@@ -254,7 +254,7 @@ class OptionOrderTest(unittest.TestCase):
     def test_registration_order_required_first(self) -> None:
         fake = FakeDiscord.from_source(BASE)
         # 💡 宣言順 target, word, note, count のうち
-        # required（word, count）が宣言順のまま先に並ぶ
+        # 💡 required（word, count）が宣言順のまま先に並ぶ
         self.assertEqual(
             fake.registered_option_names("dictionary"),
             ["word", "count", "target", "note"])

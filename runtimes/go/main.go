@@ -2195,7 +2195,7 @@ func (vm *VM) expr(expr map[string]interface{},
 		}
 		if m := obj(target); m != nil {
 			// 💡 実フィールド（voice.queue_count等）を優先し、
-			// 無いときだけ *_count を一覧の件数として補う
+			// 💡 無いときだけ *_count を一覧の件数として補う
 			if value, ok := m[name]; ok {
 				return value, nil
 			}

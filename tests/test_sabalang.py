@@ -187,7 +187,7 @@ class CheckerTest(unittest.TestCase):
 
     def test_option_type_and_order(self):
         # 💡 第19段階: スラッシュコマンドは宣言順自由
-        # （登録時に required 優先で並べ替える）
+        # 💡 （登録時に required 優先で並べ替える）
         self.check(
             'bot "b" { intents guilds }\n'
             'command c { description "d"\n'
@@ -432,7 +432,8 @@ class CliTest(unittest.TestCase):
 
     def test_check_examples(self):
         for name in ("ping.saba", "greeting.saba"):
-            code, out, _ = self.run_cli(["check", str(ROOT / "examples" / name)])
+            code, out, _ = self.run_cli(
+                ["check", str(ROOT / "examples" / name)])
             self.assertEqual(code, 0)
             self.assertIn("OK:", out)
 

@@ -991,7 +991,9 @@ fn resolve_sidecar_path(
     relative: &str,
     message: &str,
 ) -> Result<PathBuf, String> {
-    let joined = base.join(relative.replace('/', &std::path::MAIN_SEPARATOR.to_string()));
+    let joined = base.join(
+        relative.replace('/', std::path::MAIN_SEPARATOR_STR),
+    );
     let resolved = match fs::canonicalize(&joined) {
         Ok(path) => path,
         Err(_) => {

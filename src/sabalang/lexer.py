@@ -26,7 +26,8 @@ def tokenize(source: str, filename: str | None = None) -> list[Token]:
     n = len(source)
 
     def error(message: str, at_line: int | None = None) -> SabaError:
-        return SabaError(message, line if at_line is None else at_line, filename)
+        return SabaError(
+            message, line if at_line is None else at_line, filename)
 
     while i < n:
         ch = source[i]

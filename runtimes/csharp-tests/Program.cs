@@ -453,7 +453,7 @@ public static class Program
         string recorded = Util.ToJson(recordedList)
             ?.ToJsonString(Vm.JsonOptions()) ?? "";
         // 💡 正規形（kind,name,guild_id,channel_id,args,options）と
-        // 既定値補完・告知send前置きをそのまま確かめる
+        // 💡 既定値補完・告知send前置きをそのまま確かめる
         Check(recorded.Contains(
             "{\"kind\":\"action\",\"name\":\"join_voice\"," +
             "\"guild_id\":\"222\",\"channel_id\":\"555\"," +
@@ -610,7 +610,6 @@ public static class Program
             "http://127.0.0.1:8791/voice";
         Check(VoiceError(live, liveBody).Contains("localhost"),
             "経路付きURLでエラーにならない");
-
 
         // 🧪 監査: 新IR残差（辞書・join・文字化・スコープ・絵文字）
         string CallExpr(string name, params string[] args)

@@ -1,8 +1,8 @@
 // 📌 音声操作（共通音声サイドカーへ委譲する）
 // 💡 正規形の正本は VOICE_SIDECAR.md と Python参照実装
-// src/sabalang/voice_spec.py。dry-run記録は
-// {kind,name,guild_id,channel_id,args,options}、実接続の
-// 委譲本文は kind を除いた同じ形を POST /v1/voice へ送る
+// 💡 src/sabalang/voice_spec.py。dry-run記録は
+// 💡 {kind,name,guild_id,channel_id,args,options}、実接続の
+// 💡 委譲本文は kind を除いた同じ形を POST /v1/voice へ送る
 package main
 
 import (

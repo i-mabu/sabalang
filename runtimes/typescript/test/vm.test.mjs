@@ -513,7 +513,12 @@ test('http境界とdry-run決定的応答', () => {
   assert.equal(actions[1].text, '200');
   assert.throws(
     () =>
-      validateHttpUrl('https://evil.example.com/', ['api.example.com'], false, 1),
+      validateHttpUrl(
+        'https://evil.example.com/',
+        ['api.example.com'],
+        false,
+        1,
+      ),
     /許可/,
   );
   assert.throws(
@@ -602,9 +607,15 @@ test('ホスト組み込みとdry-run順序', () => {
       handler('ready', [logStmt(literal('ready'))]),
       handler('message', [logStmt(literal('message'))]),
       handler('member_join', [
-        {op: 'expr', line: 1, value: call('session_set', literal('k'), literal('値'))},
+        {
+          op: 'expr',
+          line: 1,
+          value: call('session_set', literal('k'), literal('値')),
+        },
         logStmt(call('session_get', literal('k'))),
-        logStmt(call('has_permission', vr('author'), literal('administrator'))),
+        logStmt(
+          call('has_permission', vr('author'), literal('administrator')),
+        ),
         logStmt(call('len', call('list_channels', vr('guild')))),
       ]),
       handler('button', [logStmt(vr('selected'))], {target_id: 'btn'}),
@@ -647,7 +658,9 @@ test('ホスト組み込みとdry-run順序', () => {
         ],
       },
     ],
-    modals: [{id: 'm', title: 'm', fields: [{name: 'capacity'}, {name: 'note'}]}],
+    modals: [
+      {id: 'm', title: 'm', fields: [{name: 'capacity'}, {name: 'note'}]},
+    ],
   });
   assert.deepEqual(
     runDryRun(ir).map((a) => a.text),
@@ -707,10 +720,14 @@ test('store保存先（JSON・SQLite・共有）', () => {
     'ready',
     ctx,
   );
-  assert.equal(JSON.parse(readFileSync(jsonPath, 'utf-8'))['guild:g1'].count, 3);
+  const stored = JSON.parse(readFileSync(jsonPath, 'utf-8'));
+  assert.equal(stored['guild:g1'].count, 3);
   const shared = JSON.parse(readFileSync(sharedJson, 'utf-8'));
   assert.equal(shared['member:g1:u1'].total, 7);
-  assert.deepEqual(shared.__env_override__.SABA_ALLOWED_GUILD_IDS.add, ['222']);
+  assert.deepEqual(
+    shared.__env_override__.SABA_ALLOWED_GUILD_IDS.add,
+    ['222'],
+  );
   const dbPath = join(dir, 'store.db');
   const sharedDb = join(dir, 'shared.db');
   new IrVm(ir, {storePath: dbPath, sharedStorePath: sharedDb}).runHandler(
@@ -758,13 +775,21 @@ test('autocompleteとper_guildと添付パス', () => {
         interval_seconds: 60,
         per_guild: true,
         body: [
-          logStmt({kind: 'property', name: 'name', line: 1, target: vr('guild')}),
+          logStmt({
+            kind: 'property',
+            name: 'name',
+            line: 1,
+            target: vr('guild'),
+          }),
         ],
       },
     ],
   });
   const vm = new IrVm(ir);
-  assert.deepEqual(autocompleteChoices(vm.runAutocomplete('suggest', ['あ'], {})), [
+  const choices = autocompleteChoices(
+    vm.runAutocomplete('suggest', ['あ'], {}),
+  );
+  assert.deepEqual(choices, [
     {name: 'あ', value: 'あ'},
     {name: '候補', value: 'v'},
   ]);
@@ -782,7 +807,10 @@ test('autocompleteとper_guildと添付パス', () => {
   );
   const dir = mkdtempSync(join(tmpdir(), 'saba-ts-files-'));
   writeFileSync(join(dir, 'note.txt'), 'hi');
-  assert.equal(resolveLocalAttachmentPath('note.txt', dir).filename, 'note.txt');
+  assert.equal(
+    resolveLocalAttachmentPath('note.txt', dir).filename,
+    'note.txt',
+  );
   for (const bad of ['../note.txt', '/etc/passwd', 'run.exe']) {
     assert.throws(() => resolveLocalAttachmentPath(bad, dir));
   }
@@ -859,7 +887,8 @@ test('実HTTP（allow_local・上限・timeout）', async () => {
     assert.equal(ok.status, 200);
     assert.equal(ok.json.hello, 'world');
     assert.throws(
-      () => vm.runAutocomplete('probe', [`${base}/big`, {max_bytes: 1024}], {}),
+      () =>
+        vm.runAutocomplete('probe', [`${base}/big`, {max_bytes: 1024}], {}),
       /上限/,
     );
     assert.throws(
