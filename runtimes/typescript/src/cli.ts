@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // 📌 TypeScript実行系のCLI入口
-// 使い方:
-//   node dist/cli.js bot.ir.json --dry-run
-//   DISCORD_TOKEN=... node dist/cli.js bot.ir.json
+// 💡 使い方:
+// 💡   node dist/cli.js bot.ir.json --dry-run
+// 💡   DISCORD_TOKEN=... node dist/cli.js bot.ir.json
 import {readFileSync} from 'node:fs';
 import {runDiscord} from './discord.js';
 import {runDryRun} from './dry-run.js';
