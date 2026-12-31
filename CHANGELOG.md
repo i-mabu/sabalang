@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- ドキュメントを日本語正本へ統一した: `CONTRIBUTING.md`・`GETTING_STARTED.md`・`TROUBLESHOOTING.md`・`SECURITY.md`・`SUPPORT.md` は日本語版を正本ファイル名、英語版を `.en.md` とし、言語切替・参照リンクを更新した（旧 `.ja.md` は廃止）。英日併記だった `SECURITY.md`・`SUPPORT.md` は日本語正本と英語版へ分割した
+
 ### Changed
 
 - 📌 READMEを日本語正本に統一した（日本語を `README.md`、英語を `README.en.md` とし、相互リンクと参照を更新）。

@@ -11,15 +11,15 @@ class GettingStartedTest(unittest.TestCase):
     def test_readmes_link_getting_started(self) -> None:
         readme_ja = (ROOT / "README.md").read_text(encoding="utf-8")
         readme_en = (ROOT / "README.en.md").read_text(encoding="utf-8")
-        self.assertIn("GETTING_STARTED.ja.md", readme_ja)
-        self.assertIn("TROUBLESHOOTING.ja.md", readme_ja)
-        self.assertIn("GETTING_STARTED.md", readme_en)
+        self.assertIn("GETTING_STARTED.md", readme_ja)
+        self.assertIn("TROUBLESHOOTING.md", readme_ja)
+        self.assertIn("GETTING_STARTED.en.md", readme_en)
         self.assertIn("v0.37.1", readme_ja)
         self.assertIn("v0.37.1", readme_en)
 
     # 💡 導入・Discord準備・Windowsのトークン渡しが欠けないこと
     def test_getting_started_covers_first_bot(self) -> None:
-        for name in ("GETTING_STARTED.ja.md", "GETTING_STARTED.md"):
+        for name in ("GETTING_STARTED.md", "GETTING_STARTED.en.md"):
             text = (ROOT / name).read_text(encoding="utf-8")
             for needle in (
                 "Python 3.11",
@@ -42,7 +42,7 @@ class GettingStartedTest(unittest.TestCase):
 
     # 💡 よくあるつまずきの対処がそろっていること
     def test_troubleshooting_covers_common_failures(self) -> None:
-        text = (ROOT / "TROUBLESHOOTING.ja.md").read_text(
+        text = (ROOT / "TROUBLESHOOTING.md").read_text(
             encoding="utf-8")
         for needle in (
             "特権intent",
@@ -74,20 +74,22 @@ class GettingStartedTest(unittest.TestCase):
 
     # 💡 外部提供の入口（安全・相談・更新手順）が欠けないこと
     def test_external_entry_points_exist(self) -> None:
-        for name in ("SECURITY.md", "SUPPORT.md", "TROUBLESHOOTING.md"):
+        for name in ("SECURITY.md", "SECURITY.en.md", "SUPPORT.md",
+                     "SUPPORT.en.md", "TROUBLESHOOTING.md",
+                     "TROUBLESHOOTING.en.md"):
             self.assertTrue((ROOT / name).is_file(), name)
         security = (ROOT / "SECURITY.md").read_text(encoding="utf-8")
         self.assertIn("Report a vulnerability", security)
         self.assertIn("DISCORD_TOKEN", security)
         support = (ROOT / "SUPPORT.md").read_text(encoding="utf-8")
         self.assertIn("saba doctor bot.saba", support)
-        for name in ("GETTING_STARTED.ja.md", "GETTING_STARTED.md"):
+        for name in ("GETTING_STARTED.md", "GETTING_STARTED.en.md"):
             text = (ROOT / name).read_text(encoding="utf-8")
             for needle in ("SHA256SUMS", "pipx uninstall sabalang"):
                 self.assertIn(needle, text, f"{name}: {needle}")
         readme_en = (ROOT / "README.en.md").read_text(encoding="utf-8")
-        self.assertIn("SECURITY.md", readme_en)
-        self.assertIn("SUPPORT.md", readme_en)
+        self.assertIn("SECURITY.en.md", readme_en)
+        self.assertIn("SUPPORT.en.md", readme_en)
         # 💡 ライセンス節の後ろへ説明がはみ出していないこと
         self.assertTrue(
             readme_en.rstrip().endswith("MIT License ([LICENSE](LICENSE))."))
@@ -103,7 +105,9 @@ class GettingStartedTest(unittest.TestCase):
             "Programming Language :: Python :: 3.14",
             project["classifiers"])
         manifest = (ROOT / "MANIFEST.in").read_text(encoding="utf-8")
-        for name in ("SECURITY.md", "SUPPORT.md", "TROUBLESHOOTING.md"):
+        for name in ("SECURITY.md", "SECURITY.en.md", "SUPPORT.md",
+                     "SUPPORT.en.md", "TROUBLESHOOTING.md",
+                     "TROUBLESHOOTING.en.md"):
             self.assertIn(name, manifest)
 
 

@@ -60,13 +60,13 @@ intent・権限・オプション型・イベント名・宣言名などの
 
 初めての人は、この順番で読むと迷いにくくなります。
 
-1. [はじめに（最短手順）](GETTING_STARTED.ja.md) で導入し、
+1. [はじめに（最短手順）](GETTING_STARTED.md) で導入し、
    `saba new`、`saba check`、`saba test`、`saba doctor` を通す
 2. Discord側の準備をして、テスト用サーバーで `/ping` を確認する
 3. [サンプル索引](examples/README.md) の読む順番でサンプルを読み、
    そのあとは目的別コースから作りたいものに合わせて選ぶ
 4. このマニュアルの「構文」から、使いたい機能だけ読む
-5. 動かないときは [つまずき対処](TROUBLESHOOTING.ja.md) を見る
+5. 動かないときは [つまずき対処](TROUBLESHOOTING.md) を見る
 
 ## インストール
 
@@ -125,8 +125,8 @@ pip install ".[image]"
 `py -m pip`）を使ってください。`externally-managed-environment`
 と出る場合は、OS全体へ無理に入れず、`pipx`、`uv tool`、仮想環境の
 どれかを使ってください。詳しくは
-[はじめに（最短手順）](GETTING_STARTED.ja.md) と
-[つまずき対処](TROUBLESHOOTING.ja.md) を参照してください。
+[はじめに（最短手順）](GETTING_STARTED.md) と
+[つまずき対処](TROUBLESHOOTING.md) を参照してください。
 
 実接続の任意依存は discord.py 2.7 以上です。Components V2
 （`layout`）は 2.6、モーダル内のファイルアップロードは 2.7 で
@@ -179,7 +179,7 @@ saba run --dry-run examples/greeting.saba --message "おはよう"
 必要な特権intentだけを有効にし、OAuth2 URL Generatorで
 `bot` と `applications.commands` の両方を選んで、テスト用
 サーバーへ招待してください。手順の全体は
-[はじめに（最短手順）](GETTING_STARTED.ja.md) にまとめています。
+[はじめに（最短手順）](GETTING_STARTED.md) にまとめています。
 
 トークンは環境変数で渡します。Windows（PowerShell）:
 
@@ -3562,7 +3562,7 @@ saba test examples
 - CI（`.github/workflows/ci.yml`）は Python 3.11〜3.14（Ubuntu）と
   Windows（3.12）でテストと examples 全件の検査を回します
 - 変更の進め方（イシュー・PR・コミット規約・バージョン管理）は
-  [CONTRIBUTING.ja.md](CONTRIBUTING.ja.md) を参照してください
+  [CONTRIBUTING.md](CONTRIBUTING.md) を参照してください
 - 更新履歴は [CHANGELOG.md](CHANGELOG.md) です
 
 ## ライセンス

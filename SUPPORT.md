@@ -1,46 +1,12 @@
-# 📌 Support / サポート
+# 📌 サポート
 
-[English](#english) | [日本語](#日本語)
-
-## English
-
-Start with these pages, in order:
-
-1. [Getting started](GETTING_STARTED.md) — install SabaLang, create
-   a first bot, and connect it to a test server.
-2. [Troubleshooting](TROUBLESHOOTING.md) — common symptoms and fixes.
-3. [Sample index](examples/README.en.md) — runnable samples in
-   reading order, with difficulty, intents, and permissions.
-4. The [Japanese manual](README.md) is the full reference and
-   takes precedence where details differ from the English guide
-   ([README.md](README.md)).
-
-Before asking for help, run these offline checks. `saba doctor`
-never prints the token value.
-
-```bash
-saba --version
-saba check bot.saba
-saba test .
-saba doctor bot.saba
-```
-
-If the problem remains, open one GitHub issue per small topic and
-include the version, your OS and Python version, the command you
-ran, the full error message, and the smallest `.saba` program that
-reproduces it. Never paste a real token or personal information;
-replace them with dummy values first.
-
-For a possible vulnerability, follow [SECURITY.md](SECURITY.md)
-instead of opening a public issue.
-
-## 日本語
+[English](SUPPORT.en.md) | [日本語](SUPPORT.md)
 
 まず次の順番で確認してください。
 
-1. [はじめに](GETTING_STARTED.ja.md) — 導入、最初のBot作成、
+1. [はじめに](GETTING_STARTED.md) — 導入、最初のBot作成、
    テスト用サーバーへの接続。
-2. [つまずき対処](TROUBLESHOOTING.ja.md) — よくある症状と直し方。
+2. [つまずき対処](TROUBLESHOOTING.md) — よくある症状と直し方。
 3. [サンプル索引](examples/README.md) — 読む順番つきの実行できる
    サンプル。
 4. [README.md](README.md) が詳しい文法の正本です。
