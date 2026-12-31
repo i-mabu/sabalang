@@ -23,7 +23,8 @@ from typing import Any
 from . import ast_nodes as ast
 from .commands import CooldownTracker, resolve_commands
 from .discord_adapters import make_adapter_classes
-from .discord_commands import (
+# 💡 部品関数は _PART_FUNCTIONS の名前で束縛するため直接参照しない
+from .discord_commands import (  # noqa: F401
     allowed_contexts,
     allowed_installs,
     build_group,
@@ -41,19 +42,22 @@ from .discord_commands import (
     register_commands,
     sync_commands,
 )
-from .discord_context import (
+# 💡 部品関数は _PART_FUNCTIONS の名前で束縛するため直接参照しない
+from .discord_context import (  # noqa: F401
     BotContext,
     make_client_class,
     notify_text,
     report_error,
 )
-from .discord_events import (
+# 💡 部品関数は _PART_FUNCTIONS の名前で束縛するため直接参照しない
+from .discord_events import (  # noqa: F401
     dispatch_event,
     dispatch_prefix,
     on_message,
     register_events,
 )
-from .discord_payload import (
+# 💡 部品関数は _PART_FUNCTIONS の名前で束縛するため直接参照しない
+from .discord_payload import (  # noqa: F401
     _bot_has_permissions,
     _dispatch_component_locked,
     _scheduled_context,
@@ -75,7 +79,8 @@ from .discord_payload import (
     payload_kwargs,
     wrap_selected,
 )
-from .discord_schedules import (
+# 💡 部品関数は _PART_FUNCTIONS の名前で束縛するため直接参照しない
+from .discord_schedules import (  # noqa: F401
     _dispatch_playback_end,
     _dispatch_recording_end,
     adopt_reloaded,
