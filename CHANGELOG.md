@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+- 🧹 外部レビューの保守指摘（コード分割・長い関数・同期
+  SQLite・広いexcept）へ対応した。実接続の `run_bot`
+  （約4,660行）を共有状態 `BotContext` 経由の部品
+  モジュール（ビュー／ペイロード／操作／イベント／
+  コマンド／定期実行）へ分け、`_community_builtin`・
+  `_check_community_builtin`・`_check_action` は名前と
+  処理関数の対応表で振り分ける形にした。SQLite storeは
+  実測（通常0.01〜0.5ms、競合時はbusy_timeout 5秒級）を
+  踏まえて計測（件数・合計・最大・遅い件数の警告）と
+  専用スレッド実行を追加し、イベントループを止めない
+  ようにした。広い `except` 76か所のうち型を絞れる
+  14か所を絞り、無言のフォールバックは全てdebugログへ
+  残すようにした（残りは報告・再送出する隔離境界）。
+  動作・IR・公開APIは不変で、分割前後のAST等価と
+  examples 208件・dry-run一致で確認した
+
 - 🧩 Node/TypeScript/C#/Java実行系の新IR残差をそろえた。
   Components V2 `layout` の評価と実送信・編集、メディア
   組み込み5件、`run_external`、`replace_dict` /
