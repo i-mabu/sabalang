@@ -1260,7 +1260,12 @@ Windows, use `py scripts/dev.py check` instead of `python3`.
   is an optional dependency for real connections only.
 - CI (`.github/workflows/ci.yml`) runs the tests and checks every
   example on Python 3.11–3.14 (Ubuntu), Windows (3.12), and macOS
-  (3.12), plus the VS Code extension and VSIX build.
+  (3.12), plus the audit and the Go / TypeScript / C# / Java /
+  Rust runtime checks. When `runtimes/rust/` or the build
+  definitions change, it also builds and smoke-tests the Rust
+  standalone binary on four platforms (linux/amd64, linux/arm64,
+  windows/amd64, darwin/arm64) through the reusable workflow
+  shared with releases.
 - The fake-Discord test API (`FakeDiscord`) can dispatch messages,
   commands, component presses, and events, advance time, and
   inspect replies, store writes, and moderation actions without a

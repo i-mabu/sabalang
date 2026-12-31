@@ -4,7 +4,7 @@
 1・2・3・4・5）を読み、dry-run実行とDiscordへの実接続を行う
 Rust実行系です。未知の版は日本語エラーで拒否します。
 
-構成は2つに分かれています。
+構成は3つに分かれています。
 
 - `main.rs`: VM本体。外部クレートなしで `rustc` だけでビルド
   できるdry-run専用単体。JSONの読み書きも自前です。
@@ -15,6 +15,11 @@ Rust実行系です。未知の版は日本語エラーで拒否します。
   tungstenite（rustls）・ureq・serde_json・rustls（ring）の
   最小構成で、版は `discord/Cargo.lock` で固定します。
   serenityのような大きな依存は使いません。
+- `standalone/`: コンパイラ（.saba→IR）と実行系を1つに
+  まとめた単体バイナリ `saba`。check / compile / run を
+  はじめ全CLIに対応し、生成IRはPython版・Go版と
+  バイト一致します。詳細は `standalone/README.md` を
+  参照してください。
 
 ## 💡 使い方
 
@@ -77,8 +82,9 @@ SQLite指定時に明示エラーとなり、JSONへ黙って切り替えませ�
   process_image / overlay_image / frame_image /
   image_info）。Botフォルダ配下の相対パスだけに書き、
   既存ファイルは `overwrite: true` が必要です。依存を
-  増やさない自前コーデックでPNG・BMP・GIFを読み書き
-  します（制限は残件参照）。
+  増やさない自前コーデックでPNG・BMP・GIF・JPEG・WebPを
+  読み書きします（JPEGはベースライン、WebPはロスレス
+  VP8L。制限は残件参照）。
 - run_externalの実実行。bot宣言 `external_commands` の
   許可リストだけをシェルなしで実行し、引数・入力・出力
   上限、宣言以下のタイムアウト、最小環境変数
@@ -257,4 +263,18 @@ diff /tmp/node.json /tmp/rust.json
 cd runtimes/rust/discord
 cargo build --locked
 cargo audit
+cd ../standalone
+RUSTFLAGS="-D warnings" cargo test --locked --release
 ```
+
+数値のJSON表記・文字列化はJavaScriptの `String(number)` /
+`JSON.stringify(number)` と同じ正準表記にそろえてあります
+（整数値は小数点なし、`-0` は `0`、指数表記は絶対値が
+`1e21` 以上か `1e-6` 未満のときだけ）。
+
+GitHub Actionsでは、`runtimes/rust/` 配下かビルド定義が
+変わったpush/PRと手動実行（workflow_dispatch）で、
+Releaseと共通のreusable workflow
+（`.github/workflows/rust-binaries.yml`）が4プラットフォーム
+（linux/amd64・linux/arm64・windows/amd64・darwin/arm64）の
+ネイティブテスト・releaseビルド・実機smokeを行います。

@@ -3630,8 +3630,13 @@ saba test examples
 ```
 
 - テストは偽Discord環境で回り、実Discordへは接続しません
-- CI（`.github/workflows/ci.yml`）は Python 3.11〜3.14（Ubuntu）と
-  Windows（3.12）でテストと examples 全件の検査を回します
+- CI（`.github/workflows/ci.yml`）は Python 3.11〜3.14（Ubuntu）、
+  Windows（3.12）、macOS（3.12）でテストと examples 全件の検査を
+  回し、auditとGo／TypeScript／C#／Java／Rust各実行系の検査も
+  行います。`runtimes/rust/` 配下かビルド定義が変わったときは、
+  Releaseと共通のreusable workflowでRust単体バイナリの
+  4プラットフォーム（linux/amd64・linux/arm64・windows/amd64・
+  darwin/arm64）ビルドと実機smokeも確認します
 - 変更の進め方（イシュー・PR・コミット規約・バージョン管理）は
   [CONTRIBUTING.ja.md](CONTRIBUTING.ja.md) を参照してください
 - 更新履歴は [CHANGELOG.md](CHANGELOG.md) です
