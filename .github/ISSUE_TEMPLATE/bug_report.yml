@@ -1,5 +1,5 @@
-name: Bug report / バグ報告
-description: Report a bug / バグを報告する（1イシュー1話題。小さい話題ごとに分けてください）
+name: バグ報告 / Bug report
+description: バグを報告する（1イシュー1話題。小さい話題ごとに分けてください） / Report a bug
 labels: [bug]
 body:
   - type: markdown
@@ -12,26 +12,26 @@ body:
   - type: textarea
     id: symptom
     attributes:
-      label: Symptom / 症状
-      description: What happened? / 何が起きたか
+      label: 症状 / Symptom
+      description: 何が起きたか / What happened?
     validations:
       required: true
   - type: textarea
     id: steps
     attributes:
-      label: Steps to reproduce / 再現手順
+      label: 再現手順 / Steps to reproduce
     validations:
       required: true
   - type: textarea
     id: expected
     attributes:
-      label: Expected behavior / 期待する動作
+      label: 期待する動作 / Expected behavior
     validations:
       required: true
   - type: input
     id: environment
     attributes:
-      label: Environment / 環境
-      description: Version (tag or commit), OS, runtime versions / バージョン（タグまたはコミット）、OS、実行環境
+      label: 環境 / Environment
+      description: バージョン（タグまたはコミット）、OS、実行環境 / Version (tag or commit), OS, runtime versions
     validations:
       required: true

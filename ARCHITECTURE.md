@@ -1,5 +1,7 @@
 # 🏗️ アーキテクチャ
 
+![SabaLang の流れ図：書く、確かめる、変換する、動かす](assets/sabalang-flow.jpg)
+
 SabaLang は、構文木と実行部を分け、Discord 依存を
 アダプタへ閉じ込める構成にしています。
 

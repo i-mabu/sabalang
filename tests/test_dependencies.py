@@ -32,9 +32,9 @@ class DependencyLockTest(unittest.TestCase):
     def test_lock_pins_python313_audioop(self) -> None:
         text = (ROOT / "requirements.lock.txt").read_text("utf-8")
         lock = check_dependencies.parse_lock(text)
-        self.assertEqual(lock.get("audioop-lts"), "0.3.0")
+        self.assertEqual(lock.get("audioop-lts"), "0.3.1")
         self.assertIn(
-            "audioop-lts==0.3.0; python_version >= '3.13'", text)
+            "audioop-lts==0.3.1; python_version >= '3.13'", text)
 
     # 💡 Windowsの文字コードでも日本語の案内が落ちないこと
     def test_output_reconfigured_to_utf8(self) -> None:

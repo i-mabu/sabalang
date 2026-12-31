@@ -18,6 +18,10 @@ updates:
     ignore:
       - dependency-name: "pynacl"
         versions: [">=1.6"]
+      # 💡 davey 0.2系はdiscord.py 2.7.1で鍵遷移が完了しない
+      # 💡 報告があるため0.1.7へ固定する（実接続で確認できるまで）
+      - dependency-name: "davey"
+        versions: [">=0.2"]
   # 💡 TypeScript実行系のnpm依存も同じ形で提案させる
   - package-ecosystem: npm
     directory: /runtimes/typescript
@@ -28,6 +32,12 @@ updates:
         update-types:
           - minor
           - patch
+    # 💡 @types/node 26系はdiscord.js側の型（utilの
+    # 💡 InspectOptionsStylized）が無くなり型検査が落ちるため、
+    # 💡 25系までに留める（2026-12-31実測）
+    ignore:
+      - dependency-name: "@types/node"
+        versions: [">=26"]
   # 💡 Rust実行系のCargo依存も同じ形で提案させる
   - package-ecosystem: cargo
     directory: /runtimes/rust/discord

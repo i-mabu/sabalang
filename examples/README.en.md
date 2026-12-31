@@ -1,6 +1,6 @@
 # 📌 Sample index
 
-[English](README.en.md) | [日本語](README.md)
+[日本語](README.md) | [English](README.en.md)
 
 An index for finding samples by purpose. Every file can be checked
 as-is with `saba check` and `saba test`. Samples with an expectation
@@ -8,7 +8,7 @@ file (`<name>.test.json`) also have their expected output verified
 by `saba test examples`. The Japanese index
 ([README.md](README.md)) is the reference; where the two differ,
 the Japanese index and the Japanese manual
-([../README.ja.md](../README.ja.md)) take precedence.
+([../README.md](../README.md)) take precedence.
 
 ## How to check
 
