@@ -3,8 +3,7 @@
 // 💡 GIF（全フレーム）・JPEG（ベースラインDCT）・WebP
 // 💡 （VP8Lロスレス、アニメーション含む）を読み書きし、
 // 💡 埋め込みビットマップフォントで文字も描く。
-// 💡 プログレッシブJPEG・ロッシーWebP（VP8）等は明示エラーに
-// 💡 する（Python版Pillow有り・Go版標準ライブラリとの差）
+// 💡 ロッシーWebP（VP8キーフレーム、ALPH付き含む）も復号する
 // 🔐 ファイルはBotフォルダ配下の相対パスだけ（safe_local_path）
 // 🔐 外部コマンドはbot宣言の許可リストだけをシェルなしで実行する
 
@@ -1748,11 +1747,12 @@ fn gif_encode(image: &RgbaImage) -> Vec<u8> {
     gif_encode_animated(&AnimatedImage::single(image.clone()))
 }
 
-// 📌 JPEG読み書き（ベースラインDCT自前コーデック）
-// 💡 復号はSOF0/SOF1（8bit・Huffman）の逐次DCTに対応し、
-// 💡 グレースケール・YCbCr・RGB・CMYK/YCCK、任意の標本化率、
-// 💡 リスタートマーカーを読む。プログレッシブ（SOF2）・算術符号・
-// 💡 ロスレス・12bitは明示エラーにする
+// 📌 JPEG読み書き（DCT自前コーデック）
+// 💡 復号はSOF0/SOF1（8bit・Huffman）の逐次DCTと、SOF2
+// 💡 （プログレッシブ、スペクトル選択・逐次近似の全スキャン）
+// 💡 に対応し、グレースケール・YCbCr・RGB・CMYK/YCCK、任意の
+// 💡 標本化率、リスタートマーカーを読む。算術符号・ロスレス・
+// 💡 階層型・12bitは明示エラーにする
 // 💡 符号化は品質90・4:2:0のベースラインで、alphaは落とす
 // 💡 （Python版のconvert("RGB")と同じ）
 
@@ -1945,6 +1945,25 @@ impl<'a> JpegBitReader<'a> {
         None
     }
 
+    // 💡 スキャン終端の次マーカー位置を返す
+    fn end_position(&self) -> usize {
+        if self.marker.is_some() {
+            return self.pos.saturating_sub(2);
+        }
+        // 💡 末尾の詰めビットを読み飛ばしてマーカーを探す
+        let mut at = self.pos;
+        while at + 1 < self.data.len() {
+            if self.data[at] == 0xff
+                && self.data[at + 1] != 0
+                && self.data[at + 1] != 0xff
+            {
+                return at;
+            }
+            at += 1;
+        }
+        self.data.len()
+    }
+
     // 💡 リスタート境界でマーカーを確かめてビット位置を捨てる
     fn restart(&mut self, expected: u8) -> Result<(), String> {
         self.bits = 0;
@@ -1982,6 +2001,9 @@ struct JpegComponent {
     sample_h: usize,
     plane_w: usize,
     plane: Vec<u8>,
+    // 💡 プログレッシブ・拡張逐次用（ジグザグ順の量子化係数）
+    blocks_x: usize,
+    coeffs: Vec<[i32; 64]>,
 }
 
 // 💡 逆DCTの余弦表
@@ -2038,7 +2060,7 @@ fn jpeg_idct_block(
             let value = (sum * 0.5 + 128.0).round();
             let px = block_x * 8 + x;
             let py = block_y * 8 + y;
-            if px < plane_w {
+            if px < plane_w && py * plane_w + px < plane.len() {
                 plane[py * plane_w + px] =
                     value.clamp(0.0, 255.0) as u8;
             }
@@ -2046,13 +2068,12 @@ fn jpeg_idct_block(
     }
 }
 
-// 💡 ブロック1つ分の係数を復号する
-#[allow(clippy::too_many_arguments)]
+// 💡 逐次DCTのブロック1つ分を復号する（係数はジグザグ順・
+// 💡 量子化前の値で返す）
 fn jpeg_decode_block(
     reader: &mut JpegBitReader,
     dc: &JpegHuff,
     ac: &JpegHuff,
-    quant: &[i32; 64],
     dc_pred: &mut i32,
     coeffs: &mut [i32; 64],
 ) -> Result<(), String> {
@@ -2073,7 +2094,7 @@ fn jpeg_decode_block(
         }
     };
     *dc_pred += diff;
-    coeffs[0] = *dc_pred * quant[0];
+    coeffs[0] = *dc_pred;
     let mut index = 1usize;
     while index < 64 {
         let run_size = reader.decode(ac).ok_or_else(bad)?;
@@ -2096,9 +2117,199 @@ fn jpeg_decode_block(
         } else {
             value
         };
-        coeffs[JPEG_ZIGZAG[index]] =
-            value * quant[JPEG_ZIGZAG[index]];
+        coeffs[index] = value;
         index += 1;
+    }
+    Ok(())
+}
+
+// 💡 プログレッシブDCスキャンのブロック1つ分（初回・精細化）
+fn jpeg_decode_dc_progressive(
+    reader: &mut JpegBitReader,
+    dc: &JpegHuff,
+    dc_pred: &mut i32,
+    coeffs: &mut [i32; 64],
+    ah: u32,
+    al: u32,
+) -> Result<(), String> {
+    let bad = || "JPEG ファイルが壊れています。".to_string();
+    if ah == 0 {
+        let size = reader.decode(dc).ok_or_else(bad)? as u32;
+        if size > 15 {
+            return Err(bad());
+        }
+        let diff = if size == 0 {
+            0
+        } else {
+            let value = reader.receive(size);
+            if value < (1 << (size - 1)) {
+                value - ((1 << size) - 1)
+            } else {
+                value
+            }
+        };
+        *dc_pred += diff;
+        coeffs[0] = *dc_pred << al;
+    } else if reader.bit() == 1 {
+        // 💡 精細化は対象ビットを立てる（2の補数でそのまま効く）
+        coeffs[0] |= 1 << al;
+    }
+    Ok(())
+}
+
+// 💡 プログレッシブAC初回スキャンのブロック1つ分
+// 💡 （EOBRUNはスキャン全体で引き継ぐ）
+#[allow(clippy::too_many_arguments)]
+fn jpeg_decode_ac_first(
+    reader: &mut JpegBitReader,
+    ac: &JpegHuff,
+    coeffs: &mut [i32; 64],
+    ss: usize,
+    se: usize,
+    al: u32,
+    eobrun: &mut usize,
+) -> Result<(), String> {
+    let bad = || "JPEG ファイルが壊れています。".to_string();
+    if *eobrun > 0 {
+        *eobrun -= 1;
+        return Ok(());
+    }
+    let mut index = ss;
+    while index <= se {
+        let run_size = reader.decode(ac).ok_or_else(bad)?;
+        let run = (run_size >> 4) as usize;
+        let size = run_size & 0x0f;
+        if size == 0 {
+            if run < 15 {
+                *eobrun = 1usize << run;
+                if run > 0 {
+                    *eobrun += reader.receive(run as u32) as usize;
+                }
+                *eobrun -= 1;
+                break;
+            }
+            index += 16;
+            continue;
+        }
+        if size > 15 {
+            return Err(bad());
+        }
+        // 💡 係数はAlビット落とした値の大きさカテゴリで届く
+        let value = reader.receive(size as u32);
+        let value = if value < (1 << (size - 1)) {
+            value - ((1 << size) - 1)
+        } else {
+            value
+        };
+        index += run;
+        if index > se {
+            return Err(bad());
+        }
+        coeffs[index] = value << al;
+        index += 1;
+    }
+    Ok(())
+}
+
+// 💡 既存係数1つへ精細化ビットを反映する
+fn jpeg_correct_coeff(
+    reader: &mut JpegBitReader,
+    coeff: &mut i32,
+    al: u32,
+) {
+    if *coeff != 0
+        && reader.bit() == 1
+        && *coeff & (1 << al) == 0
+    {
+        if *coeff > 0 {
+            *coeff += 1 << al;
+        } else {
+            *coeff -= 1 << al;
+        }
+    }
+}
+
+// 💡 プログレッシブAC精細化スキャンのブロック1つ分
+// 💡 （既存係数の補正ビットと新規係数を走査順に読む）
+#[allow(clippy::too_many_arguments)]
+fn jpeg_decode_ac_refine(
+    reader: &mut JpegBitReader,
+    ac: &JpegHuff,
+    coeffs: &mut [i32; 64],
+    ss: usize,
+    se: usize,
+    al: u32,
+    eobrun: &mut usize,
+) -> Result<(), String> {
+    let bad = || "JPEG ファイルが壊れています。".to_string();
+    if *eobrun > 0 {
+        *eobrun -= 1;
+        for coeff in coeffs.iter_mut().take(se + 1).skip(ss) {
+            jpeg_correct_coeff(reader, coeff, al);
+        }
+        return Ok(());
+    }
+    let mut index = ss;
+    while index <= se {
+        let run_size = reader.decode(ac).ok_or_else(bad)?;
+        let run = (run_size >> 4) as usize;
+        let size = run_size & 0x0f;
+        if size == 0 {
+            if run < 15 {
+                // 💡 EOBRUN開始。残りの既存係数はこの場で補正する
+                *eobrun = 1usize << run;
+                if run > 0 {
+                    *eobrun += reader.receive(run as u32) as usize;
+                }
+                for coeff in
+                    coeffs.iter_mut().take(se + 1).skip(index)
+                {
+                    jpeg_correct_coeff(reader, coeff, al);
+                }
+                *eobrun -= 1;
+                return Ok(());
+            }
+            // 💡 ZRL: ゼロ係数を16個飛ばす（既存係数は補正する）
+            let mut skip = 16usize;
+            while skip > 0 {
+                if index > se {
+                    return Err(bad());
+                }
+                if coeffs[index] != 0 {
+                    jpeg_correct_coeff(
+                        reader,
+                        &mut coeffs[index],
+                        al,
+                    );
+                } else {
+                    skip -= 1;
+                }
+                index += 1;
+            }
+            continue;
+        }
+        if size != 1 {
+            return Err(bad());
+        }
+        let sign = reader.bit();
+        let value = if sign == 1 { 1 << al } else { -(1 << al) };
+        // 💡 ゼロ係数をrun個飛ばした位置へ新規係数を置く
+        let mut skip = run;
+        loop {
+            if index > se {
+                return Err(bad());
+            }
+            if coeffs[index] != 0 {
+                jpeg_correct_coeff(reader, &mut coeffs[index], al);
+            } else if skip == 0 {
+                coeffs[index] = value;
+                index += 1;
+                break;
+            } else {
+                skip -= 1;
+            }
+            index += 1;
+        }
     }
     Ok(())
 }
@@ -2132,7 +2343,132 @@ fn jpeg_sample(
         + (at(x0, y1) * (1.0 - tx) + at(x1, y1) * tx) * ty
 }
 
-// 💡 JPEGをRGBAへ復号する（ベースラインDCT）
+// 💡 係数バッファから成分面を作る（逆量子化＋逆DCT）
+fn jpeg_finish_planes(
+    components: &mut [JpegComponent],
+    quant_tables: &[Option<[i32; 64]>; 4],
+) -> Result<(), String> {
+    let bad = || "JPEG ファイルが読めませんでした。".to_string();
+    let cos = jpeg_cos_table();
+    for component in components.iter_mut() {
+        if component.coeffs.is_empty() {
+            continue;
+        }
+        let quant = quant_tables
+            .get(component.quant)
+            .and_then(|t| t.as_ref())
+            .ok_or_else(bad)?;
+        let blocks_y = component.coeffs.len() / component.blocks_x;
+        for by in 0..blocks_y {
+            for bx in 0..component.blocks_x {
+                let raw =
+                    component.coeffs[by * component.blocks_x + bx];
+                let mut coeffs = [0i32; 64];
+                for (index, value) in raw.iter().enumerate() {
+                    coeffs[JPEG_ZIGZAG[index]] =
+                        value * quant[JPEG_ZIGZAG[index]];
+                }
+                let plane_w = component.plane_w;
+                jpeg_idct_block(
+                    &coeffs,
+                    &cos,
+                    &mut component.plane,
+                    plane_w,
+                    bx,
+                    by,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+// 💡 成分面を色変換してRGBAへ
+fn jpeg_render(
+    width: usize,
+    height: usize,
+    components: &[JpegComponent],
+    adobe_transform: Option<u8>,
+) -> Result<RgbaImage, String> {
+    let bad = || "JPEG ファイルが読めませんでした。".to_string();
+    let mut image = RgbaImage::filled(width, height, [0, 0, 0, 255]);
+    let ids: Vec<u8> = components.iter().map(|c| c.id).collect();
+    for y in 0..height {
+        for x in 0..width {
+            let sample = |index: usize| {
+                jpeg_sample(&components[index], x, y, width, height)
+            };
+            let clamp = |value: f64| {
+                value.round().clamp(0.0, 255.0) as u8
+            };
+            let pixel = match components.len() {
+                1 => {
+                    let gray = clamp(sample(0));
+                    [gray, gray, gray, 255]
+                }
+                3 => {
+                    let (a, b, c) = (sample(0), sample(1), sample(2));
+                    if adobe_transform == Some(0)
+                        || ids == [b'R', b'G', b'B']
+                    {
+                        [clamp(a), clamp(b), clamp(c), 255]
+                    } else {
+                        [
+                            clamp(a + 1.402 * (c - 128.0)),
+                            clamp(
+                                a - 0.34414 * (b - 128.0)
+                                    - 0.71414 * (c - 128.0),
+                            ),
+                            clamp(a + 1.772 * (b - 128.0)),
+                            255,
+                        ]
+                    }
+                }
+                4 => {
+                    let (a, b, c, k) =
+                        (sample(0), sample(1), sample(2), sample(3));
+                    if adobe_transform == Some(2) {
+                        // 💡 YCCK: YCbCrへ戻してからKを掛ける
+                        let r = a + 1.402 * (c - 128.0);
+                        let g = a - 0.34414 * (b - 128.0)
+                            - 0.71414 * (c - 128.0);
+                        let bl = a + 1.772 * (b - 128.0);
+                        [
+                            clamp(r * k / 255.0),
+                            clamp(g * k / 255.0),
+                            clamp(bl * k / 255.0),
+                            255,
+                        ]
+                    } else {
+                        // 💡 CMYK（Adobe形式は反転して格納）
+                        let (c, m, yv, k) =
+                            if adobe_transform == Some(0) {
+                                (
+                                    255.0 - a,
+                                    255.0 - b,
+                                    255.0 - c,
+                                    255.0 - k,
+                                )
+                            } else {
+                                (a, b, c, k)
+                            };
+                        [
+                            clamp((255.0 - c) * (255.0 - k) / 255.0),
+                            clamp((255.0 - m) * (255.0 - k) / 255.0),
+                            clamp((255.0 - yv) * (255.0 - k) / 255.0),
+                            255,
+                        ]
+                    }
+                }
+                _ => return Err(bad()),
+            };
+            image.set(x as i64, y as i64, pixel);
+        }
+    }
+    Ok(image)
+}
+
+// 💡 JPEGをRGBAへ復号する（逐次・プログレッシブ両対応）
 fn jpeg_decode(data: &[u8]) -> Result<RgbaImage, String> {
     let bad = || "JPEG ファイルが読めませんでした。".to_string();
     if !data.starts_with(&[0xff, 0xd8]) {
@@ -2145,12 +2481,18 @@ fn jpeg_decode(data: &[u8]) -> Result<RgbaImage, String> {
         [None, None, None, None];
     let mut restart_interval = 0usize;
     let mut adobe_transform: Option<u8> = None;
-    let mut frame: Option<(usize, usize, Vec<JpegComponent>)> =
+    // 💡 (幅, 高さ, 成分, プログレッシブかどうか)
+    let mut frame: Option<(usize, usize, Vec<JpegComponent>, bool)> =
         None;
+    let mut scanned = false;
     let mut pos = 2usize;
     loop {
         // 💡 マーカーを探す（詰め物のFFは読み飛ばす）
         if pos + 1 >= data.len() || data[pos] != 0xff {
+            // 💡 スキャン済みならEOI欠落でも描画する
+            if scanned {
+                break;
+            }
             return Err(bad());
         }
         let mut marker = data[pos + 1];
@@ -2163,12 +2505,14 @@ fn jpeg_decode(data: &[u8]) -> Result<RgbaImage, String> {
         }
         pos += 2;
         match marker {
-            0xd9 => return Err(bad()),
+            0xd9 => break,
             0x01 | 0xd0..=0xd8 => continue,
             0xda => {
                 // 💡 SOS: スキャン開始。ここからエントロピー列を読む
-                let (width, height, mut components) =
-                    frame.take().ok_or_else(bad)?;
+                let (width, height, components, progressive) =
+                    frame.as_mut().ok_or_else(bad)?;
+                let (width, height, progressive) =
+                    (*width, *height, *progressive);
                 let length = u16::from_be_bytes([
                     *data.get(pos).ok_or_else(bad)?,
                     *data.get(pos + 1).ok_or_else(bad)?,
@@ -2194,6 +2538,7 @@ fn jpeg_decode(data: &[u8]) -> Result<RgbaImage, String> {
                         .ok_or_else(bad)?;
                     component.dc_table = (tables >> 4) as usize;
                     component.ac_table = (tables & 0x0f) as usize;
+                    component.dc_pred = 0;
                     scan.push(
                         components
                             .iter()
@@ -2202,7 +2547,22 @@ fn jpeg_decode(data: &[u8]) -> Result<RgbaImage, String> {
                     );
                 }
                 let tail = &header[1 + scan_count * 2..];
-                if tail[0] != 0 || tail[1] != 63 || tail[2] != 0 {
+                let (ss, se) = (tail[0] as usize, tail[1] as usize);
+                let (ah, al) =
+                    ((tail[2] >> 4) as u32, (tail[2] & 0x0f) as u32);
+                if progressive {
+                    // 💡 DCは複数成分可、ACは単一成分のみ
+                    if ss == 0 {
+                        if se != 0 {
+                            return Err(bad());
+                        }
+                    } else if scan.len() != 1 || ss > se || se > 63 {
+                        return Err(bad());
+                    }
+                    if ah > 13 || al > 13 {
+                        return Err(bad());
+                    }
+                } else if ss != 0 || se != 63 || ah != 0 || al != 0 {
                     return Err(
                         "このJPEGは加工できません\
                          （逐次DCT以外）。PNG・GIF・BMPへ変換するか、\
@@ -2210,7 +2570,6 @@ fn jpeg_decode(data: &[u8]) -> Result<RgbaImage, String> {
                             .to_string(),
                     );
                 }
-                let cos = jpeg_cos_table();
                 let mut reader =
                     JpegBitReader::new(data, pos + length);
                 let h_max = components
@@ -2229,10 +2588,8 @@ fn jpeg_decode(data: &[u8]) -> Result<RgbaImage, String> {
                 if scan.len() == 1 {
                     let index = scan[0];
                     let component = &components[index];
-                    let blocks_x =
-                        component.sample_w.div_ceil(8);
-                    let blocks_y =
-                        component.sample_h.div_ceil(8);
+                    let blocks_x = component.sample_w.div_ceil(8);
+                    let blocks_y = component.sample_h.div_ceil(8);
                     for by in 0..blocks_y {
                         for bx in 0..blocks_x {
                             units.push(vec![(index, bx, by)]);
@@ -2260,7 +2617,8 @@ fn jpeg_decode(data: &[u8]) -> Result<RgbaImage, String> {
                         }
                     }
                 }
-                let mut coeffs = [0i32; 64];
+                let cos = jpeg_cos_table();
+                let mut eobrun = 0usize;
                 for (unit_index, unit) in units.iter().enumerate() {
                     if restart_interval > 0
                         && unit_index > 0
@@ -2270,6 +2628,7 @@ fn jpeg_decode(data: &[u8]) -> Result<RgbaImage, String> {
                             + ((unit_index / restart_interval - 1)
                                 % 8) as u8;
                         reader.restart(expected)?;
+                        eobrun = 0;
                         for component in components.iter_mut() {
                             component.dc_pred = 0;
                         }
@@ -2283,162 +2642,88 @@ fn jpeg_decode(data: &[u8]) -> Result<RgbaImage, String> {
                                 component.quant,
                             )
                         };
+                        // 💡 プログレッシブではDC/AC片方だけの
+                        // 💡 スキャンがあり、不要な表は未定義でもよい
+                        let empty = JpegHuff::new([0; 16], Vec::new());
                         let dc = dc_tables
                             .get(dc_index)
                             .and_then(|t| t.as_ref())
-                            .ok_or_else(bad)?;
+                            .unwrap_or(&empty);
                         let ac = ac_tables
                             .get(ac_index)
                             .and_then(|t| t.as_ref())
-                            .ok_or_else(bad)?;
-                        let quant = quant_tables
-                            .get(quant_index)
-                            .and_then(|t| t.as_ref())
-                            .ok_or_else(bad)?;
+                            .unwrap_or(&empty);
                         let component = &mut components[index];
-                        jpeg_decode_block(
-                            &mut reader,
-                            dc,
-                            ac,
-                            quant,
-                            &mut component.dc_pred,
-                            &mut coeffs,
-                        )?;
-                        let plane_w = component.plane_w;
-                        jpeg_idct_block(
-                            &coeffs,
-                            &cos,
-                            &mut component.plane,
-                            plane_w,
-                            bx,
-                            by,
-                        );
+                        if component.coeffs.is_empty() {
+                            // 💡 ベースラインは直接成分面へ書く
+                            let quant = quant_tables
+                                .get(quant_index)
+                                .and_then(|t| t.as_ref())
+                                .ok_or_else(bad)?;
+                            let mut raw = [0i32; 64];
+                            jpeg_decode_block(
+                                &mut reader,
+                                dc,
+                                ac,
+                                &mut component.dc_pred,
+                                &mut raw,
+                            )?;
+                            let mut coeffs = [0i32; 64];
+                            for (at, value) in
+                                raw.iter().enumerate()
+                            {
+                                coeffs[JPEG_ZIGZAG[at]] = value
+                                    * quant[JPEG_ZIGZAG[at]];
+                            }
+                            let plane_w = component.plane_w;
+                            jpeg_idct_block(
+                                &coeffs,
+                                &cos,
+                                &mut component.plane,
+                                plane_w,
+                                bx,
+                                by,
+                            );
+                        } else {
+                            // 💡 係数バッファへ溜めて全スキャン後に描く
+                            let at = by * component.blocks_x + bx;
+                            let block = component
+                                .coeffs
+                                .get_mut(at)
+                                .ok_or_else(bad)?;
+                            if !progressive {
+                                jpeg_decode_block(
+                                    &mut reader,
+                                    dc,
+                                    ac,
+                                    &mut component.dc_pred,
+                                    block,
+                                )?;
+                            } else if ss == 0 {
+                                jpeg_decode_dc_progressive(
+                                    &mut reader,
+                                    dc,
+                                    &mut component.dc_pred,
+                                    block,
+                                    ah,
+                                    al,
+                                )?;
+                            } else if ah == 0 {
+                                jpeg_decode_ac_first(
+                                    &mut reader, ac, block, ss,
+                                    se, al, &mut eobrun,
+                                )?;
+                            } else {
+                                jpeg_decode_ac_refine(
+                                    &mut reader, ac, block, ss,
+                                    se, al, &mut eobrun,
+                                )?;
+                            }
+                        }
                     }
                 }
-                if let Some(marker) = reader.marker {
-                    if marker != 0xd9 && !(0xd0..=0xd7).contains(&marker)
-                    {
-                        return Err(bad());
-                    }
-                }
-                // 💡 色変換してRGBAへ
-                let mut image = RgbaImage::filled(
-                    width,
-                    height,
-                    [0, 0, 0, 255],
-                );
-                let ids: Vec<u8> =
-                    components.iter().map(|c| c.id).collect();
-                for y in 0..height {
-                    for x in 0..width {
-                        let sample = |index: usize| {
-                            jpeg_sample(
-                                &components[index],
-                                x,
-                                y,
-                                width,
-                                height,
-                            )
-                        };
-                        let clamp = |value: f64| {
-                            value.round().clamp(0.0, 255.0) as u8
-                        };
-                        let pixel = match components.len() {
-                            1 => {
-                                let gray = clamp(sample(0));
-                                [gray, gray, gray, 255]
-                            }
-                            3 => {
-                                let (a, b, c) =
-                                    (sample(0), sample(1), sample(2));
-                                if adobe_transform == Some(0)
-                                    || ids == [b'R', b'G', b'B']
-                                {
-                                    [
-                                        clamp(a),
-                                        clamp(b),
-                                        clamp(c),
-                                        255,
-                                    ]
-                                } else {
-                                    [
-                                        clamp(
-                                            a + 1.402 * (c - 128.0),
-                                        ),
-                                        clamp(
-                                            a - 0.34414 * (b - 128.0)
-                                                - 0.71414
-                                                    * (c - 128.0),
-                                        ),
-                                        clamp(
-                                            a + 1.772 * (b - 128.0),
-                                        ),
-                                        255,
-                                    ]
-                                }
-                            }
-                            4 => {
-                                let (a, b, c, k) = (
-                                    sample(0),
-                                    sample(1),
-                                    sample(2),
-                                    sample(3),
-                                );
-                                if adobe_transform == Some(2) {
-                                    // 💡 YCCK: YCbCrへ戻してからKを掛ける
-                                    let r = a + 1.402 * (c - 128.0);
-                                    let g = a
-                                        - 0.34414 * (b - 128.0)
-                                        - 0.71414 * (c - 128.0);
-                                    let bl =
-                                        a + 1.772 * (b - 128.0);
-                                    [
-                                        clamp(r * k / 255.0),
-                                        clamp(g * k / 255.0),
-                                        clamp(bl * k / 255.0),
-                                        255,
-                                    ]
-                                } else {
-                                    // 💡 CMYK（Adobe形式は反転して格納）
-                                    let (c, m, yv, k) =
-                                        if adobe_transform
-                                            == Some(0)
-                                        {
-                                            (
-                                                255.0 - a,
-                                                255.0 - b,
-                                                255.0 - c,
-                                                255.0 - k,
-                                            )
-                                        } else {
-                                            (a, b, c, k)
-                                        };
-                                    [
-                                        clamp(
-                                            (255.0 - c)
-                                                * (255.0 - k)
-                                                / 255.0,
-                                        ),
-                                        clamp(
-                                            (255.0 - m)
-                                                * (255.0 - k)
-                                                / 255.0,
-                                        ),
-                                        clamp(
-                                            (255.0 - yv)
-                                                * (255.0 - k)
-                                                / 255.0,
-                                        ),
-                                        255,
-                                    ]
-                                }
-                            }
-                            _ => return Err(bad()),
-                        };
-                        image.set(x as i64, y as i64, pixel);
-                    }
-                }
-                return Ok(image);
+                scanned = true;
+                pos = reader.end_position();
             }
             _ => {
                 let length = u16::from_be_bytes([
@@ -2547,8 +2832,8 @@ fn jpeg_decode(data: &[u8]) -> Result<RgbaImage, String> {
                             adobe_transform = Some(body[11]);
                         }
                     }
-                    0xc0 | 0xc1 => {
-                        // 💡 SOF0/SOF1（ベースライン/拡張逐次・Huffman）
+                    0xc0 | 0xc1 | 0xc2 => {
+                        // 💡 SOF0/SOF1/SOF2（逐次・プログレッシブ）
                         if body.len() < 6 {
                             return Err(bad());
                         }
@@ -2599,6 +2884,9 @@ fn jpeg_decode(data: &[u8]) -> Result<RgbaImage, String> {
                             raw.iter().map(|c| c.1).max().unwrap();
                         let v_max =
                             raw.iter().map(|c| c.2).max().unwrap();
+                        let progressive = marker == 0xc2;
+                        // 💡 拡張逐次・プログレッシブは係数を保持する
+                        let keep_coeffs = marker != 0xc0;
                         let components = raw
                             .into_iter()
                             .map(|(id, h, v, quant)| {
@@ -2610,6 +2898,20 @@ fn jpeg_decode(data: &[u8]) -> Result<RgbaImage, String> {
                                     sample_w.div_ceil(8) * 8;
                                 let plane_h =
                                     sample_h.div_ceil(8) * 8;
+                                // 💡 MCU詰め分まで係数置き場を取る
+                                let blocks_x = sample_w
+                                    .div_ceil(8)
+                                    .max(
+                                        width.div_ceil(h_max * 8)
+                                            * h,
+                                    );
+                                let blocks_y = sample_h
+                                    .div_ceil(8)
+                                    .max(
+                                        height
+                                            .div_ceil(v_max * 8)
+                                            * v,
+                                    );
                                 JpegComponent {
                                     id,
                                     h,
@@ -2625,26 +2927,32 @@ fn jpeg_decode(data: &[u8]) -> Result<RgbaImage, String> {
                                         0;
                                         plane_w * plane_h
                                     ],
+                                    blocks_x,
+                                    coeffs: if keep_coeffs {
+                                        vec![
+                                            [0; 64];
+                                            blocks_x * blocks_y
+                                        ]
+                                    } else {
+                                        Vec::new()
+                                    },
                                 }
                             })
                             .collect();
-                        frame = Some((width, height, components));
-                    }
-                    0xc2 => {
-                        return Err(
-                            "プログレッシブJPEGは加工できません。\
-                             PNG・GIF・BMPへ変換するか、Python版\
-                             （Pillow）を使ってください。"
-                                .to_string(),
-                        );
+                        frame = Some((
+                            width,
+                            height,
+                            components,
+                            progressive,
+                        ));
                     }
                     0xc3 | 0xc5 | 0xc6 | 0xc7 | 0xc9 | 0xca | 0xcb
                     | 0xcd | 0xce | 0xcf => {
                         return Err(
                             "このJPEGは加工できません\
-                             （ロスレス・算術符号等）。PNG・GIF・BMPへ\
-                             変換するか、Python版（Pillow）を\
-                             使ってください。"
+                             （ロスレス・算術符号・階層型等）。\
+                             PNG・GIF・BMPへ変換するか、Python版\
+                             （Pillow）を使ってください。"
                                 .to_string(),
                         );
                     }
@@ -2654,6 +2962,13 @@ fn jpeg_decode(data: &[u8]) -> Result<RgbaImage, String> {
             }
         }
     }
+    if !scanned {
+        return Err(bad());
+    }
+    let (width, height, mut components, _) =
+        frame.take().ok_or_else(bad)?;
+    jpeg_finish_planes(&mut components, &quant_tables)?;
+    jpeg_render(width, height, &components, adobe_transform)
 }
 
 // 💡 符号化用の量子化表（JPEG Annex Kの標準表）
@@ -3569,6 +3884,17 @@ fn vp8l_decode(data: &[u8]) -> Result<RgbaImage, String> {
         return Err(bad());
     }
     media_check_dims(width, height)?;
+    vp8l_decode_body(&mut reader, width, height)
+}
+
+// 💡 VP8L本体（変換＋エントロピー）を復号する
+// 💡 ALPHの圧縮alphaは署名・寸法なしでここから始まる
+fn vp8l_decode_body(
+    reader: &mut Vp8lReader,
+    width: usize,
+    height: usize,
+) -> Result<RgbaImage, String> {
+    let bad = || "WebP ファイルが読めませんでした。".to_string();
     // 💡 変換の並びを読む（各種類は1回まで）
     let mut transforms: Vec<Vp8lTransform> = Vec::new();
     let mut seen = [false; 4];
@@ -3585,7 +3911,7 @@ fn vp8l_decode(data: &[u8]) -> Result<RgbaImage, String> {
                 let tiles_w = vp8l_subsample(current_w, bits);
                 let tiles_h = vp8l_subsample(height, bits);
                 let tiles = vp8l_decode_entropy(
-                    &mut reader, tiles_w, tiles_h, false,
+                    reader, tiles_w, tiles_h, false,
                 )?;
                 transforms.push(if kind == 0 {
                     Vp8lTransform::Predictor {
@@ -3605,7 +3931,7 @@ fn vp8l_decode(data: &[u8]) -> Result<RgbaImage, String> {
             _ => {
                 let palette_size = reader.read(8)? as usize + 1;
                 let raw = vp8l_decode_entropy(
-                    &mut reader,
+                    reader,
                     palette_size,
                     1,
                     false,
@@ -3632,7 +3958,7 @@ fn vp8l_decode(data: &[u8]) -> Result<RgbaImage, String> {
         }
     }
     let mut pixels = vp8l_decode_entropy(
-        &mut reader,
+        reader,
         current_w,
         height,
         true,
@@ -3767,6 +4093,1726 @@ fn vp8l_decode(data: &[u8]) -> Result<RgbaImage, String> {
     Ok(image)
 }
 
+// 📌 VP8（ロッシーWebP）復号
+// 💡 RFC 6386のキーフレーム復号を自前実装する（WebPのVP8は
+// 💡 常にキーフレーム）。確率表は同RFC 11.5/13.4/13.5/14.1の
+// 💡 定数。ループフィルタも同RFC §15どおり適用する。色差の
+// 💡 拡大は双線形のため、Pillow（libwebp）と画素が少し違う
+// 💡 場合がある
+
+// 💡 係数トークン確率の初期値 [種別][バンド][文脈][節]
+const VP8_COEF_PROBS: [[[[u8; 11]; 3]; 8]; 4] = [
+    [
+        [[128; 11], [128; 11], [128; 11]],
+        [
+            [253, 136, 254, 255, 228, 219, 128, 128, 128, 128, 128],
+            [189, 129, 242, 255, 227, 213, 255, 219, 128, 128, 128],
+            [106, 126, 227, 252, 214, 209, 255, 255, 128, 128, 128],
+        ],
+        [
+            [1, 98, 248, 255, 236, 226, 255, 255, 128, 128, 128],
+            [181, 133, 238, 254, 221, 234, 255, 154, 128, 128, 128],
+            [78, 134, 202, 247, 198, 180, 255, 219, 128, 128, 128],
+        ],
+        [
+            [1, 185, 249, 255, 243, 255, 128, 128, 128, 128, 128],
+            [184, 150, 247, 255, 236, 224, 128, 128, 128, 128, 128],
+            [77, 110, 216, 255, 236, 230, 128, 128, 128, 128, 128],
+        ],
+        [
+            [1, 101, 251, 255, 241, 255, 128, 128, 128, 128, 128],
+            [170, 139, 241, 252, 236, 209, 255, 255, 128, 128, 128],
+            [37, 116, 196, 243, 228, 255, 255, 255, 128, 128, 128],
+        ],
+        [
+            [1, 204, 254, 255, 245, 255, 128, 128, 128, 128, 128],
+            [207, 160, 250, 255, 238, 128, 128, 128, 128, 128, 128],
+            [102, 103, 231, 255, 211, 171, 128, 128, 128, 128, 128],
+        ],
+        [
+            [1, 152, 252, 255, 240, 255, 128, 128, 128, 128, 128],
+            [177, 135, 243, 255, 234, 225, 128, 128, 128, 128, 128],
+            [80, 129, 211, 255, 194, 224, 128, 128, 128, 128, 128],
+        ],
+        [
+            [1, 1, 255, 128, 128, 128, 128, 128, 128, 128, 128],
+            [246, 1, 255, 128, 128, 128, 128, 128, 128, 128, 128],
+            [255, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128],
+        ],
+    ],
+    [
+        [
+            [198, 35, 237, 223, 193, 187, 162, 160, 145, 155, 62],
+            [131, 45, 198, 221, 172, 176, 220, 157, 252, 221, 1],
+            [68, 47, 146, 208, 149, 167, 221, 162, 255, 223, 128],
+        ],
+        [
+            [1, 149, 241, 255, 221, 224, 255, 255, 128, 128, 128],
+            [184, 141, 234, 253, 222, 220, 255, 199, 128, 128, 128],
+            [81, 99, 181, 242, 176, 190, 249, 202, 255, 255, 128],
+        ],
+        [
+            [1, 129, 232, 253, 214, 197, 242, 196, 255, 255, 128],
+            [99, 121, 210, 250, 201, 198, 255, 202, 128, 128, 128],
+            [23, 91, 163, 242, 170, 187, 247, 210, 255, 255, 128],
+        ],
+        [
+            [1, 200, 246, 255, 234, 255, 128, 128, 128, 128, 128],
+            [109, 178, 241, 255, 231, 245, 255, 255, 128, 128, 128],
+            [44, 130, 201, 253, 205, 192, 255, 255, 128, 128, 128],
+        ],
+        [
+            [1, 132, 239, 251, 219, 209, 255, 165, 128, 128, 128],
+            [94, 136, 225, 251, 218, 190, 255, 255, 128, 128, 128],
+            [22, 100, 174, 245, 186, 161, 255, 199, 128, 128, 128],
+        ],
+        [
+            [1, 182, 249, 255, 232, 235, 128, 128, 128, 128, 128],
+            [124, 143, 241, 255, 227, 234, 128, 128, 128, 128, 128],
+            [35, 77, 181, 251, 193, 211, 255, 205, 128, 128, 128],
+        ],
+        [
+            [1, 157, 247, 255, 236, 231, 255, 255, 128, 128, 128],
+            [121, 141, 235, 255, 225, 227, 255, 255, 128, 128, 128],
+            [45, 99, 188, 251, 195, 217, 255, 224, 128, 128, 128],
+        ],
+        [
+            [1, 1, 251, 255, 213, 255, 128, 128, 128, 128, 128],
+            [203, 1, 248, 255, 255, 128, 128, 128, 128, 128, 128],
+            [137, 1, 177, 255, 224, 255, 128, 128, 128, 128, 128],
+        ],
+    ],
+    [
+        [
+            [253, 9, 248, 251, 207, 208, 255, 192, 128, 128, 128],
+            [175, 13, 224, 243, 193, 185, 249, 198, 255, 255, 128],
+            [73, 17, 171, 221, 161, 179, 236, 167, 255, 234, 128],
+        ],
+        [
+            [1, 95, 247, 253, 212, 183, 255, 255, 128, 128, 128],
+            [239, 90, 244, 250, 211, 209, 255, 255, 128, 128, 128],
+            [155, 77, 195, 248, 188, 195, 255, 255, 128, 128, 128],
+        ],
+        [
+            [1, 24, 239, 251, 218, 219, 255, 205, 128, 128, 128],
+            [201, 51, 219, 255, 196, 186, 128, 128, 128, 128, 128],
+            [69, 46, 190, 239, 201, 218, 255, 228, 128, 128, 128],
+        ],
+        [
+            [1, 191, 251, 255, 255, 128, 128, 128, 128, 128, 128],
+            [223, 165, 249, 255, 213, 255, 128, 128, 128, 128, 128],
+            [141, 124, 248, 255, 255, 128, 128, 128, 128, 128, 128],
+        ],
+        [
+            [1, 16, 248, 255, 255, 128, 128, 128, 128, 128, 128],
+            [190, 36, 230, 255, 236, 255, 128, 128, 128, 128, 128],
+            [149, 1, 255, 128, 128, 128, 128, 128, 128, 128, 128],
+        ],
+        [
+            [1, 226, 255, 128, 128, 128, 128, 128, 128, 128, 128],
+            [247, 192, 255, 128, 128, 128, 128, 128, 128, 128, 128],
+            [240, 128, 255, 128, 128, 128, 128, 128, 128, 128, 128],
+        ],
+        [
+            [1, 134, 252, 255, 255, 128, 128, 128, 128, 128, 128],
+            [213, 62, 250, 255, 255, 128, 128, 128, 128, 128, 128],
+            [55, 93, 255, 128, 128, 128, 128, 128, 128, 128, 128],
+        ],
+        [[128; 11], [128; 11], [128; 11]],
+    ],
+    [
+        [
+            [202, 24, 213, 235, 186, 191, 220, 160, 240, 175, 255],
+            [126, 38, 182, 232, 169, 184, 228, 174, 255, 187, 128],
+            [61, 46, 138, 219, 151, 178, 240, 170, 255, 216, 128],
+        ],
+        [
+            [1, 112, 230, 250, 199, 191, 247, 159, 255, 255, 128],
+            [166, 109, 228, 252, 211, 215, 255, 174, 128, 128, 128],
+            [39, 77, 162, 232, 172, 180, 245, 178, 255, 255, 128],
+        ],
+        [
+            [1, 52, 220, 246, 198, 199, 249, 220, 255, 255, 128],
+            [124, 74, 191, 243, 183, 193, 250, 221, 255, 255, 128],
+            [24, 71, 130, 219, 154, 170, 243, 182, 255, 255, 128],
+        ],
+        [
+            [1, 182, 225, 249, 219, 240, 255, 224, 128, 128, 128],
+            [149, 150, 226, 252, 216, 205, 255, 171, 128, 128, 128],
+            [28, 108, 170, 242, 183, 194, 254, 223, 255, 255, 128],
+        ],
+        [
+            [1, 81, 230, 252, 204, 203, 255, 192, 128, 128, 128],
+            [123, 102, 209, 247, 188, 196, 255, 233, 128, 128, 128],
+            [20, 95, 153, 243, 164, 173, 255, 203, 128, 128, 128],
+        ],
+        [
+            [1, 222, 248, 255, 216, 213, 128, 128, 128, 128, 128],
+            [168, 175, 246, 252, 235, 205, 255, 255, 128, 128, 128],
+            [47, 116, 215, 255, 211, 212, 255, 255, 128, 128, 128],
+        ],
+        [
+            [1, 121, 236, 253, 212, 214, 255, 255, 128, 128, 128],
+            [141, 84, 213, 252, 201, 202, 255, 219, 128, 128, 128],
+            [42, 80, 160, 240, 162, 185, 255, 205, 128, 128, 128],
+        ],
+        [
+            [1, 1, 255, 128, 128, 128, 128, 128, 128, 128, 128],
+            [244, 1, 255, 128, 128, 128, 128, 128, 128, 128, 128],
+            [238, 1, 255, 128, 128, 128, 128, 128, 128, 128, 128],
+        ],
+    ],
+];
+
+// 💡 係数トークン確率の更新フラグ確率（255は実質更新なし）
+const VP8_COEF_UPDATE: [[[[u8; 11]; 3]; 8]; 4] = [
+    [
+        [[255; 11], [255; 11], [255; 11]],
+        [
+            [176, 246, 255, 255, 255, 255, 255, 255, 255, 255, 255],
+            [223, 241, 252, 255, 255, 255, 255, 255, 255, 255, 255],
+            [249, 253, 253, 255, 255, 255, 255, 255, 255, 255, 255],
+        ],
+        [
+            [255, 244, 252, 255, 255, 255, 255, 255, 255, 255, 255],
+            [234, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255],
+            [253, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255],
+        ],
+        [
+            [255, 246, 254, 255, 255, 255, 255, 255, 255, 255, 255],
+            [239, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255],
+            [254, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255],
+        ],
+        [
+            [255, 248, 254, 255, 255, 255, 255, 255, 255, 255, 255],
+            [251, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255],
+            [255; 11],
+        ],
+        [
+            [255, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255],
+            [251, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255],
+            [254, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255],
+        ],
+        [
+            [255, 254, 253, 255, 254, 255, 255, 255, 255, 255, 255],
+            [250, 255, 254, 255, 254, 255, 255, 255, 255, 255, 255],
+            [254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255],
+        ],
+        [[255; 11], [255; 11], [255; 11]],
+    ],
+    [
+        [
+            [217, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255],
+            [225, 252, 241, 253, 255, 255, 254, 255, 255, 255, 255],
+            [234, 250, 241, 250, 253, 255, 253, 254, 255, 255, 255],
+        ],
+        [
+            [255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255],
+            [223, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255],
+            [238, 253, 254, 254, 255, 255, 255, 255, 255, 255, 255],
+        ],
+        [
+            [255, 248, 254, 255, 255, 255, 255, 255, 255, 255, 255],
+            [249, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255],
+            [255; 11],
+        ],
+        [
+            [255, 253, 255, 255, 255, 255, 255, 255, 255, 255, 255],
+            [247, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255],
+            [255; 11],
+        ],
+        [
+            [255, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255],
+            [252, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255],
+            [255; 11],
+        ],
+        [
+            [255, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255],
+            [253, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255],
+            [255; 11],
+        ],
+        [
+            [255, 254, 253, 255, 255, 255, 255, 255, 255, 255, 255],
+            [250, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255],
+            [254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255],
+        ],
+        [[255; 11], [255; 11], [255; 11]],
+    ],
+    [
+        [
+            [186, 251, 250, 255, 255, 255, 255, 255, 255, 255, 255],
+            [234, 251, 244, 254, 255, 255, 255, 255, 255, 255, 255],
+            [251, 251, 243, 253, 254, 255, 254, 255, 255, 255, 255],
+        ],
+        [
+            [255, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255],
+            [236, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255],
+            [251, 253, 253, 254, 254, 255, 255, 255, 255, 255, 255],
+        ],
+        [
+            [255, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255],
+            [254, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255],
+            [255; 11],
+        ],
+        [
+            [255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255],
+            [254, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255],
+            [254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255],
+        ],
+        [
+            [255; 11],
+            [254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255],
+            [255; 11],
+        ],
+        [[255; 11], [255; 11], [255; 11]],
+        [[255; 11], [255; 11], [255; 11]],
+        [[255; 11], [255; 11], [255; 11]],
+    ],
+    [
+        [
+            [248, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255],
+            [250, 254, 252, 254, 255, 255, 255, 255, 255, 255, 255],
+            [248, 254, 249, 253, 255, 255, 255, 255, 255, 255, 255],
+        ],
+        [
+            [255, 253, 253, 255, 255, 255, 255, 255, 255, 255, 255],
+            [246, 253, 253, 255, 255, 255, 255, 255, 255, 255, 255],
+            [252, 254, 251, 254, 254, 255, 255, 255, 255, 255, 255],
+        ],
+        [
+            [255, 254, 252, 255, 255, 255, 255, 255, 255, 255, 255],
+            [248, 254, 253, 255, 255, 255, 255, 255, 255, 255, 255],
+            [253, 255, 254, 254, 255, 255, 255, 255, 255, 255, 255],
+        ],
+        [
+            [255, 251, 254, 255, 255, 255, 255, 255, 255, 255, 255],
+            [245, 251, 254, 255, 255, 255, 255, 255, 255, 255, 255],
+            [253, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255],
+        ],
+        [
+            [255, 251, 253, 255, 255, 255, 255, 255, 255, 255, 255],
+            [252, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255],
+            [255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255],
+        ],
+        [
+            [255, 252, 255, 255, 255, 255, 255, 255, 255, 255, 255],
+            [249, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255],
+            [255, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255],
+        ],
+        [
+            [255, 255, 253, 255, 255, 255, 255, 255, 255, 255, 255],
+            [250, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255],
+            [255; 11],
+        ],
+        [
+            [255; 11],
+            [254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255],
+            [255; 11],
+        ],
+    ],
+];
+
+// 💡 キーフレームのサブブロックモード確率 [上][左][節]
+const VP8_BMODE_PROBS: [[[u8; 9]; 10]; 10] = [
+    [
+        [231, 120, 48, 89, 115, 113, 120, 152, 112],
+        [152, 179, 64, 126, 170, 118, 46, 70, 95],
+        [175, 69, 143, 80, 85, 82, 72, 155, 103],
+        [56, 58, 10, 171, 218, 189, 17, 13, 152],
+        [144, 71, 10, 38, 171, 213, 144, 34, 26],
+        [114, 26, 17, 163, 44, 195, 21, 10, 173],
+        [121, 24, 80, 195, 26, 62, 44, 64, 85],
+        [170, 46, 55, 19, 136, 160, 33, 206, 71],
+        [63, 20, 8, 114, 114, 208, 12, 9, 226],
+        [81, 40, 11, 96, 182, 84, 29, 16, 36],
+    ],
+    [
+        [134, 183, 89, 137, 98, 101, 106, 165, 148],
+        [72, 187, 100, 130, 157, 111, 32, 75, 80],
+        [66, 102, 167, 99, 74, 62, 40, 234, 128],
+        [41, 53, 9, 178, 241, 141, 26, 8, 107],
+        [104, 79, 12, 27, 217, 255, 87, 17, 7],
+        [74, 43, 26, 146, 73, 166, 49, 23, 157],
+        [65, 38, 105, 160, 51, 52, 31, 115, 128],
+        [87, 68, 71, 44, 114, 51, 15, 186, 23],
+        [47, 41, 14, 110, 182, 183, 21, 17, 194],
+        [66, 45, 25, 102, 197, 189, 23, 18, 22],
+    ],
+    [
+        [88, 88, 147, 150, 42, 46, 45, 196, 205],
+        [43, 97, 183, 117, 85, 38, 35, 179, 61],
+        [39, 53, 200, 87, 26, 21, 43, 232, 171],
+        [56, 34, 51, 104, 114, 102, 29, 93, 77],
+        [107, 54, 32, 26, 51, 1, 81, 43, 31],
+        [39, 28, 85, 171, 58, 165, 90, 98, 64],
+        [34, 22, 116, 206, 23, 34, 43, 166, 73],
+        [68, 25, 106, 22, 64, 171, 36, 225, 114],
+        [34, 19, 21, 102, 132, 188, 16, 76, 124],
+        [62, 18, 78, 95, 85, 57, 50, 48, 51],
+    ],
+    [
+        [193, 101, 35, 159, 215, 111, 89, 46, 111],
+        [60, 148, 31, 172, 219, 228, 21, 18, 111],
+        [112, 113, 77, 85, 179, 255, 38, 120, 114],
+        [40, 42, 1, 196, 245, 209, 10, 25, 109],
+        [100, 80, 8, 43, 154, 1, 51, 26, 71],
+        [88, 43, 29, 140, 166, 213, 37, 43, 154],
+        [61, 63, 30, 155, 67, 45, 68, 1, 209],
+        [142, 78, 78, 16, 255, 128, 34, 197, 171],
+        [41, 40, 5, 102, 211, 183, 4, 1, 221],
+        [51, 50, 17, 168, 209, 192, 23, 25, 82],
+    ],
+    [
+        [125, 98, 42, 88, 104, 85, 117, 175, 82],
+        [95, 84, 53, 89, 128, 100, 113, 101, 45],
+        [75, 79, 123, 47, 51, 128, 81, 171, 1],
+        [57, 17, 5, 71, 102, 57, 53, 41, 49],
+        [115, 21, 2, 10, 102, 255, 166, 23, 6],
+        [38, 33, 13, 121, 57, 73, 26, 1, 85],
+        [41, 10, 67, 138, 77, 110, 90, 47, 114],
+        [101, 29, 16, 10, 85, 128, 101, 196, 26],
+        [57, 18, 10, 102, 102, 213, 34, 20, 43],
+        [117, 20, 15, 36, 163, 128, 68, 1, 26],
+    ],
+    [
+        [138, 31, 36, 171, 27, 166, 38, 44, 229],
+        [67, 87, 58, 169, 82, 115, 26, 59, 179],
+        [63, 59, 90, 180, 59, 166, 93, 73, 154],
+        [40, 40, 21, 116, 143, 209, 34, 39, 175],
+        [57, 46, 22, 24, 128, 1, 54, 17, 37],
+        [47, 15, 16, 183, 34, 223, 49, 45, 183],
+        [46, 17, 33, 183, 6, 98, 15, 32, 183],
+        [65, 32, 73, 115, 28, 128, 23, 128, 205],
+        [40, 3, 9, 115, 51, 192, 18, 6, 223],
+        [87, 37, 9, 115, 59, 77, 64, 21, 47],
+    ],
+    [
+        [104, 55, 44, 218, 9, 54, 53, 130, 226],
+        [64, 90, 70, 205, 40, 41, 23, 26, 57],
+        [54, 57, 112, 184, 5, 41, 38, 166, 213],
+        [30, 34, 26, 133, 152, 116, 10, 32, 134],
+        [75, 32, 12, 51, 192, 255, 160, 43, 51],
+        [39, 19, 53, 221, 26, 114, 32, 73, 255],
+        [31, 9, 65, 234, 2, 15, 1, 118, 73],
+        [88, 31, 35, 67, 102, 85, 55, 186, 85],
+        [56, 21, 23, 111, 59, 205, 45, 37, 192],
+        [55, 38, 70, 124, 73, 102, 1, 34, 98],
+    ],
+    [
+        [102, 61, 71, 37, 34, 53, 31, 243, 192],
+        [69, 60, 71, 38, 73, 119, 28, 222, 37],
+        [68, 45, 128, 34, 1, 47, 11, 245, 171],
+        [62, 17, 19, 70, 146, 85, 55, 62, 70],
+        [75, 15, 9, 9, 64, 255, 184, 119, 16],
+        [37, 43, 37, 154, 100, 163, 85, 160, 1],
+        [63, 9, 92, 136, 28, 64, 32, 201, 85],
+        [86, 6, 28, 5, 64, 255, 25, 248, 1],
+        [56, 8, 17, 132, 137, 255, 55, 116, 128],
+        [58, 15, 20, 82, 135, 57, 26, 121, 40],
+    ],
+    [
+        [164, 50, 31, 137, 154, 133, 25, 35, 218],
+        [51, 103, 44, 131, 131, 123, 31, 6, 158],
+        [86, 40, 64, 135, 148, 224, 45, 183, 128],
+        [22, 26, 17, 131, 240, 154, 14, 1, 209],
+        [83, 12, 13, 54, 192, 255, 68, 47, 28],
+        [45, 16, 21, 91, 64, 222, 7, 1, 197],
+        [56, 21, 39, 155, 60, 138, 23, 102, 213],
+        [85, 26, 85, 85, 128, 128, 32, 146, 171],
+        [18, 11, 7, 63, 144, 171, 4, 4, 246],
+        [35, 27, 10, 146, 174, 171, 12, 26, 128],
+    ],
+    [
+        [190, 80, 35, 99, 180, 80, 126, 54, 45],
+        [85, 126, 47, 87, 176, 51, 41, 20, 32],
+        [101, 75, 128, 139, 118, 146, 116, 128, 85],
+        [56, 41, 15, 176, 236, 85, 37, 9, 62],
+        [146, 36, 19, 30, 171, 255, 97, 27, 20],
+        [71, 30, 17, 119, 118, 255, 17, 18, 138],
+        [101, 38, 60, 138, 55, 70, 43, 26, 142],
+        [138, 45, 61, 62, 219, 1, 81, 188, 64],
+        [32, 41, 20, 117, 151, 142, 20, 21, 163],
+        [112, 19, 12, 61, 195, 128, 48, 4, 24],
+    ],
+];
+
+// 💡 逆量子化表（DC・AC）
+const VP8_DC_Q: [i32; 128] = [
+    4, 5, 6, 7, 8, 9, 10, 10, 11, 12, 13, 14, 15, 16, 17, 17, 18,
+    19, 20, 20, 21, 21, 22, 22, 23, 23, 24, 25, 25, 26, 27, 28,
+    29, 30, 31, 32, 33, 34, 35, 36, 37, 37, 38, 39, 40, 41, 42,
+    43, 44, 45, 46, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56,
+    57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71,
+    72, 73, 74, 75, 76, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85,
+    86, 87, 88, 89, 91, 93, 95, 96, 98, 100, 101, 102, 104, 106,
+    108, 110, 112, 114, 116, 118, 122, 124, 126, 128, 130, 132,
+    134, 136, 138, 140, 143, 145, 148, 151, 154, 157,
+];
+const VP8_AC_Q: [i32; 128] = [
+    4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+    20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34,
+    35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49,
+    50, 51, 52, 53, 54, 55, 56, 57, 58, 60, 62, 64, 66, 68, 70,
+    72, 74, 76, 78, 80, 82, 84, 86, 88, 90, 92, 94, 96, 98, 100,
+    102, 104, 106, 108, 110, 112, 114, 116, 119, 122, 125, 128,
+    131, 134, 137, 140, 143, 146, 149, 152, 155, 158, 161, 164,
+    167, 170, 173, 177, 181, 185, 189, 193, 197, 201, 205, 209,
+    213, 217, 221, 225, 229, 234, 239, 245, 249, 254, 259, 264,
+    269, 274, 279, 284,
+];
+
+// 💡 VP8のブール算術復号器（RFC 6386 7章）
+struct Vp8Bool<'a> {
+    data: &'a [u8],
+    pos: usize,
+    range: u32,
+    value: u32,
+    bit_count: u32,
+}
+
+impl<'a> Vp8Bool<'a> {
+    // 💡 復号器を作る（先頭2バイトを初期値にする）
+    fn new(data: &'a [u8]) -> Vp8Bool<'a> {
+        let value = if data.len() >= 2 {
+            ((data[0] as u32) << 8) | data[1] as u32
+        } else {
+            0
+        };
+        Vp8Bool {
+            data,
+            pos: 2.min(data.len()),
+            range: 255,
+            value,
+            bit_count: 0,
+        }
+    }
+
+    // 💡 確率prob/256で0になるブール値を読む
+    fn get(&mut self, prob: u8) -> u32 {
+        let split = 1 + (((self.range - 1) * prob as u32) >> 8);
+        let result = if self.value >= split << 8 {
+            self.range -= split;
+            self.value -= split << 8;
+            1
+        } else {
+            self.range = split;
+            0
+        };
+        while self.range < 128 {
+            self.value <<= 1;
+            self.range <<= 1;
+            self.bit_count += 1;
+            if self.bit_count == 8 {
+                self.bit_count = 0;
+                if self.pos < self.data.len() {
+                    self.value |= self.data[self.pos] as u32;
+                    self.pos += 1;
+                }
+            }
+        }
+        result
+    }
+
+    // 💡 等確率の1ビットを読む
+    fn bit(&mut self) -> u32 {
+        self.get(128)
+    }
+
+    // 💡 等確率のnビット符号なし整数を読む
+    fn uint(&mut self, bits: u32) -> u32 {
+        let mut value = 0u32;
+        for _ in 0..bits {
+            value = (value << 1) | self.bit();
+        }
+        value
+    }
+
+    // 💡 符号付きデルタ（フラグ＋大きさ＋符号）を読む
+    fn maybe_int(&mut self, bits: u32) -> i32 {
+        if self.bit() == 0 {
+            return 0;
+        }
+        let magnitude = self.uint(bits) as i32;
+        if self.bit() == 1 {
+            -magnitude
+        } else {
+            magnitude
+        }
+    }
+
+    // 💡 木符号化された値を読む（葉は負数で表す）
+    fn tree(&mut self, tree: &[i32], probs: &[u8]) -> usize {
+        let mut index = 0usize;
+        loop {
+            let bit = self.get(probs[index / 2]) as usize;
+            let next = tree[index + bit];
+            if next <= 0 {
+                return (-next) as usize;
+            }
+            index = next as usize;
+        }
+    }
+}
+
+// 💡 係数位置→バンドの対応
+const VP8_BANDS: [usize; 16] =
+    [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7];
+// 💡 4x4ジグザグ走査順
+const VP8_ZIGZAG: [usize; 16] =
+    [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
+// 💡 カテゴリ追加ビットの確率
+const VP8_PCAT: [&[u8]; 6] = [
+    &[159],
+    &[165, 145],
+    &[173, 148, 140],
+    &[176, 155, 140, 135],
+    &[180, 157, 141, 134, 130],
+    &[254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129],
+];
+
+// 💡 マクロブロック1つ分の予測情報
+#[derive(Clone)]
+struct Vp8Mb {
+    segment: usize,
+    skip: bool,
+    y_mode: usize,
+    b_modes: [usize; 16],
+    uv_mode: usize,
+}
+
+// 💡 係数ブロック1つを復号する（ジグザグ順・非ゼロ有無も返す）
+fn vp8_decode_block(
+    reader: &mut Vp8Bool,
+    probs: &[[[[u8; 11]; 3]; 8]; 4],
+    block_type: usize,
+    first: usize,
+    context: usize,
+) -> ([i32; 16], bool) {
+    let mut coeffs = [0i32; 16];
+    let mut has_nonzero = false;
+    let mut ctx = context;
+    let mut prev_zero = false;
+    for index in first..16 {
+        let table = &probs[block_type][VP8_BANDS[index]][ctx];
+        // 💡 トークン木を辿る（前が0ならEOB枝を飛ばす）
+        let token = if !prev_zero && reader.get(table[0]) == 0 {
+            break;
+        } else if reader.get(table[1]) == 0 {
+            0usize
+        } else if reader.get(table[2]) == 0 {
+            1
+        } else if reader.get(table[3]) == 0 {
+            if reader.get(table[4]) == 0 {
+                2
+            } else if reader.get(table[5]) == 0 {
+                3
+            } else {
+                4
+            }
+        } else if reader.get(table[6]) == 0 {
+            if reader.get(table[7]) == 0 {
+                5
+            } else {
+                6
+            }
+        } else if reader.get(table[8]) == 0 {
+            if reader.get(table[9]) == 0 {
+                7
+            } else {
+                8
+            }
+        } else if reader.get(table[10]) == 0 {
+            9
+        } else {
+            10
+        };
+        let value = if token == 0 {
+            0
+        } else if token <= 4 {
+            token as i32
+        } else {
+            // 💡 カテゴリの追加ビットを読む
+            let mut extra = 0i32;
+            for &prob in VP8_PCAT[token - 5] {
+                extra = extra + extra + reader.get(prob) as i32;
+            }
+            [5, 7, 11, 19, 35, 67][token - 5] + extra
+        };
+        if value != 0 {
+            has_nonzero = true;
+            coeffs[index] = if reader.get(128) == 1 {
+                -value
+            } else {
+                value
+            };
+        }
+        ctx = match value {
+            0 => 0,
+            1 => 1,
+            _ => 2,
+        };
+        prev_zero = value == 0;
+    }
+    (coeffs, has_nonzero)
+}
+
+// 💡 逆WHT（Y2のDC係数を16個のDCへ戻す）
+fn vp8_inv_walsh(input: &[i32; 16]) -> [i32; 16] {
+    let mut tmp = [0i32; 16];
+    for col in 0..4 {
+        let a1 = input[col] + input[12 + col];
+        let b1 = input[4 + col] + input[8 + col];
+        let c1 = input[4 + col] - input[8 + col];
+        let d1 = input[col] - input[12 + col];
+        tmp[col] = a1 + b1;
+        tmp[4 + col] = c1 + d1;
+        tmp[8 + col] = a1 - b1;
+        tmp[12 + col] = d1 - c1;
+    }
+    let mut out = [0i32; 16];
+    for row in 0..4 {
+        let at = row * 4;
+        let a1 = tmp[at] + tmp[at + 3];
+        let b1 = tmp[at + 1] + tmp[at + 2];
+        let c1 = tmp[at + 1] - tmp[at + 2];
+        let d1 = tmp[at] - tmp[at + 3];
+        out[at] = (a1 + b1 + 3) >> 3;
+        out[at + 1] = (c1 + d1 + 3) >> 3;
+        out[at + 2] = (a1 - b1 + 3) >> 3;
+        out[at + 3] = (d1 - c1 + 3) >> 3;
+    }
+    out
+}
+
+// 💡 逆DCT（4x4、予測へ加算して面へ書く）
+fn vp8_idct_add(
+    coeffs: &[i32; 16],
+    plane: &mut [u8],
+    stride: usize,
+    x: usize,
+    y: usize,
+) {
+    // 💡 列方向の1次元逆DCT
+    let mut tmp = [0i32; 16];
+    for col in 0..4 {
+        let a1 = coeffs[col] + coeffs[8 + col];
+        let b1 = coeffs[col] - coeffs[8 + col];
+        let temp1 = (coeffs[4 + col] * 35468) >> 16;
+        let temp2 =
+            coeffs[12 + col] + ((coeffs[12 + col] * 20091) >> 16);
+        let c1 = temp1 - temp2;
+        let temp1 =
+            coeffs[4 + col] + ((coeffs[4 + col] * 20091) >> 16);
+        let temp2 = (coeffs[12 + col] * 35468) >> 16;
+        let d1 = temp1 + temp2;
+        tmp[col] = a1 + d1;
+        tmp[12 + col] = a1 - d1;
+        tmp[4 + col] = b1 + c1;
+        tmp[8 + col] = b1 - c1;
+    }
+    // 💡 行方向の1次元逆DCTと予測への加算
+    for row in 0..4 {
+        let at = row * 4;
+        let a1 = tmp[at] + tmp[at + 2];
+        let b1 = tmp[at] - tmp[at + 2];
+        let temp1 = (tmp[at + 1] * 35468) >> 16;
+        let temp2 = tmp[at + 3] + ((tmp[at + 3] * 20091) >> 16);
+        let c1 = temp1 - temp2;
+        let temp1 = tmp[at + 1] + ((tmp[at + 1] * 20091) >> 16);
+        let temp2 = (tmp[at + 3] * 35468) >> 16;
+        let d1 = temp1 + temp2;
+        let residue = [
+            (a1 + d1 + 4) >> 3,
+            (b1 + c1 + 4) >> 3,
+            (b1 - c1 + 4) >> 3,
+            (a1 - d1 + 4) >> 3,
+        ];
+        for (col, value) in residue.iter().enumerate() {
+            let index = (y + row) * stride + x + col;
+            plane[index] =
+                (plane[index] as i32 + value).clamp(0, 255) as u8;
+        }
+    }
+}
+
+// 💡 面の画素を読む（上は127・左は129・右端は端の画素）
+fn vp8_pixel(
+    plane: &[u8],
+    stride: usize,
+    x: i32,
+    y: i32,
+) -> i32 {
+    if y < 0 {
+        return 127;
+    }
+    if x < 0 {
+        return 129;
+    }
+    let x = (x as usize).min(stride - 1);
+    plane[y as usize * stride + x] as i32
+}
+
+// 💡 16x16/8x8予測（DC・V・H・TM）を面へ書く
+#[allow(clippy::too_many_arguments)]
+fn vp8_predict_block(
+    plane: &mut [u8],
+    stride: usize,
+    x: usize,
+    y: usize,
+    size: usize,
+    mode: usize,
+) {
+    let (xi, yi) = (x as i32, y as i32);
+    let above: Vec<i32> = (0..size)
+        .map(|i| vp8_pixel(plane, stride, xi + i as i32, yi - 1))
+        .collect();
+    let left: Vec<i32> = (0..size)
+        .map(|i| vp8_pixel(plane, stride, xi - 1, yi + i as i32))
+        .collect();
+    let corner = vp8_pixel(plane, stride, xi - 1, yi - 1);
+    let dc = if x == 0 && y == 0 {
+        128
+    } else if y == 0 {
+        (left.iter().sum::<i32>() + (size as i32) / 2)
+            / size as i32
+    } else if x == 0 {
+        (above.iter().sum::<i32>() + (size as i32) / 2)
+            / size as i32
+    } else {
+        (above.iter().sum::<i32>() + left.iter().sum::<i32>()
+            + size as i32)
+            / (2 * size as i32)
+    };
+    for row in 0..size {
+        for col in 0..size {
+            let value = match mode {
+                0 => dc,
+                1 => above[col],
+                2 => left[row],
+                _ => (left[row] + above[col] - corner).clamp(0, 255),
+            };
+            plane[(y + row) * stride + x + col] = value as u8;
+        }
+    }
+}
+
+// 💡 4x4サブブロック予測（10モード）を面へ書く
+#[allow(clippy::too_many_arguments)]
+fn vp8_predict_subblock(
+    plane: &mut [u8],
+    stride: usize,
+    x: usize,
+    y: usize,
+    mb_x: usize,
+    mb_y: usize,
+    mode: usize,
+) {
+    let (xi, yi) = (x as i32, y as i32);
+    // 💡 上の行A[-1..8]（右端サブブロックの右上はMB右上を使う）
+    let mut above = [0i32; 9];
+    for i in -1..8i32 {
+        above[(i + 1) as usize] =
+            if x % 16 == 12 && i >= 4 && y % 16 != 0 {
+                vp8_pixel(
+                    plane,
+                    stride,
+                    (mb_x * 16 + 16 + (i - 4) as usize) as i32,
+                    (mb_y * 16) as i32 - 1,
+                )
+            } else {
+                vp8_pixel(plane, stride, xi + i, yi - 1)
+            };
+    }
+    let mut left = [0i32; 4];
+    for i in 0..4i32 {
+        left[i as usize] = vp8_pixel(plane, stride, xi - 1, yi + i);
+    }
+    // 💡 A[-1]をabove[0]、A[0]をabove[1]として読む
+    let a = |i: i32| above[(i + 1) as usize];
+    let avg3 = |p: i32, q: i32, r: i32| (p + q + q + r + 2) >> 2;
+    let avg2 = |p: i32, q: i32| (p + q + 1) >> 1;
+    // 💡 E[0..9] = L3,L2,L1,L0,P,A0,A1,A2,A3
+    let e = [
+        left[3], left[2], left[1], left[0], a(-1), a(0), a(1),
+        a(2), a(3),
+    ];
+    // 💡 B_DCは端でも上4点・左4点（端は127/129）の平均
+    let dc =
+        ((0..4).map(|i| a(i) + left[i as usize]).sum::<i32>() + 4) >> 3;
+    let mut out = [[0i32; 4]; 4];
+    match mode {
+        0 => out = [[dc; 4]; 4],
+        1 => {
+            for row in 0..4 {
+                for col in 0..4 {
+                    out[row][col] =
+                        (left[row] + a(col as i32) - a(-1))
+                            .clamp(0, 255);
+                }
+            }
+        }
+        2 => {
+            for col in 0..4i32 {
+                let value = avg3(a(col - 1), a(col), a(col + 1));
+                for row in out.iter_mut() {
+                    row[col as usize] = value;
+                }
+            }
+        }
+        3 => {
+            let values = [
+                avg3(a(-1), left[0], left[1]),
+                avg3(left[0], left[1], left[2]),
+                avg3(left[1], left[2], left[3]),
+                avg3(left[2], left[3], left[3]),
+            ];
+            for row in 0..4 {
+                out[row] = [values[row]; 4];
+            }
+        }
+        4 => {
+            // 💡 LD: 左下方向
+            let d = [
+                avg3(a(0), a(1), a(2)),
+                avg3(a(1), a(2), a(3)),
+                avg3(a(2), a(3), a(4)),
+                avg3(a(3), a(4), a(5)),
+                avg3(a(4), a(5), a(6)),
+                avg3(a(5), a(6), a(7)),
+                avg3(a(6), a(7), a(7)),
+            ];
+            for row in 0..4 {
+                for col in 0..4 {
+                    out[row][col] = d[row + col];
+                }
+            }
+        }
+        5 => {
+            // 💡 RD: 右下方向
+            let d = [
+                avg3(e[0], e[1], e[2]),
+                avg3(e[1], e[2], e[3]),
+                avg3(e[2], e[3], e[4]),
+                avg3(e[3], e[4], e[5]),
+                avg3(e[4], e[5], e[6]),
+                avg3(e[5], e[6], e[7]),
+                avg3(e[6], e[7], e[8]),
+            ];
+            for row in 0..4 {
+                for col in 0..4 {
+                    out[row][col] = d[col + 3 - row];
+                }
+            }
+        }
+        6 => {
+            // 💡 VR: 垂直右方向
+            out[3][0] = avg3(e[1], e[2], e[3]);
+            out[2][0] = avg3(e[2], e[3], e[4]);
+            out[3][1] = avg3(e[3], e[4], e[5]);
+            out[1][0] = out[3][1];
+            out[2][1] = avg2(e[4], e[5]);
+            out[0][0] = out[2][1];
+            out[3][2] = avg3(e[4], e[5], e[6]);
+            out[1][1] = out[3][2];
+            out[2][2] = avg2(e[5], e[6]);
+            out[0][1] = out[2][2];
+            out[3][3] = avg3(e[5], e[6], e[7]);
+            out[1][2] = out[3][3];
+            out[2][3] = avg2(e[6], e[7]);
+            out[0][2] = out[2][3];
+            out[1][3] = avg3(e[6], e[7], e[8]);
+            out[0][3] = avg2(e[7], e[8]);
+        }
+        7 => {
+            // 💡 VL: 垂直左方向
+            out[0][0] = avg2(a(0), a(1));
+            out[1][0] = avg3(a(0), a(1), a(2));
+            out[2][0] = avg2(a(1), a(2));
+            out[0][1] = out[2][0];
+            out[1][1] = avg3(a(1), a(2), a(3));
+            out[3][0] = out[1][1];
+            out[2][1] = avg2(a(2), a(3));
+            out[0][2] = out[2][1];
+            out[1][2] = avg3(a(2), a(3), a(4));
+            out[3][1] = out[1][2];
+            out[2][2] = avg2(a(3), a(4));
+            out[0][3] = out[2][2];
+            out[1][3] = avg3(a(3), a(4), a(5));
+            out[3][2] = out[1][3];
+            out[2][3] = avg3(a(4), a(5), a(6));
+            out[3][3] = avg3(a(5), a(6), a(7));
+        }
+        8 => {
+            // 💡 HD: 水平下方向
+            out[3][0] = avg2(e[0], e[1]);
+            out[3][1] = avg3(e[0], e[1], e[2]);
+            out[2][0] = avg2(e[1], e[2]);
+            out[3][2] = out[2][0];
+            out[2][1] = avg3(e[1], e[2], e[3]);
+            out[3][3] = out[2][1];
+            out[2][2] = avg2(e[2], e[3]);
+            out[1][0] = out[2][2];
+            out[2][3] = avg3(e[2], e[3], e[4]);
+            out[1][1] = out[2][3];
+            out[1][2] = avg2(e[3], e[4]);
+            out[0][0] = out[1][2];
+            out[1][3] = avg3(e[3], e[4], e[5]);
+            out[0][1] = out[1][3];
+            out[0][2] = avg3(e[4], e[5], e[6]);
+            out[0][3] = avg3(e[5], e[6], e[7]);
+        }
+        _ => {
+            // 💡 HU: 水平上方向
+            out[0][0] = avg2(left[0], left[1]);
+            out[0][1] = avg3(left[0], left[1], left[2]);
+            out[0][2] = avg2(left[1], left[2]);
+            out[1][0] = out[0][2];
+            out[0][3] = avg3(left[1], left[2], left[3]);
+            out[1][1] = out[0][3];
+            out[1][2] = avg2(left[2], left[3]);
+            out[2][0] = out[1][2];
+            out[1][3] = avg3(left[2], left[3], left[3]);
+            out[2][1] = out[1][3];
+            for row in 2..4 {
+                for col in 0..4 {
+                    if row == 2 && col < 2 {
+                        continue;
+                    }
+                    out[row][col] = left[3];
+                }
+            }
+        }
+    }
+    for row in 0..4 {
+        for col in 0..4 {
+            plane[(y + row) * stride + x + col] =
+                out[row][col].clamp(0, 255) as u8;
+        }
+    }
+}
+// 📌 VP8ループフィルタ（RFC 6386 §15）
+// 💡 符号付き8bitへ丸める
+fn vp8_clamp8(value: i32) -> i32 {
+    value.clamp(-128, 127)
+}
+
+// 💡 境界2画素を近づける共通調整（戻り値は調整量）
+fn vp8_common_adjust(outer_taps: bool, seg: &mut [i32; 8]) -> i32 {
+    let (p1, p0, q0, q1) = (seg[2], seg[3], seg[4], seg[5]);
+    let outer = if outer_taps {
+        vp8_clamp8(p1 - q1)
+    } else {
+        0
+    };
+    let a = vp8_clamp8(outer + 3 * (q0 - p0));
+    let b = vp8_clamp8(a + 3) >> 3;
+    let a = vp8_clamp8(a + 4) >> 3;
+    seg[4] = vp8_clamp8(q0 - a);
+    seg[3] = vp8_clamp8(p0 + b);
+    a
+}
+
+// 💡 1セグメントへフィルタを掛ける
+// 💡 kind: 0=シンプル、1=サブブロック境界、2=MB境界
+fn vp8_filter_segment(
+    kind: usize,
+    interior: i32,
+    edge_limit: i32,
+    hev_threshold: i32,
+    seg: &mut [i32; 8],
+) {
+    let (p3, p2, p1, p0) = (seg[0], seg[1], seg[2], seg[3]);
+    let (q0, q1, q2, q3) = (seg[4], seg[5], seg[6], seg[7]);
+    let edge = (p0 - q0).abs() * 2 + (p1 - q1).abs() / 2;
+    if kind == 0 {
+        if edge <= edge_limit {
+            vp8_common_adjust(true, seg);
+        }
+        return;
+    }
+    let yes = edge <= edge_limit
+        && (p3 - p2).abs() <= interior
+        && (p2 - p1).abs() <= interior
+        && (p1 - p0).abs() <= interior
+        && (q3 - q2).abs() <= interior
+        && (q2 - q1).abs() <= interior
+        && (q1 - q0).abs() <= interior;
+    if !yes {
+        return;
+    }
+    let hev = (p1 - p0).abs() > hev_threshold
+        || (q1 - q0).abs() > hev_threshold;
+    if kind == 1 {
+        let a = (vp8_common_adjust(hev, seg) + 1) >> 1;
+        if !hev {
+            seg[5] = vp8_clamp8(q1 - a);
+            seg[2] = vp8_clamp8(p1 + a);
+        }
+    } else if hev {
+        vp8_common_adjust(true, seg);
+    } else {
+        let w = vp8_clamp8(vp8_clamp8(p1 - q1) + 3 * (q0 - p0));
+        for (p_at, q_at, mult) in [(3, 4, 27), (2, 5, 18), (1, 6, 9)]
+        {
+            let a = vp8_clamp8((mult * w + 63) >> 7);
+            seg[q_at] = vp8_clamp8(seg[q_at] - a);
+            seg[p_at] = vp8_clamp8(seg[p_at] + a);
+        }
+    }
+}
+
+// 💡 1本の境界（縦または横）へフィルタを掛ける
+#[allow(clippy::too_many_arguments)]
+fn vp8_filter_edge(
+    plane: &mut [u8],
+    stride: usize,
+    vertical: bool,
+    edge: usize,
+    start: usize,
+    len: usize,
+    kind: usize,
+    interior: i32,
+    edge_limit: i32,
+    hev_threshold: i32,
+) {
+    for i in 0..len {
+        let mut seg = [0i32; 8];
+        for (offset, slot) in seg.iter_mut().enumerate() {
+            let across = edge + offset - 4;
+            let at = if vertical {
+                (start + i) * stride + across
+            } else {
+                across * stride + start + i
+            };
+            *slot = plane[at] as i32 - 128;
+        }
+        vp8_filter_segment(
+            kind,
+            interior,
+            edge_limit,
+            hev_threshold,
+            &mut seg,
+        );
+        for (offset, value) in seg.iter().enumerate() {
+            let across = edge + offset - 4;
+            let at = if vertical {
+                (start + i) * stride + across
+            } else {
+                across * stride + start + i
+            };
+            plane[at] = (value + 128) as u8;
+        }
+    }
+}
+
+// 💡 VP8キーフレームをRGBAへ復号する
+fn vp8_decode(data: &[u8]) -> Result<RgbaImage, String> {
+    let bad = || "WebP ファイルが読めませんでした。".to_string();
+    if data.len() < 10 {
+        return Err(bad());
+    }
+    let tag = data[0] as u32
+        | (data[1] as u32) << 8
+        | (data[2] as u32) << 16;
+    if tag & 1 != 0 {
+        return Err(
+            "ロッシーWebP（VP8）のキーフレーム以外は加工できません。\
+             PNG・GIF・BMPへ変換するか、Python版（Pillow）を\
+             使ってください。"
+                .to_string(),
+        );
+    }
+    let part0_size = ((tag >> 5) & 0x7ffff) as usize;
+    if data[3..6] != [0x9d, 0x01, 0x2a] {
+        return Err(bad());
+    }
+    let width = (u16::from_le_bytes([data[6], data[7]]) & 0x3fff)
+        as usize;
+    let height = (u16::from_le_bytes([data[8], data[9]]) & 0x3fff)
+        as usize;
+    media_check_dims(width, height)?;
+    let part0 = data.get(10..10 + part0_size).ok_or_else(bad)?;
+    let token_data = data.get(10 + part0_size..).ok_or_else(bad)?;
+    let mut reader = Vp8Bool::new(part0);
+    // 💡 色空間・クランプ指定（予約ビットは読み飛ばす）
+    reader.uint(2);
+    // 💡 セグメンテーション
+    let mut seg_enabled = false;
+    let mut seg_update_map = false;
+    let mut seg_abs = false;
+    let mut seg_quant = [0i32; 4];
+    let mut seg_filter = [0i32; 4];
+    let mut seg_probs = [255u8; 3];
+    if reader.bit() == 1 {
+        seg_enabled = true;
+        seg_update_map = reader.bit() == 1;
+        if reader.bit() == 1 {
+            seg_abs = reader.bit() == 1;
+            for slot in seg_quant.iter_mut() {
+                *slot = reader.maybe_int(7);
+            }
+            for slot in seg_filter.iter_mut() {
+                *slot = reader.maybe_int(6);
+            }
+        }
+        if seg_update_map {
+            for slot in seg_probs.iter_mut() {
+                if reader.bit() == 1 {
+                    *slot = reader.uint(8) as u8;
+                }
+            }
+        }
+    }
+    // 💡 ループフィルタ設定
+    let filter_simple = reader.bit() == 1;
+    let filter_level = reader.uint(6) as i32;
+    let sharpness = reader.uint(3) as i32;
+    let mut ref_deltas = [0i32; 4];
+    let mut mode_deltas = [0i32; 4];
+    let mut lf_deltas = false;
+    if reader.bit() == 1 {
+        lf_deltas = true;
+        if reader.bit() == 1 {
+            for slot in ref_deltas.iter_mut() {
+                *slot = reader.maybe_int(6);
+            }
+            for slot in mode_deltas.iter_mut() {
+                *slot = reader.maybe_int(6);
+            }
+        }
+    }
+    let partitions = 1usize << reader.uint(2);
+    // 💡 量子化インデックスとデルタ
+    let base_qi = reader.uint(7) as i32;
+    let y_dc_delta = reader.maybe_int(4);
+    let y2_dc_delta = reader.maybe_int(4);
+    let y2_ac_delta = reader.maybe_int(4);
+    let uv_dc_delta = reader.maybe_int(4);
+    let uv_ac_delta = reader.maybe_int(4);
+    // 💡 エントロピー確率の保持指定（単一フレームでは不要）
+    reader.bit();
+    // 💡 係数トークン確率の更新
+    let mut coef_probs = VP8_COEF_PROBS;
+    for kind in 0..4 {
+        for band in 0..8 {
+            for ctx in 0..3 {
+                for node in 0..11 {
+                    if reader.get(
+                        VP8_COEF_UPDATE[kind][band][ctx][node],
+                    ) == 1
+                    {
+                        coef_probs[kind][band][ctx][node] =
+                            reader.uint(8) as u8;
+                    }
+                }
+            }
+        }
+    }
+    let mb_no_skip = reader.bit() == 1;
+    let prob_skip = if mb_no_skip {
+        reader.uint(8) as u8
+    } else {
+        0
+    };
+    // 💡 トークンパーティションを切り分ける
+    let mut token_parts: Vec<&[u8]> = Vec::new();
+    if partitions == 1 {
+        token_parts.push(token_data);
+    } else {
+        let header = (partitions - 1) * 3;
+        if token_data.len() < header {
+            return Err(bad());
+        }
+        let mut at = header;
+        for index in 0..partitions - 1 {
+            let size = token_data[index * 3] as usize
+                | (token_data[index * 3 + 1] as usize) << 8
+                | (token_data[index * 3 + 2] as usize) << 16;
+            token_parts.push(
+                token_data.get(at..at + size).ok_or_else(bad)?,
+            );
+            at += size;
+        }
+        token_parts.push(token_data.get(at..).ok_or_else(bad)?);
+    }
+    let mb_cols = width.div_ceil(16);
+    let mb_rows = height.div_ceil(16);
+    // 💡 マクロブロックの予測モードを全部読む
+    const KF_YMODE_TREE: [i32; 8] = [-4, 2, 4, 6, -0, -1, -2, -3];
+    const UV_MODE_TREE: [i32; 6] = [-0, 2, -1, 4, -2, -3];
+    const BMODE_TREE: [i32; 18] = [
+        -0, 2, -1, 4, -2, 6, 8, 12, -3, 10, -5, -6, -4, 14, -7,
+        16, -8, -9,
+    ];
+    const SEG_TREE: [i32; 6] = [2, 4, 0, -1, -2, -3];
+    let mut mbs: Vec<Vp8Mb> = Vec::with_capacity(mb_cols * mb_rows);
+    let mut above_bmodes = vec![[0usize; 4]; mb_cols];
+    for _row in 0..mb_rows {
+        let mut left_bmodes = [0usize; 4];
+        for col in 0..mb_cols {
+            let segment = if seg_enabled && seg_update_map {
+                reader.tree(&SEG_TREE, &seg_probs)
+            } else {
+                0
+            };
+            let skip =
+                mb_no_skip && reader.get(prob_skip) == 1;
+            let y_mode =
+                reader.tree(&KF_YMODE_TREE, &[145, 156, 163, 128]);
+            let mut b_modes = [0usize; 16];
+            if y_mode == 4 {
+                for index in 0..16 {
+                    let (bx, by) = (index % 4, index / 4);
+                    let above_mode = if by == 0 {
+                        above_bmodes[col][bx]
+                    } else {
+                        b_modes[index - 4]
+                    };
+                    let left_mode = if bx == 0 {
+                        left_bmodes[by]
+                    } else {
+                        b_modes[index - 1]
+                    };
+                    b_modes[index] = reader.tree(
+                        &BMODE_TREE,
+                        &VP8_BMODE_PROBS[above_mode][left_mode],
+                    );
+                }
+            } else {
+                // 💡 16x16モードからサブブロックモードを導く
+                let derived = [0usize, 2, 3, 1][y_mode];
+                b_modes = [derived; 16];
+            }
+            let uv_mode =
+                reader.tree(&UV_MODE_TREE, &[142, 114, 183]);
+            above_bmodes[col] =
+                [b_modes[12], b_modes[13], b_modes[14], b_modes[15]];
+            left_bmodes =
+                [b_modes[3], b_modes[7], b_modes[11], b_modes[15]];
+            mbs.push(Vp8Mb {
+                segment,
+                skip,
+                y_mode,
+                b_modes,
+                uv_mode,
+            });
+        }
+    }
+    // 💡 セグメントごとの逆量子化係数
+    // 💡 [Y1, UV, Y2] x [DC, AC]
+    let mut dequant = [[[0i32; 2]; 3]; 4];
+    for (segment, factors) in dequant.iter_mut().enumerate() {
+        let qi = if seg_enabled {
+            if seg_abs {
+                seg_quant[segment]
+            } else {
+                base_qi + seg_quant[segment]
+            }
+        } else {
+            base_qi
+        };
+        let dc_q = |delta: i32| {
+            VP8_DC_Q[(qi + delta).clamp(0, 127) as usize]
+        };
+        let ac_q = |delta: i32| {
+            VP8_AC_Q[(qi + delta).clamp(0, 127) as usize]
+        };
+        factors[0] = [dc_q(y_dc_delta), ac_q(0)];
+        factors[1] = [dc_q(uv_dc_delta).min(132), ac_q(uv_ac_delta)];
+        factors[2] = [
+            dc_q(y2_dc_delta) * 2,
+            (ac_q(y2_ac_delta) * 155 / 100).max(8),
+        ];
+    }
+    // 💡 YUV面を再構成する
+    let y_stride = mb_cols * 16;
+    let uv_stride = mb_cols * 8;
+    let mut y_plane = vec![0u8; y_stride * mb_rows * 16];
+    let mut u_plane = vec![0u8; uv_stride * mb_rows * 8];
+    let mut v_plane = vec![0u8; uv_stride * mb_rows * 8];
+    let mut token_readers: Vec<Vp8Bool> =
+        token_parts.iter().map(|part| Vp8Bool::new(part)).collect();
+    // 💡 非ゼロ係数の文脈（上方向は列ごと、左方向は行ごと）
+    let mut above_y = vec![[false; 4]; mb_cols];
+    let mut above_u = vec![[false; 2]; mb_cols];
+    let mut above_v = vec![[false; 2]; mb_cols];
+    let mut above_y2 = vec![false; mb_cols];
+    for row in 0..mb_rows {
+        let mut left_y = [false; 4];
+        let mut left_u = [false; 2];
+        let mut left_v = [false; 2];
+        let mut left_y2 = false;
+        for col in 0..mb_cols {
+            let mb = &mbs[row * mb_cols + col];
+            let factors = &dequant[mb.segment];
+            let token = &mut token_readers[row % partitions];
+            // 💡 係数を復号する（Y2、Y、U、Vの順）
+            let mut y_coeffs = [[0i32; 16]; 16];
+            let mut u_coeffs = [[0i32; 16]; 4];
+            let mut v_coeffs = [[0i32; 16]; 4];
+            if !mb.skip {
+                let mut y2_dc = [0i32; 16];
+                if mb.y_mode != 4 {
+                    let context = above_y2[col] as usize
+                        + left_y2 as usize;
+                    let (coeffs, has) = vp8_decode_block(
+                        token, &coef_probs, 1, 0, context,
+                    );
+                    above_y2[col] = has;
+                    left_y2 = has;
+                    let mut dequantized = [0i32; 16];
+                    for (index, value) in coeffs.iter().enumerate() {
+                        let factor = if index == 0 {
+                            factors[2][0]
+                        } else {
+                            factors[2][1]
+                        };
+                        dequantized[VP8_ZIGZAG[index]] =
+                            value * factor;
+                    }
+                    y2_dc = vp8_inv_walsh(&dequantized);
+                }
+                for index in 0..16 {
+                    let (bx, by) = (index % 4, index / 4);
+                    let context = above_y[col][bx] as usize
+                        + left_y[by] as usize;
+                    let (block_type, first) = if mb.y_mode == 4 {
+                        (3, 0)
+                    } else {
+                        (0, 1)
+                    };
+                    let (coeffs, has) = vp8_decode_block(
+                        token,
+                        &coef_probs,
+                        block_type,
+                        first,
+                        context,
+                    );
+                    above_y[col][bx] = has;
+                    left_y[by] = has;
+                    for (at, value) in coeffs.iter().enumerate() {
+                        let factor = if at == 0 {
+                            factors[0][0]
+                        } else {
+                            factors[0][1]
+                        };
+                        y_coeffs[index][VP8_ZIGZAG[at]] =
+                            value * factor;
+                    }
+                    if mb.y_mode != 4 {
+                        y_coeffs[index][0] = y2_dc[index];
+                    }
+                }
+                for (plane_coeffs, above, left) in [
+                    (&mut u_coeffs, &mut above_u, &mut left_u),
+                    (&mut v_coeffs, &mut above_v, &mut left_v),
+                ] {
+                    for index in 0..4 {
+                        let (bx, by) = (index % 2, index / 2);
+                        let context = above[col][bx] as usize
+                            + left[by] as usize;
+                        let (coeffs, has) = vp8_decode_block(
+                            token, &coef_probs, 2, 0, context,
+                        );
+                        above[col][bx] = has;
+                        left[by] = has;
+                        for (at, value) in
+                            coeffs.iter().enumerate()
+                        {
+                            let factor = if at == 0 {
+                                factors[1][0]
+                            } else {
+                                factors[1][1]
+                            };
+                            plane_coeffs[index][VP8_ZIGZAG[at]] =
+                                value * factor;
+                        }
+                    }
+                }
+            } else {
+                // 💡 スキップ時は文脈を空にする（Y2はB_PREDで保持）
+                above_y[col] = [false; 4];
+                left_y = [false; 4];
+                above_u[col] = [false; 2];
+                left_u = [false; 2];
+                above_v[col] = [false; 2];
+                left_v = [false; 2];
+                if mb.y_mode != 4 {
+                    above_y2[col] = false;
+                    left_y2 = false;
+                }
+            }
+            // 💡 予測して残差を加える（B_PREDは再構成済みの
+            // 💡 隣接サブブロックで予測するため1つずつ進める）
+            if mb.y_mode == 4 {
+                for index in 0..16 {
+                    vp8_predict_subblock(
+                        &mut y_plane,
+                        y_stride,
+                        col * 16 + (index % 4) * 4,
+                        row * 16 + (index / 4) * 4,
+                        col,
+                        row,
+                        mb.b_modes[index],
+                    );
+                    vp8_idct_add(
+                        &y_coeffs[index],
+                        &mut y_plane,
+                        y_stride,
+                        col * 16 + (index % 4) * 4,
+                        row * 16 + (index / 4) * 4,
+                    );
+                }
+            } else {
+                vp8_predict_block(
+                    &mut y_plane,
+                    y_stride,
+                    col * 16,
+                    row * 16,
+                    16,
+                    mb.y_mode,
+                );
+                for index in 0..16 {
+                    vp8_idct_add(
+                        &y_coeffs[index],
+                        &mut y_plane,
+                        y_stride,
+                        col * 16 + (index % 4) * 4,
+                        row * 16 + (index / 4) * 4,
+                    );
+                }
+            }
+            for plane in [&mut u_plane, &mut v_plane] {
+                vp8_predict_block(
+                    plane,
+                    uv_stride,
+                    col * 8,
+                    row * 8,
+                    8,
+                    mb.uv_mode,
+                );
+            }
+            for index in 0..4 {
+                vp8_idct_add(
+                    &u_coeffs[index],
+                    &mut u_plane,
+                    uv_stride,
+                    col * 8 + (index % 2) * 4,
+                    row * 8 + (index / 2) * 4,
+                );
+                vp8_idct_add(
+                    &v_coeffs[index],
+                    &mut v_plane,
+                    uv_stride,
+                    col * 8 + (index % 2) * 4,
+                    row * 8 + (index / 2) * 4,
+                );
+            }
+        }
+    }
+    // 💡 ループフィルタをMB順に掛ける（RFC 6386 §15.1）
+    for row in 0..mb_rows {
+        for col in 0..mb_cols {
+            let mb = &mbs[row * mb_cols + col];
+            let mut level = filter_level;
+            if seg_enabled {
+                level = if seg_abs {
+                    seg_filter[mb.segment]
+                } else {
+                    level + seg_filter[mb.segment]
+                };
+            }
+            if lf_deltas {
+                level += ref_deltas[0];
+                if mb.y_mode == 4 {
+                    level += mode_deltas[0];
+                }
+            }
+            let level = level.clamp(0, 63);
+            if level == 0 {
+                continue;
+            }
+            let mut interior = level;
+            if sharpness > 0 {
+                interior >>= if sharpness > 4 { 2 } else { 1 };
+                interior = interior.min(9 - sharpness);
+            }
+            let interior = interior.max(1);
+            let mb_limit = (level + 2) * 2 + interior;
+            let sub_limit = level * 2 + interior;
+            let hev_threshold = if level >= 40 {
+                2
+            } else if level >= 15 {
+                1
+            } else {
+                0
+            };
+            // 💡 係数なしの16x16予測では内側境界を飛ばす
+            let inner = mb.y_mode == 4 || !mb.skip;
+            // 💡 (面, stride, MB寸法) の組。シンプルは輝度のみ
+            let mut planes: Vec<(&mut [u8], usize, usize)> =
+                vec![(&mut y_plane, y_stride, 16)];
+            if !filter_simple {
+                planes.push((&mut u_plane, uv_stride, 8));
+                planes.push((&mut v_plane, uv_stride, 8));
+            }
+            for (plane, stride, size) in planes {
+                let (x0, y0) = (col * size, row * size);
+                let mb_kind = if filter_simple { 0 } else { 2 };
+                let sub_kind = if filter_simple { 0 } else { 1 };
+                // 💡 1. 左のMB境界、2. 縦のサブブロック境界
+                if col > 0 {
+                    vp8_filter_edge(
+                        plane, stride, true, x0, y0, size, mb_kind,
+                        interior, mb_limit, hev_threshold,
+                    );
+                }
+                if inner {
+                    for at in [4, 8, 12] {
+                        if at < size {
+                            vp8_filter_edge(
+                                plane, stride, true, x0 + at, y0,
+                                size, sub_kind, interior, sub_limit,
+                                hev_threshold,
+                            );
+                        }
+                    }
+                }
+                // 💡 3. 上のMB境界、4. 横のサブブロック境界
+                if row > 0 {
+                    vp8_filter_edge(
+                        plane, stride, false, y0, x0, size, mb_kind,
+                        interior, mb_limit, hev_threshold,
+                    );
+                }
+                if inner {
+                    for at in [4, 8, 12] {
+                        if at < size {
+                            vp8_filter_edge(
+                                plane, stride, false, y0 + at, x0,
+                                size, sub_kind, interior, sub_limit,
+                                hev_threshold,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 💡 YUV（BT.601限定レンジ）からRGBAへ変換する
+    // 💡 色差は双線形補間で拡大する
+    let chroma = |plane: &[u8], x: usize, y: usize| -> f64 {
+        let fx = (x as f64 - 0.5) / 2.0;
+        let fy = (y as f64 - 0.5) / 2.0;
+        let x0 = fx.floor().clamp(0.0, (uv_stride - 1) as f64);
+        let y0 = fy.floor().clamp(
+            0.0,
+            (mb_rows * 8 - 1) as f64,
+        );
+        let x1 = (x0 + 1.0).min((uv_stride - 1) as f64);
+        let y1 = (y0 + 1.0).min((mb_rows * 8 - 1) as f64);
+        let tx = (fx - x0).clamp(0.0, 1.0);
+        let ty = (fy - y0).clamp(0.0, 1.0);
+        let at = |px: f64, py: f64| {
+            plane[py as usize * uv_stride + px as usize] as f64
+        };
+        (at(x0, y0) * (1.0 - tx) + at(x1, y0) * tx) * (1.0 - ty)
+            + (at(x0, y1) * (1.0 - tx) + at(x1, y1) * tx) * ty
+    };
+    let mut image = RgbaImage::filled(width, height, [0, 0, 0, 255]);
+    for y in 0..height {
+        for x in 0..width {
+            let luma = y_plane[y * y_stride + x] as f64;
+            let u = chroma(&u_plane, x, y) - 128.0;
+            let v = chroma(&v_plane, x, y) - 128.0;
+            let base = 1.164 * (luma - 16.0);
+            let clamp = |value: f64| {
+                value.round().clamp(0.0, 255.0) as u8
+            };
+            image.set(x as i64, y as i64, [
+                clamp(base + 1.596 * v),
+                clamp(base - 0.813 * v - 0.391 * u),
+                clamp(base + 2.018 * u),
+                255,
+            ]);
+        }
+    }
+    Ok(image)
+}
+
+// 💡 ALPHチャンクからalpha面を読む
+fn webp_alpha(
+    body: &[u8],
+    width: usize,
+    height: usize,
+) -> Result<Vec<u8>, String> {
+    let bad = || "WebP ファイルが読めませんでした。".to_string();
+    let header = *body.first().ok_or_else(bad)?;
+    let compression = header & 0x03;
+    let filter = (header >> 2) & 0x03;
+    let data = &body[1..];
+    let mut alpha = if compression == 1 {
+        // 💡 VP8Lで圧縮され、alphaは緑チャンネルに入る
+        // 💡 署名・寸法は省略され、寸法はキャンバスから分かる
+        let mut reader = Vp8lReader::new(data);
+        let image = vp8l_decode_body(&mut reader, width, height)?;
+        if image.width != width || image.height != height {
+            return Err(bad());
+        }
+        image.pixels.iter().map(|pixel| pixel[1]).collect()
+    } else if compression == 0 {
+        if data.len() < width * height {
+            return Err(bad());
+        }
+        data[..width * height].to_vec()
+    } else {
+        return Err(bad());
+    };
+    // 💡 予測フィルタを戻す
+    if filter != 0 {
+        for y in 0..height {
+            for x in 0..width {
+                let at = y * width + x;
+                let left = if x > 0 { alpha[at - 1] } else { 0 };
+                let above = if y > 0 { alpha[at - width] } else { 0 };
+                let above_left = if x > 0 && y > 0 {
+                    alpha[at - width - 1]
+                } else {
+                    0
+                };
+                let predictor = match filter {
+                    1 => {
+                        if x > 0 {
+                            left
+                        } else {
+                            above
+                        }
+                    }
+                    2 => {
+                        if y > 0 {
+                            above
+                        } else {
+                            left
+                        }
+                    }
+                    _ => (left as i32 + above as i32
+                        - above_left as i32)
+                        .clamp(0, 255) as u8,
+                };
+                alpha[at] = alpha[at].wrapping_add(predictor);
+            }
+        }
+    }
+    Ok(alpha)
+}
+
+// 💡 画像へalpha面を適用する
+fn webp_apply_alpha(image: &mut RgbaImage, alpha: &[u8]) {
+    for (pixel, value) in image.pixels.iter_mut().zip(alpha.iter()) {
+        pixel[3] = *value;
+    }
+}
+
 // 💡 RIFFチャンクを列挙する（種類, 中身）
 fn webp_chunks(data: &[u8]) -> Result<Vec<([u8; 4], &[u8])>, String> {
     let bad = || "WebP ファイルが読めませんでした。".to_string();
@@ -3796,15 +5842,7 @@ fn webp_chunks(data: &[u8]) -> Result<Vec<([u8; 4], &[u8])>, String> {
     Ok(chunks)
 }
 
-// 💡 VP8ロッシーへの明示エラー文
-fn webp_lossy_error() -> String {
-    "ロッシーWebP（VP8）の加工はこの実行系では未対応です。\
-     ロスレスWebP（VP8L）・PNG・GIF・BMPへ変換するか、\
-     Python版（Pillow）を使ってください。"
-        .to_string()
-}
-
-// 💡 WebPを全フレーム復号する（VP8Lとアニメーション）
+// 💡 WebPを全フレーム復号する（VP8・VP8Lとアニメーション）
 fn webp_decode_all(data: &[u8]) -> Result<AnimatedImage, String> {
     let bad = || "WebP ファイルが読めませんでした。".to_string();
     let chunks = webp_chunks(data)?;
@@ -3814,13 +5852,28 @@ fn webp_decode_all(data: &[u8]) -> Result<AnimatedImage, String> {
     let mut canvas: Option<RgbaImage> = None;
     let mut pending_disposal: Option<(bool, usize, usize, usize, usize)> =
         None;
+    let mut pending_alpha: Option<&[u8]> = None;
     for (kind, body) in &chunks {
         match kind {
             b"VP8L" => {
                 let image = vp8l_decode(body)?;
                 return Ok(AnimatedImage::single(image));
             }
-            b"VP8 " => return Err(webp_lossy_error()),
+            b"VP8 " => {
+                let mut image = vp8_decode(body)?;
+                if let Some(alpha_body) = pending_alpha.take() {
+                    let alpha = webp_alpha(
+                        alpha_body,
+                        image.width,
+                        image.height,
+                    )?;
+                    webp_apply_alpha(&mut image, &alpha);
+                }
+                return Ok(AnimatedImage::single(image));
+            }
+            b"ALPH" => {
+                pending_alpha = Some(body);
+            }
             b"VP8X" => {
                 if body.len() < 10 {
                     return Err(bad());
@@ -3864,6 +5917,7 @@ fn webp_decode_all(data: &[u8]) -> Result<AnimatedImage, String> {
                 let no_blend = flags & 2 != 0;
                 // 💡 フレーム内チャンクからVP8Lを探す
                 let mut frame_image: Option<RgbaImage> = None;
+                let mut frame_alpha: Option<&[u8]> = None;
                 let mut pos = 16usize;
                 while pos + 8 <= body.len() {
                     let sub_kind = &body[pos..pos + 4];
@@ -3881,13 +5935,25 @@ fn webp_decode_all(data: &[u8]) -> Result<AnimatedImage, String> {
                             frame_image = Some(vp8l_decode(sub)?);
                         }
                         b"VP8 " => {
-                            return Err(webp_lossy_error())
+                            frame_image = Some(vp8_decode(sub)?);
+                        }
+                        b"ALPH" => {
+                            frame_alpha = Some(sub);
                         }
                         _ => {}
                     }
                     pos += 8 + size + (size & 1);
                 }
-                let frame_image = frame_image.ok_or_else(bad)?;
+                let mut frame_image =
+                    frame_image.ok_or_else(bad)?;
+                if let Some(alpha_body) = frame_alpha {
+                    let alpha = webp_alpha(
+                        alpha_body,
+                        frame_image.width,
+                        frame_image.height,
+                    )?;
+                    webp_apply_alpha(&mut frame_image, &alpha);
+                }
                 let canvas = canvas.get_or_insert_with(|| {
                     RgbaImage::filled(width, height, [0, 0, 0, 0])
                 });
@@ -3957,8 +6023,8 @@ fn webp_decode_all(data: &[u8]) -> Result<AnimatedImage, String> {
         }
     }
     if frames.is_empty() {
-        // 💡 VP8Xだけで中身が無い、またはALPH付きロッシー等
-        return Err(webp_lossy_error());
+        // 💡 VP8Xだけで中身が無い
+        return Err(bad());
     }
     let (width, height) = canvas_size.ok_or_else(bad)?;
     Ok(AnimatedImage {
@@ -4936,10 +7002,12 @@ fn media_save_all(
 
 // 📌 文字描画（埋め込みビットマップフォント）
 // 💡 Noto Sans CJK JP（SIL Open Font License 1.1）から抽出した
-// 💡 16x16・4階調グリフをzlib圧縮で埋め込む（host_font.bin、
-// 💡 生成はscripts/generate_media_font.py）。収録はASCII・
-// 💡 Latin-1・半角カナ・JIS X 0208第一水準までで、範囲外の
-// 💡 文字は豆腐（□）で描く。Python版のPillow文字描画
+// 💡 16x16・4階調グリフと、Noto Color Emoji（同ライセンス）
+// 💡 から抽出した16x16・RGBA4444カラーグリフをzlib圧縮で
+// 💡 埋め込む（host_font.bin、生成は
+// 💡 scripts/generate_media_font.py）。収録はASCII・Latin-1・
+// 💡 半角カナ・JIS X 0208第一・第二水準と単体の絵文字で、
+// 💡 範囲外の文字は豆腐（□）で描く。Python版のPillow文字描画
 // 💡 （make_imageのtext、frame_imageのプレート）へ合わせる
 
 // 💡 埋め込みフォント（zlib圧縮済み）
@@ -4947,7 +7015,8 @@ const MEDIA_FONT_PACKED: &[u8] = include_bytes!("host_font.bin");
 
 // 💡 展開済みフォント（コードポイント順の索引とビットマップ）
 struct MediaFont {
-    entries: Vec<(u32, bool, usize)>,
+    // 💡 (コードポイント, 種別1=半角2=全角3=カラー絵文字, 位置)
+    entries: Vec<(u32, u8, usize)>,
     bitmaps: Vec<u8>,
 }
 
@@ -4956,7 +7025,7 @@ fn media_font() -> &'static MediaFont {
     static FONT: std::sync::OnceLock<MediaFont> =
         std::sync::OnceLock::new();
     FONT.get_or_init(|| {
-        let raw = zlib_inflate(MEDIA_FONT_PACKED, 1_000_000)
+        let raw = zlib_inflate(MEDIA_FONT_PACKED, 4_000_000)
             .unwrap_or_default();
         let mut entries = Vec::new();
         let mut bitmaps = Vec::new();
@@ -4976,9 +7045,13 @@ fn media_font() -> &'static MediaFont {
                     raw[at + 2],
                     raw[at + 3],
                 ]);
-                let wide = raw[at + 4] == 2;
-                entries.push((code, wide, offset));
-                offset += if wide { 64 } else { 32 };
+                let kind = raw[at + 4];
+                entries.push((code, kind, offset));
+                offset += match kind {
+                    1 => 32,
+                    3 => 512,
+                    _ => 64,
+                };
             }
             bitmaps = raw;
         }
@@ -4986,25 +7059,38 @@ fn media_font() -> &'static MediaFont {
     })
 }
 
-// 💡 文字のグリフ（全角かどうかと2bit階調ビットマップ）
-fn media_glyph(ch: char) -> Option<(bool, &'static [u8])> {
+// 💡 文字のグリフ（種別とビットマップ）
+fn media_glyph(ch: char) -> Option<(u8, &'static [u8])> {
     let font = media_font();
     let code = ch as u32;
     let index = font
         .entries
         .binary_search_by_key(&code, |entry| entry.0)
         .ok()?;
-    let (_, wide, offset) = font.entries[index];
-    let size = if wide { 64 } else { 32 };
+    let (_, kind, offset) = font.entries[index];
+    let size = match kind {
+        1 => 32,
+        3 => 512,
+        _ => 64,
+    };
     font.bitmaps
         .get(offset..offset + size)
-        .map(|bitmap| (wide, bitmap))
+        .map(|bitmap| (kind, bitmap))
+}
+
+// 💡 幅を持たない文字（異体字セレクタ・ZWJ・肌色修飾子等）
+fn media_zero_width(ch: char) -> bool {
+    matches!(ch as u32,
+        0x200d | 0x20e3 | 0xfe0e | 0xfe0f | 0x1f3fb..=0x1f3ff)
 }
 
 // 💡 文字の送り幅（半角8・全角16。未収録は文字種で決める）
 fn media_char_width(ch: char) -> usize {
-    if let Some((wide, _)) = media_glyph(ch) {
-        return if wide { 16 } else { 8 };
+    if media_zero_width(ch) {
+        return 0;
+    }
+    if let Some((kind, _)) = media_glyph(ch) {
+        return if kind == 1 { 8 } else { 16 };
     }
     // 💡 CJK・かな・全角形は全角、それ以外は半角の豆腐にする
     if (ch as u32) >= 0x1100 {
@@ -5044,7 +7130,59 @@ fn media_draw_text(
                 continue;
             }
             let width = media_char_width(ch);
+            if width == 0 {
+                continue;
+            }
             match media_glyph(ch) {
+                Some((3, bitmap)) => {
+                    // 💡 カラー絵文字はRGBA4444をそのまま重ねる
+                    for row in 0..16usize {
+                        for col in 0..16usize {
+                            let at = (row * 16 + col) * 2;
+                            let (hi, lo) = (bitmap[at], bitmap[at + 1]);
+                            let alpha = (lo & 0x0f) * 17;
+                            if alpha == 0 {
+                                continue;
+                            }
+                            let src = [
+                                (hi & 0xf0) | (hi >> 4),
+                                ((hi & 0x0f) << 4) | (hi & 0x0f),
+                                (lo & 0xf0) | (lo >> 4),
+                            ];
+                            let ratio = alpha as f64 / 255.0;
+                            for dy in 0..scale {
+                                for dx in 0..scale {
+                                    let px = cursor
+                                        + (col * scale + dx) as i64;
+                                    let py = line_y
+                                        + (row * scale + dy) as i64;
+                                    if px < 0 || py < 0 {
+                                        continue;
+                                    }
+                                    let under = image.get(
+                                        px as usize,
+                                        py as usize,
+                                    );
+                                    image.set(px, py, [
+                                        (src[0] as f64 * ratio
+                                            + under[0] as f64
+                                                * (1.0 - ratio))
+                                            as u8,
+                                        (src[1] as f64 * ratio
+                                            + under[1] as f64
+                                                * (1.0 - ratio))
+                                            as u8,
+                                        (src[2] as f64 * ratio
+                                            + under[2] as f64
+                                                * (1.0 - ratio))
+                                            as u8,
+                                        under[3].max(alpha),
+                                    ]);
+                                }
+                            }
+                        }
+                    }
+                }
                 Some((_, bitmap)) => {
                     let row_bytes = width / 4;
                     for row in 0..16usize {

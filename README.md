@@ -158,12 +158,16 @@ entry point for them yet. The hand-written P-256 arithmetic is
 not constant-time and is meant for per-call ephemeral keys only.
 On a real connection it also generates/processes media files
 (PNG/BMP/GIF/JPEG/WebP read/write with in-tree codecs;
-baseline JPEG and lossless WebP (VP8L) are supported, while
-progressive JPEG and lossy WebP (VP8) return explicit errors.
-GIF/WebP animation frames, delays, and loop counts are kept
-through processing, and `make_image` / `frame_image` draw text
-with an embedded bitmap font covering ASCII and JIS level-1
-kanji), runs
+baseline, extended sequential, and progressive JPEG (Huffman,
+including spectral selection, successive approximation, and
+restart markers) and both lossless (VP8L) and lossy (VP8
+keyframe, including loop filtering and ALPH) WebP are
+supported, while arithmetic-coded, lossless, and 12-bit JPEG
+return explicit errors. GIF/WebP animation frames, delays,
+and loop counts are kept through processing, and
+`make_image` / `frame_image` draw text with an embedded
+bitmap font covering ASCII, kanji up to JIS level 2, and
+color emoji), runs
 allowlisted `run_external` commands without a shell, and sends
 Components V2 layouts.
 
