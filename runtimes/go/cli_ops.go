@@ -1573,20 +1573,34 @@ func (env *testFakeEnv) convertPrefixValue(option *pyNode,
 
 // 💡 メンション形式からIDを取り出す（kind は "" / "&" / "#"）
 func mentionID(token, kind string) (string, bool) {
-	pattern := ""
-	switch kind {
-	case "&":
-		pattern = `^<@&([0-9]+)>$`
-	case "#":
-		pattern = `^<#([0-9]+)>$`
-	default:
-		pattern = `^<@!?([0-9]+)>$`
-	}
-	match := regexp.MustCompile(pattern).FindStringSubmatch(token)
-	if match == nil {
+	if !strings.HasSuffix(token, ">") {
 		return "", false
 	}
-	return match[1], true
+	var inner string
+	switch kind {
+	case "&":
+		if !strings.HasPrefix(token, "<@&") {
+			return "", false
+		}
+		inner = token[3 : len(token)-1]
+	case "#":
+		if !strings.HasPrefix(token, "<#") {
+			return "", false
+		}
+		inner = token[2 : len(token)-1]
+	default:
+		if strings.HasPrefix(token, "<@!") {
+			inner = token[3 : len(token)-1]
+		} else if strings.HasPrefix(token, "<@") {
+			inner = token[2 : len(token)-1]
+		} else {
+			return "", false
+		}
+	}
+	if !isASCIIDigits(inner) {
+		return "", false
+	}
+	return inner, true
 }
 
 // 💡 プレフィックスコマンドのケース
