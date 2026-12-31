@@ -197,7 +197,7 @@ class IrTest(unittest.TestCase):
                 json.dumps(_ir("ping.saba"), ensure_ascii=False),
                 encoding="utf-8")
             # 💡 空白を含むパスでも入口判定が働くことを確かめる
-            # （Windowsのドライブ文字・区切り文字でも同じ要因）
+            # 💡 （Windowsのドライブ文字・区切り文字でも同じ要因）
             spaced = Path(tmp) / "node vm"
             spaced.mkdir()
             spaced_vm = spaced / "saba-vm.mjs"
@@ -218,7 +218,7 @@ class IrTest(unittest.TestCase):
 
     def test_node_vm_random_and_time_match_python(self):
         # 💡 dry-runの乱数と現在時刻は固定し、実行環境や
-        # 実行時刻でNode.jsとPythonの出力がぶれないこと
+        # 💡 実行時刻でNode.jsとPythonの出力がぶれないこと
         vm_path = ROOT / "runtimes/node/saba-vm.mjs"
         if shutil.which("node") is None:
             return

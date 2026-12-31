@@ -193,7 +193,7 @@ class SharedMemoryTest(unittest.TestCase):
 
     def test_without_injection_each_fake_is_isolated(self):
         # 💡 dry-run / テストの既定はメモリ内。注入しなければ
-        # Bot同士では共有されない
+        # 💡 Bot同士では共有されない
         fake_a, fake_b, guild, member = make_pair()
         fake_a.run_command("earn", member=member, guild=guild)
         self.assertEqual(
@@ -409,7 +409,7 @@ class SharedStartupTest(unittest.TestCase):
                 for patcher in reversed(patches):
                     patcher.stop()
             # 💡 共有storeの指定は通り、次の段階（discord.py の
-            # 有無かログイン）で止まる
+            # 💡 有無かログイン）で止まる
             self.assertNotIn("共有store（shared",
                              caught.exception.format())
 

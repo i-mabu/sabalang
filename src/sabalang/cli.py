@@ -197,7 +197,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
                   + (" shared" if decl.shared else ""))
         if has_shared_store(program):
             # 💡 dry-run は既定でメモリ内共有。--shared-store で
-            # 実際の共有ファイルへつなげる
+            # 💡 実際の共有ファイルへつなげる
             print("shared store: "
                   + (args.shared_store or "メモリ内（dry-run）"))
         for decl in program.schedules:
@@ -255,7 +255,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         if len(program.source_files) > 1:
             print("files: " + ", ".join(program.source_files))
         # 💡 dry-run は既定でメモリ内。--store / --shared-store
-        # 指定時だけ永続化する
+        # 💡 指定時だけ永続化する
         fake = FakeDiscord(program, store_path=args.store,
                            shared_store_path=args.shared_store)
         result = fake.dispatch_ready()

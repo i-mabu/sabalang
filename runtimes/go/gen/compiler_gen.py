@@ -120,11 +120,11 @@ class ModuleInfo:
     def __init__(self, name, tree):
         self.name = name
         self.tree = tree
-        self.functions = {}   # 名前 -> FunctionDef
-        self.classes = {}     # 名前 -> ClassDef
-        self.globals = set()  # 変数名
-        self.imports = {}     # ローカル名 -> Go式
-        self.import_funcs = {}  # ローカル名 -> 直接呼べるGo関数名
+        self.functions = {}   # 💡 名前 -> FunctionDef
+        self.classes = {}     # 💡 名前 -> ClassDef
+        self.globals = set()  # 💡 変数名
+        self.imports = {}     # 💡 ローカル名 -> Go式
+        self.import_funcs = {}  # 💡 ローカル名 -> 直接呼べるGo関数名
         for node in tree.body:
             if isinstance(node, ast.FunctionDef):
                 self.functions[node.name] = node
@@ -205,7 +205,7 @@ class Scope:
 
 class Generator:
     def __init__(self, modules):
-        self.modules = modules  # 名前 -> ModuleInfo
+        self.modules = modules  # 💡 名前 -> ModuleInfo
         self.warnings = []
 
     # 📌 名前解決

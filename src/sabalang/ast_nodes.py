@@ -199,7 +199,10 @@ class EmbedDecl(Node):
 
 
 class ButtonDecl(Node):
-    _fields = ('id', 'label', 'line', 'style', 'url', 'emoji', 'disabled', 'persistent')
+    _fields = (
+        'id', 'label', 'line', 'style', 'url', 'emoji', 'disabled',
+        'persistent',
+    )
     id: str
     label: Any
     line: int
@@ -221,7 +224,10 @@ class SelectOptionDecl(Node):
 
 
 class SelectDecl(Node):
-    _fields = ('id', 'placeholder', 'line', 'options', 'min_values', 'max_values', 'disabled', 'persistent', 'kind', 'channel_types', 'default')
+    _fields = (
+        'id', 'placeholder', 'line', 'options', 'min_values', 'max_values',
+        'disabled', 'persistent', 'kind', 'channel_types', 'default',
+    )
     id: str
     placeholder: Any
     line: int
@@ -240,9 +246,12 @@ class SelectDecl(Node):
 
 # 📌 Components V2 レイアウト
 class LayoutItem(Node):
-    _fields = ('kind', 'line', 'value', 'children', 'buttons', 'selects', 'accessory', 'options')
+    _fields = (
+        'kind', 'line', 'value', 'children', 'buttons', 'selects',
+        'accessory', 'options',
+    )
     # 💡 kind は container / text / separator / section / gallery /
-    # action_row / thumbnail / image
+    # 💡 action_row / thumbnail / image
     kind: str
     line: int
     value: Any = None
@@ -279,7 +288,12 @@ class PageDecl(Node):
 
 
 class PayloadDecl(Node):
-    _fields = ('line', 'content', 'embeds', 'buttons', 'selects', 'pages', 'timeout', 'owner_only', 'layout', 'poll', 'allow_mentions', 'allow_targets', 'reference', 'attachments', 'stickers', 'media_urls', 'clear_attachments', 'silent')
+    _fields = (
+        'line', 'content', 'embeds', 'buttons', 'selects', 'pages',
+        'timeout', 'owner_only', 'layout', 'poll', 'allow_mentions',
+        'allow_targets', 'reference', 'attachments', 'stickers',
+        'media_urls', 'clear_attachments', 'silent',
+    )
     line: int
     content: Any = None
     embeds: list[EmbedDecl] = field(default_factory=list)
@@ -291,7 +305,7 @@ class PayloadDecl(Node):
     layout: LayoutDecl | None = None
     poll: PollDecl | None = None
     # 💡 個別に許可するメンション種別（users / roles / everyone /
-    # replied_user）。既定は全部無効
+    # 💡 replied_user）。既定は全部無効
     allow_mentions: list[str] = field(default_factory=list)
     # 💡 個別に許可するメンション対象（メンバー・ロール等）の式
     allow_targets: list[Any] = field(default_factory=list)
@@ -306,7 +320,7 @@ class PayloadDecl(Node):
     # 💡 編集時に既存の添付を消す
     clear_attachments: bool = False
     # 💡 通知なしで送る（DiscordのSUPPRESS_NOTIFICATIONS）。
-    # 既定は通知ありで、明示したときだけTrueになる
+    # 💡 既定は通知ありで、明示したときだけTrueになる
     silent: bool = False
 
 
@@ -452,7 +466,10 @@ class While(Node):
 
 
 class Try(Node):
-    _fields = ('body', 'line', 'catch_name', 'catch_body', 'finally_body', 'has_catch')
+    _fields = (
+        'body', 'line', 'catch_name', 'catch_body', 'finally_body',
+        'has_catch',
+    )
     body: list[Any]
     line: int
     # 💡 catch の変数名（任意）と本体、finally 本体（任意）
@@ -493,7 +510,17 @@ class Reset(Node):
 
 # 📌 宣言
 class BotDecl(Node):
-    _fields = ('name', 'intents', 'line', 'prefix', 'sync_mode', 'sync_guild_ids', 'presence_status', 'presence_activity', 'presence_text', 'presence_url', 'voice_recording', 'timezone_name', 'shard_mode', 'shard_count', 'shard_ids', 'log_level', 'log_format', 'http_allow_hosts', 'http_allow_local', 'http_allow_http', 'http_timeout', 'http_max_bytes', 'reminder_restart', 'env_allow', 'env_override', 'guild_leave', 'owner_ids', 'owner_env', 'speech_max_chars', 'speech_on_exceed', 'execution_log', 'external_commands')
+    _fields = (
+        'name', 'intents', 'line', 'prefix', 'sync_mode', 'sync_guild_ids',
+        'presence_status', 'presence_activity', 'presence_text',
+        'presence_url', 'voice_recording', 'timezone_name', 'shard_mode',
+        'shard_count', 'shard_ids', 'log_level', 'log_format',
+        'http_allow_hosts', 'http_allow_local', 'http_allow_http',
+        'http_timeout', 'http_max_bytes', 'reminder_restart', 'env_allow',
+        'env_override', 'guild_leave', 'owner_ids', 'owner_env',
+        'speech_max_chars', 'speech_on_exceed', 'execution_log',
+        'external_commands',
+    )
     name: str
     intents: list[str]
     line: int
@@ -549,9 +576,12 @@ class BotDecl(Node):
 
 # 📌 外部コマンド宣言
 class ExternalCommandDecl(Node):
-    _fields = ('name', 'command', 'line', 'timeout_seconds', 'max_output_bytes', 'max_input_bytes')
+    _fields = (
+        'name', 'command', 'line', 'timeout_seconds', 'max_output_bytes',
+        'max_input_bytes',
+    )
     # 💡 name はコードから呼ぶ名前、command は実行ファイルの場所。
-    # シェルは使わず、引数はリストで渡す
+    # 💡 シェルは使わず、引数はリストで渡す
     name: str
     command: str
     line: int
@@ -561,7 +591,10 @@ class ExternalCommandDecl(Node):
 
 
 class Handler(Node):
-    _fields = ('event', 'body', 'line', 'target_id', 'permissions', 'bot_permissions', 'bot_owner_only', 'guild_only')
+    _fields = (
+        'event', 'body', 'line', 'target_id', 'permissions',
+        'bot_permissions', 'bot_owner_only', 'guild_only',
+    )
     event: str
     body: list[Any]
     line: int
@@ -575,7 +608,12 @@ class Handler(Node):
 
 
 class ModalField(Node):
-    _fields = ('name', 'line', 'label', 'style', 'required', 'placeholder', 'default', 'min_length', 'max_length', 'kind', 'description', 'options', 'min_values', 'max_values', 'channel_types', 'default_expr', 'max_size', 'extensions')
+    _fields = (
+        'name', 'line', 'label', 'style', 'required', 'placeholder',
+        'default', 'min_length', 'max_length', 'kind', 'description',
+        'options', 'min_values', 'max_values', 'channel_types',
+        'default_expr', 'max_size', 'extensions',
+    )
     name: str
     line: int
     label: str = ""
@@ -586,7 +624,7 @@ class ModalField(Node):
     min_length: int | None = None
     max_length: int | None = None
     # 💡 kind は text / select / user_select / role_select /
-    # channel_select / mentionable_select / file_upload
+    # 💡 channel_select / mentionable_select / file_upload
     kind: str = "text"
     description: str = ""
     options: list[SelectOptionDecl] = field(default_factory=list)
@@ -618,7 +656,12 @@ class ChoiceDecl(Node):
 
 
 class Option(Node):
-    _fields = ('name', 'type_name', 'line', 'description', 'required', 'default', 'has_default', 'minimum', 'maximum', 'min_length', 'max_length', 'choices', 'autocomplete', 'max_size', 'extensions', 'name_localizations', 'description_localizations')
+    _fields = (
+        'name', 'type_name', 'line', 'description', 'required', 'default',
+        'has_default', 'minimum', 'maximum', 'min_length', 'max_length',
+        'choices', 'autocomplete', 'max_size', 'extensions',
+        'name_localizations', 'description_localizations',
+    )
     name: str
     type_name: str
     line: int
@@ -643,7 +686,14 @@ class Option(Node):
 
 
 class Command(Node):
-    _fields = ('name', 'line', 'description', 'options', 'body', 'permissions', 'bot_permissions', 'bot_owner_only', 'guild_only', 'kind', 'path', 'contexts', 'installs', 'guild_ids', 'cooldown_seconds', 'cooldown_scope', 'cooldown_rate', 'name_localizations', 'description_localizations', 'aliases', 'prefix', 'channel_ids', 'channel_env')
+    _fields = (
+        'name', 'line', 'description', 'options', 'body', 'permissions',
+        'bot_permissions', 'bot_owner_only', 'guild_only', 'kind', 'path',
+        'contexts', 'installs', 'guild_ids', 'cooldown_seconds',
+        'cooldown_scope', 'cooldown_rate', 'name_localizations',
+        'description_localizations', 'aliases', 'prefix', 'channel_ids',
+        'channel_env',
+    )
     name: str
     line: int
     description: str = ""
@@ -676,7 +726,7 @@ class Command(Node):
     aliases: list[str] = field(default_factory=list)
     prefix: str | None = None
     # 💡 実行できるチャンネルの制限（空なら制限なし）。
-    # channel_env の環境変数が設定されていればそちらで上書きする
+    # 💡 channel_env の環境変数が設定されていればそちらで上書きする
     channel_ids: list[str] = field(default_factory=list)
     channel_env: str = ""
 
@@ -696,7 +746,13 @@ class Command(Node):
 
 
 class CommandGroup(Node):
-    _fields = ('name', 'line', 'description', 'commands', 'groups', 'permissions', 'bot_permissions', 'bot_owner_only', 'guild_only', 'contexts', 'installs', 'guild_ids', 'cooldown_seconds', 'cooldown_scope', 'cooldown_rate', 'name_localizations', 'description_localizations', 'path', 'channel_ids', 'channel_env')
+    _fields = (
+        'name', 'line', 'description', 'commands', 'groups', 'permissions',
+        'bot_permissions', 'bot_owner_only', 'guild_only', 'contexts',
+        'installs', 'guild_ids', 'cooldown_seconds', 'cooldown_scope',
+        'cooldown_rate', 'name_localizations', 'description_localizations',
+        'path', 'channel_ids', 'channel_env',
+    )
     # 💡 サブコマンド／グループの入れ物。自身は実行できない
     name: str
     line: int
@@ -756,7 +812,11 @@ class StoreDecl(Node):
 
 
 class ScheduleDecl(Node):
-    _fields = ('name', 'line', 'kind', 'time_text', 'timezone_name', 'interval_seconds', 'per_guild', 'permissions', 'bot_permissions', 'bot_owner_only', 'body')
+    _fields = (
+        'name', 'line', 'kind', 'time_text', 'timezone_name',
+        'interval_seconds', 'per_guild', 'permissions', 'bot_permissions',
+        'bot_owner_only', 'body',
+    )
     name: str
     line: int
     # 💡 kind は daily / interval
@@ -774,7 +834,10 @@ class ScheduleDecl(Node):
 
 
 class FunctionDecl(Node):
-    _fields = ('name', 'params', 'body', 'line', 'permissions', 'bot_permissions', 'bot_owner_only', 'guild_only')
+    _fields = (
+        'name', 'params', 'body', 'line', 'permissions', 'bot_permissions',
+        'bot_owner_only', 'guild_only',
+    )
     name: str
     params: list[tuple[str, str]]
     body: list[Any]
@@ -797,7 +860,10 @@ class HistoryDecl(Node):
 
 
 class ReminderDecl(Node):
-    _fields = ('name', 'params', 'body', 'line', 'permissions', 'bot_permissions', 'bot_owner_only', 'guild_only')
+    _fields = (
+        'name', 'params', 'body', 'line', 'permissions', 'bot_permissions',
+        'bot_owner_only', 'guild_only',
+    )
     # 💡 遅延実行の本体。引数は保存できる値だけを受け取る
     name: str
     params: list[tuple[str, str]]
@@ -812,7 +878,12 @@ class ReminderDecl(Node):
 
 
 class Program(Node):
-    _fields = ('bot', 'handlers', 'commands', 'modals', 'stores', 'schedules', 'functions', 'histories', 'filename', 'command_groups', 'context_menus', 'prefix_commands', 'reminders', 'extensions', 'imports', 'source_files', 'entry_file')
+    _fields = (
+        'bot', 'handlers', 'commands', 'modals', 'stores', 'schedules',
+        'functions', 'histories', 'filename', 'command_groups',
+        'context_menus', 'prefix_commands', 'reminders', 'extensions',
+        'imports', 'source_files', 'entry_file',
+    )
     bot: BotDecl | None
     handlers: list[Handler] = field(default_factory=list)
     commands: list[Command] = field(default_factory=list)

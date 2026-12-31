@@ -135,9 +135,9 @@ def is_bot_owner_id(program: ast.Program, user_id: Any,
 
 # 📌 環境変数の上書き（共有store側）
 # 💡 上書き状態は {"has_set": bool, "set": str,
-# "add": [str], "remove": [str]} の形。remove は環境変数の
-# 初期リストにある項目を隠す削除印で、初期値を書き換えずに
-# 無効化できる。値はエラー文へ含めない
+# 💡 "add": [str], "remove": [str]} の形。remove は環境変数の
+# 💡 初期リストにある項目を隠す削除印で、初期値を書き換えずに
+# 💡 無効化できる。値はエラー文へ含めない
 ENV_OVERRIDE_VALUE_LIMIT = 4000
 ENV_OVERRIDE_ITEM_LIMIT = 200
 ENV_OVERRIDE_LIST_LIMIT = 1000
