@@ -157,14 +157,19 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
       # 💡 監査対象が読めていることを件数で確かめてから監査する
       - name: Check dependency lock
         run: python scripts/check_dependencies.py
       - name: Install pip-audit
         run: python -m pip install "pip-audit==2.10.1"
-      # 💡 Pillow 13.0.0のCVE-2026-137940は修正版が無いため除外する
+      # 💡 Pillow 13.0.0のCVE-2026-137940は修正版13.1.0が
+      # 💡 未公開のため除外する（2026-12-31再確認。ImageMathは
+      # 💡 使っておらず、使い始めたらテストで止まる）
       # 💡 PyNaCl 1.5.0の2件は、discord.py[voice]がPyNaCl<1.6を
-      # 💡 要求し修正版1.6.2と両立しないため除外する（2026-12-27確認。
+      # 💡 要求し修正版1.6.2と両立しないため除外する（2026-12-31再確認。
       # 💡 対象はed25519点検証の特殊用途で、音声のsecretboxでは使わない）
       - name: Audit dependencies
         run: >-
@@ -172,6 +177,10 @@ jobs:
           --ignore-vuln CVE-2026-137940
           --ignore-vuln PYSEC-2026-1448
           --ignore-vuln PYSEC-2026-3002
+      # 💡 TypeScript実行系のnpm依存もmoderate以上で失敗させる
+      - name: Audit npm dependencies
+        working-directory: runtimes/typescript
+        run: npm audit --audit-level=moderate
 
   # 📌 Go実行系を実実行してIRの意味論がそろうことを確かめる
   go-runtime:
@@ -482,11 +491,14 @@ jobs:
         with:
           tool: cargo-audit
       # 💡 依存の脆弱性監査（Cargo.lock固定のまま確認する）
+      # 💡 単体バイナリ側のロックも分けて監査し、片方だけ
+      # 💡 古い依存が残る形を防ぐ
       - name: Audit Rust dependencies
         working-directory: runtimes/rust/discord
         run: |
           cargo tree --locked --depth 1
           cargo audit
+          cargo audit --file ../standalone/Cargo.lock
       # 💡 トークンなしの実接続は日本語エラーで止まること
       - name: Check missing token error
         run: |

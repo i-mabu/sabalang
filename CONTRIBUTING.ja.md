@@ -66,7 +66,7 @@ npm依存はありません。そのリポジトリで `npm test` を回し、VS
   （現在は Pillow 13.0.0 の CVE-2026-137940 と、discord.py[voice]
   の PyNaCl<1.6 上限のため修正版1.6.2と両立しない
   PyNaCl 1.5.0 の PYSEC-2026-1448 / PYSEC-2026-3002、
-  2026-12-28再確認。discord-ext-voice-recv経由の
+  2026-12-31再確認。discord-ext-voice-recv経由の
   discord.py[voice]上限で修正版1.6.2と解決できないため、
   Dependabotでもpynacl 1.6以上をignoreしています）。
   使える修正版が出たら除外を外して
