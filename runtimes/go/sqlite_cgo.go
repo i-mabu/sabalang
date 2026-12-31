@@ -1,6 +1,10 @@
-//go:build cgo && linux
+//go:build cgo && (linux || darwin)
 
 // 📌 SQLite接続（システムlibsqlite3をcgoで使う・追加依存なし）
+// 🔐 純Goのファイル形式writerは作らない。B-tree・freelist・
+// 🔐 WAL/journal・libsqlite3互換ロックまで再現しないと、共有
+// 🔐 storeを他プロセス（Python版等）と同時に書くときに既存DBを
+// 🔐 壊す恐れがあるため、書き込みは本物のlibsqlite3に任せる
 package main
 
 /*
@@ -10,7 +14,8 @@ package main
 #include <dlfcn.h>
 typedef struct sqlite3 sqlite3;
 typedef struct sqlite3_stmt sqlite3_stmt;
-// 💡 libsqlite3.so.0はdlopenで読み、リンク時の開発パッケージを不要にする。
+// 💡 システムのlibsqlite3（Linuxは.so.0、macOSは.dylib）はdlopenで読み、
+// 💡 リンク時の開発パッケージを不要にする
 // 💡 -l:libsqlite3.so.0形式は新しいGoのcgoフラグ許可リストで弾かれるため使わない
 static void *saba_sqlite_handle;
 static int (*p_sqlite3_open)(const char *, sqlite3 **);
@@ -40,7 +45,11 @@ static int (*p_sqlite3_clear_bindings)(sqlite3_stmt *);
 // 💡 必要な記号をすべて解決できた場合だけ1を返す
 static int saba_sqlite_load(void) {
 	if (saba_sqlite_handle) return 1;
+#ifdef __APPLE__
+	void *handle = dlopen("libsqlite3.dylib", RTLD_NOW);
+#else
 	void *handle = dlopen("libsqlite3.so.0", RTLD_NOW);
+#endif
 	if (!handle) return 0;
 	p_sqlite3_open = dlsym(handle, "sqlite3_open");
 	p_sqlite3_open_v2 = dlsym(handle, "sqlite3_open_v2");
@@ -150,6 +159,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"time"
 	"unsafe"
 )
 
@@ -157,6 +168,8 @@ import (
 const sqliteWritable = true
 
 // 💡 SQLite接続を開き、Python版と同じ表を用意する
+// 🔐 既存DBは整合性検査を通してから書き込み、形を変える場合だけ
+// 🔐 先に退避コピーを取り、表の用意は1つの取引で行う
 func sqliteOpen(path string) (*C.sqlite3, error) {
 	dir := filepath.Dir(path)
 	if dir != "." && dir != "" {
@@ -164,6 +177,8 @@ func sqliteOpen(path string) (*C.sqlite3, error) {
 			return nil, err
 		}
 	}
+	info, statErr := os.Stat(path)
+	existed := statErr == nil && info.Size() > 0
 	cpath := C.CString(path)
 	defer C.free(unsafe.Pointer(cpath))
 	var db *C.sqlite3
@@ -174,14 +189,41 @@ func sqliteOpen(path string) (*C.sqlite3, error) {
 		return nil, fmt.Errorf(
 			"SQLite storeを開けません: %s（libsqlite3が必要です）", path)
 	}
-	setup := "PRAGMA journal_mode=WAL;" +
-		"PRAGMA busy_timeout=5000;" +
+	fail := func(err error) (*C.sqlite3, error) {
+		C.sqlite3_close(db)
+		return nil, err
+	}
+	if err := sqliteExec(db, "PRAGMA busy_timeout=5000"); err != nil {
+		return fail(err)
+	}
+	if existed {
+		if err := sqliteIntegrityCheck(db, path); err != nil {
+			return fail(err)
+		}
+	}
+	if err := sqliteExec(db, "PRAGMA journal_mode=WAL"); err != nil {
+		return fail(err)
+	}
+	needsChange, missingUpdatedAt, err := sqliteSchemaNeedsChange(db)
+	if err != nil {
+		return fail(err)
+	}
+	if existed && needsChange {
+		if err := sqliteBackupBeforeMigration(db, path); err != nil {
+			return fail(err)
+		}
+	}
+	setup := "BEGIN IMMEDIATE;" +
 		"CREATE TABLE IF NOT EXISTS sabalang_store (" +
 		"scope TEXT NOT NULL, scope_id TEXT NOT NULL, " +
 		"field TEXT NOT NULL, value TEXT NOT NULL, " +
 		"updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, " +
-		"PRIMARY KEY(scope, scope_id, field));" +
-		"CREATE TABLE IF NOT EXISTS sabalang_history (" +
+		"PRIMARY KEY(scope, scope_id, field));"
+	if missingUpdatedAt {
+		setup += "ALTER TABLE sabalang_store ADD COLUMN " +
+			"updated_at TEXT NOT NULL DEFAULT '';"
+	}
+	setup += "CREATE TABLE IF NOT EXISTS sabalang_history (" +
 		"name TEXT NOT NULL, member_id TEXT NOT NULL, " +
 		"record TEXT NOT NULL, " +
 		"created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);" +
@@ -195,15 +237,139 @@ func sqliteOpen(path string) (*C.sqlite3, error) {
 		"CREATE INDEX IF NOT EXISTS idx_sabalang_history " +
 		"ON sabalang_history(name, member_id);" +
 		"CREATE INDEX IF NOT EXISTS idx_sabalang_reminders " +
-		"ON sabalang_reminders(name);"
+		"ON sabalang_reminders(name);" +
+		"COMMIT;"
 	if err := sqliteExec(db, setup); err != nil {
-		C.sqlite3_close(db)
-		return nil, err
+		_ = sqliteExec(db, "ROLLBACK")
+		return fail(err)
 	}
 	for _, suffix := range []string{"", "-wal", "-shm"} {
 		_ = os.Chmod(path+suffix, 0o600)
 	}
 	return db, nil
+}
+
+// 💡 接続を閉じる（テスト用）
+func sqliteClose(db *C.sqlite3) {
+	C.sqlite3_close(db)
+}
+
+// 💡 1列の文字列一覧を読む
+func sqliteQueryStrings(db *C.sqlite3, query string) ([]string, error) {
+	cquery := C.CString(query)
+	defer C.free(unsafe.Pointer(cquery))
+	var stmt *C.sqlite3_stmt
+	if rc := C.sqlite3_prepare_v2(db, cquery, -1, &stmt, nil); rc != 0 {
+		return nil, fmt.Errorf("%s",
+			C.GoString(C.sqlite3_errmsg(db)))
+	}
+	defer C.sqlite3_finalize(stmt)
+	var values []string
+	for {
+		rc := C.sqlite3_step(stmt)
+		if rc == 101 {
+			break
+		}
+		if rc != 100 {
+			return nil, fmt.Errorf("%s",
+				C.GoString(C.sqlite3_errmsg(db)))
+		}
+		text := C.sqlite3_column_text(stmt, 0)
+		if text == nil {
+			values = append(values, "")
+		} else {
+			values = append(values,
+				C.GoString((*C.char)(unsafe.Pointer(text))))
+		}
+	}
+	return values, nil
+}
+
+// 🔐 既存DBの整合性を確かめる（壊れていたら書き込まず止める）
+func sqliteIntegrityCheck(db *C.sqlite3, path string) error {
+	rows, err := sqliteQueryStrings(db,
+		"PRAGMA integrity_check(1)")
+	if err != nil {
+		return fmt.Errorf(
+			"SQLite store %s を読めません。ファイルが壊れているか、"+
+				"SQLite形式ではありません。上書きせずに止めるので、"+
+				"退避してから再実行してください", path)
+	}
+	if len(rows) == 1 && rows[0] == "ok" {
+		return nil
+	}
+	detail := ""
+	if len(rows) > 0 {
+		detail = rows[0]
+	}
+	return fmt.Errorf(
+		"SQLite store %s の整合性検査に失敗しました: %s。"+
+			"上書きせずに止めるので、ファイルを退避してから"+
+			"再実行してください", path, detail)
+}
+
+// 💡 既存DBの形を変える必要があるか（表・索引・列の不足）
+func sqliteSchemaNeedsChange(db *C.sqlite3) (bool, bool, error) {
+	names, err := sqliteQueryStrings(db,
+		"SELECT name FROM sqlite_master "+
+			"WHERE type IN ('table', 'index')")
+	if err != nil {
+		return false, false, err
+	}
+	present := map[string]bool{}
+	for _, name := range names {
+		present[name] = true
+	}
+	needsChange := false
+	for _, name := range []string{
+		"sabalang_store", "sabalang_history",
+		"sabalang_reminders", "sabalang_shared_schema",
+		"idx_sabalang_history", "idx_sabalang_reminders",
+	} {
+		if !present[name] {
+			needsChange = true
+		}
+	}
+	missingUpdatedAt := false
+	if present["sabalang_store"] {
+		columns, err := sqliteQueryStrings(db,
+			"SELECT name FROM pragma_table_info('sabalang_store')")
+		if err != nil {
+			return false, false, err
+		}
+		found := false
+		for _, column := range columns {
+			if column == "updated_at" {
+				found = true
+			}
+		}
+		if !found {
+			missingUpdatedAt = true
+			needsChange = true
+		}
+	}
+	return needsChange, missingUpdatedAt, nil
+}
+
+// 🔐 形を変える前に退避コピーを取る（VACUUM INTO・上書きなし）
+func sqliteBackupBeforeMigration(db *C.sqlite3, path string) error {
+	stamp := time.Now().UTC().Format("20060102-150405")
+	dest := fmt.Sprintf("%s.bak-%s", path, stamp)
+	for counter := 2; ; counter++ {
+		if _, err := os.Stat(dest); os.IsNotExist(err) {
+			break
+		}
+		dest = fmt.Sprintf("%s.bak-%s-%d", path, stamp, counter)
+	}
+	escaped := strings.ReplaceAll(dest, "'", "''")
+	if err := sqliteExec(db,
+		"VACUUM INTO '"+escaped+"'"); err != nil {
+		return fmt.Errorf(
+			"SQLite store %s の退避コピー %s を作れません。"+
+				"形を変えずに止めます", path, dest)
+	}
+	_ = os.Chmod(dest, 0o600)
+	return nil
 }
 
 // 💡 SQL文を実行する（値の埋め込みはしない）

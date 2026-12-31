@@ -130,7 +130,18 @@ transport, so it can join DAVE-required calls, but it is not yet
 verified against real Discord). The SQLite store can be read and
 migrated to the JSON store with `saba migrate-store` in the
 standalone binary;
-writing to SQLite needs a Linux cgo build with libsqlite3.
+writing to SQLite uses the system libsqlite3 loaded at
+runtime: the Rust binary loads it on Linux/macOS and
+winsqlite3.dll on Windows, and the Go build needs a
+Linux/macOS cgo build with libsqlite3. Existing databases
+are integrity-checked before any write, a backup copy
+(`<db>.bak-YYYYMMDD-HHMMSS`) is taken before any schema
+change, and schema setup and saves run in transactions.
+A pure Go/Rust SQLite file-format writer is deliberately
+not implemented: without reimplementing B-tree/freelist
+maintenance, WAL/journal handling, and libsqlite3-
+compatible locking, it could corrupt a shared store
+written concurrently by other processes.
 
 A Rust standalone binary is also available for the same four
 platforms (`saba-rust-linux-amd64`, `saba-rust-linux-arm64`,

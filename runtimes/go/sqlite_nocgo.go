@@ -1,4 +1,4 @@
-//go:build !cgo || !linux
+//go:build !cgo || (!linux && !darwin)
 
 // 📌 SQLite書き込みが使えない環境では読み取り専用＋明示エラー
 package main
@@ -19,7 +19,7 @@ func (e *sqliteUnavailable) Error() string {
 	return fmt.Sprintf(
 		"SQLite store %s へはこのビルドでは書き込めません。"+
 			"saba migrate-store %s --out <store.json> で"+
-			"JSON storeへ移行するか、Linuxでcgo有効・"+
+			"JSON storeへ移行するか、Linux/macOSでcgo有効・"+
 			"libsqlite3ありのビルドを使ってください。",
 		e.path, e.path)
 }
@@ -44,7 +44,7 @@ func sqliteLoadRows(path string) ([]sqliteRow, error) {
 	fmt.Fprintf(os.Stderr,
 		"警告: SQLite store %s はこのビルドでは読み取り専用です。"+
 			"書き込みは失敗します。saba migrate-store で"+
-			"JSON storeへ移行するか、Linuxでcgo有効・"+
+			"JSON storeへ移行するか、Linux/macOSでcgo有効・"+
 			"libsqlite3ありのビルドを使ってください。\n", path)
 	return rows, nil
 }

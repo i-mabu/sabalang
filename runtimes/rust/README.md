@@ -54,9 +54,20 @@ storeの保存先ファイルは、ホストが環境変数
 `SABA_IR_STORE_PATH` で指定した場合だけ読み書きします。
 共有項目は `SABA_SHARED_STORE_PATH` へ分けます。
 プログラムからは場所が見えません。実接続でも同じです。
-SQLiteは新規クレートを増やさず、Unixでシステムの
-libsqlite3.so.0をdlopenして使います。無い環境・非Unixでは
-SQLite指定時に明示エラーとなり、JSONへ黙って切り替えません。
+SQLiteは新規クレートを増やさず、システムのlibsqlite3を
+動的に読み込んで使います（Linuxはlibsqlite3.so.0、macOSは
+libsqlite3.dylibをdlopen、Windowsはwinsqlite3.dllを
+LoadLibrary）。純Rustのファイル形式writerは、B-tree・
+freelist・WAL/journal・libsqlite3互換ロックまで再現しないと
+共有storeを他プロセスと同時に書くときに既存DBを壊す恐れが
+あるため実装していません。既存DBは書き込む前に
+`PRAGMA integrity_check` で整合性を確かめ、壊れていれば
+上書きせず明示エラーで止めます。表・列・索引を足すなど
+形を変える場合だけ、先に `VACUUM INTO` で
+`<DB>.bak-YYYYMMDD-HHMMSS` へ退避コピーを取り、表の用意・
+履歴追記・リマインダー完了・共有スキーマ登録は取引で
+行います。ライブラリが無い環境ではSQLite指定時に明示
+エラーとなり、JSONへ黙って切り替えません。
 
 ## 💡 実接続の対応範囲
 

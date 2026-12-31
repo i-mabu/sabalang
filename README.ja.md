@@ -99,7 +99,17 @@ DAVE必須の通話へも参加できます。実Discord未検証です）を
 担います。
 SQLite storeは単体バイナリでも読み取りと
 `saba migrate-store` でのJSON store移行ができます。
-書き込みはLinux・cgo・libsqlite3ありのビルドだけです。
+書き込みは実行時にシステムのlibsqlite3を読み込みます
+（Rust単体バイナリはLinux/macOSでlibsqlite3、Windowsで
+winsqlite3.dll、Go版はLinux/macOS・cgo有効ビルド）。
+既存DBは書き込む前に整合性検査（integrity_check）を行い、
+壊れていれば上書きせず止めます。表・列・索引を足すなど
+形を変える場合だけ先に退避コピー
+（`<DB>.bak-YYYYMMDD-HHMMSS`）を取り、表の用意と保存は
+取引で行います。純Go/RustのSQLiteファイル形式writerは、
+B-tree・freelist・WAL/journal・libsqlite3互換ロックまで
+再現しないと共有storeを他プロセスと同時に書くときに
+既存DBを壊す恐れがあるため、意図的に実装していません。
 
 Rust単体バイナリも同じ4プラットフォーム分
 （`saba-rust-linux-amd64`、`saba-rust-linux-arm64`、
