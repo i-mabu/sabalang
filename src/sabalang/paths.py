@@ -20,6 +20,10 @@ BLOCKED_EXTENSIONS = {
 # 💡 ファイル名から拡張子を取り出す
 def extension_of(filename: str) -> str:
     name = str(filename or "").replace("\\", "/").rsplit("/", 1)[-1]
+    # 🔐 Windowsは末尾のドット・空白を取り除き、":"以降を
+    # 🔐 代替データストリームとして扱うため、実ファイル名側で判定する
+    # 💡 （例: "a.exe." や "a.exe::$DATA" も ".exe" として扱う）
+    name = name.split(":", 1)[0].rstrip(". ")
     if "." not in name:
         return ""
     return "." + name.rsplit(".", 1)[-1].lower()
@@ -35,8 +39,12 @@ def validate_relative_path(text: str, what: str,
             f"{what} ではURLを使えません。Botフォルダへ置いた"
             "ファイルの相対パスを指定してください。", line)
     parts = [part for part in cleaned.split("/") if part not in {"", "."}]
+    # 🔐 ":"はドライブ指定と代替データストリームの両方を指すため
+    # 🔐 どの要素にあっても拒否する。末尾ドット・空白の要素も
+    # 🔐 Windowsで別名へ丸められるため拒否する
     if (not parts or cleaned.startswith(("/", "~"))
-            or ".." in parts or ":" in parts[0]):
+            or ".." in parts or ":" in cleaned
+            or any(part.endswith((".", " ")) for part in parts)):
         raise SabaError(
             f"{what} のパスはBotフォルダ内の相対パスにしてください"
             "（例: assets/cat.png）。", line)

@@ -54,3 +54,41 @@ saba = "sabalang.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+# 📌 リンタ（段階導入。まず未使用import等のFと基本のEを対象にする）
+[tool.ruff]
+line-length = 79
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F"]
+# 💡 行長（E501）は既存の長い行が残るため当面対象外にする。
+# 💡 長い行の解消が進んだらこの除外を外す
+ignore = ["E501"]
+
+# 📌 型検査（段階導入。エラーが残るモジュールは当面除外し、
+# 📌 新規・解消済みモジュールから検査対象を広げる）
+[tool.mypy]
+python_version = "3.11"
+mypy_path = "src"
+files = "src/sabalang"
+ignore_missing_imports = true
+warn_unused_configs = true
+
+[[tool.mypy.overrides]]
+module = [
+  "sabalang.checker",
+  "sabalang.cli",
+  "sabalang.commands",
+  "sabalang.discord_adapter",
+  "sabalang.fake",
+  "sabalang.ir_vm",
+  "sabalang.media",
+  "sabalang.ops",
+  "sabalang.parser",
+  "sabalang.runtime",
+  "sabalang.stt",
+  "sabalang.voice_sidecar",
+  "sabalang.voice_spec",
+]
+ignore_errors = true

@@ -1,5 +1,4 @@
 # 📌 IR v5ホスト境界のテスト
-import json
 import sqlite3
 import tempfile
 import unittest

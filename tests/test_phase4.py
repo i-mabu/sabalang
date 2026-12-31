@@ -2,7 +2,7 @@
 import io
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
 

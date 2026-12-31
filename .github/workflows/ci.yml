@@ -68,7 +68,7 @@ jobs:
           suite = unittest.TestLoader().discover("tests")
           count = suite.countTestCases()
           print(f"discovered tests: {count}")
-          assert count >= 674, f"テスト件数が減っています: {count}"
+          assert count >= 741, f"テスト件数が減っています: {count}"
           PY
       # 💡 黙ってskipされたテストがあれば失敗として出す
       - name: Test
@@ -147,6 +147,42 @@ jobs:
           diff /tmp/recomp-base.json /tmp/recomp-python.json
           diff /tmp/recomp-base.json /tmp/recomp-node.json
 
+  # 📌 リンタと型検査（段階導入。設定はpyproject.toml）
+  lint:
+    name: lint (ruff / mypy)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      # 💡 版は固定し、更新はDependabot等の別変更で追随する
+      - name: Install lint tools
+        run: python -m pip install "ruff==0.17.8" "mypy==2.5.0"
+      - name: Ruff
+        run: ruff check src tests scripts
+      - name: Mypy
+        run: mypy
+
+  # 📌 Node.js実行系の単体テスト（他言語版の比較基準）
+  # 💡 enginesの下限18と、CIで使う22・現行24を回す
+  node-runtime:
+    name: node runtime test (Node ${{ matrix.node-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ["18", "22", "24"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node-version }}
+      - name: Test Node runtime
+        run: node --test runtimes/node/saba-vm.test.mjs
+
   # 📌 既知の脆弱性がある依存で失敗させる
   audit:
     name: dependency audit
@@ -194,7 +230,7 @@ jobs:
           python-version: "3.12"
       - uses: actions/setup-go@v7
         with:
-          go-version: "1.22"
+          go-version: "1.24"
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
@@ -267,9 +303,14 @@ jobs:
 
   # 📌 TypeScript実行系を実実行してIRの意味論がそろうことを確かめる
   typescript-runtime:
-    name: typescript runtime dry-run
+    name: typescript runtime dry-run (Node ${{ matrix.node-version }})
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # 💡 package.jsonのengines（>=18）の下限とCI標準の22を回す
+        node-version: ["18", "22"]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -277,7 +318,7 @@ jobs:
           python-version: "3.12"
       - uses: actions/setup-node@v7
         with:
-          node-version: "22"
+          node-version: ${{ matrix.node-version }}
           cache: npm
           cache-dependency-path: runtimes/typescript/package-lock.json
       - name: Compile IR sample

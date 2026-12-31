@@ -61,7 +61,6 @@ from .extras import (
     format_percent,
     replace_dict as _replace_dict,
     round_number,
-    run_external_command,
     validate_external_args,
 )
 # 💡 音声の正規形は voice_spec が正本。本体実行系も同じ定義を使う

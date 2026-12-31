@@ -2007,7 +2007,9 @@ function validateRelativePath(text, what, line) {
     .filter((part) => part !== "" && part !== ".");
   if (!parts.length || cleaned.startsWith("/") ||
       cleaned.startsWith("~") || parts.includes("..") ||
-      parts[0].includes(":")) {
+      cleaned.includes(":") ||
+      parts.some((part) => part.endsWith(".") ||
+        part.endsWith(" "))) {
     throw sabaError(
       `${what} のパスはBotフォルダ内の相対パスにしてください` +
       "（例: assets/cat.png）。", line);
