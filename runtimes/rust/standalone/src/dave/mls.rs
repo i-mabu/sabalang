@@ -1568,7 +1568,7 @@ pub(crate) struct RatchetTree {
 impl RatchetTree {
     // 💡 葉数
     pub(crate) fn leaf_count(&self) -> usize {
-        (self.nodes.len() + 1) / 2
+        self.nodes.len().div_ceil(2)
     }
 
     // 💡 葉ノード

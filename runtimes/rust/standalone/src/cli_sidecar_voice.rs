@@ -3164,18 +3164,15 @@ mod voice_tests {
     fn mock_read(
         socket: &mut tungstenite::WebSocket<std::net::TcpStream>,
     ) -> Option<tungstenite::Message> {
-        loop {
-            match socket.read() {
-                Ok(message) => return Some(message),
-                Err(tungstenite::Error::Io(error))
-                    if error.kind() == io::ErrorKind::WouldBlock
-                        || error.kind()
-                            == io::ErrorKind::TimedOut =>
-                {
-                    return None;
-                }
-                Err(_) => return None,
+        match socket.read() {
+            Ok(message) => Some(message),
+            Err(tungstenite::Error::Io(error))
+                if error.kind() == io::ErrorKind::WouldBlock
+                    || error.kind() == io::ErrorKind::TimedOut =>
+            {
+                None
             }
+            Err(_) => None,
         }
     }
 

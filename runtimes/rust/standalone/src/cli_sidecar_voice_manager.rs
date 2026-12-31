@@ -1411,79 +1411,77 @@ fn stream_video_h264(
     path: &Path,
     loop_playback: bool,
 ) -> Result<(), String> {
-    loop {
-        let mut command = std::process::Command::new("ffmpeg");
-        if loop_playback {
-            command.args(["-stream_loop", "-1"]);
-        }
-        command
-            .args(["-v", "error", "-re", "-i"])
-            .arg(path)
-            .args([
-                "-an",
-                "-vf",
-                "fps=30,scale='min(1280,iw)':-2",
-                "-c:v",
-                "libx264",
-                "-preset",
-                "veryfast",
-                "-tune",
-                "zerolatency",
-                "-pix_fmt",
-                "yuv420p",
-                "-g",
-                "60",
-                "-f",
-                "h264",
-                "pipe:1",
-            ])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null());
-        let mut child =
-            command.spawn().map_err(|error| error.to_string())?;
-        let stdout = child.stdout.take().ok_or_else(|| {
-            "映像配信中にエラーが発生しました。ffmpeg と動画ファイルを確認してください。"
-                .to_string()
-        })?;
-        let result = (|| -> Result<(), String> {
-            let mut reader =
-                H264AccessUnitReader::new(io::BufReader::new(stdout));
-            let start = Instant::now();
-            let mut frame_index = 0u64;
-            loop {
-                if cancel.load(Ordering::SeqCst) {
-                    return Err("cancelled".to_string());
-                }
-                let unit = match reader.read_access_unit() {
-                    Ok(unit) => unit,
-                    Err(_) if frame_index > 0 => break,
-                    Err(_) => {
-                        return Err(
-                            "映像配信中にエラーが発生しました。ffmpeg と動画ファイルを確認してください。"
-                                .to_string(),
-                        );
-                    }
-                };
-                if unit.is_empty() {
-                    break;
-                }
-                let target = start
-                    + Duration::from_millis(frame_index * 1000 / 30);
-                if !sleep_until(cancel, target) {
-                    return Err("cancelled".to_string());
-                }
-                conn.send_h264_access_unit(&unit, 30)?;
-                frame_index += 1;
-            }
-            Ok(())
-        })();
-        if cancel.load(Ordering::SeqCst) {
-            let _ = child.kill();
-        }
-        let _ = child.wait();
-        // 💡 loop時はffmpeg側で繰り返すため、ここでは戻らない
-        return result;
+    let mut command = std::process::Command::new("ffmpeg");
+    if loop_playback {
+        command.args(["-stream_loop", "-1"]);
     }
+    command
+        .args(["-v", "error", "-re", "-i"])
+        .arg(path)
+        .args([
+            "-an",
+            "-vf",
+            "fps=30,scale='min(1280,iw)':-2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-tune",
+            "zerolatency",
+            "-pix_fmt",
+            "yuv420p",
+            "-g",
+            "60",
+            "-f",
+            "h264",
+            "pipe:1",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let mut child =
+        command.spawn().map_err(|error| error.to_string())?;
+    let stdout = child.stdout.take().ok_or_else(|| {
+        "映像配信中にエラーが発生しました。ffmpeg と動画ファイルを確認してください。"
+            .to_string()
+    })?;
+    let result = (|| -> Result<(), String> {
+        let mut reader =
+            H264AccessUnitReader::new(io::BufReader::new(stdout));
+        let start = Instant::now();
+        let mut frame_index = 0u64;
+        loop {
+            if cancel.load(Ordering::SeqCst) {
+                return Err("cancelled".to_string());
+            }
+            let unit = match reader.read_access_unit() {
+                Ok(unit) => unit,
+                Err(_) if frame_index > 0 => break,
+                Err(_) => {
+                    return Err(
+                        "映像配信中にエラーが発生しました。ffmpeg と動画ファイルを確認してください。"
+                            .to_string(),
+                    );
+                }
+            };
+            if unit.is_empty() {
+                break;
+            }
+            let target = start
+                + Duration::from_millis(frame_index * 1000 / 30);
+            if !sleep_until(cancel, target) {
+                return Err("cancelled".to_string());
+            }
+            conn.send_h264_access_unit(&unit, 30)?;
+            frame_index += 1;
+        }
+        Ok(())
+    })();
+    if cancel.load(Ordering::SeqCst) {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    // 💡 loop時はffmpeg側で繰り返すため、ここでは戻らない
+    result
 }
 
 // 📌 H264 Annex Bのアクセスユニット読み取り
@@ -1563,7 +1561,7 @@ impl<R: io::Read> H264AccessUnitReader<R> {
                             .get(prev_start + prev_prefix)
                             .map(|byte| byte & 0x1f)
                             .unwrap_or(0);
-                        if matches!(prev_type, 6 | 7 | 8) {
+                        if matches!(prev_type, 6..=8) {
                             cut = *prev_start;
                         } else {
                             break;

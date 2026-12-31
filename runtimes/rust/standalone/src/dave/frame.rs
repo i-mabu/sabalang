@@ -127,7 +127,7 @@ fn annex_b_ranges(
             matches!(nal_type, 32 | 33 | 34 | 35 | 39 | 40)
         } else {
             // 💡 SEI・SPS・PPS・AUD
-            matches!(nal_type, 6 | 7 | 8 | 9)
+            matches!(nal_type, 6..=9)
         };
         if whole {
             ranges.push((*start, nal_end - start));

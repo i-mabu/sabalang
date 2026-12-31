@@ -914,7 +914,7 @@ fn suggestion_suffix(word: &str, candidates: &[&str]) -> String {
             &compiler::py_nil(),
         )
     })
-    .map(|value| compiler::py_str_of(value))
+    .map(compiler::py_str_of)
     .unwrap_or_default()
 }
 
@@ -1878,7 +1878,7 @@ impl TestEnv {
 fn str_list_field(decl: &Value, name: &str) -> Vec<String> {
     list_field(decl, name)
         .iter()
-        .map(|item| to_text(item))
+        .map(to_text)
         .collect()
 }
 
@@ -1890,7 +1890,7 @@ fn nullable_str_list_field(
     match field(decl, name) {
         Value::Null => None,
         value => Some(
-            value.items().iter().map(|item| to_text(item)).collect(),
+            value.items().iter().map(to_text).collect(),
         ),
     }
 }
@@ -3312,7 +3312,7 @@ fn run_tests_for_file(label: &str, file: &Path) -> Vec<TestCaseResult> {
         match env.run_case(def) {
             Ok(choices) => {
                 let result_text = test_result_text(
-                    &env.vm.actions[start..].to_vec(),
+                    &env.vm.actions[start..],
                     &choices,
                 );
                 env.collect_history(start);
