@@ -128,8 +128,12 @@ store項目とenv overrideは `SABA_SHARED_STORE_PATH` の共有先へ
   reason必須）、presence表示、429レート制限の再試行。
 - 音声操作（join_voice / leave_voice / play / speak /
   pause_playback / resume_playback / stop_playback /
-  start_recording / stop_recording）は、dry-runでは実接続せず
+  start_recording / stop_recording / start_video /
+  stop_video の11操作）は、dry-runでは実接続せず
   action記録に残し、実接続では共通音声サイドカーへ委譲します。
+  映像送信はRust単体版サイドカーだけが実装し、Python／Go版では
+  明示エラー（503）です。DAVEはPython版とRust単体版だけが
+  処理し、Go版では明示エラー（503）です。
   接続先は環境変数 `SABA_VOICE_SIDECAR_URL`（localhostの
   http URLだけ）と `SABA_VOICE_SIDECAR_TOKEN`（bearerトークン）
   で指定し、未設定・localhost以外は明示エラーです。speakは

@@ -9,9 +9,9 @@ the `.saba` extension and the command is `saba`.
 
 | Item | Detail |
 |---|---|
-| Version | v0.37.1 |
+| Version | v0.37.1 (latest release) |
 | Status | Beta |
-| Implementation | Python 3.11+ |
+| Implementation | Python 3.11+; Go/Rust standalone binaries (Unreleased) |
 | License | MIT |
 
 The Japanese README ([README.ja.md](README.ja.md)) is the full
@@ -21,6 +21,13 @@ sample index, target languages, and editor support. Where the two
 differ in detail, the Japanese manual and
 [ARCHITECTURE.md](ARCHITECTURE.md) take precedence. Error messages
 from `saba` itself are in Japanese, with line numbers.
+
+> The standalone binaries and the Rust DAVE/video/media work
+> described below are **Unreleased**: they are not included in
+> the v0.37.1 release assets or the PyPI 0.37.1 package, and are
+> planned for the next release. See the Unreleased section of
+> [CHANGELOG.md](CHANGELOG.md). Until then, install the Python
+> package below.
 
 ## Overview
 
@@ -91,7 +98,7 @@ New users should read in this order:
    run `saba new`, `saba check`, `saba test`, and `saba doctor`
 2. Prepare Discord and confirm `/ping` in a test server
 3. Read samples in the order shown in the
-   [sample index](examples/README.en.md) (24 samples, grouped into
+   [sample index](examples/README.en.md) (25 samples, grouped into
    purpose-based courses: first steps, community, storage and
    scheduling, UI parts, and operations and safety)
 4. Use the syntax outline and worked examples below, then read only
@@ -103,7 +110,7 @@ New users should read in this order:
 
 ### Standalone binary (recommended)
 
-Download the single binary for your platform
+From the next release, download the single binary for your platform
 (`saba-linux-amd64`, `saba-linux-arm64`, `saba-windows-amd64.exe`,
 or `saba-darwin-arm64`) from the
 [GitHub Releases](https://github.com/sabalang/sabalang/releases)
@@ -132,9 +139,12 @@ migrated to the JSON store with `saba migrate-store` in the
 standalone binary;
 writing to SQLite uses the system libsqlite3 loaded at
 runtime: the Rust binary loads it on Linux/macOS and
-winsqlite3.dll on Windows, and the Go build needs a
-Linux/macOS cgo build with libsqlite3. Existing databases
-are integrity-checked before any write, a backup copy
+winsqlite3.dll on Windows. The distributed Go binary is built
+with cgo disabled, so it can read and migrate SQLite but
+writing returns an explicit error (the JSON store works);
+SQLite writing with Go needs a self-built Linux/macOS cgo
+build with libsqlite3, or use the Rust binary or Python.
+Existing databases are integrity-checked before any write, a backup copy
 (`<db>.bak-YYYYMMDD-HHMMSS`) is taken before any schema
 change, and schema setup and saves run in transactions.
 A pure Go/Rust SQLite file-format writer is deliberately
@@ -1276,7 +1286,17 @@ issues found there. Not yet verified on a real connection: another
 prototype's connection, voice playback / text-to-speech /
 recording, persistent components after a restart, Components V2,
 and modal file uploads. Those are verified up to the fake Discord
-environment, dry-run, and unit tests.
+environment, dry-run, and unit tests. The Unreleased Rust
+standalone work is likewise unverified against real Discord:
+DAVE-required calls, normal voice-channel video, media file
+generation/processing, `run_external`, and Components V2
+sending are covered by RFC test vectors, mock Gateway/UDP/HTTP
+tests, and generated-file checks only. Unsupported with
+explicit errors: DAVE and video in the Go sidecar (use the
+Rust or Python sidecar), video in the Python sidecar,
+arithmetic-coded and hierarchical JPEG in the Rust media
+codecs, and a pure Go/Rust SQLite file-format writer
+(deliberately not implemented; see the standalone section).
 
 Plans are in [ROADMAP.md](ROADMAP.md) and the design in
 [ARCHITECTURE.md](ARCHITECTURE.md).

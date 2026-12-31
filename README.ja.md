@@ -10,11 +10,17 @@ Discordbot専用言語。拡張子は `.saba`、コマンドは `saba` です。
 まとめた英語ガイドです。細部で食い違う場合は
 この日本語版と [ARCHITECTURE.md](ARCHITECTURE.md) を優先してください。
 
+> 下記の単体バイナリとRust版のDAVE・映像・メディア対応は
+> **Unreleased** です。v0.37.1のリリース資産とPyPIの0.37.1には
+> 含まれず、次回リリースで配布予定です
+> （[CHANGELOG.md](CHANGELOG.md) のUnreleased節参照）。
+> それまでは下記のPython版を導入してください。
+
 | 項目 | 内容 |
 |---|---|
-| バージョン | v0.37.1 |
+| バージョン | v0.37.1（最新リリース） |
 | 状態 | ベータ版 |
-| 実装 | Python 3.11+ |
+| 実装 | Python 3.11+、Go／Rust単体バイナリ（Unreleased） |
 | ライセンス | MIT |
 
 ## 概要
@@ -30,7 +36,7 @@ intent・権限・オプション型・イベント名・宣言名などの
 候補も出します。大文字小文字やハイフン／アンダースコアの
 違い（`Guilds`、`guild-messages`）、単数形／複数形の違い、
 途中まで書いた名前も拾い、近い候補が複数あれば最大3件まで
-並べます。遠い名前では候補を出しません。サンプルは全24件で、
+並べます。遠い名前では候補を出しません。サンプルは全25件で、
 [examples/README.md](examples/README.md) の目的別コース
 （まず動かす／コミュニティ運営／保存と定時実行／画面部品／
 運用と安全）と用途別索引から探せます。
@@ -72,7 +78,7 @@ intent・権限・オプション型・イベント名・宣言名などの
 
 ### 単体バイナリ（おすすめ）
 
-[GitHub Releases](https://github.com/sabalang/sabalang/releases)
+次回リリースからは、[GitHub Releases](https://github.com/sabalang/sabalang/releases)
 から使っている環境向けの単体バイナリ
 （`saba-linux-amd64`、`saba-linux-arm64`、
 `saba-windows-amd64.exe`、`saba-darwin-arm64`）をダウンロードし、
@@ -101,7 +107,11 @@ SQLite storeは単体バイナリでも読み取りと
 `saba migrate-store` でのJSON store移行ができます。
 書き込みは実行時にシステムのlibsqlite3を読み込みます
 （Rust単体バイナリはLinux/macOSでlibsqlite3、Windowsで
-winsqlite3.dll、Go版はLinux/macOS・cgo有効ビルド）。
+winsqlite3.dll）。配布するGo単体バイナリはcgo無効ビルドのため、
+SQLiteの読み取りと移行はできますが書き込みは明示エラーに
+なります（JSON storeは使えます）。Go版でSQLiteへ書く場合は
+Linux/macOS・cgo有効・libsqlite3ありで自前ビルドするか、
+Rust単体バイナリかPython版を使ってください。
 既存DBは書き込む前に整合性検査（integrity_check）を行い、
 壊れていれば上書きせず止めます。表・列・索引を足すなど
 形を変える場合だけ先に退避コピー
@@ -1396,6 +1406,11 @@ C#・Java・Rust）で同じ意味論です。dry-runでは正規アクション
 （フィールド順・既定値・エラー文を `VOICE_SIDECAR.md` で固定）を
 記録し、voice状態の遷移もそろいます。実接続では、Python実行系は
 ネイティブに処理し、他言語実行系は共通の音声サイドカーへ委譲します。
+サイドカー実装はPython版（DAVEはdiscord.py＋davey）・
+Go単体版（DAVE・映像は未実装で明示エラー503。Rust単体版か
+Python版への案内付き）・Rust単体版（DAVEコア＋音声
+トランスポート配線済み、通常VC映像も対応。実Discordとの
+相互運用・表示は未確認）の3つで、同じHTTP JSON仕様です。
 
 ```bash
 # 💡 サイドカーはBot1体につき1プロセス。トークンは環境変数だけから読む
@@ -3642,6 +3657,15 @@ python -m unittest discover -s tests -v
 実接続、永続部品の再起動後動作、Components V2と
 モーダル内ファイルアップロードの実接続です。これらは
 偽Discord・dry-run・単体テストまでの検証です。
+UnreleasedのRust単体バイナリ側も実Discord未確認で、
+DAVE必須の通話・通常VC映像・メディア実ファイル生成／加工・
+run_external・Components V2送信は、RFCテストベクタと
+モックGateway/UDP/HTTP・生成ファイル確認までの検証です。
+明示エラーで未対応なのは、Go版サイドカーのDAVEと映像
+（Rust単体版かPython版サイドカーを使ってください）、
+Python版サイドカーの映像、Rust版メディアの算術符号・
+階層型JPEG、純Go/RustのSQLiteファイル形式writer
+（意図的に未実装。単体バイナリ節参照）です。
 
 ## 未実装範囲
 

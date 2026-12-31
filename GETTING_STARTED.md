@@ -14,7 +14,11 @@ where details differ.
 
 ## 1. Check Python
 
-SabaLang requires Python 3.11 or later.
+This guide installs the Python package (latest release
+v0.37.1), which requires Python 3.11 or later. The Go/Rust
+standalone binaries described in the README are Unreleased
+and are not included in the v0.37.1 release assets; they are
+planned for the next release.
 
 Windows (PowerShell or Command Prompt):
 

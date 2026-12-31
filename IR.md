@@ -101,7 +101,8 @@ READMEとリリース文に明記します。
   共有先へ振り分け、未指定の実接続では黙って分断せず止める
 - 音声操作（join_voice・leave_voice・play・speak・
   pause_playback・resume_playback・stop_playback・
-  start_recording・stop_recording）は action としてIRへ保持し、
+  start_recording・stop_recording・start_video・
+  stop_video の11操作）は action としてIRへ保持し、
   speech・voice_recording等の宣言も保持する。dry-runでは
   正規アクションを記録し、実接続では各実行系が共通の
   音声サイドカー（localhost限定・bearerトークン必須のHTTP JSON）へ
@@ -113,8 +114,9 @@ READMEとリリース文に明記します。
   （許可リストと上限のみ）へ保持する。メディア組み込み
   （make_image・process_image・overlay_image・frame_image・
   image_info）と run_external はホスト境界で扱う。
-  Python版IR VMとGo単体バイナリは対応済みで、他言語実行系
-  （Node/TypeScript/C#/Java/Rust）は未対応（残件）
+  Python版IR VM・Go単体バイナリ・Rust単体バイナリは対応済みで、
+  他言語実行系（Node/TypeScript/C#/Java）は未対応（残件）。
+  Rust版メディアの算術符号・階層型JPEGは明示エラー
 
 ## IR仕様
 
@@ -317,14 +319,18 @@ Python本体と全ランタイムで使えます。どの言語でもトーク�
 
 ## 音声サイドカー
 
-音声は各言語のネイティブライブラリでは実装せず、共通の
-Python製サイドカーへ委譲します。性能・低負担・安全機構・
-DAVE対応を1実装に集約するためです。比較と結論、正規形、
+音声は各言語のネイティブライブラリでは実装せず、共通仕様の
+音声サイドカーへ委譲します。性能・低負担・安全機構を
+サイドカー側へ集約するためです。比較と結論、正規形、
 HTTPプロトコル、環境変数、制限は VOICE_SIDECAR.md にまとめています。
-サイドカーは `saba voice-sidecar` で起動し、localhost限定・
-bearerトークン必須で、操作名ホワイトリストと
-サーバー・チャンネル検証を行います。DAVEは discord.py と
-davey が処理します。
+サイドカー実装はPython版（`saba voice-sidecar`、DAVEは
+discord.py と davey）・Go単体版（DAVE・映像は未実装で
+明示エラー503）・Rust単体版（`saba-rust voice-sidecar`、
+DAVEコア＋音声トランスポート配線済み、通常VC映像も対応。
+実Discordとの相互運用・表示は未確認）の3つで、いずれも
+localhost限定・bearerトークン必須、操作名ホワイトリストと
+サーバー・チャンネル検証を行います。Go／Rust単体バイナリと
+そのサイドカーはUnreleasedで、v0.37.1には含まれません。
 
 ## 安全機構と初心者向けの方針
 

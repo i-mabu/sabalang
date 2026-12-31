@@ -182,10 +182,11 @@
   メディア実ファイル生成・加工（PNG・BMP・GIF・JPEG・WebPの
   読み書きを自前コーデックで対応。JPEGはベースライン・
   拡張逐次・プログレッシブDCT（スペクトル選択・逐次近似・
-  リスタートマーカー含む）の復号と符号化（ロスレス・算術
-  符号・12bit等は明示エラー）、WebPはロスレスVP8Lと
+  リスタートマーカー含む）の復号と符号化、WebPはロスレスVP8Lと
   ロッシーVP8キーフレーム（セグメンテーション・ループ
-  フィルタ・ALPH含む）の復号とロスレス符号化に対応する。
+  フィルタ・ALPH含む）の復号に対応する（JPEGロスレス予測・
+  精度2〜16bitとWebPロッシー符号化は冒頭のとおり追加し、
+  算術符号・階層型JPEGだけ明示エラーのまま）。
   GIF・WebPのアニメーションは全フレーム・遅延・ループを
   加工・合成・額縁でも保持する。make_imageのtextと
   frame_imageのtitle・authorはASCII・かな・JIS第二水準まで
@@ -219,13 +220,15 @@
   Python版とIRがバイト一致し、エラー文面も一致することをCIで
   確認する。`new`・`test`・`doctor`・`sync`・`format`・`lsp`・
   `recompile`・音声サイドカー（localhost限定・bearer必須。
-  DAVE必須の通話ではPython版サイドカーが必要）も
+  Go版サイドカーのDAVE・映像は未実装で、DAVE必須の通話と
+  映像ではRust単体版かPython版サイドカーが必要）も
   単体バイナリへ移植し、`run --dry-run` の表示もPython版へ
   寄せた。`reference`・`import-store`・`--watch`
   ホットリロードも単体バイナリへ移植した。SQLite storeは単体バイナリ（cgo無効）でも純Goの
   読み取り専用パーサで読め、`saba migrate-store` で元DBを
-  変更せずJSON storeへ移行できる。書き込みはLinux・cgo・
-  libsqlite3ありのビルドだけ（純Go書き込みはWAL・索引・
+  変更せずJSON storeへ移行できる。書き込みはLinux/macOS・cgo・
+  libsqlite3ありの自前ビルドだけ（配布するGo単体バイナリは
+  cgo無効のため書き込みは明示エラー。純Go書き込みはWAL・索引・
   共有ロックまで再現しないと既存DBを壊す恐れがあるため
   入れていない）
 

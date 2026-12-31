@@ -117,13 +117,18 @@ await runDiscord(ir);
   戻り値です。
 - 音声操作（`join_voice` / `leave_voice` / `play` / `speak` /
   `pause_playback` / `resume_playback` / `stop_playback` /
-  `start_recording` / `stop_recording`）に対応します。
+  `start_recording` / `stop_recording` / `start_video` /
+  `stop_video` の11操作）に対応します（映像送信はRust単体版
+  サイドカーだけが実装し、Python／Go版サイドカーでは
+  明示エラー503。DAVEはPython版とRust単体版だけが処理し、
+  Go版サイドカーでは明示エラー503）。
   dry-runでは実接続せず、既存action記録の正規形
   （`kind` / `name` / `args` / `options`）で記録します。
   `speak` はIRの `speech_max_chars` / `speech_on_exceed` 宣言、
   録音と `join_voice listen` は `voice_recording` 宣言が必須で、
   無い場合は日本語エラーで止まります。実接続では共通音声
-  サイドカー（VOICEVOX / whisper / DAVE担当）へ委譲します。
+  サイドカー（Python／Go／Rust実装。VOICEVOX / whisper連携、
+  DAVE・映像の可否は上記のとおり）へ委譲します。
   環境変数 `SABA_VOICE_SIDECAR_URL`（localhostのURLのみ）と
   `SABA_VOICE_SIDECAR_TOKEN`（bearerトークン）の両方が必須で、
   未設定・外部ホスト指定・サイドカーの拒否・接続失敗は
