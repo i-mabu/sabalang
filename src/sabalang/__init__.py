@@ -5,7 +5,7 @@ from typing import Any
 
 # 💡 版数の正本はここだけ。pyproject.toml は dynamic version で
 # この値を読み、他所へ同じ文字列を書き写さない
-__version__ = "0.38.0"
+__version__ = "0.38.1"
 
 # 💡 公開名と読み込み先。import sabalang だけでは重い部品を
 # 読まず、名前を使ったときに初めて読み込む（起動を軽くするため）

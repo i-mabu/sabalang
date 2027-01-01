@@ -5,7 +5,7 @@
 use compiler::PyValue;
 
 // 💡 版番号。リリース時はタグに合わせる
-const SABA_VERSION: &str = "0.38.0";
+const SABA_VERSION: &str = "0.38.1";
 
 // 📌 import の上限（loader.py・Go版と同じ）
 const MAX_IMPORT_FILES: usize = 50;

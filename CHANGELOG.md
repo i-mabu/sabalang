@@ -63,6 +63,12 @@
   動作・IR・公開APIは不変で、分割前後のAST等価と
   examples 208件・dry-run一致で確認した
 
+## [0.38.1] - 2027-01-01
+
+### 修正
+- 🐛 `.github/workflows/release.yml` の `Check version matches tag` ステップで `tomllib` が未 import だった不具合を修正した（`v*` タグのリリース時に `NameError` で停止する問題を解消）。
+- 🧪 `tests/test_packaging.py` に、`release.yml` の版数検査スクリプトを実際に実行する回帰テストを追加した。
+
 ## [0.38.0] - 2026-12-31
 
 - 🧪 Rust単体バイナリのCI（4プラットフォーム）で、ffmpegが無い

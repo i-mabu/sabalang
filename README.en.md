@@ -10,7 +10,7 @@ A small language dedicated to writing Discord bots. Source files use the `.saba`
 
 | Item | Detail |
 |---|---|
-| Version | v0.38.0 (latest release) |
+| Version | v0.38.1 (latest release) |
 | Status | Beta |
 | Implementation | Python 3.11+; Go/Rust standalone binaries |
 | Distribution | GitHub Releases (standalone binaries + `SHA256SUMS`), PyPI |
@@ -140,7 +140,7 @@ The full Python CLI requires **Python 3.11 or later**.
 | `pipx` (recommended) | `pipx install "sabalang[discord]"` | Isolated environment |
 | `uv` | `uv tool install "sabalang[discord]"` | Equivalent to `pipx` |
 | `pip` (in a venv) | `python -m pip install "sabalang[discord]"` | Create and activate a virtual environment first |
-| Git dev build | `pipx install "sabalang[discord] @ git+https://github.com/sabalang/sabalang.git@main"` | Replace `main` with a tag like `v0.38.0` to pin |
+| Git dev build | `pipx install "sabalang[discord] @ git+https://github.com/sabalang/sabalang.git@main"` | Replace `main` with a tag like `v0.38.1` to pin |
 
 | Local checkout extra | Command | Purpose |
 |---|---|---|

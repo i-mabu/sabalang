@@ -53,7 +53,7 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           python - <<'PY'
-          import os, re
+          import os, re, tomllib
           # 💡 版数の正本は __init__.py の __version__（pyprojectはdynamic）
           version = re.search(
               r'__version__ = "([^"]+)"',

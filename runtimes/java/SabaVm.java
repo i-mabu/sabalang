@@ -4918,7 +4918,7 @@ public class SabaVm {
                     .newBuilder(URI.create(url))
                     .timeout(Duration.ofSeconds(timeoutSeconds))
                     .header("Authorization", "Bearer " + token)
-                    .header("User-Agent", "SabaLang/0.38.0")
+                    .header("User-Agent", "SabaLang/0.38.1")
                     .header("Content-Type", "application/json");
                 if ("POST".equals(method)) {
                     builder.POST(HttpRequest.BodyPublishers
@@ -7481,7 +7481,7 @@ public class SabaVm {
             cleanHttpHeaders(options.get("headers"), line);
         headers.putAll(httpEnvHeaders(options, line));
         if (!headers.containsKey("User-Agent")) {
-            headers.put("User-Agent", "SabaLang/0.38.0");
+            headers.put("User-Agent", "SabaLang/0.38.1");
         }
         if (!headers.containsKey("Accept")) {
             headers.put("Accept",

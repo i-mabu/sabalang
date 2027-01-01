@@ -114,6 +114,47 @@ class PackagingTest(unittest.TestCase):
         self.assertIn("install.ps1", manifest)
         self.assertIn("graft packaging", manifest)
 
+    # 💡 release.yml のタグ版数検査スクリプトが import 漏れなく動作すること
+    def test_release_version_check_script_runs(self) -> None:
+        import os
+        import re
+        import textwrap
+        import sabalang
+
+        release = (ROOT / ".github/workflows/release.yml").read_text(
+            encoding="utf-8"
+        )
+        match = re.search(
+            r"name: Check version matches tag.*?python - <<'PY'\n(.*?)\n\s+PY",
+            release,
+            re.S,
+        )
+        self.assertIsNotNone(match, "version check script not found")
+        script = textwrap.dedent(match.group(1))
+
+        env_ok = {**os.environ, "TAG": f"v{sabalang.__version__}"}
+        res_ok = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=ROOT,
+            env=env_ok,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+        self.assertIn(f"version ok: v{sabalang.__version__}", res_ok.stdout)
+
+        env_bad = {**os.environ, "TAG": "v0.0.0"}
+        res_bad = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=ROOT,
+            env=env_bad,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(res_bad.returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
