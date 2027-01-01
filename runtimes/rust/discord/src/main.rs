@@ -3534,6 +3534,64 @@ fn guild_delete_unavailable(data: &Value) -> bool {
     bool_field(data, "unavailable")
 }
 
+// 💡 ユーザーのアバターURL（未設定は既定アバター）
+fn avatar_url(user: &Value) -> String {
+    let id = field_text(user, "id");
+    let avatar = field_text(user, "avatar");
+    if !id.is_empty() && !avatar.is_empty() {
+        let ext = if avatar.starts_with("a_") {
+            "gif"
+        } else {
+            "png"
+        };
+        return format!(
+            "https://cdn.discordapp.com/avatars/{}/{}.{}?size=512",
+            id, avatar, ext
+        );
+    }
+    let index = id.parse::<u64>().map(|v| (v >> 22) % 6).unwrap_or(0);
+    format!(
+        "https://cdn.discordapp.com/embed/avatars/{}.png",
+        index
+    )
+}
+
+// 💡 メッセージ用コンテキストメニューの対象（投稿者込みの実形）
+// 💡 resolved.messages は guild_id / channel_id / member を
+// 💡 持たないことがあるため、interaction側の値で補う
+fn context_message_target(
+    resolved: &Value,
+    target_id: &str,
+    guild_id: &str,
+    channel_id: &str,
+    guild: &Value,
+) -> Value {
+    let message = field(&field(resolved, "messages"), target_id);
+    if !message.is_object() {
+        return obj(vec![("id", text_value(target_id))]);
+    }
+    let raw = message.deep_clone();
+    if field_text(&raw, "guild_id").is_empty()
+        && !guild_id.is_empty()
+    {
+        raw.set("guild_id", text_value(guild_id));
+    }
+    if field_text(&raw, "channel_id").is_empty()
+        && !channel_id.is_empty()
+    {
+        raw.set("channel_id", text_value(channel_id));
+    }
+    // 💡 投稿者メンバー情報は resolved.members に入ることがある
+    if !field(&raw, "member").is_object() {
+        let author_id = field_text(&field(&raw, "author"), "id");
+        let member = field(&field(resolved, "members"), &author_id);
+        if member.is_object() {
+            raw.set("member", member);
+        }
+    }
+    message_record_in(&raw, guild)
+}
+
 // 📌 Gatewayイベントの処理
 impl Bot {
     // 💡 ユーザーの文脈
@@ -3553,6 +3611,7 @@ impl Bot {
             ("username", text_value(&username)),
             ("name", text_value(&username)),
             ("display_name", text_value(&display)),
+            ("avatar_url", text_value(&avatar_url(user))),
             ("mention", text_value(&format!("<@{}>", id))),
             ("bot", Value::Bool(bool_field(user, "bot"))),
             ("roles", Value::list(Vec::new())),
@@ -4557,12 +4616,12 @@ impl Bot {
         target.channel_id = if channel_id.is_empty() {
             None
         } else {
-            Some(channel_id)
+            Some(channel_id.clone())
         };
         target.guild_id = if guild_id.is_empty() {
             None
         } else {
-            Some(guild_id)
+            Some(guild_id.clone())
         };
         // 💡 受信直後に始めた自動deferを引き継ぐ
         // 💡 （前のイベント処理で待たされても期限に間に合わせる）
@@ -4635,21 +4694,18 @@ impl Bot {
                             ])
                         }
                     } else {
-                        let message = field(
-                            &field(&resolved, "messages"),
+                        context_message_target(
+                            &resolved,
                             &target_id,
-                        );
-                        obj(vec![
-                            ("id", text_value(&target_id)),
-                            (
-                                "content",
-                                text_value(&field_text(
-                                    &message, "content",
-                                )),
-                            ),
-                        ])
+                            &guild_id,
+                            &channel_id,
+                            &guild_raw,
+                        )
                     };
-                    context.set("target", target_value);
+                    context.set("target", target_value.clone());
+                    if data_type == 3 {
+                        context.set("message", target_value);
+                    }
                     if let Some(current) =
                         self.state.borrow_mut().current.as_mut()
                     {
@@ -6154,6 +6210,55 @@ mod tests {
             canonical_json_text(&value),
             "{\"tiny\":0.000001,\"big\":100000000000000000000,\
              \"huge\":1e+21,\"rate\":1,\"bad\":null}"
+        );
+    }
+
+    // 🧪 メッセージ用コンテキストメニューの対象は投稿者込み
+    // 💡 実interaction形（resolved.messages + members）で、
+    // 💡 target.author.id / avatar_url が空にならないこと
+    #[test]
+    fn context_message_target_has_author() {
+        let author = obj(vec![
+            ("id", text_value("111")),
+            ("username", text_value("mafu")),
+            ("global_name", text_value("戌貓 まふ")),
+            ("avatar", text_value("abc123")),
+            ("bot", Value::Bool(false)),
+        ]);
+        let message = obj(vec![
+            ("id", text_value("222")),
+            ("content", text_value("テスト")),
+            ("author", author),
+        ]);
+        let member = obj(vec![
+            ("nick", text_value("まふ")),
+            ("roles", Value::list(Vec::new())),
+        ]);
+        let resolved = obj(vec![
+            ("messages", obj(vec![("222", message)])),
+            ("members", obj(vec![("111", member)])),
+        ]);
+        let target = context_message_target(
+            &resolved,
+            "222",
+            "333",
+            "444",
+            &Value::Null,
+        );
+        assert_eq!(field_text(&target, "content"), "テスト");
+        let target_author = field(&target, "author");
+        assert_eq!(field_text(&target_author, "id"), "111");
+        assert_eq!(
+            field_text(&target_author, "display_name"),
+            "まふ"
+        );
+        assert_eq!(
+            field_text(&target_author, "avatar_url"),
+            "https://cdn.discordapp.com/avatars/111/abc123.png?size=512"
+        );
+        assert_eq!(
+            field_text(&target, "jump_url"),
+            "https://discord.com/channels/333/444/222"
         );
     }
 
