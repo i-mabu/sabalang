@@ -2,6 +2,7 @@
 import asyncio
 import sys
 import tempfile
+import types
 import unittest
 from collections import deque
 from pathlib import Path
@@ -100,7 +101,7 @@ class FakeTts:
         return Path(name)
 
 
-def make_manager(tmp):
+def make_manager(tmp, add_cleanup=None):
     guild = FakeGuild()
     channel = FakeChannel(guild)
     tts = FakeTts()
@@ -117,10 +118,33 @@ def make_manager(tmp):
         PCMVolumeTransformer=lambda source, volume=1: source,
         FFmpegPCMAudio=lambda path: path,
         sinks=SimpleNamespace(WaveSink=WaveSink))
-    # 💡 CIに音声受信ライブラリが無くてもjoin listenを検証する
-    voice_recv = SimpleNamespace(
-        VoiceRecvClient=object, WaveSink=WaveSink)
-    sys.modules.setdefault("discord.ext.voice_recv", voice_recv)
+    # 💡 optional extraが無い環境でもlisten経路を偽モジュールで検証する
+    names = ("discord", "discord.ext", "discord.ext.voice_recv")
+    saved_modules = {name: sys.modules.get(name) for name in names}
+    discord_package = types.ModuleType("discord")
+    discord_package.__path__ = []
+    ext_package = types.ModuleType("discord.ext")
+    ext_package.__path__ = []
+    voice_recv = types.ModuleType("discord.ext.voice_recv")
+    voice_recv.VoiceRecvClient = object
+    voice_recv.WaveSink = WaveSink
+    discord_package.ext = ext_package
+    ext_package.voice_recv = voice_recv
+    sys.modules.update({
+        "discord": discord_package,
+        "discord.ext": ext_package,
+        "discord.ext.voice_recv": voice_recv,
+    })
+
+    def restore_modules():
+        for name, module in saved_modules.items():
+            if module is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = module
+
+    if add_cleanup is not None:
+        add_cleanup(restore_modules)
     manager = VoiceManager(
         client=guild.client, discord_module=discord_module,
         tts_engine=tts, audio_base=Path(tmp),
@@ -136,7 +160,7 @@ def make_manager(tmp):
 class VoiceManagerTest(unittest.IsolatedAsyncioTestCase):
     async def test_speak_prechecks_before_synthesis(self):
         with tempfile.TemporaryDirectory() as tmp:
-            manager, guild, channel, tts, _ = make_manager(tmp)
+            manager, guild, channel, tts, _ = make_manager(tmp, self.addCleanup)
             with self.assertRaises(SabaError):
                 await manager.speak(guild, "テスト", {})
             self.assertEqual(tts.calls, 0)
@@ -152,7 +176,7 @@ class VoiceManagerTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_stop_playback_cleans_queue_files(self):
         with tempfile.TemporaryDirectory() as tmp:
-            manager, guild, channel, _, _ = make_manager(tmp)
+            manager, guild, channel, _, _ = make_manager(tmp, self.addCleanup)
             await manager.join_voice(channel, guild, {})
             queued = Path(tmp) / "queued.wav"
             queued.write_bytes(b"wav")
@@ -166,7 +190,7 @@ class VoiceManagerTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_track_failure_drains_queue(self):
         with tempfile.TemporaryDirectory() as tmp:
-            manager, guild, channel, _, errors = make_manager(tmp)
+            manager, guild, channel, _, errors = make_manager(tmp, self.addCleanup)
             await manager.join_voice(channel, guild, {})
             voice_client = guild.client.voice_clients[0]
             original_play = voice_client.play
@@ -196,7 +220,7 @@ class VoiceManagerTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_recording_stop_restores_deaf_and_unique_names(self):
         with tempfile.TemporaryDirectory() as tmp:
-            manager, guild, channel, _, _ = make_manager(tmp)
+            manager, guild, channel, _, _ = make_manager(tmp, self.addCleanup)
             events = []
 
             async def on_end(g, recording, transcript):
@@ -229,7 +253,7 @@ class VoiceManagerTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_recording_timeout_auto_stops(self):
         with tempfile.TemporaryDirectory() as tmp:
-            manager, guild, channel, _, _ = make_manager(tmp)
+            manager, guild, channel, _, _ = make_manager(tmp, self.addCleanup)
             events = []
 
             async def on_end(g, recording, transcript):
@@ -249,7 +273,7 @@ class VoiceManagerTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_leave_during_recording_discards_file(self):
         with tempfile.TemporaryDirectory() as tmp:
-            manager, guild, channel, _, _ = make_manager(tmp)
+            manager, guild, channel, _, _ = make_manager(tmp, self.addCleanup)
             events = []
 
             async def on_end(g, recording, transcript):
@@ -270,7 +294,7 @@ class VoiceManagerTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_concurrent_stop_only_one_succeeds(self):
         with tempfile.TemporaryDirectory() as tmp:
-            manager, guild, channel, _, _ = make_manager(tmp)
+            manager, guild, channel, _, _ = make_manager(tmp, self.addCleanup)
             await manager.join_voice(
                 channel, guild, {"listen": True})
             await manager.start_recording(guild, {

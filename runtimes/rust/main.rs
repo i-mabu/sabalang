@@ -6032,7 +6032,7 @@ fn voice_sidecar_request(
     let request = format!(
         "{} {} HTTP/1.1\r\nHost: {}\r\n\
          Authorization: Bearer {}\r\n\
-         User-Agent: SabaLang/0.38.0\r\n\
+         User-Agent: SabaLang/0.39.0\r\n\
          Content-Type: application/json\r\n\
          Content-Length: {}\r\nConnection: close\r\n\r\n{}",
         method,

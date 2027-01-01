@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+- 🔢 次回版を 0.39.0 に統一した。Pythonを版数の正本とし、各実行系の
+  既定版とHTTP User-Agent、RustのCargo manifest/lockfile、
+  TypeScriptのpackage.json/package-lock.jsonも同期した。0.38.0の
+  配布済みREADME・導入手順・リリースノートは、公開済み版の記録として
+  維持した
+
 - ✨ 導入・更新の利便性を改善した。SHA-256検証・PATH設定・
   Go/Rust切替に対応した1行インストーラー（`install.sh` /
   `install.ps1`）を追加した。`saba self-update`（`--check`・
@@ -15,6 +21,16 @@
   （外部 tap/bucket 公開は未実施）。あわせて `README.md`・
   `README.en.md`・`GETTING_STARTED.md`・
   `GETTING_STARTED.en.md` を表形式中心の読みやすい構成へ整理した
+
+- ⚡ Goコンパイラ／実行系の頻出経路で一時割当てと正規表現処理を
+  減らし、ホットパスの処理量を抑えた。埋め込み実行系テンプレートを
+  CLI側の正本へ戻して再生成し、各言語のコメント・
+  書式を規約に合わせた整理も反映した。CIではWindows/macOS上の
+  インストーラーdry-run、Python/Go/Rustのself-updateテストと、
+  生成後のHomebrew Ruby Formula／Scoop JSON構文検査を追加した。
+  さらに、タグの版数確認時にCargo.tomlを読むrelease workflowで
+  `tomllib` のimport漏れがあったため修正し、公開準備テストへ
+  再発防止の検査を追加した
 
 - 🔐 外部レビューのCI・公開・セキュリティ指摘へ対応した。
   Node.js実行系の単体テストをCIへ追加し（Node 18・22・24）、
