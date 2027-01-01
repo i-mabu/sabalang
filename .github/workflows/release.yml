@@ -57,7 +57,7 @@ jobs:
           # 💡 版数の正本は __init__.py の __version__（pyprojectはdynamic）
           version = re.search(
               r'__version__ = "([^"]+)"',
-              open("src/sabalang/__init__.py").read()).group(1)
+              open("src/sabalang/__init__.py", encoding="utf-8").read()).group(1)
           tag = os.environ["TAG"]
           assert tag == f"v{version}", f"tag {tag} != __version__ {version}"
           # 💡 Rust単体バイナリの版もタグと揃っていること
@@ -179,7 +179,8 @@ jobs:
           section = match.group(0).strip() if match else ""
           assert section, f"CHANGELOG.md に {tag} の節がありません"
           # 💡 節の見出しは本文側の見出しへ置き換える
-          body = re.sub(r"^## .*\n", "", section, count=1).strip()
+          body = re.sub(r"^## .*?(?:\n|\Z)", "", section, count=1).strip()
+          assert body, f"CHANGELOG.md の {tag} の節が空です"
           notes = (
               "### Note\n\n"
               "- Enhance: 言語本体のリリースです。実Botトークンと"

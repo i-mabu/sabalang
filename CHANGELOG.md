@@ -2,6 +2,40 @@
 
 ## [Unreleased]
 
+## [0.39.1] - 2027-01-01
+
+- 🐞 `v0.39.0` タグの Release ワークフローで `Generate release notes` が
+  `CHANGELOG.md に v0.39.0 の節がありません` で停止した問題を修正した。
+  `## [0.39.0] - 2027-01-01` と `## [0.39.1] - 2027-01-01` の節を追加し、
+  空の `## [Unreleased]` を残す構成へ整理した。`release.yml` では空の節も
+  拒否するよう補強し、`src/sabalang/__init__.py` 読込みに `encoding="utf-8"`
+  を明示した
+
+- 🧪 再発防止として、`tests/test_packaging.py` に `release.yml` の
+  `Check version matches tag` および `Generate release notes` の抽出実行テストを
+  追加し、現行バージョンに対応する非空の節が `CHANGELOG.md` に存在することと
+  不一致タグ・空節を拒否することをCIで検証するようにした
+
+- 🐛 `install.sh` の全角括弧直前にあった未波括弧の変数展開6箇所
+  （`${RUNTIME}`・`${VERSION}`・`${OS_RAW}`・`${ARCH_RAW}`・`${EXPECTED_HASH}`・
+  `${ACTUAL_HASH}`）を波括弧形式へ修正し、macOS `/bin/sh` での互換性不具合を
+  解消した
+
+- 🐛 `scripts/generate_package_manifests.py` の `main()` で標準出力・
+  標準エラー出力を UTF-8 へ `reconfigure` し、Windows `cp1252` 環境での
+  出力エラーを防いだ
+
+- ✅ CI の `installer-packaging` ジョブを `ubuntu-latest` / `macos-latest` /
+  `windows-latest` の3 OS へ広げ、`FastServer` と疎通ポーリングを用いた
+  ローカル HTTP モックでの `install.sh` / `install.ps1` 実導入・SHA-256 検証・
+  不正ハッシュ／形式拒否・失敗時ログ出力、および CLI 経由での
+  Homebrew/Scoop マニフェスト生成・構文検査を追加した
+
+- 🔢 全実行系・package metadata・lockfile・Go 埋め込み再コンパイルテンプレートを
+  `0.39.0` → `0.39.1`（patch）に同期した
+
+## [0.39.0] - 2027-01-01
+
 - 🔢 次回版を 0.39.0 に統一した。Pythonを版数の正本とし、各実行系の
   既定版とHTTP User-Agent、RustのCargo manifest/lockfile、
   TypeScriptのpackage.json/package-lock.jsonも同期した。0.38.0の
