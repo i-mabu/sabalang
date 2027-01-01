@@ -33,6 +33,8 @@ command media_card {
   let small = process_image(card, "generated/card-small.png", {width: 400, overwrite: true})
   # 💡 額縁は素材なしで生成できます（金・影付き・プレート付き）
   let framed = frame_image(small, "generated/card-framed.png", {width: 400, style: "gold", shadow: true, title: "SabaLang", overwrite: true})
+  # 💡 名言画像（アバターURL・添付・画像ファイルを受け付けます）
+  let quote = make_quote_image(card, "generated/quote.png", {text: "名言のテストです", author: "表示名", username: "user", overwrite: true})
   let info = image_info(framed)
   reply {
     content "カードを作りました（{info.width}×{info.height}）"

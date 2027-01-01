@@ -258,6 +258,13 @@ command card {
   `silver`（銀）、`shadow` は既定で有効（壁と影付き）、
   `title` / `author` を書くと下辺のプレートへ刻みます
   （文字入れには Pillow が必要です）。
+- `make_quote_image(avatar_url, "generated/quote.png",
+  {text, author, username, overwrite})` で名言画像を生成します。
+  左に大きなアバターを白黒化して黒へ溶かし、右の黒地に大きな
+  引用文と表示名・@ユーザー名を描く 1200x675 画像です。
+  アバターは Discord CDN の画像URL・添付・Botフォルダ内の
+  画像を受け付けます。本文は300文字までです。実描画は
+  Python版と Rust単体版で、他実行系は dry-run 記述子までです。
 - `image_info(file)` は `filename` / `extension` /
   `format` / `size` / `width` / `height` / `content_type`
   のレコードを返します。

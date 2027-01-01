@@ -3747,7 +3747,7 @@ public class SabaVm {
             "store_count", "top_members",
             "tts_speakers", "transcribe_file",
             "delete_recording", "make_image", "process_image",
-            "overlay_image", "frame_image", "image_info",
+            "overlay_image", "frame_image", "make_quote_image", "make_quote_image", "image_info",
             "run_external"));
 
     private static int lineOf(Map<String, Object> node) {
@@ -4920,7 +4920,7 @@ public class SabaVm {
                     .newBuilder(URI.create(url))
                     .timeout(Duration.ofSeconds(timeoutSeconds))
                     .header("Authorization", "Bearer " + token)
-                    .header("User-Agent", "SabaLang/0.39.4")
+                    .header("User-Agent", "SabaLang/0.40.0")
                     .header("Content-Type", "application/json");
                 if ("POST".equals(method)) {
                     builder.POST(HttpRequest.BodyPublishers
@@ -5375,7 +5375,7 @@ public class SabaVm {
     static final Set<String> MEDIA_BUILTINS =
         new LinkedHashSet<String>(Arrays.asList(
             "make_image", "process_image", "overlay_image",
-            "frame_image", "image_info"));
+            "frame_image", "make_quote_image", "image_info"));
     private static final Set<String> IMAGE_EXTENSIONS =
         new LinkedHashSet<String>(Arrays.asList(
             "png", "jpg", "jpeg", "gif", "webp", "bmp"));
@@ -5648,6 +5648,12 @@ public class SabaVm {
             return mediaDescriptorRecord(
                 args.size() > 2 ? toText(args.get(2)) : "",
                 dims[0], dims[1], options);
+        }
+        if ("make_quote_image".equals(name)) {
+            Map<String, Object> options = mediaOptions(args, 2);
+            return mediaDescriptorRecord(
+                args.size() > 1 ? toText(args.get(1)) : "",
+                1200, 675, options);
         }
         Map<String, Object> options = mediaOptions(args, 2);
         int[] dims = mediaSourceDims(
@@ -7483,7 +7489,7 @@ public class SabaVm {
             cleanHttpHeaders(options.get("headers"), line);
         headers.putAll(httpEnvHeaders(options, line));
         if (!headers.containsKey("User-Agent")) {
-            headers.put("User-Agent", "SabaLang/0.39.4");
+            headers.put("User-Agent", "SabaLang/0.40.0");
         }
         if (!headers.containsKey("Accept")) {
             headers.put("Accept",

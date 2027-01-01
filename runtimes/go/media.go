@@ -21,7 +21,7 @@ import (
 func isMediaBuiltin(name string) bool {
 	switch name {
 	case "make_image", "process_image", "overlay_image",
-		"frame_image", "image_info":
+		"frame_image", "make_quote_image", "image_info":
 		return true
 	}
 	return false
@@ -276,6 +276,14 @@ func mediaDescriptor(name string,
 		width, height := mediaSourceDims(args[0])
 		return mediaFileDescriptor(
 			toText(args[2]), width, height, options), nil
+	case "make_quote_image":
+		if len(args) < 2 {
+			return nil, fmt.Errorf(
+				"make_quote_image にはアバターと出力先が必要です。")
+		}
+		options := mediaOptions(args, 2)
+		return mediaFileDescriptor(
+			toText(args[1]), 1200, 675, options), nil
 	case "frame_image":
 		if len(args) < 2 {
 			return nil, fmt.Errorf(

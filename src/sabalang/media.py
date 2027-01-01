@@ -889,6 +889,197 @@ def frame_image_bytes(data: bytes, source_name: str, output_name: str,
     return buffer.getvalue(), total_w, total_h
 
 
+# 📌 名言画像生成（Make it a Quote 風）
+QUOTE_IMAGE_WIDTH = 1200
+QUOTE_IMAGE_HEIGHT = 675
+
+
+def _quote_wrap(draw: Any, text: str, font: Any,
+                max_width: int, measure: Any = None,
+                size: int = 16) -> list[str]:
+    # 💡 日本語は文字単位、英単語はなるべく割らない折り返し
+    lines: list[str] = []
+    for paragraph in text.split("\n"):
+        line = ""
+        for ch in paragraph:
+            trial = line + ch
+            trial_w = (measure(trial, font, size) if measure
+                       else draw.textlength(trial, font=font))
+            if line and trial_w > max_width:
+                lines.append(line)
+                line = "" if ch == " " else ch
+            else:
+                line = trial
+        lines.append(line)
+    return lines
+
+
+def quote_image_bytes(data: bytes, source_name: str, output_name: str,
+                      options: dict[str, Any]) -> tuple[bytes, int, int]:
+    """アバターと発言から名言画像（1200x675）を生成する。
+
+    options: text（本文、必須、300文字まで）、author（表示名）、
+    username（@なしのユーザー名）。左に大きなアバターを
+    グレースケールで置き黒へフェードさせ、右に大きな引用文と
+    名前を描く。日本語フォントは Noto Sans CJK 等の
+    システムフォントを使う。
+    """
+    if extension_of(source_name) not in IMAGE_EXTENSIONS:
+        raise SabaError("名言画像のアバターは画像ファイルです。")
+    if extension_of(output_name) not in IMAGE_EXTENSIONS:
+        raise SabaError("出力先は画像ファイルにしてください。")
+    text = str(options.get("text") or "").strip()
+    if not text:
+        raise SabaError("make_quote_image には text が必要です。")
+    if len(text) > 300:
+        raise SabaError(
+            "make_quote_image の text は300文字までにしてください。")
+    author = " ".join(str(options.get("author") or "").split())[:100]
+    username = " ".join(
+        str(options.get("username") or "").split())[:100]
+    try:
+        from PIL import Image, ImageDraw, ImageFont, ImageOps
+    except ImportError:
+        raise SabaError(
+            "名言画像の生成には Pillow が必要です。"
+            "pip install Pillow で入れてください。") from None
+    import io
+    Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+    try:
+        with Image.open(io.BytesIO(data)) as opened:
+            if opened.width * opened.height > MAX_IMAGE_PIXELS:
+                raise SabaError("画像の大きさが上限を超えています。")
+            avatar = ImageOps.exif_transpose(opened).convert("RGB")
+    except SabaError:
+        raise
+    except Exception as exc:
+        logging.getLogger("sabalang.media").debug(
+            "画像を読めませんでした: %s", type(exc).__name__)
+        raise SabaError("画像ファイルが読めませんでした。") from exc
+    width, height = QUOTE_IMAGE_WIDTH, QUOTE_IMAGE_HEIGHT
+    canvas = Image.new("RGB", (width, height), (0, 0, 0))
+    # 💡 左のアバター: 正方形へ切り抜き、白黒化して右端を黒へ溶かす
+    side = min(avatar.width, avatar.height)
+    avatar = avatar.crop(((avatar.width - side) // 2,
+                          (avatar.height - side) // 2,
+                          (avatar.width + side) // 2,
+                          (avatar.height + side) // 2))
+    avatar = avatar.resize((height, height), Image.LANCZOS)
+    avatar = ImageOps.grayscale(avatar).convert("RGB")
+    fade_start = int(height * 0.45)
+    pixels = avatar.load()
+    for x in range(fade_start, height):
+        ratio = (x - fade_start) / max(1, height - fade_start)
+        keep = (1 - ratio) ** 1.5
+        for y in range(height):
+            red, green, blue = pixels[x, y]
+            pixels[x, y] = (int(red * keep), int(green * keep),
+                            int(blue * keep))
+    canvas.paste(avatar, (0, 0))
+    draw = ImageDraw.Draw(canvas)
+    quote_fonts = (
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    ) + _FONT_CANDIDATES
+    font_path = next((path for path in quote_fonts
+                      if Path(path).exists()), "")
+    emoji_path = "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf"
+
+    def load_font(size: int) -> Any:
+        if font_path:
+            return ImageFont.truetype(font_path, size)
+        return ImageFont.load_default()
+
+    def is_emoji(ch: str) -> bool:
+        code = ord(ch)
+        return (code >= 0x1F000 or 0x2600 <= code <= 0x27BF
+                or code in {0x203C, 0x2049, 0x3030, 0x303D})
+
+    def text_width(text: str, font: Any, size: int) -> float:
+        width = 0.0
+        run = ""
+        for ch in text:
+            if is_emoji(ch):
+                if run:
+                    width += draw.textlength(run, font=font)
+                    run = ""
+                width += size
+            elif ord(ch) in {0xFE0F, 0x200D}:
+                continue
+            else:
+                run += ch
+        if run:
+            width += draw.textlength(run, font=font)
+        return width
+
+    def draw_line(x: int, y: int, text: str, font: Any,
+                  size: int, fill: tuple[int, int, int]) -> None:
+        cursor = float(x)
+        run = ""
+        for ch in text:
+            if is_emoji(ch):
+                if run:
+                    draw.text((cursor, y), run, font=font, fill=fill)
+                    cursor += draw.textlength(run, font=font)
+                    run = ""
+                if Path(emoji_path).exists():
+                    # 💡 カラー絵文字は109px固定のため別描画して縮小
+                    emoji_font = ImageFont.truetype(emoji_path, 109)
+                    glyph = Image.new("RGBA", (160, 160), (0, 0, 0, 0))
+                    ImageDraw.Draw(glyph).text(
+                        (8, 8), ch, font=emoji_font,
+                        embedded_color=True)
+                    glyph = glyph.resize((size, size), Image.LANCZOS)
+                    canvas.paste(glyph, (int(cursor), y + 2), glyph)
+                cursor += size
+            elif ord(ch) in {0xFE0F, 0x200D}:
+                continue
+            else:
+                run += ch
+        if run:
+            draw.text((cursor, y), run, font=font, fill=fill)
+
+    text_x = int(width * 0.52)
+    text_w = width - text_x - 56
+    # 💡 引用符を薄く大きく置く
+    draw.text((text_x - 8, 36), "\u201c", font=load_font(110),
+              fill=(90, 90, 90))
+    # 💡 本文は収まる最大の文字サイズを選ぶ
+    chosen: tuple[Any, list[str], int] | None = None
+    for size in range(62, 25, -2):
+        font = load_font(size)
+        lines = _quote_wrap(draw, text, font, text_w, text_width, size)
+        line_h = round(size * 1.32)
+        if len(lines) * line_h <= 360:
+            chosen = (font, lines, line_h)
+            break
+    if chosen is None:
+        font = load_font(26)
+        lines = _quote_wrap(draw, text, font, text_w, text_width, size)[:10]
+        chosen = (font, lines, round(26 * 1.32))
+    font, lines, line_h = chosen
+    block_h = len(lines) * line_h
+    cursor = max(120, (height - 150 - block_h) // 2)
+    for line in lines:
+        draw_line(text_x, cursor, line, font,
+                  round(line_h / 1.32), (255, 255, 255))
+        cursor += line_h
+    # 💡 名前とユーザー名は下部へ
+    name_y = height - 132
+    if author:
+        draw.text((text_x, name_y), author, font=load_font(38),
+                  fill=(255, 255, 255))
+    if username:
+        draw.text((text_x, name_y + 52), "@" + username,
+                  font=load_font(28), fill=(160, 160, 160))
+    buffer = io.BytesIO()
+    format_name = {".jpg": "JPEG", ".jpeg": "JPEG", ".png": "PNG",
+                   ".gif": "GIF", ".webp": "WEBP",
+                   ".bmp": "BMP"}[extension_of(output_name)]
+    canvas.save(buffer, format=format_name)
+    return buffer.getvalue(), width, height
+
+
 def image_info(data: bytes, filename: str) -> dict[str, Any]:
     width, height = png_size(data)
     if not width:

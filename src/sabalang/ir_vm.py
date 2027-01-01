@@ -124,6 +124,7 @@ HOST_BUILTINS = frozenset({
     # 💡 メディア生成・加工と外部コマンド。実接続はホスト境界が担い、
     # 💡 dry-runでは決定的な記述子・未実行エラーになる
     "make_image", "process_image", "overlay_image", "frame_image",
+    "make_quote_image",
     "image_info", "run_external",
 })
 
@@ -2015,6 +2016,12 @@ class IrVm:
             width, height = source_dims(args[0])
             return descriptor(to_text(args[2]), width, height,
                               options)
+        if name == "make_quote_image":
+            options = options_at(2)
+            if not to_text(options.get("text") or "").strip():
+                raise SabaError(
+                    "make_quote_image には text が必要です。", line)
+            return descriptor(to_text(args[1]), 1200, 675, options)
         # 💡 frame_image（media.frame_image_bytes の寸法計算と同じ）
         options = options_at(2)
         style = to_text(options.get("style") or "gold").lower()
@@ -2062,7 +2069,7 @@ class IrVm:
                         f":{to_text(args[0].get('id'))}>")
             return to_text(args[0])
         if name in {"make_image", "process_image", "overlay_image",
-                    "frame_image", "image_info"}:
+                    "frame_image", "make_quote_image", "image_info"}:
             if self.host is not None:
                 return self.host(name, args, {}, line)
             return self._media_builtin(name, args, line)

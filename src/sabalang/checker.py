@@ -1056,7 +1056,7 @@ BUILTIN_NAMES = frozenset({
     "find_soundboard_sound",
     "local_file", "spoiler_file", "download_attachment",
     "make_image", "process_image", "overlay_image",
-    "frame_image",
+    "frame_image", "make_quote_image",
     "image_info", "transcribe_file", "delete_recording",
     "reaction_users",
     "list_reaction_users", "guild_emoji", "emoji_mention",
@@ -6919,7 +6919,7 @@ class Checker:
         if name in {
                 "local_file", "spoiler_file", "download_attachment",
                 "make_image", "process_image", "overlay_image",
-                "frame_image",
+                "frame_image", "make_quote_image",
                 "image_info", "transcribe_file", "delete_recording",
             "reaction_users",
                 "list_reaction_users", "guild_emoji", "emoji_mention",
@@ -7164,6 +7164,26 @@ class Checker:
                             "frame_image の style は gold（金）、"
                             "wood（木）、black（黒）、white（白）、"
                             "silver（銀）のどれかです。", expr.line)
+            return "file"
+        if name == "make_quote_image":
+            require({2, 3},
+                    'make_quote_image(avatar_url, '
+                    '"generated/quote.png", {text: "名言", '
+                    'author: "表示名", username: "user"})')
+            found = types()
+            if found[0] not in {"attachment", "file", "string",
+                                "unknown"}:
+                raise self.error(
+                    "make_quote_image の1番目はアバター画像に"
+                    "してください。", expr.line)
+            if found[1] not in {"string", "unknown"}:
+                raise self.error(
+                    "make_quote_image の2番目は出力先のパスに"
+                    "してください。", expr.line)
+            check_path_literal(1, image_exts, name)
+            check_record(2, {"text", "author", "username",
+                             "description", "spoiler",
+                             "overwrite", "max_size"})
             return "file"
         if name == "image_info":
             require({1}, "image_info(file)")

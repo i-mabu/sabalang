@@ -7070,7 +7070,7 @@ py_string(tmp92)
 	if py_truthy(&py_bool(py_in_strs(v_name.get(), &["fetch_message", "fetch_messages", "search_messages", "purge_messages"]))) {
 		return fn_checker_Checker__check_message_builtin(v_self.get(), &[v_name.get(), v_expr.get(), v_scope.get(), v_context.get(), v_permissions.get(), v_guild_only.get()], &py_nil());
 	}
-	if py_truthy(&py_bool(py_in_strs(v_name.get(), &["local_file", "spoiler_file", "download_attachment", "make_image", "process_image", "overlay_image", "frame_image", "image_info", "transcribe_file", "delete_recording", "reaction_users", "list_reaction_users", "guild_emoji", "emoji_mention", "has_permission", "has_any_permission", "has_all_permissions", "member_permissions", "bot_permissions", "has_role", "has_any_role", "has_all_roles", "is_owner", "is_administrator", "is_bot_owner", "bot_owner_ids", "list_channel_overwrites", "channel_overwrite", "first_attachment"]))) {
+	if py_truthy(&py_bool(py_in_strs(v_name.get(), &["local_file", "spoiler_file", "download_attachment", "make_image", "process_image", "overlay_image", "frame_image", "make_quote_image", "image_info", "transcribe_file", "delete_recording", "reaction_users", "list_reaction_users", "guild_emoji", "emoji_mention", "has_permission", "has_any_permission", "has_all_permissions", "member_permissions", "bot_permissions", "has_role", "has_any_role", "has_all_roles", "is_owner", "is_administrator", "is_bot_owner", "bot_owner_ids", "list_channel_overwrites", "channel_overwrite", "first_attachment"]))) {
 		return fn_checker_Checker__check_media_builtin(v_self.get(), &[v_name.get(), v_expr.get(), v_scope.get(), v_context.get(), v_permissions.get(), v_guild_only.get()], &py_nil());
 	}
 	return py_nil();
@@ -7426,6 +7426,19 @@ py_string(tmp4)
 				}
 			}
 		}
+		return py_str_lit("file");
+	}
+	if py_truthy(&py_bool(py_eq(v_name.get(), py_str_lit("make_quote_image")))) {
+		let _ = py_call(v_require.get(), &[py_set_of(vec![py_int(2), py_int(3)]), py_str_lit("make_quote_image(avatar_url, \"generated/quote.png\", {text: \"名言\", author: \"表示名\", username: \"user\"})")], &py_nil());
+		v_found = py_call(v_types.get(), &[], &py_nil());
+		if py_truthy(&py_bool(!py_in_strs(py_index(v_found.clone(), py_int(0)), &["attachment", "file", "string", "unknown"]))) {
+			return py_raise_value(fn_checker_Checker_error(v_self.get(), &[py_str_lit("make_quote_image の1番目はアバター画像にしてください。"), py_get_attr(v_expr.get(), "line")], &py_nil()));
+		}
+		if py_truthy(&py_bool(!py_in_strs(py_index(v_found.clone(), py_int(1)), &["string", "unknown"]))) {
+			return py_raise_value(fn_checker_Checker_error(v_self.get(), &[py_str_lit("make_quote_image の2番目は出力先のパスにしてください。"), py_get_attr(v_expr.get(), "line")], &py_nil()));
+		}
+		let _ = py_call(v_check_path_literal.get(), &[py_int(1), v_image_exts.clone(), v_name.get()], &py_nil());
+		let _ = py_call(v_check_record.get(), &[py_int(2), py_set_of(vec![py_str_lit("text"), py_str_lit("author"), py_str_lit("username"), py_str_lit("description"), py_str_lit("spoiler"), py_str_lit("overwrite"), py_str_lit("max_size")])], &py_nil());
 		return py_str_lit("file");
 	}
 	if py_truthy(&py_bool(py_eq(v_name.get(), py_str_lit("image_info")))) {

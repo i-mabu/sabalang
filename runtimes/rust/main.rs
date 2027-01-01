@@ -4546,7 +4546,7 @@ const HOST_BUILTIN_NAMES: &[&str] = &[
     // 💡 メディア生成・加工と外部コマンド。実接続はホスト境界が担い、
     // 💡 dry-runでは決定的な記述子・未実行エラーになる
     "make_image", "process_image", "overlay_image", "frame_image",
-    "image_info", "run_external",
+    "make_quote_image", "image_info", "run_external",
 ];
 
 // 💡 ホスト組み込みかどうかを判定する
@@ -6032,7 +6032,7 @@ fn voice_sidecar_request(
     let request = format!(
         "{} {} HTTP/1.1\r\nHost: {}\r\n\
          Authorization: Bearer {}\r\n\
-         User-Agent: SabaLang/0.39.4\r\n\
+         User-Agent: SabaLang/0.40.0\r\n\
          Content-Type: application/json\r\n\
          Content-Length: {}\r\nConnection: close\r\n\r\n{}",
         method,
@@ -6256,6 +6256,7 @@ fn is_media_builtin(name: &str) -> bool {
             | "process_image"
             | "overlay_image"
             | "frame_image"
+            | "make_quote_image"
             | "image_info"
     )
 }
@@ -6584,6 +6585,28 @@ fn media_descriptor(name: &str, args: &[Value]) -> VmResult<Value> {
                 &to_text(&args[1]),
                 total_w,
                 total_h,
+                &options,
+            ))
+        }
+        "make_quote_image" => {
+            if args.len() < 2 {
+                return fail(
+                    "make_quote_image にはアバターと出力先が\
+                     必要です。"
+                        .to_string(),
+                );
+            }
+            let options = media_options(args, 2);
+            if str_field(&options, "text").trim().is_empty() {
+                return fail(
+                    "make_quote_image には text が必要です。"
+                        .to_string(),
+                );
+            }
+            Ok(media_file_descriptor(
+                &to_text(&args[1]),
+                1200,
+                675,
                 &options,
             ))
         }
