@@ -373,6 +373,22 @@ jobs:
           node "$GITHUB_WORKSPACE/runtimes/node/saba-vm.mjs" /tmp/ir-bot.ir.json --dry-run > /tmp/node.json
           diff /tmp/node.json /tmp/recomp-ts.json
 
+  # 📌 必須チェック名（typescript runtime dry-run）を維持する集約ジョブ
+  # 💡 全Node版（18/22/24）が成功したときだけ緑にする
+  typescript-runtime-gate:
+    name: typescript runtime dry-run
+    if: always()
+    needs: typescript-runtime
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check TypeScript matrix result
+        env:
+          RESULT: ${{ needs.typescript-runtime.result }}
+        run: |
+          echo "typescript-runtime matrix result: $RESULT"
+          test "$RESULT" = "success"
+
   # 📌 C#実行系を実実行してIRの意味論がそろうことを確かめる
   csharp-runtime:
     name: csharp runtime dry-run
