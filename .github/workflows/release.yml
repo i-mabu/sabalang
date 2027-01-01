@@ -57,7 +57,7 @@ jobs:
           # 💡 版数の正本は __init__.py の __version__（pyprojectはdynamic）
           version = re.search(
               r'__version__ = "([^"]+)"',
-              open("src/sabalang/__init__.py").read()).group(1)
+              open("src/sabalang/__init__.py", encoding="utf-8").read()).group(1)
           tag = os.environ["TAG"]
           assert tag == f"v{version}", f"tag {tag} != __version__ {version}"
           # 💡 Rust単体バイナリの版もタグと揃っていること
