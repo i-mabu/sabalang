@@ -2177,38 +2177,41 @@ func (vm *VM) expr(expr map[string]interface{},
 			"id", label, "name", label,
 			"kind", name), nil
 	case "property":
-		target, err := vm.expr(obj(expr["target"]), scope)
-		if err != nil {
-			return nil, err
-		}
-		name := str(expr, "name")
-		if name == "length" || name == "count" || name == "size" {
-			if items, ok := listItems(target); ok {
-				return float64(len(items)), nil
+			target, err := vm.expr(obj(expr["target"]), scope)
+			if err != nil {
+				return nil, err
 			}
-			if text, ok := target.(string); ok {
-				return float64(len([]rune(text))), nil
+			name := str(expr, "name")
+			if m := obj(target); m != nil {
+				// 💡 実フィールド（voice.queue_count・attachment.size等）を
+				// 💡 優先し、無いときだけ要素数や *_count を件数として補う
+				if value, ok := m[name]; ok {
+					return value, nil
+				}
+				if name == "length" || name == "count" || name == "size" {
+					return float64(len(m)), nil
+				}
+				if strings.HasSuffix(name, "_count") {
+					base := strings.TrimSuffix(name, "_count") + "s"
+					if items, ok := listItems(m[base]); ok {
+						return float64(len(items)), nil
+					}
+					return float64(0), nil
+				}
+				return m[name], nil
 			}
-			if keys, ok := objectKeys(target); ok {
-				return float64(len(keys)), nil
-			}
-		}
-		if m := obj(target); m != nil {
-			// 💡 実フィールド（voice.queue_count等）を優先し、
-			// 💡 無いときだけ *_count を一覧の件数として補う
-			if value, ok := m[name]; ok {
-				return value, nil
-			}
-			if strings.HasSuffix(name, "_count") {
-				base := strings.TrimSuffix(name, "_count") + "s"
-				if items, ok := listItems(m[base]); ok {
+			if name == "length" || name == "count" || name == "size" {
+				if items, ok := listItems(target); ok {
 					return float64(len(items)), nil
 				}
-				return float64(0), nil
+				if text, ok := target.(string); ok {
+					return float64(len([]rune(text))), nil
+				}
+				if keys, ok := objectKeys(target); ok {
+					return float64(len(keys)), nil
+				}
 			}
-			return m[name], nil
-		}
-		return nil, nil
+			return nil, nil
 	case "unary":
 		v, err := vm.expr(obj(expr["operand"]), scope)
 		if err != nil {

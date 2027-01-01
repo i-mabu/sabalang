@@ -37,7 +37,7 @@ const (
 	sttMaxAudioBytes   = 25_000_000
 	sttTimeoutSeconds  = 120.0
 	sttMaxTimeoutSecs  = 600.0
-	engineUserAgent    = "SabaLang/0.39.3"
+	engineUserAgent    = "SabaLang/0.39.4"
 	sidecarDialTimeout = 30 * time.Second
 )
 

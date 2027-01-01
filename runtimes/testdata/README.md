@@ -15,6 +15,7 @@ C#／Java／Rust）で、同じIR入力に対して同じdry-run
 | `store-schedule` | member／guild store、schedule、reminder |
 | `components` | Embed、ボタン、選択メニュー、モーダルと各ハンドラ |
 | `control-flow` | for／while、try／throw／catch |
+| `property-size` | オブジェクトの実フィールド（`size` / `length` / `count`）優先と要素数フォールバック |
 
 各ケースは3点セットです。
 

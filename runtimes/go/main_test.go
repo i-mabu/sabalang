@@ -3,6 +3,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -432,5 +433,57 @@ func TestDryRunTypedDummyValues(t *testing.T) {
 	}
 	if toText(newOrdered("a", float64(1))) != "[object Object]" {
 		t.Errorf("レコード文字列化が違います")
+	}
+}
+
+// 💡 実フィールド size/length/count を優先し、無い場合だけ要素数を返すこと
+func TestPropertySizePrecedence(t *testing.T) {
+	vm := testVM(t, `[]`)
+	att := map[string]interface{}{"size": float64(123456)}
+	for i := 0; i < 18; i++ {
+		att[fmt.Sprintf("k%d", i)] = float64(i)
+	}
+	scope := map[string]interface{}{
+		"att":         att,
+		"with_null":   map[string]interface{}{"size": nil, "a": float64(1)},
+		"with_length": map[string]interface{}{"length": float64(42), "a": float64(1)},
+		"with_count":  map[string]interface{}{"count": float64(0), "a": float64(1)},
+		"plain":       map[string]interface{}{"a": float64(1), "b": float64(2), "c": float64(3)},
+		"items":       []interface{}{float64(10), float64(20), float64(30), float64(40)},
+		"text":        "あ\U00010b77い",
+	}
+	prop := func(target, name string) interface{} {
+		val, err := vm.expr(map[string]interface{}{
+			"kind":   "property",
+			"target": map[string]interface{}{"kind": "var", "name": target},
+			"name":   name,
+		}, scope)
+		if err != nil {
+			t.Fatalf("%s.%s failed: %v", target, name, err)
+		}
+		return val
+	}
+	if got := prop("att", "size"); got != float64(123456) {
+		t.Fatalf("att.size = %v, want 123456", got)
+	}
+	if got := prop("with_null", "size"); got != nil {
+		t.Fatalf("with_null.size = %v, want nil", got)
+	}
+	if got := prop("with_length", "length"); got != float64(42) {
+		t.Fatalf("with_length.length = %v, want 42", got)
+	}
+	if got := prop("with_count", "count"); got != float64(0) {
+		t.Fatalf("with_count.count = %v, want 0", got)
+	}
+	for _, field := range []string{"size", "length", "count"} {
+		if got := prop("plain", field); got != float64(3) {
+			t.Fatalf("plain.%s = %v, want 3", field, got)
+		}
+		if got := prop("items", field); got != float64(4) {
+			t.Fatalf("items.%s = %v, want 4", field, got)
+		}
+		if got := prop("text", field); got != float64(3) {
+			t.Fatalf("text.%s = %v, want 3", field, got)
+		}
 	}
 }

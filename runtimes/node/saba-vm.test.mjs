@@ -1097,7 +1097,7 @@ test("監査: 型付きdry-run", () => {
     call("len", vr("multi_values")),
   ]))], {target_id: "m"}));
   assert.deepEqual(auditTexts(runDryRun(ir)), [
-    "テストああ/2/false/test.jpg/6/テスト/" +
+    "テストああ/2/false/test.jpg/10/テスト/" +
       "dry-run-voice-channel/テスト/member/テスト/first",
     "テスト/1/テスト/テスト",
     "1/chosen/テスト/テスト/テスト/member/test.gif/1/1",
@@ -1242,4 +1242,40 @@ test("監査: メディア実処理とrun_external", () => {
   const dryIr = {...ir, handlers: [handler("ready", [
     auditLet("x", call("run_external", lit("echo")))])]};
   assert.throws(() => runDryRun(dryIr), /dry-run|テスト/);
+});
+
+// 💡 実フィールド size/length/count を優先し、無い場合だけ要素数を返すこと
+test("property評価は実フィールドsize/length/countを要素数より優先する", () => {
+  const vm = new IrVm({
+    format: "sabalang-ir",
+    version: 5,
+    bot: {name: "t", intents: ["guilds"]},
+    handlers: [],
+    commands: [],
+  });
+  const att = {size: 123456};
+  for (let i = 0; i < 18; i++) att[`k${i}`] = i;
+  const scope = {
+    att,
+    with_null: {size: null, a: 1},
+    with_length: {length: 42, a: 1},
+    with_count: {count: 0, a: 1},
+    plain: {a: 1, b: 2, c: 3},
+    items: [10, 20, 30, 40],
+    text: "あ\u{10b77}い",
+  };
+  const prop = (target, name) => vm.expr({
+    kind: "property",
+    target: {kind: "var", name: target},
+    name,
+  }, scope);
+  assert.equal(prop("att", "size"), 123456);
+  assert.equal(prop("with_null", "size"), null);
+  assert.equal(prop("with_length", "length"), 42);
+  assert.equal(prop("with_count", "count"), 0);
+  for (const field of ["size", "length", "count"]) {
+    assert.equal(prop("plain", field), 3);
+    assert.equal(prop("items", field), 4);
+    assert.equal(prop("text", field), 3);
+  }
 });

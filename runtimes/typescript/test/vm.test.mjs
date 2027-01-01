@@ -1530,7 +1530,7 @@ test("監査: 型付きdry-run", () => {
     call("len", vr("multi_values")),
   ]))], {target_id: "m"}));
   assert.deepEqual(auditTexts(runDryRun(ir)), [
-    "テストああ/2/false/test.jpg/6/テスト/" +
+    "テストああ/2/false/test.jpg/10/テスト/" +
       "dry-run-voice-channel/テスト/member/テスト/first",
     "テスト/1/テスト/テスト",
     "1/chosen/テスト/テスト/テスト/member/test.gif/1/1",

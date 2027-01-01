@@ -1,0 +1,538 @@
+{
+  "format": "sabalang-ir",
+  "version": 5,
+  "bot": {
+    "name": "propsizebot",
+    "intents": [
+      "guilds"
+    ],
+    "presence_status": "",
+    "presence_activity": "",
+    "presence_text": "",
+    "prefix": null,
+    "timezone": "Asia/Tokyo",
+    "reminder_restart": "fire",
+    "owner_ids": [],
+    "owner_env": "",
+    "sync_mode": "global",
+    "sync_guild_ids": [],
+    "presence_url": "",
+    "voice_recording": false,
+    "shard_mode": "",
+    "shard_count": null,
+    "shard_ids": [],
+    "log_level": "info",
+    "log_format": "text",
+    "http_allow_hosts": [],
+    "http_allow_local": [],
+    "http_allow_http": false,
+    "http_timeout": 5.0,
+    "http_max_bytes": 262144,
+    "env_allow": [],
+    "env_override": [],
+    "guild_leave": false,
+    "speech_max_chars": 200,
+    "speech_on_exceed": "error",
+    "execution_log": false,
+    "external_commands": []
+  },
+  "handlers": [],
+  "commands": [
+    {
+      "name": "check_size",
+      "path": [
+        "check_size"
+      ],
+      "description": "実フィールドsize/length/countの優先と要素数フォールバックを確認します",
+      "line": 6,
+      "permissions": [],
+      "bot_permissions": [],
+      "bot_owner_only": false,
+      "guild_only": false,
+      "kind": "slash",
+      "aliases": [],
+      "prefix": null,
+      "contexts": null,
+      "installs": null,
+      "guild_ids": [],
+      "cooldown_seconds": null,
+      "cooldown_scope": "user",
+      "cooldown_rate": 1,
+      "name_localizations": {},
+      "description_localizations": {},
+      "channel_ids": [],
+      "channel_env": "",
+      "options": [],
+      "body": [
+        {
+          "op": "let",
+          "name": "attachment",
+          "value": {
+            "kind": "record",
+            "line": 8,
+            "items": [
+              [
+                "id",
+                {
+                  "kind": "literal",
+                  "value": "1",
+                  "line": 9
+                }
+              ],
+              [
+                "filename",
+                {
+                  "kind": "literal",
+                  "value": "sample.bin",
+                  "line": 10
+                }
+              ],
+              [
+                "name",
+                {
+                  "kind": "literal",
+                  "value": "sample.bin",
+                  "line": 11
+                }
+              ],
+              [
+                "size",
+                {
+                  "kind": "literal",
+                  "value": 123456,
+                  "line": 12
+                }
+              ],
+              [
+                "content_type",
+                {
+                  "kind": "literal",
+                  "value": "application/octet-stream",
+                  "line": 13
+                }
+              ],
+              [
+                "url",
+                {
+                  "kind": "literal",
+                  "value": "https://example.invalid/sample.bin",
+                  "line": 14
+                }
+              ],
+              [
+                "proxy_url",
+                {
+                  "kind": "literal",
+                  "value": "https://example.invalid/proxy/sample.bin",
+                  "line": 15
+                }
+              ],
+              [
+                "width",
+                {
+                  "kind": "literal",
+                  "value": 0,
+                  "line": 16
+                }
+              ],
+              [
+                "height",
+                {
+                  "kind": "literal",
+                  "value": 0,
+                  "line": 17
+                }
+              ],
+              [
+                "description",
+                {
+                  "kind": "literal",
+                  "value": "",
+                  "line": 18
+                }
+              ],
+              [
+                "spoiler",
+                {
+                  "kind": "literal",
+                  "value": false,
+                  "line": 19
+                }
+              ],
+              [
+                "ephemeral",
+                {
+                  "kind": "literal",
+                  "value": false,
+                  "line": 20
+                }
+              ],
+              [
+                "duration_secs",
+                {
+                  "kind": "literal",
+                  "value": 0,
+                  "line": 21
+                }
+              ],
+              [
+                "waveform",
+                {
+                  "kind": "literal",
+                  "value": "",
+                  "line": 22
+                }
+              ],
+              [
+                "flags",
+                {
+                  "kind": "literal",
+                  "value": 0,
+                  "line": 23
+                }
+              ],
+              [
+                "title",
+                {
+                  "kind": "literal",
+                  "value": "",
+                  "line": 24
+                }
+              ],
+              [
+                "is_image",
+                {
+                  "kind": "literal",
+                  "value": false,
+                  "line": 25
+                }
+              ],
+              [
+                "is_video",
+                {
+                  "kind": "literal",
+                  "value": false,
+                  "line": 26
+                }
+              ],
+              [
+                "is_audio",
+                {
+                  "kind": "literal",
+                  "value": false,
+                  "line": 27
+                }
+              ]
+            ]
+          },
+          "line": 8
+        },
+        {
+          "op": "let",
+          "name": "with_length",
+          "value": {
+            "kind": "record",
+            "line": 29,
+            "items": [
+              [
+                "name",
+                {
+                  "kind": "literal",
+                  "value": "len",
+                  "line": 29
+                }
+              ],
+              [
+                "length",
+                {
+                  "kind": "literal",
+                  "value": 42,
+                  "line": 29
+                }
+              ]
+            ]
+          },
+          "line": 29
+        },
+        {
+          "op": "let",
+          "name": "with_count",
+          "value": {
+            "kind": "record",
+            "line": 30,
+            "items": [
+              [
+                "name",
+                {
+                  "kind": "literal",
+                  "value": "cnt",
+                  "line": 30
+                }
+              ],
+              [
+                "count",
+                {
+                  "kind": "literal",
+                  "value": 7,
+                  "line": 30
+                }
+              ]
+            ]
+          },
+          "line": 30
+        },
+        {
+          "op": "let",
+          "name": "with_zero",
+          "value": {
+            "kind": "record",
+            "line": 31,
+            "items": [
+              [
+                "name",
+                {
+                  "kind": "literal",
+                  "value": "zero",
+                  "line": 31
+                }
+              ],
+              [
+                "count",
+                {
+                  "kind": "literal",
+                  "value": 0,
+                  "line": 31
+                }
+              ]
+            ]
+          },
+          "line": 31
+        },
+        {
+          "op": "let",
+          "name": "plain",
+          "value": {
+            "kind": "record",
+            "line": 32,
+            "items": [
+              [
+                "a",
+                {
+                  "kind": "literal",
+                  "value": 1,
+                  "line": 32
+                }
+              ],
+              [
+                "b",
+                {
+                  "kind": "literal",
+                  "value": 2,
+                  "line": 32
+                }
+              ],
+              [
+                "c",
+                {
+                  "kind": "literal",
+                  "value": 3,
+                  "line": 32
+                }
+              ]
+            ]
+          },
+          "line": 32
+        },
+        {
+          "op": "let",
+          "name": "items",
+          "value": {
+            "kind": "list",
+            "line": 33,
+            "items": [
+              {
+                "kind": "literal",
+                "value": 10,
+                "line": 33
+              },
+              {
+                "kind": "literal",
+                "value": 20,
+                "line": 33
+              },
+              {
+                "kind": "literal",
+                "value": 30,
+                "line": 33
+              },
+              {
+                "kind": "literal",
+                "value": 40,
+                "line": 33
+              }
+            ]
+          },
+          "line": 33
+        },
+        {
+          "op": "let",
+          "name": "text",
+          "value": {
+            "kind": "literal",
+            "value": "あ𐮷い",
+            "line": 34
+          },
+          "line": 34
+        },
+        {
+          "op": "reply",
+          "value": {
+            "kind": "template",
+            "line": 35,
+            "parts": [
+              "att=",
+              {
+                "kind": "property",
+                "name": "size",
+                "target": {
+                  "kind": "var",
+                  "name": "attachment",
+                  "line": 35
+                },
+                "line": 35
+              },
+              " len=",
+              {
+                "kind": "property",
+                "name": "length",
+                "target": {
+                  "kind": "var",
+                  "name": "with_length",
+                  "line": 35
+                },
+                "line": 35
+              },
+              " cnt=",
+              {
+                "kind": "property",
+                "name": "count",
+                "target": {
+                  "kind": "var",
+                  "name": "with_count",
+                  "line": 35
+                },
+                "line": 35
+              },
+              " zero=",
+              {
+                "kind": "property",
+                "name": "count",
+                "target": {
+                  "kind": "var",
+                  "name": "with_zero",
+                  "line": 35
+                },
+                "line": 35
+              }
+            ]
+          },
+          "payload": null,
+          "ephemeral": false,
+          "line": 35
+        },
+        {
+          "op": "reply",
+          "value": {
+            "kind": "template",
+            "line": 36,
+            "parts": [
+              "plain=",
+              {
+                "kind": "property",
+                "name": "size",
+                "target": {
+                  "kind": "var",
+                  "name": "plain",
+                  "line": 36
+                },
+                "line": 36
+              },
+              "/",
+              {
+                "kind": "property",
+                "name": "length",
+                "target": {
+                  "kind": "var",
+                  "name": "plain",
+                  "line": 36
+                },
+                "line": 36
+              },
+              "/",
+              {
+                "kind": "property",
+                "name": "count",
+                "target": {
+                  "kind": "var",
+                  "name": "plain",
+                  "line": 36
+                },
+                "line": 36
+              }
+            ]
+          },
+          "payload": null,
+          "ephemeral": false,
+          "line": 36
+        },
+        {
+          "op": "reply",
+          "value": {
+            "kind": "template",
+            "line": 37,
+            "parts": [
+              "list=",
+              {
+                "kind": "call",
+                "name": "count",
+                "args": [
+                  {
+                    "kind": "var",
+                    "name": "items",
+                    "line": 37
+                  }
+                ],
+                "line": 37
+              },
+              " text=",
+              {
+                "kind": "call",
+                "name": "count",
+                "args": [
+                  {
+                    "kind": "var",
+                    "name": "text",
+                    "line": 37
+                  }
+                ],
+                "line": 37
+              }
+            ]
+          },
+          "payload": null,
+          "ephemeral": false,
+          "line": 37
+        }
+      ]
+    }
+  ],
+  "command_groups": [],
+  "stores": [],
+  "schedules": [],
+  "modals": [],
+  "context_menus": [],
+  "prefix_commands": [],
+  "reminders": [],
+  "histories": [],
+  "functions": []
+}

@@ -1,4 +1,4 @@
-# 📝 v0.39.3 リリースノート（下書き）
+# 📝 v0.39.4 リリースノート（下書き）
 
 > 状態: 未公開の次回リリース用下書きです。リリース日とタグは
 > 未確定です。公開前に [CHANGELOG.md](../CHANGELOG.md) の
@@ -56,7 +56,11 @@
   `/v1/voice/health` 拡張、HTTP 同時接続上限・`chunked` の明示 `411`、
   `ffmpeg` 終了待ちタイムアウト＋強制 kill、`TextToSpeech` の
   メタデータ／リンクローカル IP 遮断を追加しました
-- 🔢 リリース候補の版は v0.39.3 です。Python・Go・Rust・Node.js・
+- 🐞 全 7 IR VM の `property` 評価を修正し、オブジェクトが実フィールド
+  `size` / `length` / `count` を持つ場合はキー数より先に実フィールド値を
+  返すようにしました（`attachment.size` がフィールド数になる不具合を解消）。
+  共通テストデータ `property-size` を追加し、全 7 実行系で検証します
+- 🔢 リリース候補の版は v0.39.4 です。Python・Go・Rust・Node.js・
   TypeScript・Java・C#の実行系とRust／TypeScriptのpackage metadata、
   lockfileで版をそろえます
 
@@ -72,8 +76,8 @@
 
 ### Assets（公開時の予定）
 
-- wheel（`sabalang-0.39.3-py3-none-any.whl`）
-- sdist（`sabalang-0.39.3.tar.gz`）
+- wheel（`sabalang-0.39.4-py3-none-any.whl`）
+- sdist（`sabalang-0.39.4.tar.gz`）
 - Go単体バイナリ（`saba-<os>-<arch>`、4プラットフォーム）
 - Rust単体バイナリ（`saba-rust-<os>-<arch>`、4プラットフォーム）
 - `SHA256SUMS` と Homebrew / Scoop の生成定義

@@ -1438,18 +1438,20 @@ class IrVm:
                     "kind": expr["name"]}
         if kind == "property":
             target = self._expr(expr["target"], scope)
-            if expr["name"] in {"length", "count", "size"} and \
-                    isinstance(target, (str, list, dict)):
-                return len(target)
             if isinstance(target, dict):
-                # 💡 実フィールド（voice.queue_count等）を優先し、
-                # 無いときだけ *_count を一覧の件数として補う
+                # 💡 実フィールド（voice.queue_count・attachment.size等）を
+                # 優先し、無いときだけ要素数や *_count を件数として補う
                 if expr["name"] in target:
                     return target[expr["name"]]
+                if expr["name"] in {"length", "count", "size"}:
+                    return len(target)
                 if expr["name"].endswith("_count"):
                     rows = target.get(expr["name"][:-6] + "s")
                     return len(rows) if isinstance(rows, list) else 0
                 return None
+            if expr["name"] in {"length", "count", "size"} and \
+                    isinstance(target, (str, list)):
+                return len(target)
             return getattr(target, expr["name"], None)
         if kind == "unary":
             value = self._expr(expr["operand"], scope)

@@ -2023,30 +2023,32 @@ public class SabaVm {
         if ("property".equals(kind)) {
             Object target = expr(obj(expr.get("target")), scope);
             String propName = str(expr, "name");
-            if (("length".equals(propName) || "count".equals(propName)
-                    || "size".equals(propName))
-                    && (target instanceof String
-                        || target instanceof List
-                        || target instanceof Map)) {
-                int size = target instanceof String
-                    ? ((String) target).codePointCount(
-                        0, ((String) target).length())
-                    : target instanceof List
-                        ? ((List<?>) target).size()
-                        : ((Map<?, ?>) target).size();
-                return Double.valueOf(size);
-            }
             Map<String, Object> m = obj(target);
-            // 💡 実フィールド（voice.queue_count等）を優先し、
-            // 💡 無いときだけ *_count を一覧の件数として補う
+            // 💡 実フィールド（voice.queue_count・attachment.size等）を
+            // 💡 優先し、無いときだけ要素数や *_count を件数として補う
             if (m != null && m.containsKey(propName)) {
                 return m.get(propName);
+            }
+            if (m != null && ("length".equals(propName)
+                    || "count".equals(propName)
+                    || "size".equals(propName))) {
+                return Double.valueOf(m.size());
             }
             if (m != null && propName.endsWith("_count")) {
                 List<Object> rows = asList(m.get(
                     propName.substring(0, propName.length() - 6)
                         + "s"));
                 return Double.valueOf(rows != null ? rows.size() : 0);
+            }
+            if (("length".equals(propName) || "count".equals(propName)
+                    || "size".equals(propName))
+                    && (target instanceof String
+                        || target instanceof List)) {
+                int size = target instanceof String
+                    ? ((String) target).codePointCount(
+                        0, ((String) target).length())
+                    : ((List<?>) target).size();
+                return Double.valueOf(size);
             }
             return m != null ? m.get(propName) : null;
         }
@@ -4918,7 +4920,7 @@ public class SabaVm {
                     .newBuilder(URI.create(url))
                     .timeout(Duration.ofSeconds(timeoutSeconds))
                     .header("Authorization", "Bearer " + token)
-                    .header("User-Agent", "SabaLang/0.39.3")
+                    .header("User-Agent", "SabaLang/0.39.4")
                     .header("Content-Type", "application/json");
                 if ("POST".equals(method)) {
                     builder.POST(HttpRequest.BodyPublishers
@@ -7481,7 +7483,7 @@ public class SabaVm {
             cleanHttpHeaders(options.get("headers"), line);
         headers.putAll(httpEnvHeaders(options, line));
         if (!headers.containsKey("User-Agent")) {
-            headers.put("User-Agent", "SabaLang/0.39.3");
+            headers.put("User-Agent", "SabaLang/0.39.4");
         }
         if (!headers.containsKey("Accept")) {
             headers.put("Accept",

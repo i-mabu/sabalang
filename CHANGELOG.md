@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+## [0.39.4] - 2027-01-01
+
+- 🐞 全 7 IR VM（Python `src/sabalang/ir_vm.py` / Rust `runtimes/rust/main.rs` /
+  Go `runtimes/go/main.go` / Node.js `runtimes/node/saba-vm.mjs` /
+  TypeScript `runtimes/typescript/src/vm.ts` / C# `runtimes/csharp/Program.cs` /
+  Java `runtimes/java/SabaVm.java`）の `property` 評価を修正し、
+  オブジェクトが実フィールド `size` / `length` / `count` を持つ場合は
+  キー数（要素数）より先に実フィールド値を返すようにした（`attachment.size`
+  等が `19` のようなキー数になる不具合を解消。実フィールドが存在しない場合や
+  リスト・文字列に対するフォールバック挙動は維持）
+
+- 🧪 共通テストデータ `runtimes/testdata/property-size.{saba,ir.json,actions.json}`
+  を追加し、19 フィールド相当の `attachment.size`（`123456`）・`length`・
+  `count`（`0` を含む）の実フィールド優先と、未定義時の要素数フォールバックを
+  全 7 実行系で照合するようにした。あわせて `tests/test_regressions.py` に
+  `size: None` およびリスト・文字列フォールバックの回帰テストを追加した
+
+- 🔢 全実行系・package metadata・lockfile・Go 埋め込み再コンパイルテンプレートを
+  `0.39.3` → `0.39.4`（patch）に同期した
+
 ## [0.39.3] - 2027-01-01
 
 - 🔊 Rust 単体版音声サイドカーの録音パイプラインを話者別独立 Ogg/Opus
