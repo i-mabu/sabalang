@@ -727,7 +727,11 @@ jobs:
               -NoModifyPath -DryRun 2>&1 | Out-String
             if ($LASTEXITCODE -ne 0) { throw "install.ps1 dry-run failed: $output" }
             if ($output -notmatch "dry-run") { throw "missing dry-run output: $output" }
-            $asset = "saba-{0}-windows-amd64.exe" -f $runtime
+            $asset = if ($runtime -eq "rust") {
+              "saba-rust-windows-amd64.exe"
+            } else {
+              "saba-windows-amd64.exe"
+            }
             if ($output -notmatch [regex]::Escape($asset)) {
               throw "wrong release asset for $runtime`: $output"
             }
@@ -743,7 +747,12 @@ jobs:
               --install-dir "$install_dir" --no-modify-path --dry-run)"
             printf '%s\n' "$output"
             printf '%s\n' "$output" | grep -q 'dry-run'
-            printf '%s\n' "$output" | grep -q "saba-$runtime-darwin-arm64"
+            if [ "$runtime" = rust ]; then
+              asset="saba-rust-darwin-arm64"
+            else
+              asset="saba-darwin-arm64"
+            fi
+            printf '%s\n' "$output" | grep -Fq "$asset"
             test ! -e "$install_dir"
           done
       - name: Generate and validate Homebrew/Scoop manifests
