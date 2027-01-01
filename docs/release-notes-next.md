@@ -1,4 +1,4 @@
-# 📝 v0.39.2 リリースノート（下書き）
+# 📝 v0.39.3 リリースノート（下書き）
 
 > 状態: 未公開の次回リリース用下書きです。リリース日とタグは
 > 未確定です。公開前に [CHANGELOG.md](../CHANGELOG.md) の
@@ -48,7 +48,15 @@
   実行します。Windows/macOSではインストーラーのnative dry-run、
   Python/Go/Rustのself-updateテスト、生成したHomebrew Ruby Formulaと
   Scoop JSONの構文検証も行うようにしました
-- 🔢 リリース候補の版は v0.39.2 です。Python・Go・Rust・Node.js・
+- 🔊 Rust 単体版音声サイドカーを堅牢化しました。複数話者の同時録音を
+  話者別独立 Ogg/Opus デコーダ＋PCM ミックス（WAV 出力）へ分離し、
+  `SIGTERM` / `SIGINT` でのグレースフル終了、起動時 `verify_token` の
+  指数バックオフ有限リトライと失敗時の非ゼロ終了、デュアルトークン
+  （`SABA_VOICE_SIDECAR_TOKEN_PREVIOUS`）の定数時間認証、
+  `/v1/voice/health` 拡張、HTTP 同時接続上限・`chunked` の明示 `411`、
+  `ffmpeg` 終了待ちタイムアウト＋強制 kill、`TextToSpeech` の
+  メタデータ／リンクローカル IP 遮断を追加しました
+- 🔢 リリース候補の版は v0.39.3 です。Python・Go・Rust・Node.js・
   TypeScript・Java・C#の実行系とRust／TypeScriptのpackage metadata、
   lockfileで版をそろえます
 
@@ -64,8 +72,8 @@
 
 ### Assets（公開時の予定）
 
-- wheel（`sabalang-0.39.2-py3-none-any.whl`）
-- sdist（`sabalang-0.39.2.tar.gz`）
+- wheel（`sabalang-0.39.3-py3-none-any.whl`）
+- sdist（`sabalang-0.39.3.tar.gz`）
 - Go単体バイナリ（`saba-<os>-<arch>`、4プラットフォーム）
 - Rust単体バイナリ（`saba-rust-<os>-<arch>`、4プラットフォーム）
 - `SHA256SUMS` と Homebrew / Scoop の生成定義

@@ -873,6 +873,8 @@ struct SidecarGatewayState {
     // 💡 参加中チャンネル（guild_id→user_id→参加者情報）
     voice_states:
         HashMap<String, HashMap<String, VoiceMemberRecord>>,
+    // 💡 Gateway再接続不能エラー（startup失敗検知用）
+    fatal_error: String,
 }
 
 // 💡 チャンネル参加者1件（表示用、スレッド間で渡せる形）
@@ -932,6 +934,11 @@ impl SidecarGateway {
         self.state.lock().unwrap().bot_id.clone()
     }
 
+    // 💡 Gatewayの致命エラー（再接続不能時のみ設定）
+    fn fatal_error(&self) -> String {
+        self.state.lock().unwrap().fatal_error.clone()
+    }
+
     // 💡 終了する
     fn close(&self) {
         self.done.store(true, Ordering::SeqCst);
@@ -958,6 +965,7 @@ impl SidecarGateway {
                     "音声サイドカーのGateway接続に失敗しました: {}",
                     error
                 );
+                self.state.lock().unwrap().fatal_error = error;
                 self.ready_flag.store(false, Ordering::SeqCst);
                 return;
             }
@@ -3998,6 +4006,9 @@ mod voice_tests {
         let backend = Arc::new(DiscordSidecarBackend {
             rest: std::sync::Mutex::new(rest),
             ready_flag,
+            failed_flag: Arc::new(AtomicBool::new(false)),
+            shutdown_flag: Arc::new(AtomicBool::new(false)),
+            last_error: std::sync::Mutex::new(String::new()),
             environ,
             audio_base: audio_dir.clone(),
             gateway: Arc::new(gateway),
