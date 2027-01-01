@@ -3,6 +3,7 @@
 
 import fnmatch
 import inspect
+import logging
 import math
 import os
 import random
@@ -61,7 +62,6 @@ from .extras import (
     format_percent,
     replace_dict as _replace_dict,
     round_number,
-    run_external_command,
     validate_external_args,
 )
 # 💡 音声の正規形は voice_spec が正本。本体実行系も同じ定義を使う
@@ -385,7 +385,11 @@ class VoiceView:
             return {}
         try:
             status = func(self._guild)
-        except Exception:
+        except Exception as exc:
+            # 💡 音声状態が取れないときは未接続として扱う
+            logging.getLogger("sabalang.runtime").debug(
+                "voice_status を取得できませんでした: %s",
+                type(exc).__name__)
             return {}
         return status if isinstance(status, dict) else {}
 
@@ -731,7 +735,7 @@ class Runtime:
             if not isinstance(view, StoreScopeView):
                 raise self.error(
                     "reset できるのは store の項目だけです。", stmt.line)
-            value = view.reset_field(
+            value = await view.reset_field_async(
                 stmt.target.name, stmt.line, self.program.filename)
             self.result.actions.append(Action(
                 kind="store_reset",
@@ -1832,22 +1836,22 @@ class Runtime:
                 # 💡 ポイント加減のような競合で値が消えないよう、
                 # 現在値の読み取りから保存までを保存先側で完結させる
                 delta = value if stmt.op == "+=" else -value
-                saved = view.add_field(
+                saved = await view.add_field_async(
                     stmt.target.name, delta, stmt.line,
                     self.program.filename)
             elif (stmt.op == "+=" and field_decl is not None
                     and field_decl.type_name == "string"):
-                saved = view.add_field(
+                saved = await view.add_field_async(
                     stmt.target.name, to_text(value), stmt.line,
                     self.program.filename)
             else:
                 if stmt.op != "=":
-                    current = view.get_field(
+                    current = await view.get_field_async(
                         stmt.target.name, stmt.line,
                         self.program.filename)
                     value = self._augmented(
                         current, value, stmt.op, stmt.line)
-                saved = view.set_field(
+                saved = await view.set_field_async(
                     stmt.target.name, value, stmt.line,
                     self.program.filename)
             self.result.actions.append(Action(
@@ -2189,7 +2193,7 @@ class Runtime:
                 try:
                     bot.status = status
                     bot.activity = text if activity != "none" else ""
-                except Exception:
+                except (AttributeError, TypeError):
                     pass
             return
         if stmt.kind == "timeout":
@@ -2980,7 +2984,7 @@ class Runtime:
             return self.env[expr.name]
         if isinstance(expr, ast.Property):
             target = await self.eval_expr(expr.target)
-            return self._get_property(target, expr.name, expr.line)
+            return await self._get_property(target, expr.name, expr.line)
         if isinstance(expr, ast.Unary):
             value = await self.eval_expr(expr.operand)
             if expr.op == "exists":
@@ -3085,6 +3089,21 @@ class Runtime:
         if not isinstance(value, list):
             raise self.error(f"{name} の引数はリストにしてください。", line)
         return value
+
+    # 📌 store呼び出し（SQLiteは専用スレッドで実行する）
+    async def _store_call(self, backend: Any, method: str,
+                          *args: Any, **kwargs: Any) -> Any:
+        """保存先の同期操作を呼ぶ。
+
+        SQLiteは他プロセスとの競合で busy_timeout（5秒）まで
+        待つことがあるため専用スレッドへ逃がし、イベント
+        ループを止めない。メモリ保存はその場で実行する。
+        """
+        func = getattr(backend, method)
+        run_async = getattr(backend, "run_async", None)
+        if run_async is None:
+            return func(*args, **kwargs)
+        return await run_async(func, *args, **kwargs)
 
     def _history_decl(self, name: Any, line: int) -> Any:
         decl = next((d for d in self.program.histories
@@ -3773,22 +3792,23 @@ class Runtime:
             raise self.error(
                 f"reminder {name} はサーバー内だけで予約できます。",
                 line)
-        count_total = self.store.count_reminders()
+        count_total = await self._store_call(
+            self.store, "count_reminders")
         if count_total >= 10000:
             raise self.error(
                 "未実行のリマインダーが上限（10000件）に"
                 "達しています。", line)
-        if member_id and self.store.count_reminders(
+        if member_id and await self._store_call(self.store, "count_reminders",
                 guild_id or None, member_id) >= 100:
             raise self.error(
                 "未実行のリマインダーは1人100件までです。", line)
-        if guild_id and self.store.count_reminders(
+        if guild_id and await self._store_call(self.store, "count_reminders",
                 guild_id) >= 1000:
             raise self.error(
                 "未実行のリマインダーは1サーバー1000件までです。",
                 line)
         due_at = self._now_utc().timestamp() + delay
-        record = self.store.schedule_reminder(
+        record = await self._store_call(self.store, "schedule_reminder",
             name, due_at, guild_id, channel_id, member_id, payload,
             guild_name=str(getattr(guild, "name", "") or ""),
             channel_name=str(getattr(channel, "name", "") or ""),
@@ -3828,7 +3848,7 @@ class Runtime:
         if name == "cancel_reminder":
             self._require_args(name, args, {1}, line)
             reminder_id = to_text(args[0]).strip()
-            cancelled = self.store.cancel_reminder(
+            cancelled = await self._store_call(self.store, "cancel_reminder",
                 reminder_id, guild_id, member_id)
             if cancelled:
                 self.result.actions.append(Action(
@@ -3844,11 +3864,13 @@ class Runtime:
                     "list_reminders の件数は1〜100にしてください。",
                     line)
             return [self._public_reminder(record)
-                    for record in self.store.list_reminders(
+                    for record in await self._store_call(
+                        self.store, "list_reminders",
                         guild_id, member_id, limit)]
         if name == "reminder_count":
             self._require_args(name, args, {0}, line)
-            return self.store.count_reminders(guild_id, member_id)
+            return await self._store_call(
+                self.store, "count_reminders", guild_id, member_id)
         raise self.error(f"{name} は呼び出せません。", line)
 
     # 📌 環境変数とBotオーナー
@@ -3902,7 +3924,7 @@ class Runtime:
                 "この保存先では環境変数の上書きを使えません。", line)
         return self.shared_store
 
-    def _env_override_state(self, env_name: str,
+    async def _env_override_state(self, env_name: str,
                             line: int) -> dict[str, Any] | None:
         """上書き宣言がある名前の状態。無ければ None。"""
         if env_name not in override_env_names(self.program):
@@ -3910,24 +3932,25 @@ class Runtime:
         backend = self._env_override_backend(
             "env", env_name, line)
         try:
-            return backend.get_env_override(env_name)
+            return await self._store_call(
+                backend, "get_env_override", env_name)
         except SabaError as exc:
             raise self.error(exc.message, line) from exc
 
-    def _effective_env(self, env_name: str, default: str,
+    async def _effective_env(self, env_name: str, default: str,
                        line: int) -> tuple[str, dict[str, Any] | None]:
         """初期値へ上書きを当てた実効値と上書き状態。
 
         上書きの値（env_set）があればそれが初期値を差し替え、
         空文字列への差し替えで初期値を無効化できる。
         """
-        state = self._env_override_state(env_name, line)
+        state = await self._env_override_state(env_name, line)
         if state is not None and state.get("has_set"):
             return str(state.get("set", "")), state
         value = env_value(self.program, env_name, self._environ())
         return (default if value is None else value), state
 
-    def _env_builtin(self, name: str, args: list[Any],
+    async def _env_builtin(self, name: str, args: list[Any],
                      line: int) -> Any:
         self._require_args(name, args, {1, 2}, line)
         env_name = self._env_name_arg(name, args, line)
@@ -3938,7 +3961,7 @@ class Runtime:
                     f"{name} の2番目（未設定時の値）は文字列に"
                     "してください。", line)
             default = args[1]
-        value, state = self._effective_env(env_name, default, line)
+        value, state = await self._effective_env(env_name, default, line)
         if name == "env":
             return value
         base = parse_env_list(value)
@@ -3946,7 +3969,7 @@ class Runtime:
             return base
         return effective_env_list(base, state)
 
-    def _env_override_builtin(self, name: str, args: list[Any],
+    async def _env_override_builtin(self, name: str, args: list[Any],
                               line: int) -> Any:
         """共有store側の上書きを書き換える組み込み。
 
@@ -4024,7 +4047,8 @@ class Runtime:
             return updated
 
         try:
-            state = backend.mutate_env_override(env_name, change)
+            state = await self._store_call(
+                backend, "mutate_env_override", env_name, change)
         except SabaError as exc:
             if exc.line is not None:
                 raise
@@ -4063,21 +4087,25 @@ class Runtime:
                 '（例: "panel:" + sent.id）。', line)
         return key
 
-    def _session_prune(self) -> None:
+    async def _session_prune(self) -> None:
         now = self._now_utc().timestamp()
         try:
-            entries = self.store.entries(
+            entries = await self._store_call(self.store, "entries",
                 self._SESSION_SCOPE, self._SESSION_FIELD)
-        except Exception:
+        except Exception as exc:
+            # 💡 期限切れ掃除の失敗で本処理を止めない
+            logging.getLogger("sabalang.runtime").debug(
+                "セッション掃除に失敗しました: %s",
+                type(exc).__name__)
             return
         for key, record in entries:
             if isinstance(record, dict):
                 expires = record.get("expires_at")
                 if expires is not None and float(expires) <= now:
-                    self.store.delete(
+                    await self._store_call(self.store, "delete",
                         self._SESSION_SCOPE, key, self._SESSION_FIELD)
 
-    def _session_builtin(self, name: str, args: list[Any],
+    async def _session_builtin(self, name: str, args: list[Any],
                          line: int) -> Any:
         if name == "session_set":
             self._require_args(name, args, {2, 3}, line)
@@ -4104,8 +4132,8 @@ class Runtime:
                 raise self.error(
                     "session_set の値は16384文字分以内に"
                     "してください。", line)
-            self._session_prune()
-            existing = self.store.entries(
+            await self._session_prune()
+            existing = await self._store_call(self.store, "entries",
                 self._SESSION_SCOPE, self._SESSION_FIELD)
             if (len(existing) >= self._SESSION_LIMIT
                     and all(k != key for k, _v in existing)):
@@ -4119,7 +4147,7 @@ class Runtime:
                                else now + int(ttl)),
                 "updated_at": now,
             }
-            self.store.set(self._SESSION_SCOPE, key,
+            await self._store_call(self.store, "set", self._SESSION_SCOPE, key,
                            self._SESSION_FIELD, record)
             self.result.actions.append(Action(
                 kind="session_set", text=key,
@@ -4131,12 +4159,12 @@ class Runtime:
                 name, args, {1, 2} if name == "session_get" else {1},
                 line)
             key = self._session_key(name, args[0], line)
-            self._session_prune()
-            record = self.store.get(
+            await self._session_prune()
+            record = await self._store_call(self.store, "get",
                 self._SESSION_SCOPE, key, self._SESSION_FIELD)
             if name == "session_delete":
                 existed = record is not None
-                self.store.delete(
+                await self._store_call(self.store, "delete",
                     self._SESSION_SCOPE, key, self._SESSION_FIELD)
                 self.result.actions.append(Action(
                     kind="session_delete", text=key,
@@ -4151,8 +4179,9 @@ class Runtime:
         if name == "session_keys":
             self._require_args(name, args, {0, 1}, line)
             prefix = to_text(args[0]) if args else ""
-            self._session_prune()
-            keys = [key for key, _v in self.store.entries(
+            await self._session_prune()
+            keys = [key for key, _v in await self._store_call(
+                self.store, "entries",
                 self._SESSION_SCOPE, self._SESSION_FIELD)
                 if key.startswith(prefix)]
             return sorted(keys)[:1000]
@@ -4193,7 +4222,8 @@ class Runtime:
         if name == "invite_snapshot":
             self._require_args(name, args, {0}, line)
             snapshot = await self._invite_snapshot(guild, line)
-            self.store.set(self._INVITE_SCOPE, guild_id,
+            await self._store_call(
+                self.store, "set", self._INVITE_SCOPE, guild_id,
                            "snapshot", snapshot)
             return {"guild_id": guild_id,
                     "invite_count": len(snapshot)}
@@ -4205,10 +4235,11 @@ class Runtime:
             if not member_id:
                 raise self.error(
                     "invite_join の対象メンバーがありません。", line)
-            before = self.store.get(
+            before = await self._store_call(self.store, "get",
                 self._INVITE_SCOPE, guild_id, "snapshot") or {}
             after = await self._invite_snapshot(guild, line)
-            self.store.set(self._INVITE_SCOPE, guild_id,
+            await self._store_call(
+                self.store, "set", self._INVITE_SCOPE, guild_id,
                            "snapshot", after)
             # 💡 使用回数が増えた招待を参加経路とみなす。
             # 複数増えた・消えた場合は特定できないため known=false
@@ -4230,7 +4261,7 @@ class Runtime:
                 "left_at": "",
                 "present": True,
             }
-            self.store.set(self._INVITE_SCOPE,
+            await self._store_call(self.store, "set", self._INVITE_SCOPE,
                            f"{guild_id}:{member_id}",
                            "member", record)
             self.result.actions.append(Action(
@@ -4247,7 +4278,7 @@ class Runtime:
             if not member_id:
                 raise self.error(
                     "invite_leave の対象メンバーがありません。", line)
-            record = self.store.get(
+            record = await self._store_call(self.store, "get",
                 self._INVITE_SCOPE, f"{guild_id}:{member_id}",
                 "member")
             if not isinstance(record, dict):
@@ -4260,7 +4291,7 @@ class Runtime:
             record = dict(record)
             record["left_at"] = self._now_utc().isoformat()
             record["present"] = False
-            self.store.set(self._INVITE_SCOPE,
+            await self._store_call(self.store, "set", self._INVITE_SCOPE,
                            f"{guild_id}:{member_id}",
                            "member", record)
             self.result.actions.append(Action(
@@ -4278,7 +4309,8 @@ class Runtime:
                 raise self.error(
                     f"{name} はサーバー内だけで使えます。", line)
             stats: dict[str, dict[str, Any]] = {}
-            for scope_id, record in self.store.entries(
+            for scope_id, record in await self._store_call(
+                self.store, "entries",
                     self._INVITE_SCOPE, "member"):
                 if not scope_id.startswith(f"{guild_id}:"):
                     continue
@@ -4389,7 +4421,7 @@ class Runtime:
         # 💡 セッション状態・招待追跡・話者・外部コマンド
         if name in {"session_set", "session_get", "session_exists",
                     "session_delete", "session_keys"}:
-            return self._session_builtin(name, args, line)
+            return await self._session_builtin(name, args, line)
         if name in {"invite_join", "invite_leave", "invite_snapshot",
                     "invite_stats", "invite_stats_for"}:
             return await self._invite_builtin(name, args, line)
@@ -4399,10 +4431,10 @@ class Runtime:
             return await self._external_builtin(args, line)
         # 💡 環境変数（許可リスト制）
         if name in {"env", "env_list"}:
-            return self._env_builtin(name, args, line)
+            return await self._env_builtin(name, args, line)
         if name in {"env_set", "env_clear", "env_list_add",
                     "env_list_remove", "env_list_reset"}:
-            return self._env_override_builtin(name, args, line)
+            return await self._env_override_builtin(name, args, line)
         # 💡 文字列操作
         if name in {
                 "trim", "strip", "lower", "upper", "title_case",
@@ -4562,7 +4594,8 @@ class Runtime:
                 raise self.error(
                     f"履歴レコードは{RECORD_TEXT_LIMIT}文字以内に"
                     "してください。", line)
-            record = self._history_backend(decl, line).append_history(
+            record = await self._store_call(
+                self._history_backend(decl, line), "append_history",
                 decl.name, self._guild_id(), member_id, data,
                 decl.limit)
             self.result.actions.append(Action(
@@ -4594,9 +4627,9 @@ class Runtime:
                         f"{name} の対象メンバーがありません。", line)
             backend = self._history_backend(decl, line)
             if name == "count_records":
-                return backend.count_history(
+                return await self._store_call(backend, "count_history",
                     decl.name, self._guild_id(), member_id)
-            return backend.list_history(
+            return await self._store_call(backend, "list_history",
                 decl.name, self._guild_id(), member_id, limit)
         if name in {"fetch_message", "fetch_messages",
                     "search_messages", "purge_messages"}:
@@ -5110,10 +5143,11 @@ class Runtime:
                     f"共有store {scope_name}.{field_name} の保存先が"
                     "指定されていません。--shared-store か環境変数 "
                     f"{SHARED_STORE_ENV} で指定してください。", line)
-            entries = self.shared_store.entries(
+            entries = await self._store_call(self.shared_store, "entries",
                 scope_name, str(field_name))
         else:
-            entries = self.store.entries(scope_name, str(field_name))
+            entries = await self._store_call(
+                self.store, "entries", scope_name, str(field_name))
         guild_id = self._guild_id()
         rows: list[dict[str, Any]] = []
         for scope_id, value in entries:
@@ -5175,8 +5209,10 @@ class Runtime:
                     outcome = await outcome
                 if outcome is not None:
                     return outcome
-            except Exception:
-                pass
+            except Exception as exc:
+                logging.getLogger("sabalang.runtime").debug(
+                    "resolve_member に失敗しました: %s",
+                    type(exc).__name__)
         finder = getattr(self.adapter, "find_member", None)
         if finder is not None:
             try:
@@ -5184,7 +5220,10 @@ class Runtime:
                 if _awaitable(outcome):
                     outcome = await outcome
                 return outcome
-            except Exception:
+            except Exception as exc:
+                logging.getLogger("sabalang.runtime").debug(
+                    "find_member に失敗しました: %s",
+                    type(exc).__name__)
                 return None
         # 💡 実行者本人は文脈から名前を引ける
         for key in ("member", "author"):
@@ -5409,585 +5448,667 @@ class Runtime:
     # 📌 メンバー・ロール・チャンネル系組み込み
     async def _community_builtin(self, name: str, args: list[Any],
                                  line: int) -> Any:
-        if name in {"find_channel", "find_role", "find_member"}:
-            self._require_args(name, args, {2}, line)
-            attr = {"find_channel": "channels", "find_role": "roles",
-                    "find_member": "members"}[name]
-            return await self._find_in_guild(
-                args[0], attr, to_text(args[1]).strip(), line)
-        if name == "fetch_member":
-            self._require_args(name, args, {2}, line)
-            guild, member_id = args[0], to_text(args[1]).strip()
-            if guild is None or not member_id:
+        handler = getattr(
+            self, self._COMMUNITY_HANDLERS.get(
+                name, "_community_create_channel_role"))
+        return await handler(name, args, line)
+
+    # 📌 名前と処理関数の対応表（_community_builtin）
+    _COMMUNITY_HANDLERS = {
+        "find_channel": "_community_find_channel",
+        "find_role": "_community_find_channel",
+        "find_member": "_community_find_channel",
+        "fetch_member": "_community_fetch_member",
+        "search_members": "_community_search_members",
+        "search_roles": "_community_search_members",
+        "search_channels": "_community_search_members",
+        "list_members": "_community_search_members",
+        "list_roles": "_community_search_members",
+        "list_channels": "_community_search_members",
+        "list_categories": "_community_search_members",
+        "create_dm": "_community_create_dm",
+        "open_dm": "_community_create_dm",
+        "role_members": "_community_role_members",
+        "create_invite": "_community_create_invite",
+        "list_invites": "_community_list_invites",
+        "create_webhook": "_community_create_webhook",
+        "list_webhooks": "_community_list_webhooks",
+        "create_thread": "_community_create_thread",
+        "create_forum_post": "_community_create_thread",
+        "list_threads": "_community_list_threads",
+        "find_thread": "_community_list_threads",
+        "list_forum_tags": "_community_list_threads",
+        "stage_instance": "_community_list_threads",
+        "create_forum_tag": "_community_create_forum_tag",
+        "start_stage": "_community_start_stage",
+        "create_scheduled_event": "_community_create_scheduled_event",
+        "list_scheduled_events": "_community_list_scheduled_events",
+        "find_scheduled_event": "_community_list_scheduled_events",
+        "list_automod_rules": "_community_list_scheduled_events",
+        "list_emojis": "_community_list_scheduled_events",
+        "list_stickers": "_community_list_scheduled_events",
+        "list_soundboard_sounds": "_community_list_scheduled_events",
+        "find_emoji": "_community_list_scheduled_events",
+        "find_sticker": "_community_list_scheduled_events",
+        "find_soundboard_sound": "_community_list_scheduled_events",
+        "fetch_audit_logs": "_community_fetch_audit_logs",
+        "create_automod_rule": "_community_create_automod_rule",
+        "create_emoji": "_community_create_emoji",
+        "create_sticker": "_community_create_emoji",
+        "create_soundboard_sound": "_community_create_emoji",
+        "create_channel": "_community_create_channel_role",
+        "create_role": "_community_create_channel_role",
+    }
+
+    async def _community_find_channel(self, name: str, args: list[Any],
+                                 line: int) -> Any:
+        self._require_args(name, args, {2}, line)
+        attr = {"find_channel": "channels", "find_role": "roles",
+                "find_member": "members"}[name]
+        return await self._find_in_guild(
+            args[0], attr, to_text(args[1]).strip(), line)
+
+    async def _community_fetch_member(self, name: str, args: list[Any],
+                                 line: int) -> Any:
+        self._require_args(name, args, {2}, line)
+        guild, member_id = args[0], to_text(args[1]).strip()
+        if guild is None or not member_id:
+            raise self.error(
+                "fetch_member の対象がありません。", line)
+        found = await self._call_adapter(
+            "fetch_member", guild, member_id, line=line)
+        if found is None:
+            found = await self._find_in_guild(
+                guild, "members", member_id, line)
+        return found
+
+    async def _community_search_members(self, name: str, args: list[Any],
+                                 line: int) -> Any:
+        return await self._list_builtin(name, args, line)
+
+    async def _community_create_dm(self, name: str, args: list[Any],
+                                 line: int) -> Any:
+        self._require_args(name, args, {1}, line)
+        member = args[0]
+        if member is None:
+            raise self.error(
+                f"{name} の対象メンバーがありません。", line)
+        channel = await self._call_adapter(
+            "create_dm", member, line=line)
+        self.result.actions.append(Action(
+            kind="create_dm", target=member, channel=channel,
+            text=str(getattr(member, "name", "") or "")))
+        return channel
+
+    async def _community_role_members(self, name: str, args: list[Any],
+                                 line: int) -> Any:
+        self._require_args(name, args, {1}, line)
+        role = args[0]
+        if role is None:
+            raise self.error(
+                "role_members の対象ロールがありません。", line)
+        members = getattr(role, "members", None)
+        if members is None:
+            guild = (getattr(role, "guild", None)
+                     or self.env.get("guild"))
+            all_members = await self._list_builtin(
+                "list_members", [guild, 1000], line)
+            role_id = str(getattr(role, "id", ""))
+            members = [
+                m for m in all_members
+                if any(str(getattr(r, "id", "")) == role_id
+                       for r in getattr(m, "roles", []) or [])]
+        return list(members)
+
+    async def _community_create_invite(self, name: str, args: list[Any],
+                                 line: int) -> Any:
+        self._require_args(name, args, {1, 2}, line)
+        channel = args[0]
+        if channel is None:
+            raise self.error(
+                "create_invite のチャンネルがありません。", line)
+        options = self._record_options(name, args, 1, line, {
+            "max_age", "max_uses", "temporary", "unique", "reason"})
+        max_age = options.get("max_age", 86400)
+        max_uses = options.get("max_uses", 0)
+        for key, value, maximum in (
+                ("max_age", max_age, 604800),
+                ("max_uses", max_uses, 100)):
+            if (not self._is_number(value)
+                    or not float(value).is_integer()
+                    or not 0 <= value <= maximum):
                 raise self.error(
-                    "fetch_member の対象がありません。", line)
+                    f"{key} は0〜{maximum}の整数に"
+                    "してください。", line)
+            options[key] = int(value)
+        for key in ("temporary", "unique"):
+            if key in options and not isinstance(options[key], bool):
+                raise self.error(
+                    f"{key} は true か false にしてください。", line)
+        if "reason" in options:
+            options["reason"] = sanitize_mentions(
+                to_text(options["reason"]))
+            self._check_length(
+                options["reason"], 512, "reason", line)
+        invite = await self._call_adapter(
+            "create_invite", channel, options, line=line)
+        self.result.actions.append(Action(
+            kind="create_invite", channel=channel, target=invite,
+            text=str(getattr(invite, "code", "") or ""),
+            details=dict(options)))
+        return invite
+
+    async def _community_list_invites(self, name: str, args: list[Any],
+                                 line: int) -> Any:
+        self._require_args(name, args, {1}, line)
+        if args[0] is None:
+            raise self.error(
+                "list_invites の対象がありません。", line)
+        found = await self._call_adapter(
+            "list_invites", args[0], line=line)
+        return list(found) if isinstance(found, list) else []
+
+    async def _community_create_webhook(self, name: str, args: list[Any],
+                                 line: int) -> Any:
+        self._require_args(name, args, {2, 3}, line)
+        channel, webhook_name = args[0], to_text(args[1]).strip()
+        if channel is None:
+            raise self.error(
+                "create_webhook のチャンネルがありません。", line)
+        if (not 1 <= len(webhook_name) <= 80
+                or "discord" in webhook_name.lower()
+                or "clyde" in webhook_name.lower()):
+            raise self.error(
+                "Webhookの名前は1〜80文字で、discord / clyde を"
+                "含められません。", line)
+        options = self._record_options(
+            name, args, 2, line, {"reason"})
+        if "reason" in options:
+            options["reason"] = sanitize_mentions(
+                to_text(options["reason"]))
+        webhook = await self._call_adapter(
+            "create_webhook", channel, webhook_name, options,
+            line=line)
+        # 💡 URL・トークンは記録しない
+        self.result.actions.append(Action(
+            kind="create_webhook", channel=channel, target=webhook,
+            text=webhook_name, details=dict(options)))
+        return webhook
+
+    async def _community_list_webhooks(self, name: str, args: list[Any],
+                                 line: int) -> Any:
+        self._require_args(name, args, {1}, line)
+        if args[0] is None:
+            raise self.error(
+                "list_webhooks の対象がありません。", line)
+        found = await self._call_adapter(
+            "list_webhooks", args[0], line=line)
+        return list(found) if isinstance(found, list) else []
+
+    # 📌 スレッド・フォーラム・ステージ
+    async def _community_create_thread(self, name: str, args: list[Any],
+                                 line: int) -> Any:
+        self._require_args(
+            name, args, {2, 3} if name == "create_thread"
+            else {3, 4}, line)
+        channel = args[0]
+        label = sanitize_mentions(to_text(args[1]).strip())
+        if channel is None:
+            raise self.error(
+                f"{name} のチャンネルがありません。", line)
+        if not 1 <= len(label) <= 100:
+            raise self.error(
+                "スレッドの名前は1〜100文字にしてください。",
+                line)
+        channel_type = str(getattr(channel, "type", "") or "")
+        if name == "create_thread" and channel_type in {
+                "forum", "media"}:
+            raise self.error(
+                "フォーラムへ投稿するには create_forum_post を"
+                "使ってください。", line)
+        if name == "create_forum_post" and channel_type not in {
+                "forum", "media", ""}:
+            raise self.error(
+                "create_forum_post にはフォーラムチャンネルが"
+                "必要です。", line)
+        options_index = 2 if name == "create_thread" else 3
+        allowed = (
+            {"message", "private", "auto_archive_minutes",
+             "slowmode", "invitable", "reason"}
+            if name == "create_thread" else
+            {"tags", "auto_archive_minutes", "slowmode",
+             "reason"})
+        options = self._record_options(
+            name, args, options_index, line, allowed)
+        for key in ("private", "invitable"):
+            self._option_bool(options, key, line)
+        if "auto_archive_minutes" in options:
+            value = options["auto_archive_minutes"]
+            if value not in THREAD_AUTO_ARCHIVE_MINUTES:
+                raise self.error(
+                    "auto_archive_minutes は60、1440、4320、"
+                    "10080のどれかにしてください。", line)
+            options["auto_archive_minutes"] = int(value)
+        if "slowmode" in options:
+            self._option_int(options, "slowmode", line, 0, 21600)
+            options["slowmode_delay"] = options.pop("slowmode")
+        if "tags" in options:
+            options["tags"] = self._tag_list(options["tags"], line)
+        if "reason" in options:
+            options["reason"] = sanitize_mentions(
+                to_text(options["reason"]))
+            self._check_length(options["reason"], 512, "reason",
+                               line)
+        content = ""
+        if name == "create_forum_post":
+            content = sanitize_mentions(to_text(args[2]))
+            if not content.strip():
+                raise self.error(
+                    "create_forum_post の本文が空です。", line)
+            self._check_length(content, 2000, "本文", line)
+            created = await self._call_adapter(
+                name, channel, label, content, options, line=line)
+        else:
+            created = await self._call_adapter(
+                name, channel, label, options, line=line)
+        recorded = {
+            key: value for key, value in options.items()
+            if key not in {"message", "tags"}}
+        if "tags" in options:
+            recorded["tags"] = [
+                to_text(tag) for tag in options["tags"]]
+        self.result.actions.append(Action(
+            kind=name, text=label, channel=channel,
+            target=created, details=recorded))
+        return created
+
+    async def _community_list_threads(self, name: str, args: list[Any],
+                                 line: int) -> Any:
+        if name == "find_thread":
+            self._require_args(name, args, {2}, line)
+            if args[0] is None:
+                raise self.error(
+                    "find_thread のサーバーがありません。", line)
             found = await self._call_adapter(
-                "fetch_member", guild, member_id, line=line)
+                name, args[0], to_text(args[1]).strip(), line=line)
             if found is None:
                 found = await self._find_in_guild(
-                    guild, "members", member_id, line)
+                    args[0], "threads",
+                    to_text(args[1]).strip(), line)
             return found
-        if name in {"search_members", "search_roles",
-                    "search_channels", "list_members", "list_roles",
-                    "list_channels", "list_categories"}:
-            return await self._list_builtin(name, args, line)
-        if name in {"create_dm", "open_dm"}:
-            self._require_args(name, args, {1}, line)
-            member = args[0]
-            if member is None:
+        self._require_args(
+            name, args, {1, 2} if name == "list_threads"
+            else {1}, line)
+        if args[0] is None:
+            raise self.error(f"{name} の対象がありません。", line)
+        limit = 100
+        if name == "list_threads" and len(args) == 2:
+            limit = self._require_int(name, args[1], line)
+            if not 1 <= limit <= 100:
                 raise self.error(
-                    f"{name} の対象メンバーがありません。", line)
-            channel = await self._call_adapter(
-                "create_dm", member, line=line)
-            self.result.actions.append(Action(
-                kind="create_dm", target=member, channel=channel,
-                text=str(getattr(member, "name", "") or "")))
-            return channel
-        if name == "role_members":
-            self._require_args(name, args, {1}, line)
-            role = args[0]
-            if role is None:
-                raise self.error(
-                    "role_members の対象ロールがありません。", line)
-            members = getattr(role, "members", None)
-            if members is None:
-                guild = (getattr(role, "guild", None)
-                         or self.env.get("guild"))
-                all_members = await self._list_builtin(
-                    "list_members", [guild, 1000], line)
-                role_id = str(getattr(role, "id", ""))
-                members = [
-                    m for m in all_members
-                    if any(str(getattr(r, "id", "")) == role_id
-                           for r in getattr(m, "roles", []) or [])]
-            return list(members)
-        if name == "create_invite":
-            self._require_args(name, args, {1, 2}, line)
-            channel = args[0]
-            if channel is None:
-                raise self.error(
-                    "create_invite のチャンネルがありません。", line)
-            options = self._record_options(name, args, 1, line, {
-                "max_age", "max_uses", "temporary", "unique", "reason"})
-            max_age = options.get("max_age", 86400)
-            max_uses = options.get("max_uses", 0)
-            for key, value, maximum in (
-                    ("max_age", max_age, 604800),
-                    ("max_uses", max_uses, 100)):
-                if (not self._is_number(value)
-                        or not float(value).is_integer()
-                        or not 0 <= value <= maximum):
-                    raise self.error(
-                        f"{key} は0〜{maximum}の整数に"
-                        "してください。", line)
-                options[key] = int(value)
-            for key in ("temporary", "unique"):
-                if key in options and not isinstance(options[key], bool):
-                    raise self.error(
-                        f"{key} は true か false にしてください。", line)
-            if "reason" in options:
-                options["reason"] = sanitize_mentions(
-                    to_text(options["reason"]))
-                self._check_length(
-                    options["reason"], 512, "reason", line)
-            invite = await self._call_adapter(
-                "create_invite", channel, options, line=line)
-            self.result.actions.append(Action(
-                kind="create_invite", channel=channel, target=invite,
-                text=str(getattr(invite, "code", "") or ""),
-                details=dict(options)))
-            return invite
-        if name == "list_invites":
-            self._require_args(name, args, {1}, line)
-            if args[0] is None:
-                raise self.error(
-                    "list_invites の対象がありません。", line)
-            found = await self._call_adapter(
-                "list_invites", args[0], line=line)
-            return list(found) if isinstance(found, list) else []
-        if name == "create_webhook":
-            self._require_args(name, args, {2, 3}, line)
-            channel, webhook_name = args[0], to_text(args[1]).strip()
-            if channel is None:
-                raise self.error(
-                    "create_webhook のチャンネルがありません。", line)
-            if (not 1 <= len(webhook_name) <= 80
-                    or "discord" in webhook_name.lower()
-                    or "clyde" in webhook_name.lower()):
-                raise self.error(
-                    "Webhookの名前は1〜80文字で、discord / clyde を"
-                    "含められません。", line)
-            options = self._record_options(
-                name, args, 2, line, {"reason"})
-            if "reason" in options:
-                options["reason"] = sanitize_mentions(
-                    to_text(options["reason"]))
-            webhook = await self._call_adapter(
-                "create_webhook", channel, webhook_name, options,
-                line=line)
-            # 💡 URL・トークンは記録しない
-            self.result.actions.append(Action(
-                kind="create_webhook", channel=channel, target=webhook,
-                text=webhook_name, details=dict(options)))
-            return webhook
-        if name == "list_webhooks":
-            self._require_args(name, args, {1}, line)
-            if args[0] is None:
-                raise self.error(
-                    "list_webhooks の対象がありません。", line)
-            found = await self._call_adapter(
-                "list_webhooks", args[0], line=line)
-            return list(found) if isinstance(found, list) else []
-        # 📌 スレッド・フォーラム・ステージ
-        if name in {"create_thread", "create_forum_post"}:
-            self._require_args(
-                name, args, {2, 3} if name == "create_thread"
-                else {3, 4}, line)
-            channel = args[0]
-            label = sanitize_mentions(to_text(args[1]).strip())
-            if channel is None:
-                raise self.error(
-                    f"{name} のチャンネルがありません。", line)
-            if not 1 <= len(label) <= 100:
-                raise self.error(
-                    "スレッドの名前は1〜100文字にしてください。",
-                    line)
-            channel_type = str(getattr(channel, "type", "") or "")
-            if name == "create_thread" and channel_type in {
-                    "forum", "media"}:
-                raise self.error(
-                    "フォーラムへ投稿するには create_forum_post を"
-                    "使ってください。", line)
-            if name == "create_forum_post" and channel_type not in {
-                    "forum", "media", ""}:
-                raise self.error(
-                    "create_forum_post にはフォーラムチャンネルが"
-                    "必要です。", line)
-            options_index = 2 if name == "create_thread" else 3
-            allowed = (
-                {"message", "private", "auto_archive_minutes",
-                 "slowmode", "invitable", "reason"}
-                if name == "create_thread" else
-                {"tags", "auto_archive_minutes", "slowmode",
-                 "reason"})
-            options = self._record_options(
-                name, args, options_index, line, allowed)
-            for key in ("private", "invitable"):
-                self._option_bool(options, key, line)
-            if "auto_archive_minutes" in options:
-                value = options["auto_archive_minutes"]
-                if value not in THREAD_AUTO_ARCHIVE_MINUTES:
-                    raise self.error(
-                        "auto_archive_minutes は60、1440、4320、"
-                        "10080のどれかにしてください。", line)
-                options["auto_archive_minutes"] = int(value)
-            if "slowmode" in options:
-                self._option_int(options, "slowmode", line, 0, 21600)
-                options["slowmode_delay"] = options.pop("slowmode")
-            if "tags" in options:
-                options["tags"] = self._tag_list(options["tags"], line)
-            if "reason" in options:
-                options["reason"] = sanitize_mentions(
-                    to_text(options["reason"]))
-                self._check_length(options["reason"], 512, "reason",
-                                   line)
-            content = ""
-            if name == "create_forum_post":
-                content = sanitize_mentions(to_text(args[2]))
-                if not content.strip():
-                    raise self.error(
-                        "create_forum_post の本文が空です。", line)
-                self._check_length(content, 2000, "本文", line)
-                created = await self._call_adapter(
-                    name, channel, label, content, options, line=line)
-            else:
-                created = await self._call_adapter(
-                    name, channel, label, options, line=line)
-            recorded = {
-                key: value for key, value in options.items()
-                if key not in {"message", "tags"}}
-            if "tags" in options:
-                recorded["tags"] = [
-                    to_text(tag) for tag in options["tags"]]
-            self.result.actions.append(Action(
-                kind=name, text=label, channel=channel,
-                target=created, details=recorded))
-            return created
-        if name in {"list_threads", "find_thread",
-                    "list_forum_tags", "stage_instance"}:
-            if name == "find_thread":
-                self._require_args(name, args, {2}, line)
-                if args[0] is None:
-                    raise self.error(
-                        "find_thread のサーバーがありません。", line)
-                found = await self._call_adapter(
-                    name, args[0], to_text(args[1]).strip(), line=line)
-                if found is None:
-                    found = await self._find_in_guild(
-                        args[0], "threads",
-                        to_text(args[1]).strip(), line)
-                return found
-            self._require_args(
-                name, args, {1, 2} if name == "list_threads"
-                else {1}, line)
-            if args[0] is None:
-                raise self.error(f"{name} の対象がありません。", line)
-            limit = 100
-            if name == "list_threads" and len(args) == 2:
-                limit = self._require_int(name, args[1], line)
-                if not 1 <= limit <= 100:
-                    raise self.error(
-                        "list_threads の件数は1〜100に"
-                        "してください。", line)
-            found = await self._call_adapter(
-                name, args[0], limit, line=line) \
-                if name == "list_threads" else await self._call_adapter(
-                    name, args[0], line=line)
-            if name == "stage_instance":
-                return found
-            return list(found)[:limit] if isinstance(found, list) \
-                else []
-        if name == "create_forum_tag":
-            self._require_args(name, args, {2, 3}, line)
-            channel = args[0]
-            label = sanitize_mentions(to_text(args[1]).strip())
-            if channel is None:
-                raise self.error(
-                    "create_forum_tag のチャンネルがありません。",
-                    line)
-            if not 1 <= len(label) <= 20:
-                raise self.error(
-                    "フォーラムタグの名前は1〜20文字に"
+                    "list_threads の件数は1〜100に"
                     "してください。", line)
-            options = self._record_options(
-                name, args, 2, line, {"emoji", "moderated", "reason"})
-            self._option_bool(options, "moderated", line)
-            self._option_text(options, "emoji", line, 100)
-            tag = await self._call_adapter(
-                name, channel, label, options, line=line)
-            self.result.actions.append(Action(
-                kind=name, text=label, channel=channel, target=tag,
-                details=dict(options)))
-            return tag
-        if name == "start_stage":
-            self._require_args(name, args, {2, 3}, line)
-            channel = args[0]
-            topic = sanitize_mentions(to_text(args[1]).strip())
-            if channel is None:
+        found = await self._call_adapter(
+            name, args[0], limit, line=line) \
+            if name == "list_threads" else await self._call_adapter(
+                name, args[0], line=line)
+        if name == "stage_instance":
+            return found
+        return list(found)[:limit] if isinstance(found, list) \
+            else []
+
+    async def _community_create_forum_tag(self, name: str, args: list[Any],
+                                 line: int) -> Any:
+        self._require_args(name, args, {2, 3}, line)
+        channel = args[0]
+        label = sanitize_mentions(to_text(args[1]).strip())
+        if channel is None:
+            raise self.error(
+                "create_forum_tag のチャンネルがありません。",
+                line)
+        if not 1 <= len(label) <= 20:
+            raise self.error(
+                "フォーラムタグの名前は1〜20文字に"
+                "してください。", line)
+        options = self._record_options(
+            name, args, 2, line, {"emoji", "moderated", "reason"})
+        self._option_bool(options, "moderated", line)
+        self._option_text(options, "emoji", line, 100)
+        tag = await self._call_adapter(
+            name, channel, label, options, line=line)
+        self.result.actions.append(Action(
+            kind=name, text=label, channel=channel, target=tag,
+            details=dict(options)))
+        return tag
+
+    async def _community_start_stage(self, name: str, args: list[Any],
+                                 line: int) -> Any:
+        self._require_args(name, args, {2, 3}, line)
+        channel = args[0]
+        topic = sanitize_mentions(to_text(args[1]).strip())
+        if channel is None:
+            raise self.error(
+                "start_stage のチャンネルがありません。", line)
+        if str(getattr(channel, "type", "") or "") not in {
+                "stage_voice", ""}:
+            raise self.error(
+                "start_stage にはステージチャンネルが"
+                "必要です。", line)
+        if not 1 <= len(topic) <= 120:
+            raise self.error(
+                "ステージのトピックは1〜120文字に"
+                "してください。", line)
+        options = self._record_options(
+            name, args, 2, line,
+            {"privacy", "send_start_notification",
+             "scheduled_event", "reason"})
+        self._option_enum(options, "privacy", line,
+                          STAGE_PRIVACY_LEVELS)
+        self._option_bool(
+            options, "send_start_notification", line)
+        instance = await self._call_adapter(
+            name, channel, topic, options, line=line)
+        recorded = {
+            key: value for key, value in options.items()
+            if key != "scheduled_event"}
+        self.result.actions.append(Action(
+            kind=name, text=topic, channel=channel,
+            target=instance, details=recorded))
+        return instance
+
+    # 📌 スケジュールイベント・監査ログ・AutoMod
+    async def _community_create_scheduled_event(self, name: str, args: list[Any],
+                                 line: int) -> Any:
+        self._require_args(name, args, {2}, line)
+        guild = self.env.get("guild") or self.context.get("guild")
+        if guild is None:
+            raise self.error(
+                "create_scheduled_event はサーバー内だけで"
+                "使えます。", line)
+        label = sanitize_mentions(to_text(args[0]).strip())
+        if not 1 <= len(label) <= 100:
+            raise self.error(
+                "スケジュールイベントの名前は1〜100文字に"
+                "してください。", line)
+        options = self._record_options(
+            name, args, 1, line,
+            {"start_at", "end_at", "channel", "location",
+             "description", "entity_type", "privacy", "image",
+             "reason"})
+        if "start_at" not in options:
+            raise self.error(
+                "create_scheduled_event には start_at が"
+                "必要です。", line)
+        options["start_at"] = self._parse_datetime(
+            options["start_at"], line, "start_at")
+        if options.get("end_at") is not None:
+            options["end_at"] = self._parse_datetime(
+                options["end_at"], line, "end_at")
+            if options["end_at"] <= options["start_at"]:
                 raise self.error(
-                    "start_stage のチャンネルがありません。", line)
-            if str(getattr(channel, "type", "") or "") not in {
-                    "stage_voice", ""}:
+                    "end_at は start_at より後にしてください。",
+                    line)
+        self._option_text(options, "description", line, 1000)
+        self._option_text(options, "location", line, 100)
+        self._option_enum(options, "entity_type", line,
+                          SCHEDULED_EVENT_ENTITY_TYPES)
+        self._option_enum(options, "privacy", line,
+                          SCHEDULED_EVENT_PRIVACY_LEVELS)
+        if "image" in options and options["image"] is not None:
+            options["image"] = self._validate_asset_path(
+                options["image"], line, "image",
+                {".png", ".jpg", ".jpeg", ".gif", ".webp"})
+        entity_type = options.get("entity_type", "")
+        channel = options.get("channel")
+        if not entity_type:
+            channel_type = str(
+                getattr(channel, "type", "") or "")
+            entity_type = (
+                "stage_instance"
+                if channel_type == "stage_voice" else
+                "voice" if channel is not None else "external")
+            options["entity_type"] = entity_type
+        if entity_type in {"voice", "stage_instance"} and (
+                channel is None):
+            raise self.error(
+                f"entity_type {entity_type} には channel が"
+                "必要です。", line)
+        if entity_type == "external":
+            if not options.get("location"):
                 raise self.error(
-                    "start_stage にはステージチャンネルが"
+                    "entity_type external には location が"
                     "必要です。", line)
-            if not 1 <= len(topic) <= 120:
+            if options.get("end_at") is None:
                 raise self.error(
-                    "ステージのトピックは1〜120文字に"
-                    "してください。", line)
-            options = self._record_options(
-                name, args, 2, line,
-                {"privacy", "send_start_notification",
-                 "scheduled_event", "reason"})
-            self._option_enum(options, "privacy", line,
-                              STAGE_PRIVACY_LEVELS)
-            self._option_bool(
-                options, "send_start_notification", line)
-            instance = await self._call_adapter(
-                name, channel, topic, options, line=line)
-            recorded = {
-                key: value for key, value in options.items()
-                if key != "scheduled_event"}
-            self.result.actions.append(Action(
-                kind=name, text=topic, channel=channel,
-                target=instance, details=recorded))
-            return instance
-        # 📌 スケジュールイベント・監査ログ・AutoMod
-        if name == "create_scheduled_event":
+                    "entity_type external には end_at が"
+                    "必要です。", line)
+        created = await self._call_adapter(
+            name, guild, label, options, line=line)
+        recorded = {
+            key: (value.isoformat()
+                  if isinstance(value, datetime) else value)
+            for key, value in options.items()
+            if key != "channel"}
+        recorded["channel_id"] = str(
+            getattr(channel, "id", "") or "")
+        self.result.actions.append(Action(
+            kind=name, text=label, target=created,
+            details=recorded))
+        return created
+
+    async def _community_list_scheduled_events(self, name: str, args: list[Any],
+                                 line: int) -> Any:
+        if name.startswith("find_"):
             self._require_args(name, args, {2}, line)
-            guild = self.env.get("guild") or self.context.get("guild")
-            if guild is None:
-                raise self.error(
-                    "create_scheduled_event はサーバー内だけで"
-                    "使えます。", line)
-            label = sanitize_mentions(to_text(args[0]).strip())
-            if not 1 <= len(label) <= 100:
-                raise self.error(
-                    "スケジュールイベントの名前は1〜100文字に"
-                    "してください。", line)
-            options = self._record_options(
-                name, args, 1, line,
-                {"start_at", "end_at", "channel", "location",
-                 "description", "entity_type", "privacy", "image",
-                 "reason"})
-            if "start_at" not in options:
-                raise self.error(
-                    "create_scheduled_event には start_at が"
-                    "必要です。", line)
-            options["start_at"] = self._parse_datetime(
-                options["start_at"], line, "start_at")
-            if options.get("end_at") is not None:
-                options["end_at"] = self._parse_datetime(
-                    options["end_at"], line, "end_at")
-                if options["end_at"] <= options["start_at"]:
-                    raise self.error(
-                        "end_at は start_at より後にしてください。",
-                        line)
-            self._option_text(options, "description", line, 1000)
-            self._option_text(options, "location", line, 100)
-            self._option_enum(options, "entity_type", line,
-                              SCHEDULED_EVENT_ENTITY_TYPES)
-            self._option_enum(options, "privacy", line,
-                              SCHEDULED_EVENT_PRIVACY_LEVELS)
-            if "image" in options and options["image"] is not None:
-                options["image"] = self._validate_asset_path(
-                    options["image"], line, "image",
-                    {".png", ".jpg", ".jpeg", ".gif", ".webp"})
-            entity_type = options.get("entity_type", "")
-            channel = options.get("channel")
-            if not entity_type:
-                channel_type = str(
-                    getattr(channel, "type", "") or "")
-                entity_type = (
-                    "stage_instance"
-                    if channel_type == "stage_voice" else
-                    "voice" if channel is not None else "external")
-                options["entity_type"] = entity_type
-            if entity_type in {"voice", "stage_instance"} and (
-                    channel is None):
-                raise self.error(
-                    f"entity_type {entity_type} には channel が"
-                    "必要です。", line)
-            if entity_type == "external":
-                if not options.get("location"):
-                    raise self.error(
-                        "entity_type external には location が"
-                        "必要です。", line)
-                if options.get("end_at") is None:
-                    raise self.error(
-                        "entity_type external には end_at が"
-                        "必要です。", line)
-            created = await self._call_adapter(
-                name, guild, label, options, line=line)
-            recorded = {
-                key: (value.isoformat()
-                      if isinstance(value, datetime) else value)
-                for key, value in options.items()
-                if key != "channel"}
-            recorded["channel_id"] = str(
-                getattr(channel, "id", "") or "")
-            self.result.actions.append(Action(
-                kind=name, text=label, target=created,
-                details=recorded))
-            return created
-        if name in {"list_scheduled_events", "find_scheduled_event",
-                    "list_automod_rules", "list_emojis",
-                    "list_stickers", "list_soundboard_sounds",
-                    "find_emoji", "find_sticker",
-                    "find_soundboard_sound"}:
-            if name.startswith("find_"):
-                self._require_args(name, args, {2}, line)
-                if args[0] is None:
-                    raise self.error(
-                        f"{name} のサーバーがありません。", line)
-                found = await self._call_adapter(
-                    name, args[0], to_text(args[1]).strip(), line=line)
-                if found is None:
-                    attr = {
-                        "find_scheduled_event": "scheduled_events",
-                        "find_emoji": "emojis",
-                        "find_sticker": "stickers",
-                        "find_soundboard_sound": "soundboard_sounds",
-                    }[name]
-                    found = await self._find_in_guild(
-                        args[0], attr, to_text(args[1]).strip(), line)
-                return found
-            self._require_args(name, args, {1}, line)
             if args[0] is None:
                 raise self.error(
                     f"{name} のサーバーがありません。", line)
             found = await self._call_adapter(
-                name, args[0], line=line)
-            return list(found) if isinstance(found, list) else []
-        if name == "fetch_audit_logs":
-            self._require_args(name, args, {2, 3}, line)
-            guild = args[0]
-            if guild is None:
+                name, args[0], to_text(args[1]).strip(), line=line)
+            if found is None:
+                attr = {
+                    "find_scheduled_event": "scheduled_events",
+                    "find_emoji": "emojis",
+                    "find_sticker": "stickers",
+                    "find_soundboard_sound": "soundboard_sounds",
+                }[name]
+                found = await self._find_in_guild(
+                    args[0], attr, to_text(args[1]).strip(), line)
+            return found
+        self._require_args(name, args, {1}, line)
+        if args[0] is None:
+            raise self.error(
+                f"{name} のサーバーがありません。", line)
+        found = await self._call_adapter(
+            name, args[0], line=line)
+        return list(found) if isinstance(found, list) else []
+
+    async def _community_fetch_audit_logs(self, name: str, args: list[Any],
+                                 line: int) -> Any:
+        self._require_args(name, args, {2, 3}, line)
+        guild = args[0]
+        if guild is None:
+            raise self.error(
+                "fetch_audit_logs のサーバーがありません。", line)
+        limit = self._require_int(name, args[1], line)
+        if not 1 <= limit <= 100:
+            raise self.error(
+                "fetch_audit_logs の件数は1〜100に"
+                "してください。件数は必須です。", line)
+        options = self._record_options(
+            name, args, 2, line,
+            {"action", "user", "before", "after",
+             "oldest_first"})
+        self._option_enum(options, "action", line,
+                          AUDIT_LOG_ACTIONS)
+        self._option_bool(options, "oldest_first", line)
+        entries = await self._call_adapter(
+            name, guild, limit, options, line=line)
+        entries = list(entries)[:limit] if isinstance(
+            entries, list) else []
+        recorded = {
+            key: value for key, value in options.items()
+            if key not in {"user", "before", "after"}}
+        recorded["count"] = len(entries)
+        self.result.actions.append(Action(
+            kind=name, text=str(len(entries)), target=guild,
+            details=recorded))
+        return entries
+
+    async def _community_create_automod_rule(self, name: str, args: list[Any],
+                                 line: int) -> Any:
+        self._require_args(name, args, {2}, line)
+        guild = self.env.get("guild") or self.context.get("guild")
+        if guild is None:
+            raise self.error(
+                "create_automod_rule はサーバー内だけで"
+                "使えます。", line)
+        label = sanitize_mentions(to_text(args[0]).strip())
+        if not 1 <= len(label) <= 100:
+            raise self.error(
+                "AutoModルールの名前は1〜100文字に"
+                "してください。", line)
+        options = self._record_options(
+            name, args, 1, line,
+            {"trigger_type", "event_type", "keywords",
+             "regex_patterns", "presets", "allow_list",
+             "mention_limit", "mention_raid_protection",
+             "actions", "alert_channel", "timeout_minutes",
+             "custom_message", "enabled", "exempt_roles",
+             "exempt_channels", "reason"})
+        self._option_enum(options, "trigger_type", line,
+                          AUTOMOD_TRIGGER_TYPES)
+        self._option_enum(options, "event_type", line,
+                          AUTOMOD_EVENT_TYPES)
+        self._option_bool(options, "enabled", line)
+        self._option_bool(
+            options, "mention_raid_protection", line)
+        self._option_text(options, "custom_message", line, 150)
+        self._option_int(options, "mention_limit", line, 1, 50)
+        self._option_int(
+            options, "timeout_minutes", line, 1, 40320)
+        for key, max_count, max_length, values in (
+                ("keywords", 1000, 60, None),
+                ("regex_patterns", 10, 260, None),
+                ("presets", 3, 30, AUTOMOD_PRESETS),
+                ("allow_list", 1000, 60, None),
+                ("actions", 5, 40, AUTOMOD_ACTION_TYPES)):
+            if key in options:
+                options[key] = self._string_list(
+                    options[key], line, key, max_count,
+                    max_length, values)
+        for key in ("exempt_roles", "exempt_channels"):
+            if key in options:
+                options[key] = self._object_list(
+                    options[key], line, key)
+        trigger_type = options.get("trigger_type", "keyword")
+        options["trigger_type"] = trigger_type
+        if trigger_type in {"keyword", "member_profile"} and not (
+                options.get("keywords")
+                or options.get("regex_patterns")):
+            raise self.error(
+                f"trigger_type {trigger_type} には keywords か "
+                "regex_patterns が必要です。", line)
+        if trigger_type == "keyword_preset" and not options.get(
+                "presets"):
+            raise self.error(
+                "trigger_type keyword_preset には presets が"
+                "必要です。", line)
+        if trigger_type == "mention_spam" and (
+                "mention_limit" not in options):
+            raise self.error(
+                "trigger_type mention_spam には mention_limit が"
+                "必要です。", line)
+        actions = options.get("actions", ["block_message"])
+        options["actions"] = actions
+        if "send_alert_message" in actions and (
+                options.get("alert_channel") is None):
+            raise self.error(
+                "send_alert_message には alert_channel が"
+                "必要です。", line)
+        if "timeout" in actions and (
+                "timeout_minutes" not in options):
+            raise self.error(
+                "timeout には timeout_minutes が必要です。",
+                line)
+        # 💡 安全側として既定では無効で作る
+        options.setdefault("enabled", False)
+        options.setdefault("event_type", "message_send")
+        created = await self._call_adapter(
+            name, guild, label, options, line=line)
+        recorded = {
+            key: value for key, value in options.items()
+            if key not in {"alert_channel", "exempt_roles",
+                           "exempt_channels"}}
+        self.result.actions.append(Action(
+            kind=name, text=label, target=created,
+            details=recorded))
+        return created
+
+    # 📌 絵文字・ステッカー・サウンドボード
+    async def _community_create_emoji(self, name: str, args: list[Any],
+                                 line: int) -> Any:
+        self._require_args(name, args, {2, 3}, line)
+        guild = self.env.get("guild") or self.context.get("guild")
+        if guild is None:
+            raise self.error(
+                f"{name} はサーバー内だけで使えます。", line)
+        label = sanitize_mentions(to_text(args[0]).strip())
+        if name == "create_emoji" and not (
+                2 <= len(label) <= 32
+                and label.replace("_", "").isalnum()):
+            raise self.error(
+                "絵文字の名前は英数字と _ で2〜32文字に"
+                "してください。", line)
+        if name != "create_emoji" and not 2 <= len(label) <= 32:
+            raise self.error(
+                f"{name} の名前は2〜32文字にしてください。",
+                line)
+        extensions = (
+            {".png", ".jpg", ".jpeg", ".gif"}
+            if name == "create_emoji" else
+            {".png", ".apng", ".gif", ".json"}
+            if name == "create_sticker" else {".mp3", ".ogg"})
+        path = self._validate_asset_path(
+            args[1], line, name, extensions)
+        allowed = {
+            "create_emoji": {"roles", "reason"},
+            "create_sticker": {"description", "emoji",
+                               "reason"},
+            "create_soundboard_sound": {"volume", "emoji",
+                                        "reason"},
+        }[name]
+        options = self._record_options(
+            name, args, 2, line, allowed)
+        self._option_text(options, "description", line, 100)
+        self._option_text(options, "emoji", line, 100)
+        if name == "create_sticker" and not options.get("emoji"):
+            raise self.error(
+                "create_sticker には emoji が必要です"
+                "（例: {emoji: \"📌\"}）。", line)
+        if "roles" in options:
+            options["roles"] = self._object_list(
+                options["roles"], line, "roles")
+        if "volume" in options:
+            volume = options["volume"]
+            if not self._is_number(volume) or not 0 <= volume <= 1:
                 raise self.error(
-                    "fetch_audit_logs のサーバーがありません。", line)
-            limit = self._require_int(name, args[1], line)
-            if not 1 <= limit <= 100:
-                raise self.error(
-                    "fetch_audit_logs の件数は1〜100に"
-                    "してください。件数は必須です。", line)
-            options = self._record_options(
-                name, args, 2, line,
-                {"action", "user", "before", "after",
-                 "oldest_first"})
-            self._option_enum(options, "action", line,
-                              AUDIT_LOG_ACTIONS)
-            self._option_bool(options, "oldest_first", line)
-            entries = await self._call_adapter(
-                name, guild, limit, options, line=line)
-            entries = list(entries)[:limit] if isinstance(
-                entries, list) else []
-            recorded = {
-                key: value for key, value in options.items()
-                if key not in {"user", "before", "after"}}
-            recorded["count"] = len(entries)
-            self.result.actions.append(Action(
-                kind=name, text=str(len(entries)), target=guild,
-                details=recorded))
-            return entries
-        if name == "create_automod_rule":
-            self._require_args(name, args, {2}, line)
-            guild = self.env.get("guild") or self.context.get("guild")
-            if guild is None:
-                raise self.error(
-                    "create_automod_rule はサーバー内だけで"
-                    "使えます。", line)
-            label = sanitize_mentions(to_text(args[0]).strip())
-            if not 1 <= len(label) <= 100:
-                raise self.error(
-                    "AutoModルールの名前は1〜100文字に"
-                    "してください。", line)
-            options = self._record_options(
-                name, args, 1, line,
-                {"trigger_type", "event_type", "keywords",
-                 "regex_patterns", "presets", "allow_list",
-                 "mention_limit", "mention_raid_protection",
-                 "actions", "alert_channel", "timeout_minutes",
-                 "custom_message", "enabled", "exempt_roles",
-                 "exempt_channels", "reason"})
-            self._option_enum(options, "trigger_type", line,
-                              AUTOMOD_TRIGGER_TYPES)
-            self._option_enum(options, "event_type", line,
-                              AUTOMOD_EVENT_TYPES)
-            self._option_bool(options, "enabled", line)
-            self._option_bool(
-                options, "mention_raid_protection", line)
-            self._option_text(options, "custom_message", line, 150)
-            self._option_int(options, "mention_limit", line, 1, 50)
-            self._option_int(
-                options, "timeout_minutes", line, 1, 40320)
-            for key, max_count, max_length, values in (
-                    ("keywords", 1000, 60, None),
-                    ("regex_patterns", 10, 260, None),
-                    ("presets", 3, 30, AUTOMOD_PRESETS),
-                    ("allow_list", 1000, 60, None),
-                    ("actions", 5, 40, AUTOMOD_ACTION_TYPES)):
-                if key in options:
-                    options[key] = self._string_list(
-                        options[key], line, key, max_count,
-                        max_length, values)
-            for key in ("exempt_roles", "exempt_channels"):
-                if key in options:
-                    options[key] = self._object_list(
-                        options[key], line, key)
-            trigger_type = options.get("trigger_type", "keyword")
-            options["trigger_type"] = trigger_type
-            if trigger_type in {"keyword", "member_profile"} and not (
-                    options.get("keywords")
-                    or options.get("regex_patterns")):
-                raise self.error(
-                    f"trigger_type {trigger_type} には keywords か "
-                    "regex_patterns が必要です。", line)
-            if trigger_type == "keyword_preset" and not options.get(
-                    "presets"):
-                raise self.error(
-                    "trigger_type keyword_preset には presets が"
-                    "必要です。", line)
-            if trigger_type == "mention_spam" and (
-                    "mention_limit" not in options):
-                raise self.error(
-                    "trigger_type mention_spam には mention_limit が"
-                    "必要です。", line)
-            actions = options.get("actions", ["block_message"])
-            options["actions"] = actions
-            if "send_alert_message" in actions and (
-                    options.get("alert_channel") is None):
-                raise self.error(
-                    "send_alert_message には alert_channel が"
-                    "必要です。", line)
-            if "timeout" in actions and (
-                    "timeout_minutes" not in options):
-                raise self.error(
-                    "timeout には timeout_minutes が必要です。",
-                    line)
-            # 💡 安全側として既定では無効で作る
-            options.setdefault("enabled", False)
-            options.setdefault("event_type", "message_send")
-            created = await self._call_adapter(
-                name, guild, label, options, line=line)
-            recorded = {
-                key: value for key, value in options.items()
-                if key not in {"alert_channel", "exempt_roles",
-                               "exempt_channels"}}
-            self.result.actions.append(Action(
-                kind=name, text=label, target=created,
-                details=recorded))
-            return created
-        # 📌 絵文字・ステッカー・サウンドボード
-        if name in {"create_emoji", "create_sticker",
-                    "create_soundboard_sound"}:
-            self._require_args(name, args, {2, 3}, line)
-            guild = self.env.get("guild") or self.context.get("guild")
-            if guild is None:
-                raise self.error(
-                    f"{name} はサーバー内だけで使えます。", line)
-            label = sanitize_mentions(to_text(args[0]).strip())
-            if name == "create_emoji" and not (
-                    2 <= len(label) <= 32
-                    and label.replace("_", "").isalnum()):
-                raise self.error(
-                    "絵文字の名前は英数字と _ で2〜32文字に"
-                    "してください。", line)
-            if name != "create_emoji" and not 2 <= len(label) <= 32:
-                raise self.error(
-                    f"{name} の名前は2〜32文字にしてください。",
-                    line)
-            extensions = (
-                {".png", ".jpg", ".jpeg", ".gif"}
-                if name == "create_emoji" else
-                {".png", ".apng", ".gif", ".json"}
-                if name == "create_sticker" else {".mp3", ".ogg"})
-            path = self._validate_asset_path(
-                args[1], line, name, extensions)
-            allowed = {
-                "create_emoji": {"roles", "reason"},
-                "create_sticker": {"description", "emoji",
-                                   "reason"},
-                "create_soundboard_sound": {"volume", "emoji",
-                                            "reason"},
-            }[name]
-            options = self._record_options(
-                name, args, 2, line, allowed)
-            self._option_text(options, "description", line, 100)
-            self._option_text(options, "emoji", line, 100)
-            if name == "create_sticker" and not options.get("emoji"):
-                raise self.error(
-                    "create_sticker には emoji が必要です"
-                    "（例: {emoji: \"📌\"}）。", line)
-            if "roles" in options:
-                options["roles"] = self._object_list(
-                    options["roles"], line, "roles")
-            if "volume" in options:
-                volume = options["volume"]
-                if not self._is_number(volume) or not 0 <= volume <= 1:
-                    raise self.error(
-                        "volume は0〜1にしてください。", line)
-                options["volume"] = float(volume)
-            created = await self._call_adapter(
-                name, guild, label, path, options, line=line)
-            recorded = {
-                key: value for key, value in options.items()
-                if key != "roles"}
-            recorded["path"] = path
-            self.result.actions.append(Action(
-                kind=name, text=label, target=created,
-                details=recorded))
-            return created
-        # 💡 create_role / create_channel
+                    "volume は0〜1にしてください。", line)
+            options["volume"] = float(volume)
+        created = await self._call_adapter(
+            name, guild, label, path, options, line=line)
+        recorded = {
+            key: value for key, value in options.items()
+            if key != "roles"}
+        recorded["path"] = path
+        self.result.actions.append(Action(
+            kind=name, text=label, target=created,
+            details=recorded))
+        return created
+
+    # 💡 create_role / create_channel
+    async def _community_create_channel_role(self, name: str, args: list[Any],
+                                 line: int) -> Any:
         guild = self.env.get("guild") or self.context.get("guild")
         if guild is None:
             raise self.error(
@@ -6212,9 +6333,10 @@ class Runtime:
                 break
         return result
 
-    def _get_property(self, target: Any, name: str, line: int) -> Any:
+    async def _get_property(self, target: Any, name: str, line: int) -> Any:
         if isinstance(target, StoreScopeView):
-            return target.get_field(name, line, self.program.filename)
+            return await target.get_field_async(
+                name, line, self.program.filename)
         if target is None:
             raise self.error(
                 f"値が無いためプロパティ {name} を読めません。", line

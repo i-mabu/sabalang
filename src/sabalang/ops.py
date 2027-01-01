@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from . import __version__
 from .checker import check_program
 from .env_config import resolve_owner_ids
 from .errors import SabaError, suggestion_suffix
@@ -113,11 +114,7 @@ TEMPLATE_NAMES = tuple(_TEMPLATES)
 
 def _project_files(name: str, template: str) -> dict[str, str]:
     # 💡 生成するDockerfileは実行中本体と同じ版へ固定する
-    try:
-        from importlib.metadata import version as _pkg_version
-        saba_version = _pkg_version("sabalang")
-    except Exception:
-        saba_version = "0.38.0"
+    saba_version = __version__
     return {
         "bot.saba": _TEMPLATES[template].format(name=name),
         "bot.test.json": json.dumps(

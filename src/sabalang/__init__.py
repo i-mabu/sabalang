@@ -3,6 +3,8 @@
 
 from typing import Any
 
+# 💡 版数の正本はここだけ。pyproject.toml は dynamic version で
+# この値を読み、他所へ同じ文字列を書き写さない
 __version__ = "0.38.0"
 
 # 💡 公開名と読み込み先。import sabalang だけでは重い部品を
@@ -60,59 +62,8 @@ _LAZY: dict[str, tuple[str, str]] = {
     "TextToSpeech": (".tts", "TextToSpeech"),
 }
 
-__all__ = [
-    "CheckResult",
-    "FakeAttachment",
-    "FakeAuditLogEntry",
-    "FakeAutoModExecution",
-    "FakeAutoModRule",
-    "FakeChannel",
-    "FakeDiscord",
-    "FakeEmoji",
-    "FakeForumTag",
-    "FakeGuild",
-    "FakeInvite",
-    "FakeMember",
-    "FakeMentionable",
-    "FakeMessage",
-    "FakePoll",
-    "FakePollAnswer",
-    "FakePresence",
-    "FakeReaction",
-    "FakeRole",
-    "FakeScheduledEvent",
-    "FakeSoundboardSound",
-    "FakeStageInstance",
-    "FakeSticker",
-    "FakeThread",
-    "FakeTrack",
-    "FakeUser",
-    "FakeVoiceState",
-    "FakeWebhook",
-    "LocalFile",
-    "MemoryStore",
-    "Recording",
-    "SpeechToText",
-    "Transcript",
-    "SabaError",
-    "SqliteStore",
-    "TextToSpeech",
-    "__version__",
-    "DoctorCheck",
-    "check_program",
-    "parse_source",
-    "ErrorNotifier",
-    "TestCaseResult",
-    "TestReport",
-    "create_project",
-    "run_doctor",
-    "run_tests",
-    "ProgramReloader",
-    "load_program",
-    "configure_logging",
-    "get_logger",
-    "log_message",
-]
+# 💡 公開名の一覧も _LAZY から生成し、二重管理しない
+__all__ = [*_LAZY, "__version__"]
 
 
 # 📌 遅延読み込み

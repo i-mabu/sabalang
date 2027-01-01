@@ -7,8 +7,9 @@ as-is with `saba check` and `saba test`. Samples with an expectation
 file (`<name>.test.json`) also have their expected output verified
 by `saba test examples`. The Japanese index
 ([README.md](README.md)) is the reference; where the two differ,
-the Japanese index and the Japanese manual
-([../README.md](../README.md)) take precedence.
+the Japanese index and the Japanese manual under
+`../docs/*.ja.md` (linked from
+[../README.md](../README.md)) take precedence.
 
 ## How to check
 

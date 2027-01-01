@@ -27,10 +27,15 @@ jobs:
     environment: pypi
     permissions:
       contents: read
+      # 💡 同じコミットのCI結果を読むため
+      actions: read
       # 💡 OIDCでPyPIへ短命トークンを発行してもらう
       id-token: write
     steps:
+      # 💡 手動公開でもタグの内容を公開する（実行ブランチではない）
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -45,11 +50,53 @@ jobs:
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           python - <<'PY'
-          import os, tomllib
-          version = tomllib.load(open("pyproject.toml", "rb"))["project"]["version"]
+          import os, re
+          # 💡 版数の正本は __init__.py の __version__（pyprojectはdynamic）
+          version = re.search(
+              r'__version__ = "([^"]+)"',
+              open("src/sabalang/__init__.py").read()).group(1)
           tag = os.environ["TAG"]
-          assert tag == f"v{version}", f"tag {tag} != pyproject version {version}"
+          assert tag == f"v{version}", f"tag {tag} != __version__ {version}"
           print(f"version ok: {tag}")
+          PY
+
+      # 🔐 全実行系のCIが同じコミットで成功するまで公開しない
+      # 💡 タグpushではCIも同じタグで走るため、その完了を待つ。
+      # 💡 手動公開では対象タグのコミットのCI成功を確認する
+      - name: Wait for CI success
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import json, os, subprocess, time
+          sha = subprocess.check_output(
+              ["git", "rev-parse", "HEAD"], text=True).strip()
+          repo = os.environ["GITHUB_REPOSITORY"]
+          deadline = time.time() + 30 * 60
+          no_run_deadline = time.time() + 5 * 60
+          while True:
+              out = subprocess.check_output(
+                  ["gh", "api",
+                   f"repos/{repo}/actions/workflows/ci.yml/runs"
+                   f"?head_sha={sha}&per_page=20"],
+                  text=True)
+              runs = json.loads(out).get("workflow_runs", [])
+              if any(r["conclusion"] == "success" for r in runs):
+                  print(f"CI success confirmed for {sha}")
+                  break
+              running = [r for r in runs
+                         if r["status"] != "completed"]
+              if runs and not running:
+                  raise SystemExit(
+                      f"CIが成功していません: {sha} "
+                      f"({[r['conclusion'] for r in runs]})")
+              if not runs and time.time() > no_run_deadline:
+                  raise SystemExit(
+                      f"対象コミットのCI実行が見つかりません: {sha}")
+              if time.time() > deadline:
+                  raise SystemExit(f"CI完了待ちが時間切れです: {sha}")
+              print("CI完了を待っています...")
+              time.sleep(20)
           PY
 
       - name: Install
@@ -67,6 +114,7 @@ jobs:
         run: python -I -m build --wheel --sdist --outdir dist .
 
       - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
+        # 💡 公開用ActionはコミットSHAで固定する（release/v1時点）
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086
         with:
           packages-dir: dist/

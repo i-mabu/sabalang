@@ -10,7 +10,7 @@ SabaLangは、安全機構の上でDiscordbotを書くための初心者向け�
 招待して確認する順番がおすすめです。
 
 困ったときは [つまずき対処](TROUBLESHOOTING.md) を見てください。
-詳しい文法は [README.md](README.md) が正本です。
+詳しい文法は `docs/*.ja.md` の日本語マニュアル（[README.md](README.md) からリンク）が正本です。
 
 ## 1. Pythonを確認する
 

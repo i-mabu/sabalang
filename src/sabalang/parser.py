@@ -90,7 +90,8 @@ STATEMENT_NAMES = (
 class Parser:
     """トークン列から構文木を作る。"""
 
-    def __init__(self, tokens: list[Token], filename: str | None = None) -> None:
+    def __init__(self, tokens: list[Token],
+                 filename: str | None = None) -> None:
         self.tokens = tokens
         self.pos = 0
         self.filename = filename
@@ -763,7 +764,8 @@ class Parser:
                 raise self.error("field 宣言が閉じていません。", start)
             if self._is_ident("label"):
                 self.advance()
-                field_decl.label = self._plain_string(self._expect_string("label"))
+                field_decl.label = self._plain_string(
+                    self._expect_string("label"))
             elif self._is_ident("description"):
                 self.advance()
                 field_decl.description = self._plain_string(
@@ -807,7 +809,8 @@ class Parser:
                     "max_values", "max_size"}:
                 key = str(self.advance().value)
                 token = self.peek()
-                if token.kind != "NUMBER" or not float(token.value).is_integer():
+                if (token.kind != "NUMBER"
+                        or not float(token.value).is_integer()):
                     raise self.error(f"{key} の後ろには整数が必要です。")
                 self.advance()
                 setattr(field_decl, key, int(token.value))
@@ -1138,7 +1141,8 @@ class Parser:
             raise self.error(
                 "cooldown の単位は seconds、minutes、hours の"
                 "どれかです。", start)
-        target.cooldown_seconds = float(token.value) * factors[unit]  # type: ignore[attr-defined]
+        target.cooldown_seconds = (  # type: ignore[attr-defined]
+            float(token.value) * factors[unit])
         while self.peek().kind == "IDENT" and self.peek().value in {
                 "per", "rate"}:
             key = str(self.advance().value)
@@ -1151,7 +1155,8 @@ class Parser:
                         rate.value).is_integer():
                     raise self.error("rate の後ろには整数が必要です。")
                 self.advance()
-                target.cooldown_rate = int(rate.value)  # type: ignore[attr-defined]
+                target.cooldown_rate = int(  # type: ignore[attr-defined]
+                    rate.value)
 
     def _parse_command_header(self, target: object, *,
                               in_group: bool = False,
@@ -1207,8 +1212,9 @@ class Parser:
             self.advance()
             if target.contexts is not None:  # type: ignore[attr-defined]
                 raise self.error("contexts は1つだけ書けます。")
-            target.contexts = self._parse_ident_list(  # type: ignore[attr-defined]
-                "実行文脈")
+            target.contexts = (  # type: ignore[attr-defined]
+                self._parse_ident_list(
+                    "実行文脈"))
             return True
         if self._is_ident("installs") and not self._next_is_symbol("="):
             if in_group:
@@ -1218,8 +1224,9 @@ class Parser:
             self.advance()
             if target.installs is not None:  # type: ignore[attr-defined]
                 raise self.error("installs は1つだけ書けます。")
-            target.installs = self._parse_ident_list(  # type: ignore[attr-defined]
-                "インストール種別")
+            target.installs = (  # type: ignore[attr-defined]
+                self._parse_ident_list(
+                    "インストール種別"))
             return True
         if (self._is_ident("guilds")
                 and self._peek_at(1).kind == "STRING"):
@@ -1230,15 +1237,17 @@ class Parser:
             self.advance()
             if target.guild_ids:  # type: ignore[attr-defined]
                 raise self.error("guilds は1つだけ書けます。")
-            target.guild_ids = self._parse_string_list("guilds")  # type: ignore[attr-defined]
+            target.guild_ids = (  # type: ignore[attr-defined]
+                self._parse_string_list("guilds"))
             return True
         if (self._is_ident("only_in_channels")
                 and self._peek_at(1).kind == "STRING"):
             self.advance()
             if target.channel_ids:  # type: ignore[attr-defined]
                 raise self.error("only_in_channels は1つだけ書けます。")
-            target.channel_ids = self._parse_string_list(  # type: ignore[attr-defined]
-                "only_in_channels")
+            target.channel_ids = (  # type: ignore[attr-defined]
+                self._parse_string_list(
+                    "only_in_channels"))
             return True
         if (self._is_ident("only_in_channel_env")
                 and self._peek_at(1).kind == "STRING"):
@@ -1246,12 +1255,14 @@ class Parser:
             if target.channel_env:  # type: ignore[attr-defined]
                 raise self.error(
                     "only_in_channel_env は1つだけ書けます。")
-            target.channel_env = self._plain_string(  # type: ignore[attr-defined]
-                self._expect_string("only_in_channel_env"))
+            target.channel_env = (  # type: ignore[attr-defined]
+                self._plain_string(
+                    self._expect_string("only_in_channel_env")))
             return True
         if (self._is_ident("cooldown")
                 and self._peek_at(1).kind == "NUMBER"):
-            if target.cooldown_seconds is not None:  # type: ignore[attr-defined]
+            if (target.cooldown_seconds  # type: ignore[attr-defined]
+                    is not None):
                 raise self.error("cooldown は1つだけ書けます。")
             self._parse_cooldown(target)
             return True
@@ -1446,9 +1457,11 @@ class Parser:
                     raise self.error(f"{key} の後ろには数値が必要です。")
                 self.advance()
                 if key == "min":
-                    option.minimum = sign * token.value  # type: ignore[operator]
+                    option.minimum = (  # type: ignore[operator]
+                        sign * token.value)
                 else:
-                    option.maximum = sign * token.value  # type: ignore[operator]
+                    option.maximum = (  # type: ignore[operator]
+                        sign * token.value)
             elif (self._is_ident("min_length")
                     or self._is_ident("max_length")):
                 key = str(self.advance().value)
@@ -1553,11 +1566,13 @@ class Parser:
                 self.advance()
                 options["silent"] = True
             elif key == "allow_mentions":
-                options.setdefault("allow_mentions", []).extend(  # type: ignore[attr-defined]
+                options.setdefault(
+                    "allow_mentions", []).extend(  # type: ignore[attr-defined]
                     self._parse_allow_mentions())
             elif key == "allow_mention":
                 self.advance()
-                options.setdefault("allow_targets", []).append(  # type: ignore[attr-defined]
+                options.setdefault(
+                    "allow_targets", []).append(  # type: ignore[attr-defined]
                     self.parse_unary())
             elif key == "attach":
                 self.advance()
@@ -2003,7 +2018,8 @@ class Parser:
             elif self._is_ident("min_values") or self._is_ident("max_values"):
                 key = str(self.advance().value)
                 token = self.peek()
-                if token.kind != "NUMBER" or not float(token.value).is_integer():
+                if (token.kind != "NUMBER"
+                        or not float(token.value).is_integer()):
                     raise self.error(f"{key} の後ろには整数が必要です。")
                 self.advance()
                 setattr(select, key, int(token.value))
@@ -2229,7 +2245,8 @@ class Parser:
                 "kick", "ban", "unban", "timeout", "remove_timeout",
                 "add_role", "remove_role", "delete_role", "delete_channel",
                 "rename_channel", "set_topic", "pin", "unpin",
-                "delete_message", "end_poll", "add_reaction", "remove_reaction",
+                "delete_message", "end_poll", "add_reaction",
+                "remove_reaction",
                 "clear_reactions", "send_dm",
                 "join_voice", "leave_voice", "play", "speak",
                 "pause_playback", "resume_playback", "stop_playback",
@@ -2687,7 +2704,8 @@ class Parser:
                 self.advance()
                 right = self.parse_additive()
                 left = ast.Binary(
-                    op=str(token.value), left=left, right=right, line=token.line
+                    op=str(token.value), left=left, right=right,
+                    line=token.line
                 )
             elif self._is_ident("exists"):
                 op_token = self.advance()
@@ -2696,7 +2714,9 @@ class Parser:
             elif self._is_ident("contains"):
                 self.advance()
                 right = self.parse_additive()
-                left = ast.Binary(op="contains", left=left, right=right, line=token.line)
+                left = ast.Binary(
+                    op="contains", left=left, right=right,
+                    line=token.line)
             else:
                 return left
 
@@ -2705,25 +2725,34 @@ class Parser:
         while self._is_symbol("+") or self._is_symbol("-"):
             op = self.advance()
             right = self.parse_multiplicative()
-            left = ast.Binary(op=str(op.value), left=left, right=right, line=op.line)
+            left = ast.Binary(
+                op=str(op.value), left=left, right=right,
+                line=op.line)
         return left
 
     def parse_multiplicative(self) -> object:
         left = self.parse_unary()
-        while self._is_symbol("*") or self._is_symbol("/") or self._is_symbol("%"):
+        while (self._is_symbol("*") or self._is_symbol("/")
+               or self._is_symbol("%")):
             op = self.advance()
             right = self.parse_unary()
-            left = ast.Binary(op=str(op.value), left=left, right=right, line=op.line)
+            left = ast.Binary(
+                op=str(op.value), left=left, right=right,
+                line=op.line)
         return left
 
     def parse_unary(self) -> object:
         token = self.peek()
         if self._is_ident("not"):
             self.advance()
-            return ast.Unary(op="not", operand=self.parse_unary(), line=token.line)
+            return ast.Unary(
+                op="not", operand=self.parse_unary(),
+                line=token.line)
         if self._is_symbol("-"):
             self.advance()
-            return ast.Unary(op="-", operand=self.parse_unary(), line=token.line)
+            return ast.Unary(
+                op="-", operand=self.parse_unary(),
+                line=token.line)
         return self.parse_postfix()
 
     def parse_postfix(self) -> object:
@@ -2927,7 +2956,8 @@ class Parser:
         if buf:
             parts.append("".join(buf))
         if all(isinstance(part, str) for part in parts):
-            return ast.Literal(value="".join(parts), line=token.line)  # type: ignore[arg-type]
+            return ast.Literal(  # type: ignore[arg-type]
+                value="".join(parts), line=token.line)
         return ast.StringTemplate(parts=parts, line=token.line)
 
     def _parse_inner_expression(self, inner: str, token: Token) -> object:

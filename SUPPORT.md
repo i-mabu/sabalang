@@ -9,7 +9,7 @@
 2. [つまずき対処](TROUBLESHOOTING.md) — よくある症状と直し方。
 3. [サンプル索引](examples/README.md) — 読む順番つきの実行できる
    サンプル。
-4. [README.md](README.md) が詳しい文法の正本です。
+4. `docs/*.ja.md` の日本語マニュアル（[README.md](README.md) からリンク）が詳しい文法の正本です。
 
 相談の前に、接続なしで次を確認してください。`saba doctor` は
 トークンの値を表示しません。

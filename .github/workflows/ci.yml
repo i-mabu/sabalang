@@ -68,7 +68,7 @@ jobs:
           suite = unittest.TestLoader().discover("tests")
           count = suite.countTestCases()
           print(f"discovered tests: {count}")
-          assert count >= 674, f"テスト件数が減っています: {count}"
+          assert count >= 741, f"テスト件数が減っています: {count}"
           PY
       # 💡 黙ってskipされたテストがあれば失敗として出す
       - name: Test
@@ -147,6 +147,42 @@ jobs:
           diff /tmp/recomp-base.json /tmp/recomp-python.json
           diff /tmp/recomp-base.json /tmp/recomp-node.json
 
+  # 📌 リンタと型検査（段階導入。設定はpyproject.toml）
+  lint:
+    name: lint (ruff / mypy)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      # 💡 版は固定し、更新はDependabot等の別変更で追随する
+      - name: Install lint tools
+        run: python -m pip install "ruff==0.17.8" "mypy==2.5.0"
+      - name: Ruff
+        run: ruff check src tests scripts
+      - name: Mypy
+        run: mypy
+
+  # 📌 Node.js実行系の単体テスト（他言語版の比較基準）
+  # 💡 enginesの下限18と、CIで使う22・現行24を回す
+  node-runtime:
+    name: node runtime test (Node ${{ matrix.node-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ["18", "22", "24"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node-version }}
+      - name: Test Node runtime
+        run: node --test runtimes/node/saba-vm.test.mjs
+
   # 📌 既知の脆弱性がある依存で失敗させる
   audit:
     name: dependency audit
@@ -197,7 +233,7 @@ jobs:
           python-version: "3.12"
       - uses: actions/setup-go@v7
         with:
-          go-version: "1.22"
+          go-version: "1.24"
       - uses: actions/setup-node@v7
         with:
           node-version: "24"
@@ -251,6 +287,17 @@ jobs:
           (cd runtimes/go && go run . /tmp/voice.ir.json --dry-run) > /tmp/go-voice.json
           node runtimes/node/saba-vm.mjs /tmp/voice.ir.json --dry-run > /tmp/node-voice.json
           diff /tmp/node-voice.json /tmp/go-voice.json
+      # 💡 共通テストデータ全ケースのdry-runが期待値と一致すること
+      - name: Run common testdata (Go and Node.js)
+        run: |
+          for f in runtimes/testdata/*.ir.json; do
+            n=$(basename "$f" .ir.json)
+            /tmp/saba run "$f" --dry-run > /tmp/testdata-actions.json
+            diff "runtimes/testdata/$n.actions.json" /tmp/testdata-actions.json
+            node runtimes/node/saba-vm.mjs "$f" --dry-run > /tmp/testdata-node.json
+            diff "runtimes/testdata/$n.actions.json" /tmp/testdata-node.json
+            echo "testdata ok: $n"
+          done
       # 💡 再コンパイル生成物のdry-runが一致すること
       - name: Run recompiled Go project
         run: |
@@ -270,9 +317,14 @@ jobs:
 
   # 📌 TypeScript実行系を実実行してIRの意味論がそろうことを確かめる
   typescript-runtime:
-    name: typescript runtime dry-run
+    name: typescript runtime dry-run (Node ${{ matrix.node-version }})
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # 💡 package.jsonのengines（>=18）の下限とCI標準の24を回す
+        node-version: ["18", "22", "24"]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -280,7 +332,7 @@ jobs:
           python-version: "3.12"
       - uses: actions/setup-node@v7
         with:
-          node-version: "24"
+          node-version: ${{ matrix.node-version }}
           cache: npm
           cache-dependency-path: runtimes/typescript/package-lock.json
       - name: Compile IR sample
@@ -301,6 +353,15 @@ jobs:
           node dist/cli.js /tmp/voice.ir.json --dry-run > /tmp/ts-voice.json
           node ../node/saba-vm.mjs /tmp/voice.ir.json --dry-run > /tmp/node-voice.json
           diff /tmp/node-voice.json /tmp/ts-voice.json
+      # 💡 共通テストデータ全ケースのdry-runが期待値と一致すること
+      - name: Run common testdata (TypeScript)
+        run: |
+          for f in runtimes/testdata/*.ir.json; do
+            n=$(basename "$f" .ir.json)
+            node runtimes/typescript/dist/cli.js "$f" --dry-run > /tmp/testdata-actions.json
+            diff "runtimes/testdata/$n.actions.json" /tmp/testdata-actions.json
+            echo "testdata ok: $n"
+          done
       # 💡 再コンパイル生成物のdry-runが一致すること
       - name: Run recompiled TypeScript project
         run: |
@@ -311,6 +372,22 @@ jobs:
           node dist/bot.js --dry-run > /tmp/recomp-ts.json
           node "$GITHUB_WORKSPACE/runtimes/node/saba-vm.mjs" /tmp/ir-bot.ir.json --dry-run > /tmp/node.json
           diff /tmp/node.json /tmp/recomp-ts.json
+
+  # 📌 必須チェック名（typescript runtime dry-run）を維持する集約ジョブ
+  # 💡 全Node版（18/22/24）が成功したときだけ緑にする
+  typescript-runtime-gate:
+    name: typescript runtime dry-run
+    if: always()
+    needs: typescript-runtime
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check TypeScript matrix result
+        env:
+          RESULT: ${{ needs.typescript-runtime.result }}
+        run: |
+          echo "typescript-runtime matrix result: $RESULT"
+          test "$RESULT" = "success"
 
   # 📌 C#実行系を実実行してIRの意味論がそろうことを確かめる
   csharp-runtime:
@@ -352,6 +429,15 @@ jobs:
           dotnet run --project runtimes/csharp -c Release --no-build -- /tmp/voice.ir.json --dry-run > /tmp/csharp-voice.json
           node runtimes/node/saba-vm.mjs /tmp/voice.ir.json --dry-run > /tmp/node-voice.json
           diff /tmp/node-voice.json /tmp/csharp-voice.json
+      # 💡 共通テストデータ全ケースのdry-runが期待値と一致すること
+      - name: Run common testdata (C#)
+        run: |
+          for f in runtimes/testdata/*.ir.json; do
+            n=$(basename "$f" .ir.json)
+            dotnet run --project runtimes/csharp -c Release --no-build -- "$f" --dry-run > /tmp/testdata-actions.json
+            diff "runtimes/testdata/$n.actions.json" /tmp/testdata-actions.json
+            echo "testdata ok: $n"
+          done
       # 💡 再コンパイル生成物のdry-runが一致すること
       - name: Run recompiled C# project
         run: |
@@ -411,6 +497,15 @@ jobs:
           java -cp /tmp/saba-java SabaVm /tmp/voice.ir.json --dry-run > /tmp/java-voice.json
           node runtimes/node/saba-vm.mjs /tmp/voice.ir.json --dry-run > /tmp/node-voice.json
           diff /tmp/node-voice.json /tmp/java-voice.json
+      # 💡 共通テストデータ全ケースのdry-runが期待値と一致すること
+      - name: Run common testdata (Java)
+        run: |
+          for f in runtimes/testdata/*.ir.json; do
+            n=$(basename "$f" .ir.json)
+            java -cp /tmp/saba-java SabaVm "$f" --dry-run > /tmp/testdata-actions.json
+            diff "runtimes/testdata/$n.actions.json" /tmp/testdata-actions.json
+            echo "testdata ok: $n"
+          done
       # 💡 再コンパイル生成物のdry-runが一致すること
       - name: Run recompiled Java project
         run: |
@@ -464,6 +559,15 @@ jobs:
           /tmp/saba-vm-rust /tmp/voice.ir.json --dry-run > /tmp/rust-voice.json
           node runtimes/node/saba-vm.mjs /tmp/voice.ir.json --dry-run > /tmp/node-voice.json
           diff /tmp/node-voice.json /tmp/rust-voice.json
+      # 💡 共通テストデータ全ケースのdry-runが期待値と一致すること
+      - name: Run common testdata (Rust)
+        run: |
+          for f in runtimes/testdata/*.ir.json; do
+            n=$(basename "$f" .ir.json)
+            /tmp/saba-vm-rust "$f" --dry-run > /tmp/testdata-actions.json
+            diff "runtimes/testdata/$n.actions.json" /tmp/testdata-actions.json
+            echo "testdata ok: $n"
+          done
       # 💡 実接続Cargoプロジェクトは依存固定のままビルドできること
       - name: Build Rust Discord runtime
         working-directory: runtimes/rust/discord

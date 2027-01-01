@@ -1,0 +1,270 @@
+{
+  "format": "sabalang-ir",
+  "version": 5,
+  "bot": {
+    "name": "flowbot",
+    "intents": [
+      "guilds"
+    ],
+    "presence_status": "",
+    "presence_activity": "",
+    "presence_text": "",
+    "prefix": null,
+    "timezone": "Asia/Tokyo",
+    "reminder_restart": "fire",
+    "owner_ids": [],
+    "owner_env": "",
+    "sync_mode": "global",
+    "sync_guild_ids": [],
+    "presence_url": "",
+    "voice_recording": false,
+    "shard_mode": "",
+    "shard_count": null,
+    "shard_ids": [],
+    "log_level": "info",
+    "log_format": "text",
+    "http_allow_hosts": [],
+    "http_allow_local": [],
+    "http_allow_http": false,
+    "http_timeout": 5.0,
+    "http_max_bytes": 262144,
+    "env_allow": [],
+    "env_override": [],
+    "guild_leave": false,
+    "speech_max_chars": 200,
+    "speech_on_exceed": "error",
+    "execution_log": false,
+    "external_commands": []
+  },
+  "handlers": [],
+  "commands": [
+    {
+      "name": "flow",
+      "path": [
+        "flow"
+      ],
+      "description": "制御構文の結果を返します",
+      "line": 6,
+      "permissions": [],
+      "bot_permissions": [],
+      "bot_owner_only": false,
+      "guild_only": false,
+      "kind": "slash",
+      "aliases": [],
+      "prefix": null,
+      "contexts": null,
+      "installs": null,
+      "guild_ids": [],
+      "cooldown_seconds": null,
+      "cooldown_scope": "user",
+      "cooldown_rate": 1,
+      "name_localizations": {},
+      "description_localizations": {},
+      "channel_ids": [],
+      "channel_env": "",
+      "options": [],
+      "body": [
+        {
+          "op": "let",
+          "name": "total",
+          "value": {
+            "kind": "literal",
+            "value": 0,
+            "line": 8
+          },
+          "line": 8
+        },
+        {
+          "op": "for",
+          "name": "i",
+          "value_name": null,
+          "iterable": {
+            "kind": "list",
+            "line": 9,
+            "items": [
+              {
+                "kind": "literal",
+                "value": 1,
+                "line": 9
+              },
+              {
+                "kind": "literal",
+                "value": 2,
+                "line": 9
+              },
+              {
+                "kind": "literal",
+                "value": 3,
+                "line": 9
+              },
+              {
+                "kind": "literal",
+                "value": 4,
+                "line": 9
+              }
+            ]
+          },
+          "body": [
+            {
+              "op": "if",
+              "condition": {
+                "kind": "binary",
+                "op": "==",
+                "left": {
+                  "kind": "var",
+                  "name": "i",
+                  "line": 10
+                },
+                "right": {
+                  "kind": "literal",
+                  "value": 3,
+                  "line": 10
+                },
+                "line": 10
+              },
+              "then": [
+                {
+                  "op": "assign",
+                  "name": "total",
+                  "assign_op": "+=",
+                  "value": {
+                    "kind": "literal",
+                    "value": 10,
+                    "line": 11
+                  },
+                  "line": 11
+                }
+              ],
+              "else": [
+                {
+                  "op": "assign",
+                  "name": "total",
+                  "assign_op": "+=",
+                  "value": {
+                    "kind": "var",
+                    "name": "i",
+                    "line": 13
+                  },
+                  "line": 13
+                }
+              ],
+              "line": 10
+            }
+          ],
+          "line": 9
+        },
+        {
+          "op": "let",
+          "name": "count",
+          "value": {
+            "kind": "literal",
+            "value": 0,
+            "line": 16
+          },
+          "line": 16
+        },
+        {
+          "op": "while",
+          "condition": {
+            "kind": "binary",
+            "op": "<",
+            "left": {
+              "kind": "var",
+              "name": "count",
+              "line": 17
+            },
+            "right": {
+              "kind": "literal",
+              "value": 3,
+              "line": 17
+            },
+            "line": 17
+          },
+          "body": [
+            {
+              "op": "assign",
+              "name": "count",
+              "assign_op": "+=",
+              "value": {
+                "kind": "literal",
+                "value": 1,
+                "line": 18
+              },
+              "line": 18
+            }
+          ],
+          "line": 17
+        },
+        {
+          "op": "try",
+          "body": [
+            {
+              "op": "throw",
+              "value": {
+                "kind": "literal",
+                "value": "サンプルのエラーです",
+                "line": 21
+              },
+              "line": 21
+            }
+          ],
+          "catch_name": "error",
+          "catch_body": [
+            {
+              "op": "log",
+              "value": {
+                "kind": "property",
+                "name": "message",
+                "target": {
+                  "kind": "var",
+                  "name": "error",
+                  "line": 23
+                },
+                "line": 23
+              },
+              "level": "warn",
+              "line": 23
+            }
+          ],
+          "finally_body": [],
+          "has_catch": true,
+          "line": 20
+        },
+        {
+          "op": "reply",
+          "value": {
+            "kind": "template",
+            "line": 25,
+            "parts": [
+              "合計 ",
+              {
+                "kind": "var",
+                "name": "total",
+                "line": 25
+              },
+              "、繰り返し ",
+              {
+                "kind": "var",
+                "name": "count",
+                "line": 25
+              },
+              " 回"
+            ]
+          },
+          "payload": null,
+          "ephemeral": false,
+          "line": 25
+        }
+      ]
+    }
+  ],
+  "command_groups": [],
+  "stores": [],
+  "schedules": [],
+  "modals": [],
+  "context_menus": [],
+  "prefix_commands": [],
+  "reminders": [],
+  "histories": [],
+  "functions": []
+}

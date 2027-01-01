@@ -1,5 +1,7 @@
 # 📌 中間表現（IR）のC#実行系
 
+> 区分: **実験的**（dry-runの意味論は共通テストデータとCIで一致確認済み、実Discord接続は未確認）。区分の定義は [IR.md](../../IR.md) を参照してください。
+
 `.saba` を `saba compile` で中間表現（IR、形式 `sabalang-ir`）へ
 変換し、この実行系が同じIRを読む形です。Python・Node.js・Go の
 各実行系と意味論とdry-runアクション形式をそろえています。

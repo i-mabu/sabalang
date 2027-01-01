@@ -2106,6 +2106,12 @@ func pyExtensionOf(filename string) string {
 	if at := strings.LastIndex(name, "/"); at >= 0 {
 		name = name[at+1:]
 	}
+	// 🔐 Windowsの代替データストリームと末尾ドット・空白を
+	// 🔐 実ファイル名側へ丸めて判定する（paths.pyと同じ）
+	if at := strings.Index(name, ":"); at >= 0 {
+		name = name[:at]
+	}
+	name = strings.TrimRight(name, ". ")
 	at := strings.LastIndex(name, ".")
 	if at < 0 {
 		return ""
@@ -2134,14 +2140,19 @@ func pyValidateRelativePath(self interface{}, pos []interface{}, kw *pyDict) int
 		}
 	}
 	hasParent := false
+	hasTrailing := false
 	for _, part := range parts {
 		if part == ".." {
 			hasParent = true
 		}
+		if strings.HasSuffix(part, ".") ||
+			strings.HasSuffix(part, " ") {
+			hasTrailing = true
+		}
 	}
 	if len(parts) == 0 || strings.HasPrefix(cleaned, "/") ||
 		strings.HasPrefix(cleaned, "~") || hasParent ||
-		strings.Contains(parts[0], ":") {
+		strings.Contains(cleaned, ":") || hasTrailing {
 		panic(&pySabaError{message: what +
 			" のパスはBotフォルダ内の相対パスにしてください" +
 			"（例: assets/cat.png）。", line: line})

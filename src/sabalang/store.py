@@ -1,8 +1,11 @@
 # 📌 保存領域
 """store の保存先（メモリ / SQLite）と範囲ビュー。"""
 
+import asyncio
 import math
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from functools import partial
 import os
 import sqlite3
 import threading
@@ -498,6 +501,12 @@ class MemoryStore:
                     dropped += 1
             return dropped
 
+    # 📌 非同期実行（メモリはその場で実行する）
+    async def run_async(self, func: Callable[..., Any], *args: Any,
+                        **kwargs: Any) -> Any:
+        """同期の保存操作を非同期文脈から呼ぶ。メモリは即時。"""
+        return func(*args, **kwargs)
+
     def close(self) -> None:
         pass
 
@@ -509,9 +518,22 @@ class SqliteStore:
     # 💡 競合時の再試行回数（busy_timeout と合わせて待つ）
     _RETRY_LIMIT = 12
 
+    # 💡 これを超えた読み書きは警告ログへ残す（実測は通常
+    # 0.01〜0.5ms、WALチェックポイント等で60ms級の山もある。
+    # 競合時は busy_timeout 5秒まで待つため、イベントループを
+    # 止めないよう専用スレッドで実行する）
+    _SLOW_SECONDS = 0.25
+
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self._lock = threading.Lock()
+        self._executor: ThreadPoolExecutor | None = None
+        self._executor_lock = threading.Lock()
+        # 💡 計測（件数・合計・最大・遅い件数）
+        self._timing = {"read_count": 0, "write_count": 0,
+                        "read_seconds": 0.0, "write_seconds": 0.0,
+                        "read_max_seconds": 0.0,
+                        "write_max_seconds": 0.0, "slow_count": 0}
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             # 💡 取引は自前で制御する（BEGIN IMMEDIATE を使うため）
@@ -610,6 +632,50 @@ class SqliteStore:
                         f"ALTER TABLE {table} "
                         f"ADD COLUMN {name} {definition}")
 
+    # 📌 計測と専用スレッド実行
+    def _record_timing(self, kind: str, started: float) -> None:
+        elapsed = time.perf_counter() - started
+        timing = self._timing
+        timing[f"{kind}_count"] += 1
+        timing[f"{kind}_seconds"] += elapsed
+        if elapsed > timing[f"{kind}_max_seconds"]:
+            timing[f"{kind}_max_seconds"] = elapsed
+        if elapsed >= self._SLOW_SECONDS:
+            timing["slow_count"] += 1
+            # 💡 ログ基盤の読み込みは遅いときだけ（循環回避）
+            from .logbook import log_message
+
+            log_message(
+                "warn",
+                f"store の{kind}に {elapsed * 1000:.0f}ms "
+                f"かかりました（{self.path}）。他のBotとの競合か"
+                "ディスクの遅延が考えられます。")
+
+    def timing_stats(self) -> dict[str, Any]:
+        """読み書きの計測値（件数・合計秒・最大秒・遅い件数）。"""
+        return dict(self._timing)
+
+    def _get_executor(self) -> ThreadPoolExecutor:
+        with self._executor_lock:
+            if self._executor is None:
+                self._executor = ThreadPoolExecutor(
+                    max_workers=1,
+                    thread_name_prefix="sabalang-store")
+            return self._executor
+
+    async def run_async(self, func: Callable[..., Any], *args: Any,
+                        **kwargs: Any) -> Any:
+        """同期の保存操作を専用スレッドで実行する。
+
+        通常は0.01〜0.5msだが、他プロセスと競合すると
+        busy_timeout（5秒）＋再試行まで待つ。イベントループ
+        （Discordのheartbeat）で待たないための分離で、
+        専用スレッド1本なので実行順序は呼び出し順に保たれる。
+        """
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(
+            self._get_executor(), partial(func, *args, **kwargs))
+
     # 📌 競合対策（即時取引と再試行）
     @staticmethod
     def _is_locked(exc: sqlite3.OperationalError) -> bool:
@@ -617,6 +683,14 @@ class SqliteStore:
         return "locked" in text or "busy" in text
 
     def _write(self, work: Callable[[sqlite3.Connection], Any]) -> Any:
+        started = time.perf_counter()
+        try:
+            return self._write_inner(work)
+        finally:
+            self._record_timing("write", started)
+
+    def _write_inner(
+            self, work: Callable[[sqlite3.Connection], Any]) -> Any:
         """BEGIN IMMEDIATE の取引で書き込み、競合時は再試行する。
 
         取引の開始時点で書き込みロックを取るので、読み取りを
@@ -655,6 +729,14 @@ class SqliteStore:
         raise AssertionError("到達しません")
 
     def _read(self, work: Callable[[sqlite3.Connection], Any]) -> Any:
+        started = time.perf_counter()
+        try:
+            return self._read_inner(work)
+        finally:
+            self._record_timing("read", started)
+
+    def _read_inner(
+            self, work: Callable[[sqlite3.Connection], Any]) -> Any:
         """読み取り。競合時は少し待って再試行する。"""
         delay = 0.02
         for attempt in range(self._RETRY_LIMIT):
@@ -1109,6 +1191,10 @@ class SqliteStore:
         return int(cursor.rowcount or 0)
 
     def close(self) -> None:
+        with self._executor_lock:
+            executor, self._executor = self._executor, None
+        if executor is not None:
+            executor.shutdown(wait=True)
         with self._lock:
             self._conn.close()
 
@@ -1204,6 +1290,40 @@ class StoreScopeView:
         backend.delete(self._decl.scope, self._scope_id, name)
         return normalize_value(
             copy_store_value(field_decl.default))
+
+    # 📌 非同期版（SQLiteは専用スレッドで実行する）
+    async def _run_async(self, name: str, func: Callable[..., Any],
+                         *args: Any) -> Any:
+        field_decl = self._require_field(name, None, None)
+        backend = self._backend_for(field_decl, None, None)
+        run_async = getattr(backend, "run_async", None)
+        if run_async is None:
+            return func(*args)
+        return await run_async(func, *args)
+
+    async def get_field_async(self, name: str,
+                              line: int | None = None,
+                              filename: str | None = None) -> Any:
+        return await self._run_async(
+            name, self.get_field, name, line, filename)
+
+    async def set_field_async(self, name: str, value: Any,
+                              line: int | None = None,
+                              filename: str | None = None) -> Any:
+        return await self._run_async(
+            name, self.set_field, name, value, line, filename)
+
+    async def add_field_async(self, name: str, delta: Any,
+                              line: int | None = None,
+                              filename: str | None = None) -> Any:
+        return await self._run_async(
+            name, self.add_field, name, delta, line, filename)
+
+    async def reset_field_async(self, name: str,
+                                line: int | None = None,
+                                filename: str | None = None) -> Any:
+        return await self._run_async(
+            name, self.reset_field, name, line, filename)
 
     def __getattr__(self, name: str) -> Any:
         # 💡 宣言された項目だけを属性として読める

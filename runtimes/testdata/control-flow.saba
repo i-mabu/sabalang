@@ -1,0 +1,26 @@
+# 📌 共通テストデータ: 制御構文と例外処理
+bot "flowbot" {
+  intents guilds
+}
+
+command flow {
+  description "制御構文の結果を返します"
+  let total = 0
+  for i in [1, 2, 3, 4] {
+    if i == 3 {
+      total += 10
+    } else {
+      total += i
+    }
+  }
+  let count = 0
+  while count < 3 {
+    count += 1
+  }
+  try {
+    throw "サンプルのエラーです"
+  } catch error {
+    log warn error.message
+  }
+  reply "合計 {total}、繰り返し {count} 回"
+}

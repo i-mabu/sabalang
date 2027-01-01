@@ -10,11 +10,10 @@
 
 import os
 from pathlib import Path
-from typing import Any
 
 from . import ast_nodes as ast
 from .errors import SabaError
-from .parser import _tag_filename, parse_source
+from .parser import parse_source
 
 # 📌 上限
 MAX_IMPORT_FILES = 50

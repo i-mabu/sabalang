@@ -1,8 +1,19 @@
 // 📌 Node.js実行系のテスト（silent送信のflags）
 // 💡 実行は node --test runtimes/node/saba-vm.test.mjs
 import assert from "node:assert/strict";
+import {createRequire} from "node:module";
 import {test} from "node:test";
 import {messageSendFlags, runDryRun} from "./saba-vm.mjs";
+
+// 💡 node:sqlite が使えるNode.jsか確かめる（Node 18では非対応）
+function hasNodeSqlite() {
+  try {
+    createRequire(import.meta.url)("node:sqlite");
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 const literal = (value) => ({kind: "literal", value, line: 1});
 const payloadIr = (silent) => ({
@@ -400,6 +411,17 @@ test("store保存先", () => {
   // 💡 SQLite: Python版と同じ表へ入り、読み戻せる
   const dbPath = join(dir, "store.db");
   const sharedDb = join(dir, "shared.db");
+  if (!hasNodeSqlite()) {
+    assert.throws(
+      () => {
+        const fallbackVm = new IrVm(ir, {storePath: dbPath,
+          sharedStorePath: sharedDb, environ: {}});
+        fallbackVm.runHandler("ready", ctx);
+      },
+      /node:sqlite/,
+    );
+    return;
+  }
   const vm2 = new IrVm(ir, {storePath: dbPath,
     sharedStorePath: sharedDb, environ: {}});
   vm2.runHandler("ready", ctx);

@@ -1,0 +1,41 @@
+# 📌 共通テストデータ: store と定時実行・リマインダー
+bot "storebot" {
+  intents guilds, guild_messages, message_content
+}
+
+store member {
+  points: number default 0
+}
+
+store guild {
+  greetings: number default 0
+}
+
+on message {
+  if message.content contains "おはよう" {
+    guild_store.greetings += 1
+    member_store.points += 1
+    reply "ポイントは {member_store.points}、あいさつは {guild_store.greetings} 回目です"
+  }
+}
+
+command points {
+  description "自分のポイントを確認します"
+  reply ephemeral "ポイント: {member_store.points}"
+}
+
+schedule heartbeat {
+  every 30 minutes
+  global
+  log "稼働確認です"
+}
+
+reminder water(text: string) {
+  send channel "{member.mention} {text}"
+}
+
+command remind_demo {
+  description "リマインダーを予約します"
+  remind water("水分補給の時間です") in 10 minutes
+  reply "予約しました。未実行は {reminder_count()} 件です"
+}

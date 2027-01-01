@@ -2,6 +2,53 @@
 
 ## [Unreleased]
 
+- 🔐 外部レビューのCI・公開・セキュリティ指摘へ対応した。
+  Node.js実行系の単体テストをCIへ追加し（Node 18・22・24）、
+  TypeScript実行系もengines下限のNode 18で回すようにした。
+  GoはCI・リリース・go.modを1.24へ統一した（Goテストは
+  PRでも実行済み）。PyPI公開は同じコミットの全CI成功を
+  待ってから行い、手動公開でもタグの内容を公開するよう
+  直し、公開用ActionをコミットSHAで固定した。リリース
+  ノートのPyPI説明は公開する旨へ修正済みであることを
+  確認した。相対パス検証は末尾ドットと代替データ
+  ストリーム表記（`a.exe.`、`d/a.exe::$DATA`等）を
+  拒否するようになり、Node/TypeScript/Go/Rust実行系も
+  同じ判定へそろえた。存在しない `editors/` の
+  MANIFEST.in指定を外し、テスト件数の下限を現行へ
+  更新した。RuffとmypyをCIへ段階導入し（行長と
+  エラーが残るモジュールは当面除外を明記）、未使用
+  importを解消した
+
+- 🧹 外部レビューの整理系指摘に対応した。実行系を正式
+  （Python・Node.js）と実験的（TypeScript・Go・C#・Java・
+  Rust）に区分し、定義をIR.mdと各実行系READMEへ明記した。
+  全実行系共通のテストデータ5ケース（原稿・IR・期待
+  アクション列）を `runtimes/testdata/` へ追加し、CIの
+  各ジョブで期待値とdiffするようにした。版数は
+  `src/sabalang/__init__.py` の `__version__` だけを正本とし、
+  pyproject.tomlはdynamic versionで読み、公開名 `__all__` は
+  `_LAZY` から生成する形にした。checker.py（42行）と
+  parser.py（25行）の79文字超えを折り返し、未使用importを
+  削除した（再エクスポートと可用性確認のimportは保持）。
+  READMEは導入と最小例だけを残し、詳しい仕様を `docs/` へ
+  分けた（日本語マニュアルが正本、英語ガイドも同様に分割）
+
+- 🧹 外部レビューの保守指摘（コード分割・長い関数・同期
+  SQLite・広いexcept）へ対応した。実接続の `run_bot`
+  （約4,660行）を共有状態 `BotContext` 経由の部品
+  モジュール（ビュー／ペイロード／操作／イベント／
+  コマンド／定期実行）へ分け、`_community_builtin`・
+  `_check_community_builtin`・`_check_action` は名前と
+  処理関数の対応表で振り分ける形にした。SQLite storeは
+  実測（通常0.01〜0.5ms、競合時はbusy_timeout 5秒級）を
+  踏まえて計測（件数・合計・最大・遅い件数の警告）と
+  専用スレッド実行を追加し、イベントループを止めない
+  ようにした。広い `except` 76か所のうち型を絞れる
+  14か所を絞り、無言のフォールバックは全てdebugログへ
+  残すようにした（残りは報告・再送出する隔離境界）。
+  動作・IR・公開APIは不変で、分割前後のAST等価と
+  examples 208件・dry-run一致で確認した
+
 ## [0.38.0] - 2026-12-31
 
 - 🧪 Rust単体バイナリのCI（4プラットフォーム）で、ffmpegが無い
@@ -16,6 +63,7 @@
 
 - docs・CONTRIBUTING・SECURITY等へ説明画像と流れ図を追加しました。
 - READMEへ生成バナー画像を追加しました。
+
 
 - 🧩 Node/TypeScript/C#/Java実行系の新IR残差をそろえた。
   Components V2 `layout` の評価と実送信・編集、メディア

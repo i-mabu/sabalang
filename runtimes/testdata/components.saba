@@ -1,0 +1,53 @@
+# 📌 共通テストデータ: Embed・ボタン・選択メニュー・モーダル
+bot "panelbot" {
+  intents guilds
+}
+
+modal feedback {
+  title "感想を聞かせてください"
+  field message {
+    label "感想"
+    style paragraph
+    required
+    max_length 500
+  }
+}
+
+command panel {
+  description "操作パネルを表示します"
+
+  reply {
+    content "選んでください"
+    embed {
+      title "操作パネル"
+      description "ボタンか選択メニューを使ってください"
+      color "#5865F2"
+      field "状態" "稼働中" inline
+      footer "SabaLang"
+    }
+    buttons {
+      button yes "はい" style success
+      button open_feedback "感想を書く" style primary
+    }
+    select fruit "好きな果物を選んでください" {
+      option "apple" "りんご" "赤い果物"
+      option "banana" "バナナ" "黄色い果物"
+    }
+  }
+}
+
+on button open_feedback {
+  show_modal feedback
+}
+
+on button yes {
+  reply ephemeral "はいが選ばれました"
+}
+
+on select fruit {
+  reply ephemeral "{selected} が選ばれました"
+}
+
+on modal feedback {
+  reply ephemeral "感想を受け付けました: {message}"
+}

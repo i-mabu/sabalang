@@ -10,6 +10,7 @@ install_dave_shim として渡します。各言語の実行系は音声を
 
 import asyncio
 import inspect
+import logging
 import secrets
 import shutil
 from collections import deque
@@ -134,7 +135,7 @@ class VoiceManager:
                 # 💡 聞こえない状態になるため、参加前に止める
                 try:
                     from discord.ext import voice_recv
-                except Exception:
+                except ImportError:
                     voice_recv = None  # type: ignore[assignment]
                 client_cls = getattr(
                     voice_recv, "VoiceRecvClient", None)
@@ -427,7 +428,7 @@ class VoiceManager:
             # 💡 discord-ext-voice-recv の WaveSink を探す
             try:
                 from discord.ext import voice_recv
-            except Exception:
+            except ImportError:
                 voice_recv = None  # type: ignore[assignment]
             wave_sink = getattr(voice_recv, "WaveSink", None)
             if wave_sink is not None and callable(listen):
@@ -532,7 +533,9 @@ class VoiceManager:
         error: SabaError | None = None
         try:
             await self._stop_sink(voice_client)
-        except Exception:
+        except Exception as exc:
+            logging.getLogger("sabalang.voice").debug(
+                "録音の停止に失敗しました: %s", type(exc).__name__)
             error = SabaError(
                 "録音の停止処理でエラーが発生しました。"
                 "録音ファイルを確認してください。")
@@ -543,9 +546,11 @@ class VoiceManager:
                 await guild.change_voice_state(
                     channel=voice_client.channel, self_deaf=True)
                 state["listening"] = False
-            except Exception:
+            except Exception as exc:
                 # 💡 戻せなくても録音結果の処理は続ける
-                pass
+                logging.getLogger("sabalang.voice").debug(
+                    "受信参加を戻せませんでした: %s",
+                    type(exc).__name__)
         path: Path = started["path"]
         # 💡 sink の書き出し完了を少し待つ
         for _ in range(20):

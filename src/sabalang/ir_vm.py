@@ -7,7 +7,6 @@ reply / log をアクションとして記録する。
 """
 
 import copy
-import json
 import math
 import os
 import re
@@ -22,7 +21,7 @@ from .env_config import (effective_env_list, empty_env_override,
                          is_secret_env_name, normalize_env_override,
                          parse_env_list)
 from .http_client import perform_request, validate_url
-from .ir import IR_FORMAT, IR_VERSION, SUPPORTED_IR_VERSIONS
+from .ir import IR_FORMAT, SUPPORTED_IR_VERSIONS
 from .numfmt import (
     canonical_json_dumps, canonical_json_loads,
     canonical_number_text, normalize_number)
@@ -2790,9 +2789,9 @@ class IrVm:
                 return sign + "".join(parts)
         except SabaError:
             raise
-        except Exception:
+        except Exception as exc:
             raise SabaError(
-                f"{name} の引数が正しくありません。", line) from None
+                f"{name} の引数が正しくありません。", line) from exc
         return _PURE_MISSING
 
     # 💡 日時文字列・epoch秒・レコードをUTCのdatetimeへ

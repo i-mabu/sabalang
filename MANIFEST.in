@@ -1,6 +1,7 @@
 # 📌 sdistへ同梱するファイル（wheelには入らない）
 include PUBLISHING.md CHANGELOG.md README.en.md CONTRIBUTING.md CONTRIBUTING.en.md GETTING_STARTED.md GETTING_STARTED.en.md TROUBLESHOOTING.md TROUBLESHOOTING.en.md SECURITY.md SECURITY.en.md SUPPORT.md SUPPORT.en.md IR.md ARCHITECTURE.md ROADMAP.md
 include docs/release-notes-next.md
+graft docs
 graft examples
 graft tests
 global-exclude *.pyc

@@ -1,5 +1,7 @@
 # 📌 SabaLang単体バイナリ（Go）
 
+> 区分: **実験的**（Unreleasedで未配布、実Discordでの目視確認は未実施。dry-runの意味論は共通テストデータとCIで一致確認済み）。区分の定義は [IR.md](../../IR.md) を参照してください。
+
 `.saba` の検査（check）・IRへのコンパイル（compile）・
 実行（run: dry-runとDiscord実接続）を1つのバイナリで担う
 Go実装です。Pythonなどの実行環境は要りません。リリースでは

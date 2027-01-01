@@ -1,6 +1,7 @@
 # 📌 コマンド共通処理
 """コマンド宣言の継承解決、クールダウン、同期計画、引数解析。"""
 
+import logging
 import math
 import re
 import shlex
@@ -377,7 +378,11 @@ def channel_restriction_ids(
                 try:
                     state = shared_store.get_env_override(
                         command.channel_env)
-                except Exception:
+                except Exception as exc:
+                    # 💡 共有storeが読めないときは上書きなしで続ける
+                    logging.getLogger("sabalang.commands").debug(
+                        "env override を読めませんでした: %s",
+                        type(exc).__name__)
                     state = None
                 if state is not None:
                     if state.get("has_set"):

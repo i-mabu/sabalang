@@ -2,6 +2,7 @@
 // 💡 ビルド済みdistを読み、意味論と安全機構を確かめる。
 import assert from 'node:assert/strict';
 import {mkdtempSync, readFileSync} from 'node:fs';
+import {createRequire} from 'node:module';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {test} from 'node:test';
@@ -11,6 +12,16 @@ import {
   parseIr,
   runDryRun,
 } from '../dist/index.js';
+
+// 💡 node:sqlite が使えるNode.jsか確かめる（Node 18では非対応）
+function hasNodeSqlite() {
+  try {
+    createRequire(import.meta.url)('node:sqlite');
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 const literal = (value) => ({kind: 'literal', value, line: 1});
 const reply = (text) => ({
@@ -730,6 +741,19 @@ test('store保存先（JSON・SQLite・共有）', () => {
   );
   const dbPath = join(dir, 'store.db');
   const sharedDb = join(dir, 'shared.db');
+  if (!hasNodeSqlite()) {
+    assert.throws(
+      () => {
+        const fallbackVm = new IrVm(ir, {
+          storePath: dbPath,
+          sharedStorePath: sharedDb,
+        });
+        fallbackVm.runHandler('ready', ctx);
+      },
+      /node:sqlite/,
+    );
+    return;
+  }
   new IrVm(ir, {storePath: dbPath, sharedStorePath: sharedDb}).runHandler(
     'ready',
     ctx,
