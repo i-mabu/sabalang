@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+- ✨ 導入・更新の利便性を改善した。SHA-256検証・PATH設定・
+  Go/Rust切替に対応した1行インストーラー（`install.sh` /
+  `install.ps1`）を追加した。`saba self-update`（`--check`・
+  `--version`・`--runtime` 対応）を Go/Rust単体バイナリと
+  Python版へ追加し、サイレント自動上書きを行わず手動実行・
+  SHA-256検証・原子的差し替え（Windowsは `.old` 退避）・
+  Python版は更新コマンド案内とした。`packaging/` に
+  Homebrew Formula / Scoop manifest のテンプレートと生成
+  スクリプト（`scripts/generate_package_manifests.py`）を
+  追加し、`release.yml` での自動生成・リリース添付へ連携した
+  （外部 tap/bucket 公開は未実施）。あわせて `README.md`・
+  `README.en.md`・`GETTING_STARTED.md`・
+  `GETTING_STARTED.en.md` を表形式中心の読みやすい構成へ整理した
+
 - 🔐 外部レビューのCI・公開・セキュリティ指摘へ対応した。
   Node.js実行系の単体テストをCIへ追加し（Node 18・22・24）、
   TypeScript実行系もengines下限のNode 18で回すようにした。
