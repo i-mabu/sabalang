@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+- 🐞 Rust単体版で、メッセージ用コンテキストメニューの `target` に
+  本文しか入らず投稿者（`target.author.id` 等）が空になる不具合を
+  修正した。`resolved.messages` の実形から投稿者込みで組み立て、
+  `message` にも同じ対象を入れる。あわせて `avatar_url` が
+  Rust単体版のメンバー文脈で常に空だった問題も直し、アバター
+  ハッシュから CDN URL を組み立てるようにした。
+
+
 ## [0.40.0] - 2027-01-01
 
 - 🖼️ 名言画像生成 `make_quote_image(avatar, "generated/quote.png",
