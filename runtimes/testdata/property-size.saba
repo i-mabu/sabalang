@@ -1,0 +1,38 @@
+# 📌 共通テストデータ: オブジェクトの実フィールド優先（size/length/count）
+bot "propsizebot" {
+  intents guilds
+}
+
+command check_size {
+  description "実フィールドsize/length/countの優先と要素数フォールバックを確認します"
+  let attachment = {
+    id: "1",
+    filename: "sample.bin",
+    name: "sample.bin",
+    size: 123456,
+    content_type: "application/octet-stream",
+    url: "https://example.invalid/sample.bin",
+    proxy_url: "https://example.invalid/proxy/sample.bin",
+    width: 0,
+    height: 0,
+    description: "",
+    spoiler: false,
+    ephemeral: false,
+    duration_secs: 0,
+    waveform: "",
+    flags: 0,
+    title: "",
+    is_image: false,
+    is_video: false,
+    is_audio: false
+  }
+  let with_length = {name: "len", length: 42}
+  let with_count = {name: "cnt", count: 7}
+  let with_zero = {name: "zero", count: 0}
+  let plain = {a: 1, b: 2, c: 3}
+  let items = [10, 20, 30, 40]
+  let text = "あ𐮷い"
+  reply "att={attachment.size} len={with_length.length} cnt={with_count.count} zero={with_zero.count}"
+  reply "plain={plain.size}/{plain.length}/{plain.count}"
+  reply "list={count(items)} text={count(text)}"
+}

@@ -21,7 +21,7 @@ TESTDATA = ROOT / "runtimes" / "testdata"
 
 
 class RuntimeTestdataTest(unittest.TestCase):
-    # 💡 ケースが5件そろい、3点セットが欠けていないこと
+    # 💡 ケースが6件そろい、3点セットが欠けていないこと
     def test_cases_are_complete(self) -> None:
         cases = sorted(
             path.stem for path in TESTDATA.glob("*.saba"))
@@ -30,6 +30,7 @@ class RuntimeTestdataTest(unittest.TestCase):
             "components",
             "control-flow",
             "expressions",
+            "property-size",
             "store-schedule",
         ])
         for case in cases:

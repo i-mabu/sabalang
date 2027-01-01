@@ -1923,7 +1923,7 @@ export async function delegateVoiceAction(action, {
         "Content-Type": "application/json",
         Accept: "application/json",
         Authorization: `Bearer ${config.token}`,
-        "User-Agent": "SabaLang/0.39.3",
+        "User-Agent": "SabaLang/0.39.4",
       },
       body: JSON.stringify(payload),
       redirect: "error",
@@ -1974,7 +1974,7 @@ export async function fetchVoiceEvents(since = 0, {
         headers: {
           Accept: "application/json",
           Authorization: `Bearer ${config.token}`,
-          "User-Agent": "SabaLang/0.39.3",
+          "User-Agent": "SabaLang/0.39.4",
         },
         redirect: "error",
       });
@@ -2027,7 +2027,7 @@ export function syncVoiceSidecarRequest(action, environ, line = 1) {
         "Content-Type": "application/json",
         Accept: "application/json",
         Authorization: `Bearer ${config.token}`,
-        "User-Agent": "SabaLang/0.39.3",
+        "User-Agent": "SabaLang/0.39.4",
       },
       body: JSON.stringify(payload),
       // 💡 文字起こしは最長録音でも終わるまで待つ
@@ -2424,7 +2424,7 @@ function prepareHttpRequest(method, url, options, bot, environ, line) {
   }
   const headers = cleanHttpHeaders(opts.headers, line);
   Object.assign(headers, envHttpHeaders(opts, environ, line));
-  headers["User-Agent"] ??= "SabaLang/0.39.3";
+  headers["User-Agent"] ??= "SabaLang/0.39.4";
   headers.Accept ??= "application/json, text/plain, */*";
   let body = null;
   if ("json" in opts && "body" in opts) {
@@ -4623,20 +4623,15 @@ export class IrVm {
       }
       case "property": {
         const target = this.expr(expr.target, scope);
-        if (["length", "count", "size"].includes(expr.name) &&
-            (typeof target === "string" || Array.isArray(target) ||
-             (target && typeof target === "object"))) {
-          return typeof target === "string"
-            ? [...target].length
-            : Array.isArray(target) ? target.length
-            : Object.keys(target).length;
-        }
         if (target && typeof target === "object" &&
             !Array.isArray(target)) {
-          // 💡 実フィールド（voice.queue_count等）を優先し、
-          // 無いときだけ *_count を一覧の件数として補う
+          // 💡 実フィールド（voice.queue_count・attachment.size等）を
+          // 優先し、無いときだけ要素数や *_count を件数として補う
           if (Object.hasOwn(target, expr.name)) {
             return getKey(target, expr.name);
+          }
+          if (["length", "count", "size"].includes(expr.name)) {
+            return Object.keys(target).length;
           }
           if (expr.name.endsWith("_count")) {
             const rows = getKey(
@@ -4644,6 +4639,12 @@ export class IrVm {
             return Array.isArray(rows) ? rows.length : 0;
           }
           return getKey(target, expr.name);
+        }
+        if (["length", "count", "size"].includes(expr.name) &&
+            (typeof target === "string" || Array.isArray(target))) {
+          return typeof target === "string"
+            ? [...target].length
+            : target.length;
         }
         return null;
       }

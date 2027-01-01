@@ -3888,31 +3888,16 @@ impl Vm {
                     .eval_field(expr, "target", scope)?
                     .unwrap_or(Value::Null);
                 let name = str_field(expr, "name");
-                if name == "length" || name == "count" || name == "size" {
-                    match &target {
-                        Value::List(_) => {
-                            return Ok(Value::Num(
-                                target.items().len() as f64,
-                            ))
-                        }
-                        Value::Str(text) => {
-                            return Ok(Value::Num(
-                                text.chars().count() as f64,
-                            ))
-                        }
-                        Value::Object(_) => {
-                            return Ok(Value::Num(
-                                target.entries().len() as f64,
-                            ))
-                        }
-                        _ => {}
-                    }
-                }
                 if target.is_object() {
-                    // 💡 実フィールド（voice.queue_count等）を優先し、
-                    // 💡 無いときだけ *_count を一覧の件数として補う
+                    // 💡 実フィールド（voice.queue_count・attachment.size等）を
+                    // 💡 優先し、無いときだけ要素数や *_count を件数として補う
                     if let Some(value) = target.get(&name) {
                         return Ok(value);
+                    }
+                    if name == "length" || name == "count" || name == "size" {
+                        return Ok(Value::Num(
+                            target.entries().len() as f64,
+                        ));
                     }
                     if let Some(base) = name.strip_suffix("_count") {
                         let list_name = format!("{}s", base);
@@ -3925,6 +3910,21 @@ impl Vm {
                     return Ok(target
                         .get(&name)
                         .unwrap_or(Value::Null));
+                }
+                if name == "length" || name == "count" || name == "size" {
+                    match &target {
+                        Value::List(_) => {
+                            return Ok(Value::Num(
+                                target.items().len() as f64,
+                            ))
+                        }
+                        Value::Str(text) => {
+                            return Ok(Value::Num(
+                                text.chars().count() as f64,
+                            ))
+                        }
+                        _ => {}
+                    }
                 }
                 Ok(Value::Null)
             }
@@ -6032,7 +6032,7 @@ fn voice_sidecar_request(
     let request = format!(
         "{} {} HTTP/1.1\r\nHost: {}\r\n\
          Authorization: Bearer {}\r\n\
-         User-Agent: SabaLang/0.39.3\r\n\
+         User-Agent: SabaLang/0.39.4\r\n\
          Content-Type: application/json\r\n\
          Content-Length: {}\r\nConnection: close\r\n\r\n{}",
         method,
@@ -14979,5 +14979,94 @@ mod sqlite_safety_tests {
         sqlite_finish_reminders(&path, &[id]).unwrap();
         assert!(sqlite_list_reminders(&path).unwrap().is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 💡 実フィールド size/length/count を優先し、無い場合だけ要素数を返すこと
+    #[test]
+    fn property_size_precedence() {
+        let ir = Value::object(vec![
+            ("format".to_string(), Value::Str(IR_FORMAT.to_string())),
+            ("version".to_string(), Value::Num(5.0)),
+            (
+                "bot".to_string(),
+                Value::object(vec![
+                    ("name".to_string(), Value::Str("t".to_string())),
+                    ("intents".to_string(), Value::list(vec![Value::Str("guilds".to_string())])),
+                ]),
+            ),
+            ("handlers".to_string(), Value::list(vec![])),
+            ("commands".to_string(), Value::list(vec![])),
+        ]);
+        let mut vm = Vm::new(ir, None).expect("vm");
+        let mut att_fields = Vec::with_capacity(19);
+        for i in 0..18 {
+            att_fields.push((format!("k{}", i), Value::Num(i as f64)));
+        }
+        att_fields.push(("size".to_string(), Value::Num(123456.0)));
+        let mut scope: Scope = vec![
+            ("att".to_string(), Value::object(att_fields)),
+            (
+                "with_null".to_string(),
+                Value::object(vec![
+                    ("size".to_string(), Value::Null),
+                    ("a".to_string(), Value::Num(1.0)),
+                ]),
+            ),
+            (
+                "with_length".to_string(),
+                Value::object(vec![
+                    ("length".to_string(), Value::Num(42.0)),
+                    ("a".to_string(), Value::Num(1.0)),
+                ]),
+            ),
+            (
+                "with_count".to_string(),
+                Value::object(vec![
+                    ("count".to_string(), Value::Num(0.0)),
+                    ("a".to_string(), Value::Num(1.0)),
+                ]),
+            ),
+            (
+                "plain".to_string(),
+                Value::object(vec![
+                    ("a".to_string(), Value::Num(1.0)),
+                    ("b".to_string(), Value::Num(2.0)),
+                    ("c".to_string(), Value::Num(3.0)),
+                ]),
+            ),
+            (
+                "items".to_string(),
+                Value::list(vec![
+                    Value::Num(10.0),
+                    Value::Num(20.0),
+                    Value::Num(30.0),
+                    Value::Num(40.0),
+                ]),
+            ),
+            ("text".to_string(), Value::Str("あ\u{10b77}い".to_string())),
+        ];
+        let prop = |vm: &mut Vm, scope: &mut Scope, target: &str, name: &str| -> Value {
+            let expr = Value::object(vec![
+                ("kind".to_string(), Value::Str("property".to_string())),
+                (
+                    "target".to_string(),
+                    Value::object(vec![
+                        ("kind".to_string(), Value::Str("var".to_string())),
+                        ("name".to_string(), Value::Str(target.to_string())),
+                    ]),
+                ),
+                ("name".to_string(), Value::Str(name.to_string())),
+            ]);
+            vm.expr(&expr, scope).expect("expr")
+        };
+        assert_eq!(prop(&mut vm, &mut scope, "att", "size").as_num(), Some(123456.0));
+        assert!(matches!(prop(&mut vm, &mut scope, "with_null", "size"), Value::Null));
+        assert_eq!(prop(&mut vm, &mut scope, "with_length", "length").as_num(), Some(42.0));
+        assert_eq!(prop(&mut vm, &mut scope, "with_count", "count").as_num(), Some(0.0));
+        for field in ["size", "length", "count"] {
+            assert_eq!(prop(&mut vm, &mut scope, "plain", field).as_num(), Some(3.0));
+            assert_eq!(prop(&mut vm, &mut scope, "items", field).as_num(), Some(4.0));
+            assert_eq!(prop(&mut vm, &mut scope, "text", field).as_num(), Some(3.0));
+        }
     }
 }

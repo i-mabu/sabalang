@@ -12,6 +12,7 @@ import warnings
 from pathlib import Path
 
 from sabalang.loader import load_program
+from sabalang.ir_vm import IrVm
 from sabalang.media import make_image_bytes, process_image_bytes
 from sabalang.ops import create_project, run_tests
 from sabalang.store import SqliteStore
@@ -138,6 +139,45 @@ class CliEncodingTest(unittest.TestCase):
         self.assertEqual(
             result.returncode, 0,
             result.stderr.decode("utf-8", errors="replace"))
+
+
+class PropertySizePrecedenceTest(unittest.TestCase):
+    # 💡 実フィールド size/length/count を優先し、無い場合だけ要素数を返すこと
+    def test_real_fields_win_over_collection_size(self) -> None:
+        vm = IrVm({
+            "format": "sabalang-ir",
+            "version": 5,
+            "bot": {"name": "t", "intents": ["guilds"]},
+            "handlers": [],
+            "commands": [],
+        })
+        attachment = {f"k{i}": i for i in range(18)}
+        attachment["size"] = 123456
+        scope = {
+            "att": attachment,
+            "with_null": {"size": None, "a": 1},
+            "with_length": {"length": 42, "a": 1},
+            "with_count": {"count": 0, "a": 1},
+            "plain": {"a": 1, "b": 2, "c": 3},
+            "items": [10, 20, 30, 40],
+            "text": "あ𐮷い",
+        }
+
+        def prop(target: str, name: str) -> dict[str, object]:
+            return {
+                "kind": "property",
+                "target": {"kind": "var", "name": target},
+                "name": name,
+            }
+
+        self.assertEqual(vm._expr(prop("att", "size"), scope), 123456)
+        self.assertIsNone(vm._expr(prop("with_null", "size"), scope))
+        self.assertEqual(vm._expr(prop("with_length", "length"), scope), 42)
+        self.assertEqual(vm._expr(prop("with_count", "count"), scope), 0)
+        for field in ("size", "length", "count"):
+            self.assertEqual(vm._expr(prop("plain", field), scope), 3)
+            self.assertEqual(vm._expr(prop("items", field), scope), 4)
+            self.assertEqual(vm._expr(prop("text", field), scope), 3)
 
 
 if __name__ == "__main__":

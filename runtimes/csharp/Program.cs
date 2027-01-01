@@ -3356,30 +3356,20 @@ internal sealed partial class Vm
                     ?? Value.Null;
                 Value target = Expr(targetExpr, scope);
                 string name = Util.StrField(expr, "name");
-                if (name == "length" || name == "count" ||
-                    name == "size")
-                {
-                    if (target.Kind == ValueKind.List)
-                    {
-                        return Value.FromNumber(target.Items.Count);
-                    }
-                    if (target.Kind == ValueKind.Text)
-                    {
-                        return Value.FromNumber(
-                            Util.RuneCount(target.Text));
-                    }
-                    if (target.Kind == ValueKind.Record)
-                    {
-                        return Value.FromNumber(
-                            target.Fields.Count);
-                    }
-                }
                 if (target.Kind == ValueKind.Record)
                 {
+                    // 💡 実フィールド（voice.queue_count・attachment.size等）を
+                    // 💡 優先し、無いときだけ要素数や *_count を件数として補う
                     Value? found = target.Get(name);
                     if (found != null)
                     {
                         return found;
+                    }
+                    if (name == "length" || name == "count" ||
+                        name == "size")
+                    {
+                        return Value.FromNumber(
+                            target.Fields.Count);
                     }
                     if (name.EndsWith("_count",
                             StringComparison.Ordinal))
@@ -3394,6 +3384,19 @@ internal sealed partial class Vm
                                 : 0);
                     }
                     return Value.Null;
+                }
+                if (name == "length" || name == "count" ||
+                    name == "size")
+                {
+                    if (target.Kind == ValueKind.List)
+                    {
+                        return Value.FromNumber(target.Items.Count);
+                    }
+                    if (target.Kind == ValueKind.Text)
+                    {
+                        return Value.FromNumber(
+                            Util.RuneCount(target.Text));
+                    }
                 }
                 return Value.Null;
             }
