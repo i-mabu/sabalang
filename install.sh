@@ -95,7 +95,7 @@ done
 case "$RUNTIME" in
   go|rust) ;;
   *)
-    die "--runtime は go または rust を指定してください（指定値: $RUNTIME）。"
+    die "--runtime は go または rust を指定してください（指定値: ${RUNTIME}）。"
     ;;
 esac
 
@@ -119,11 +119,11 @@ if [ "$VERSION" != "latest" ]; then
   esac
   case "$VERSION" in
     *[!0-9A-Za-z._-]*)
-      die "版番号の形式が不正です: $VERSION（例: v0.1.0 または latest）"
+      die "版番号の形式が不正です: ${VERSION}（例: v0.1.0 または latest）"
       ;;
   esac
   printf '%s\n' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.]+)?$' || \
-    die "版番号の形式が不正です: $VERSION（例: v0.1.0 または latest）"
+    die "版番号の形式が不正です: ${VERSION}（例: v0.1.0 または latest）"
 fi
 
 # 💡 OSとCPUアーキテクチャの判定
@@ -133,7 +133,7 @@ case "$OS_RAW" in
   Linux) OS_NAME="linux" ;;
   Darwin) OS_NAME="darwin" ;;
   *)
-    die "このOS（$OS_RAW）は install.sh に対応していません。Windows は install.ps1、その他は pipx install \"sabalang[discord]\" を使ってください。"
+    die "このOS（${OS_RAW}）は install.sh に対応していません。Windows は install.ps1、その他は pipx install \"sabalang[discord]\" を使ってください。"
     ;;
 esac
 
@@ -141,7 +141,7 @@ case "$ARCH_RAW" in
   x86_64|amd64) ARCH_NAME="amd64" ;;
   aarch64|arm64) ARCH_NAME="arm64" ;;
   *)
-    die "このCPU（$ARCH_RAW）向けの単体バイナリはありません。pipx install \"sabalang[discord]\" を使ってください。"
+    die "このCPU（${ARCH_RAW}）向けの単体バイナリはありません。pipx install \"sabalang[discord]\" を使ってください。"
     ;;
 esac
 
@@ -241,7 +241,7 @@ fetch_file "$ASSET_URL" "$BIN_FILE" || die "バイナリを取得できません
 
 ACTUAL_HASH="$(calc_sha256 "$BIN_FILE")"
 if [ "$ACTUAL_HASH" != "$EXPECTED_HASH" ]; then
-  die "SHA-256 が一致しません（期待: $EXPECTED_HASH / 実際: $ACTUAL_HASH）。配置を中止しました。"
+  die "SHA-256 が一致しません（期待: ${EXPECTED_HASH} / 実際: ${ACTUAL_HASH}）。配置を中止しました。"
 fi
 printf 'SHA-256 検証OK: %s\n' "$ASSET"
 
