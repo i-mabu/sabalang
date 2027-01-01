@@ -50,7 +50,6 @@ import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
-import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.IdentityHashMap;
@@ -974,7 +973,6 @@ public class SabaVm {
         return out;
     }
 
-
     // 💡 layout内のボタンをPython参照実装と同じ形にする
     private Map<String, Object> layoutButton(
             Map<String, Object> button, Map<String, Object> scope,
@@ -1577,7 +1575,6 @@ public class SabaVm {
         throw new SabaError("代入演算子に対応していません: " + op);
     }
 
-
     // 💡 ブロックスコープ（Python参照実装と同じ）。
     // 💡 ブロック内でletし直した既存の名前は外側の値へ戻し、
     // 💡 初めてletした名前は外でも使える。代入はそのまま残る
@@ -2041,7 +2038,7 @@ public class SabaVm {
             }
             Map<String, Object> m = obj(target);
             // 💡 実フィールド（voice.queue_count等）を優先し、
-            // 無いときだけ *_count を一覧の件数として補う
+            // 💡 無いときだけ *_count を一覧の件数として補う
             if (m != null && m.containsKey(propName)) {
                 return m.get(propName);
             }
@@ -3707,7 +3704,6 @@ public class SabaVm {
         saveStore();
     }
 
-
     // 📌 IR v5ホスト境界（env・http・Discord操作・検索系）
     // 💡 Python版HOST_BUILTINSと同じ名前集合にする
     static final Set<String> HOST_BUILTINS =
@@ -5173,7 +5169,7 @@ public class SabaVm {
 
     // 📌 ホスト組み込みの共通入口
     // 💡 store列挙・集計。Python実接続と同じ意味論で、範囲・項目・
-    // shared振り分け・現在サーバー絞り込みを行う
+    // 💡 shared振り分け・現在サーバー絞り込みを行う
     Object storeAggregate(String name, List<Object> args,
             Map<String, Object> ctx, int line) {
         String scopeName;
@@ -5369,8 +5365,6 @@ public class SabaVm {
         }
         return result;
     }
-
-
 
     // 📌 メディア組み込み（make_image等）と外部コマンド
     // 💡 dry-runではPython参照実装と同じ決定的な記述子を返し、
@@ -6839,7 +6833,6 @@ public class SabaVm {
         return result;
     }
 
-
     // 📌 外部HTTP通信（許可先・SSRF・上限をPython版とそろえる）
     private static class HttpTarget {
         String url;
@@ -7734,8 +7727,10 @@ public class SabaVm {
                     remainingMillis(deadline, line));
                 Socket transport = socket;
                 if ("https".equals(request.scheme)) {
+                    SSLSocketFactory sslFactory = (SSLSocketFactory)
+                        SSLSocketFactory.getDefault();
                     SSLSocket ssl = (SSLSocket)
-                        ((SSLSocketFactory) SSLSocketFactory.getDefault()).createSocket(
+                        sslFactory.createSocket(
                             socket, request.host, request.port,
                             true);
                     SSLParameters params = ssl.getSSLParameters();
@@ -8018,7 +8013,6 @@ public class SabaVm {
         }
         throw errorAt("http のリダイレクトが多すぎます。", line);
     }
-
 
     // 📌 SQLite保存先（Python版と同じ表・依存追加なし）
     // 💡 JDK 21以降のFFMでシステムのlibsqlite3を呼ぶ。使えない
@@ -9521,7 +9515,6 @@ public class SabaVm {
                 return null;
             }
         }
-
 
         // 📌 添付ファイルとmultipart送信
         private static class AttachmentFile {
@@ -11421,7 +11414,6 @@ public class SabaVm {
             data.put("flags", Double.valueOf(value | flags));
         }
 
-
         // 💡 ボタン1件をDiscord形式にする
         private Map<String, Object> buttonComponent(
                 Map<String, Object> button) {
@@ -11807,7 +11799,6 @@ public class SabaVm {
             }
             return data;
         }
-
 
         // 📌 コマンド実行制限（安全機構）
         // 🔐 Python版commands.py / env_config.pyと同じ意味論で、
@@ -13296,7 +13287,6 @@ public class SabaVm {
             }
         }
 
-
         // 📌 IR v5 ホスト境界（実接続REST）
         private static Object argAt(List<Object> args, int index) {
             return args == null || index < 0 || index >= args.size()
@@ -14617,7 +14607,6 @@ public class SabaVm {
             return body;
         }
 
-
         @Override
         public void hostAction(String name, List<Object> args,
                 Map<String, Object> options,
@@ -15565,7 +15554,6 @@ public class SabaVm {
                         line);
             }
         }
-
 
         // 💡 音声を使うBotかどうか（IR全体を一度だけ走査する）
         private Boolean voiceUsed;
@@ -16843,7 +16831,6 @@ public class SabaVm {
             armReminders(holder);
         }
 
-
         private Map<String, Object> findSlashCommand(
                 List<String> path) {
             String qualified = String.join(" ", path);
@@ -17548,7 +17535,6 @@ public class SabaVm {
         }
         return out;
     }
-
 
     // 💡 dry-runの添付ダミー（Python参照実装と同じ形）
     static Map<String, Object> dryRunAttachment(

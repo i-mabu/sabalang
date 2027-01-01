@@ -1,6 +1,6 @@
 // 📌 SabaLang TypeScript実行系の入口
 // 💡 型のあるAPIとして、IRの検証・VM・dry-run・
-// discord.js実接続をここから公開する。
+// 💡 discord.js実接続をここから公開する。
 export {
   HOST_BUILTINS, IrVm, VOICE_ACTIONS, VOICE_BUILTINS,
   applyVoiceAction, channelSummary, cleanSpeechText,
