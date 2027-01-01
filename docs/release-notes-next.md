@@ -1,105 +1,89 @@
-# 📝 v0.38.0 リリースノート
+# 📝 v0.39.0 リリースノート（下書き）
 
-> 状態: v0.38.0（2026-12-31）の確定版です。タグ `v0.38.0` の
-> pushでGitHub ReleaseとPyPI公開（Trusted Publishing）が
-> ワークフローにより実行されます。変更点の正本は
-> [CHANGELOG.md](../CHANGELOG.md) の0.38.0節です。
+> 状態: 未公開の次回リリース用下書きです。リリース日とタグは
+> 未確定です。公開前に [CHANGELOG.md](../CHANGELOG.md) の
+> Unreleased 節を確定した版番号の節へ移し、そこから公開ノートを
+> 生成してください。タグを push するまでは GitHub Release や PyPI
+> への公開は行われません。
 
 本文は Misskey 形式（Note / General / Verification / Assets）です。
 
 ### Note
 
-- Enhance: 言語本体のリリースです。実Botトークンと
-  実サーバーでの目視確認は未実施で、各Botへの反映は
-  Bot側で別途行います
-- Enhance: PyPIへはタグpushで公開します
-  （`pipx install "sabalang[discord]"`）。
-  VS Code拡張はマーケットプレイス（i-mabu.sabalang）か
-  sabalang/vscode-sabalang のReleaseのVSIXから
-  入手してください
-- Enhance: ドキュメントは日本語が正本になりました。
-  `README.md` が日本語の詳細マニュアルで、英語版は
-  `README.en.md` です。`CONTRIBUTING.md`・
-  `GETTING_STARTED.md`・`TROUBLESHOOTING.md`・
-  `SECURITY.md`・`SUPPORT.md` も日本語正本・英語版
-  （`.en.md`）へ統一し、旧 `.ja.md` は廃止しました
+- Enhance: SabaLang本体の次回リリース候補です。実Botトークンと
+  実サーバーでの目視確認は未実施で、各Botへの反映はBot側で
+  別途行います
+- Enhance: 公開後のPython版は `pipx install "sabalang[discord]"`、
+  単体版は `install.sh`（macOS/Linux）または `install.ps1`
+  （Windows）から導入できます。VS Code拡張はMarketplace
+  （i-mabu.sabalang）または sabalang/vscode-sabalang のReleaseに
+  あるVSIXから入手してください
+- Enhance: ドキュメントは日本語が正本です。`README.md` が日本語の
+  詳細マニュアルで、英語版は `README.en.md` です。
+  `CONTRIBUTING.md`・`GETTING_STARTED.md`・`TROUBLESHOOTING.md`・
+  `SECURITY.md`・`SUPPORT.md` も日本語正本と英語版（`.en.md`）を
+  用意しています
 
 ### General
 
-- 📦 Go／Rust単体バイナリを追加しました。コンパイラ
-  （`.saba` → IR）と実行系・全CLIを1バイナリに統合し、
-  Pythonなしでcheck/compile/runできます。Go版
-  `saba-<os>-<arch>` とRust版 `saba-rust-<os>-<arch>` の
-  各4プラットフォーム（linux/amd64・linux/arm64・
-  windows/amd64・darwin/arm64）をGitHub Releaseへ添付し、
-  SHA256SUMSへ含めます
-- 🔊 Rust単体版サイドカーへDAVE（Discord音声E2EE）の
-  MLSコアと音声トランスポートを配線し、DAVE必須の通話への
-  参加、再生・読み上げ・録音・文字起こし、通常VC映像
-  （`start_video` / `stop_video`）に対応しました。
-  Go版サイドカーのDAVE・映像とPython版サイドカーの映像は
-  明示エラーです。検証はモックGateway/UDPと公式テスト
-  ベクタまでで、実Discord確認は未実施です
-- 🖼️ Rust単体バイナリのメディア対応を広げました
-  （JPEGロスレス・精度2〜16bit復号、WebPロッシー符号化、
-  複合絵文字の合成描画など）。算術符号・階層型JPEGは
-  明示エラーのままです
-- 💾 SQLite storeの書き込みを安全化しました
-  （書き込み前のintegrity_check、形を変える場合の
-  `VACUUM INTO` 退避コピー、取引での保存。Rust版は
-  Windowsの `winsqlite3.dll` にも対応）
-- 🔢 数値のJSON表記・文字列化を全実行系でそろえました
-  （JavaScriptの `String(number)` と同じ正準表記。
-  Sabaの数値はIEEE 754倍精度で、大きなIDは文字列で
-  持ってください）
-- 🧩 Node/TypeScript/C#/Java実行系の新IR残差
-  （Components V2 layout、メディア組み込み、
-  `run_external`、型付きdry-runダミーなど）を
-  Python参照実装へそろえました
-- 🔧 依存関係を更新しました: Rust実行系の `ureq` 3.6.1、
-  TypeScript実行系の `@types/node` 25.9.13、
-  `audioop-lts` 0.3.1など。CIはNode.js 24へ上げ、
-  Markdownリンク切れ検査と依存監査（cargo audit・
-  npm audit）を広げました
-- 🔧 意図的に固定している依存は理由を明記したうえで
-  Dependabotの更新提案を止めました（下記「残件」参照）
+- 📦 `install.sh` / `install.ps1` によるGo／Rust単体バイナリの
+  インストーラーを追加しました。SHA-256SUMSを検証してから配置し、
+  PATH設定、実行系選択、版指定に対応します。`--dry-run` /
+  `-DryRun` はダウンロード・配置・PATH変更を行いません
+- 🔁 Go／Rust単体バイナリとPython版に `saba self-update` を追加し、
+  更新確認、対象版・実行系指定とSHA-256検証に対応しました。
+  サイレント自動上書きは行わず、Python版は導入元に応じた更新手順を
+  案内します。WindowsのGo／Rustバイナリは必要時に `.old` へ退避します
+- 🍺 Homebrew FormulaとScoop manifestのテンプレートを追加し、
+  リリース時にチェックサムから生成してGitHub Releaseへ添付します。
+  外部tap/bucketへの公開は行っていません
+- ⚡ Goコンパイラ／実行系の頻出経路で一時割当てと正規表現処理を
+  減らしました。埋め込み実行系テンプレートを各言語の正本へ同期し、
+  Pythonの実接続処理を部品へ分割、SQLite storeを専用スレッドで実行し、
+  限定できる例外処理とログを整理しました
+- 🧩 実行系の区分と共通IRテストデータを明記し、複数言語間の
+  dry-run・パス検査・数値JSON表記の一貫性を確認します。READMEと
+  導入ガイドも導入・CLI情報を表形式中心に整理しました
+- 🔐 CIでNode.jsの複数版、Go・Rustのテスト、Markdownリンク・依存監査を
+  実行します。Windows/macOSではインストーラーのnative dry-run、
+  Python/Go/Rustのself-updateテスト、生成したHomebrew Ruby Formulaと
+  Scoop JSONの構文検証も行うようにしました
+- 🔢 リリース候補の版は v0.39.0 です。Python・Go・Rust・Node.js・
+  TypeScript・Java・C#の実行系とRust／TypeScriptのpackage metadata、
+  lockfileで版をそろえます
 
 ### Verification
 
-- Enhance: リリース作成時に全テストとサンプル検査を
-  実行しています（Python単体テスト、examples検査、
-  Go／Rust単体バイナリの4プラットフォームテスト・
-  releaseビルド・実機smoke）
-- Enhance: wheel・sdistの中身とSHA256SUMSを
-  ワークフローが検証しています
+- Enhance: この変更を含むPull Requestでは、Python標準ライブラリの
+  全760テスト、Goテスト・vet・build、Node.jsとTypeScriptの単体テスト、
+  Rust単体版のテスト・警告なしrelease buildをローカルで確認しました
+- Enhance: Windows/macOSの実機でのinstaller dry-run、PowerShell、Rubyの
+  Formula構文検査はGitHub Actions上で確認予定です。実機OSのCIが完了する
+  までは未検証です
+- Enhance: 実Discord接続・音声／映像の目視確認は未実施です
 
-### Assets
+### Assets（公開時の予定）
 
-- wheel（`sabalang-0.38.0-py3-none-any.whl`）
-- sdist（`sabalang-0.38.0.tar.gz`）
-- 単体バイナリ（`saba-<os>-<arch>`、Python不要で
-  check/compile/run可能）
-- Rust単体バイナリ（`saba-rust-<os>-<arch>`、
-  linux/amd64・linux/arm64・windows/amd64・darwin/arm64）
-- `SHA256SUMS`
+- wheel（`sabalang-0.39.0-py3-none-any.whl`）
+- sdist（`sabalang-0.39.0.tar.gz`）
+- Go単体バイナリ（`saba-<os>-<arch>`、4プラットフォーム）
+- Rust単体バイナリ（`saba-rust-<os>-<arch>`、4プラットフォーム）
+- `SHA256SUMS` と Homebrew / Scoop の生成定義
 
 ## 残件
 
 - PyNaCl 1.5.0 の脆弱性2件（PYSEC-2026-1448 /
-  PYSEC-2026-3002、moderate相当）は未解消です。修正版
-  1.6.2は `discord.py[voice]` が要求するPyNaCl<1.6と
-  衝突して解決できません。対象はed25519点検証の特殊用途で、
-  SabaLang本体はPyNaClの署名系APIを使わず、音声接続
-  （secretbox）だけに使います。CIの依存監査とDependabotでは
-  理由付きで除外しています。discord.py側の上限が外れたら
-  最優先で更新してください
-- Pillow 13.0.0 の CVE-2026-137940 は修正版が無いため
-  CI監査で除外しています（ImageMath未使用。追跡イシュー #87）
-- davey は0.2系で discord.py 2.7.1 の鍵遷移が完了しない
-  報告があるため0.1.7へ固定しています。実接続で確認できる
-  まで上げないでください（Dependabot PR #95 はこのため
-  マージしません）
-- `@types/node` 26系は discord.js 側の型が無くなり型検査が
-  落ちるため25系までに留めています
-- 実Discord接続での目視確認、公式サイト・VS Code拡張側の
-  表記追随は未実施です
+  PYSEC-2026-3002、moderate相当）は未解消です。修正版1.6.2は
+  `discord.py[voice]` のPyNaCl<1.6制約と衝突します。対象は
+  ed25519点検証の特殊用途で、本体はPyNaClの署名系APIを使わず、
+  音声接続（secretbox）だけに使います。CI監査とDependabotでは
+  理由付きで除外し、discord.py側の上限が外れたら更新します
+- Pillow 13.0.0のCVE-2026-137940は、2027-01-01時点でPyPIに
+  13.1.0が未公開のため依存版を変更せず、CI監査で除外しています
+  （ImageMath未使用。追跡Issue #87）
+- `davey` は0.2系で `discord.py` 2.7.1 の鍵遷移が完了しない報告が
+  あるため0.1.7へ固定しています。実接続で確認できるまで上げません
+- `@types/node` 26系はdiscord.js側の型が無くなり型検査が落ちるため、
+  25系までに留めています
+- 実Discord接続での目視確認、Windows/macOSの本Pull Request CI完了、
+  公式サイト・VS Code拡張側の表記追随は未実施です

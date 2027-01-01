@@ -683,3 +683,89 @@ jobs:
       run-tests: true
     permissions:
       contents: read
+  # 📦 ネイティブOS上でインストーラー・更新・配布定義を検証する
+  installer-packaging:
+    name: installer and package smoke (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.24"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+      - name: Install Python package for focused tests
+        run: python -m pip install -e .
+      - name: Test Python self-update and packaging
+        run: |
+          python -m unittest discover -s tests -p test_self_update.py -v
+          python -m unittest discover -s tests -p test_packaging.py -v
+      - name: Test Go self-update
+        working-directory: runtimes/go
+        run: go test -run '^TestSelfUpdate' ./...
+      - name: Test Rust self-update
+        working-directory: runtimes/rust/standalone
+        run: "cargo test --locked self_update_tests::"
+      - name: Windows installer dry-run
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $installDir = Join-Path $env:RUNNER_TEMP "saba installer smoke"
+          foreach ($runtime in @("go", "rust")) {
+            $output = & pwsh -NoProfile -File "$env:GITHUB_WORKSPACE\install.ps1" `
+              -Runtime $runtime -Version 0.38.0 -InstallDir $installDir `
+              -NoModifyPath -DryRun 2>&1 | Out-String
+            if ($LASTEXITCODE -ne 0) { throw "install.ps1 dry-run failed: $output" }
+            if ($output -notmatch "dry-run") { throw "missing dry-run output: $output" }
+            $asset = "saba-{0}-windows-amd64.exe" -f $runtime
+            if ($output -notmatch [regex]::Escape($asset)) {
+              throw "wrong release asset for $runtime`: $output"
+            }
+            if (Test-Path $installDir) { throw "dry-run created the install directory" }
+          }
+      - name: macOS installer dry-run
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          install_dir="$RUNNER_TEMP/saba installer smoke"
+          for runtime in go rust; do
+            output="$(sh install.sh --runtime "$runtime" --version 0.38.0 \
+              --install-dir "$install_dir" --no-modify-path --dry-run)"
+            printf '%s\n' "$output"
+            printf '%s\n' "$output" | grep -q 'dry-run'
+            printf '%s\n' "$output" | grep -q "saba-$runtime-darwin-arm64"
+            test ! -e "$install_dir"
+          done
+      - name: Generate and validate Homebrew/Scoop manifests
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts")
+          from generate_package_manifests import ASSETS_MAP, generate_manifests
+          temp = Path(os.environ["RUNNER_TEMP"]) / "sabalang-manifest-smoke"
+          temp.mkdir(parents=True, exist_ok=True)
+          checksums = temp / "SHA256SUMS"
+          checksums.write_text("".join(
+              f"{index:064x}  {asset}\n"
+              for index, asset in enumerate(ASSETS_MAP.values(), 1)),
+              encoding="utf-8")
+          generate_manifests("0.39.0", checksums, temp / "generated")
+          PY
+          ruby -c "$RUNNER_TEMP/sabalang-manifest-smoke/generated/saba.rb"
+          ruby -c "$RUNNER_TEMP/sabalang-manifest-smoke/generated/saba-rust.rb"
+          ruby -rjson -e 'ARGV.each { |path| JSON.parse(File.read(path)); puts "json ok: #{path}" }' \
+            "$RUNNER_TEMP/sabalang-manifest-smoke/generated/saba.json" \
+            "$RUNNER_TEMP/sabalang-manifest-smoke/generated/saba-rust.json"
