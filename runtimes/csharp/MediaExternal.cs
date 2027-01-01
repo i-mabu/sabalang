@@ -21,7 +21,7 @@ internal sealed partial class Vm
         new HashSet<string>
         {
             "make_image", "process_image", "overlay_image",
-            "frame_image", "image_info",
+            "frame_image", "make_quote_image", "image_info",
         };
 
     private static readonly HashSet<string> ImageExtensions =
@@ -370,6 +370,13 @@ internal sealed partial class Vm
             return MediaDescriptorRecord(
                 Util.ToText(ArgAt(args, 2)), dims[0], dims[1],
                 options);
+        }
+        if (name == "make_quote_image")
+        {
+            Value quoteOptions = MediaOptions(args, 2);
+            return MediaDescriptorRecord(
+                Util.ToText(ArgAt(args, 1)), 1200, 675,
+                quoteOptions);
         }
         // 💡 frame_image
         Value frameOptions = MediaOptions(args, 2);

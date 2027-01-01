@@ -76,7 +76,7 @@ internal sealed partial class Vm
         "tts_speakers", "transcribe_file", "delete_recording",
         // 💡 メディア生成・加工と外部コマンド（ホスト境界）
         "make_image", "process_image", "overlay_image",
-        "frame_image", "image_info", "run_external",
+        "frame_image", "make_quote_image", "image_info", "run_external",
     };
 
     private static readonly HashSet<string> HostBuiltinSet =
@@ -1287,7 +1287,7 @@ internal sealed partial class Vm
                 request.Headers.TryAddWithoutValidation(
                     "Authorization", "Bearer " + token);
                 request.Headers.TryAddWithoutValidation(
-                    "User-Agent", "SabaLang/0.39.4");
+                    "User-Agent", "SabaLang/0.40.0");
                 if (method == "POST")
                 {
                     request.Content = new StringContent(
@@ -2425,7 +2425,7 @@ internal sealed partial class Vm
         }
         if (!plan.Headers.ContainsKey("User-Agent"))
         {
-            plan.Headers["User-Agent"] = "SabaLang/0.39.4";
+            plan.Headers["User-Agent"] = "SabaLang/0.40.0";
         }
         if (!plan.Headers.ContainsKey("Accept"))
         {

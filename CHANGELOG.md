@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## [0.40.0] - 2027-01-01
+
+- 🖼️ 名言画像生成 `make_quote_image(avatar, "generated/quote.png",
+  {text, author, username})` を追加した。左に大きなアバターを
+  グレースケール＋黒フェード、右の黒地に大きな引用文・表示名・
+  @ユーザー名を描く 1200x675 画像を生成する。アバターは
+  Discord CDN の画像URL・添付・Botフォルダ内の画像を受け付ける。
+  実描画は Python版（Pillow＋Noto Sans CJK、カラー絵文字対応）と
+  Rust単体版（埋め込みビットマップフォント、カラー絵文字対応）で、
+  他実行系は dry-run 記述子（1200x675）まで対応する
+
+- 🔢 版を `0.39.4` → `0.40.0`（minor）に同期した
+
 ## [0.39.4] - 2027-01-01
 
 - 🐞 全 7 IR VM（Python `src/sabalang/ir_vm.py` / Rust `runtimes/rust/main.rs` /

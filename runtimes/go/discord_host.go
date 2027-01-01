@@ -738,7 +738,7 @@ func (c *discordClient) hostCall(name string, args []interface{},
 		value, err := downloadAttachmentRecord(args)
 		return value, true, err
 	case "make_image", "process_image", "overlay_image",
-		"frame_image", "image_info":
+		"frame_image", "make_quote_image", "image_info":
 		value, err := mediaLive(name, args)
 		return value, true, err
 	case "find_channel", "list_channels", "search_channels",

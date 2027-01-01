@@ -48,6 +48,7 @@ from .media import (
     image_info as media_image_info,
     make_image_bytes,
     frame_image_bytes,
+    quote_image_bytes,
     overlay_image_bytes,
     process_image_bytes,
     validate_relative_path,
@@ -1455,6 +1456,45 @@ def make_moderation_mixin(ctx: BotContext) -> Any:
                         f"（{MAX_ATTACHMENT_SIZE}バイトまで）。")
                 return (_read_file_or_error(relative, path, what),
                         source.filename)
+            if isinstance(source, str) and source.startswith(
+                    "https://"):
+                # 🔐 Discord CDN の画像だけを取得する
+                from urllib.parse import urlparse
+                from urllib.request import Request, urlopen
+                host = urlparse(source).hostname or ""
+                if host not in {"cdn.discordapp.com",
+                                "media.discordapp.net"}:
+                    raise SabaError(
+                        f"{what} の対象はBotフォルダ内のファイルか"
+                        "Discordの画像URLにしてください。")
+
+                def fetch() -> bytes:
+                    request = Request(
+                        source, headers={"User-Agent": "SabaLang"})
+                    with urlopen(request, timeout=30) as response:
+                        final_host = urlparse(
+                            response.geturl()).hostname or ""
+                        if final_host not in {
+                                "cdn.discordapp.com",
+                                "media.discordapp.net"}:
+                            raise SabaError(
+                                "Discordの画像URLではありません。")
+                        return response.read(MAX_ATTACHMENT_SIZE + 1)
+
+                try:
+                    data = await asyncio.to_thread(fetch)
+                except SabaError:
+                    raise
+                except Exception as exc:
+                    raise SabaError(
+                        "Discordの画像をダウンロードできません"
+                        "でした。") from exc
+                if len(data) > MAX_ATTACHMENT_SIZE:
+                    raise SabaError(
+                        "添付ファイルが大きすぎます"
+                        f"（{MAX_ATTACHMENT_SIZE}バイトまで）。")
+                name = urlparse(source).path.rsplit("/", 1)[-1]
+                return data, name or "avatar.png"
             if isinstance(source, str):
                 relative, path = self._resolve_bot_path(source, what)
                 if not path.is_file():
@@ -1590,6 +1630,25 @@ def make_moderation_mixin(ctx: BotContext) -> Any:
                 frame_image_bytes, data, filename, path.name, options)
             result = self._write_bot_file(
                 relative, path, output, options, "frame_image")
+            result.width = width
+            result.height = height
+            return result
+
+        async def make_quote_image(self, source: Any, dest: str,
+                                   options: dict[str, Any]
+                                   ) -> LocalFile:
+            relative, path = self._resolve_bot_path(
+                dest, "make_quote_image", IMAGE_EXTENSIONS)
+            data, filename = await self._source_bytes(
+                source, "make_quote_image")
+            max_size = options.get("max_size")
+            if max_size is not None and len(data) > int(max_size):
+                raise SabaError(
+                    f"画像が大きすぎます（{int(max_size)}バイトまで）。")
+            output, width, height = await asyncio.to_thread(
+                quote_image_bytes, data, filename, path.name, options)
+            result = self._write_bot_file(
+                relative, path, output, options, "make_quote_image")
             result.width = width
             result.height = height
             return result

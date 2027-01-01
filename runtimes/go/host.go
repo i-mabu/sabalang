@@ -69,7 +69,7 @@ var hostBuiltinNames = []string{
 	"invite_stats", "invite_stats_for", "store_entries",
 	"store_sum", "store_count", "top_members",
 	"tts_speakers", "transcribe_file", "delete_recording",
-	"make_image", "process_image", "overlay_image", "frame_image",
+	"make_image", "process_image", "overlay_image", "frame_image", "make_quote_image",
 	"image_info", "run_external",
 }
 

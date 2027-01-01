@@ -9094,6 +9094,193 @@ fn media_frame(
     Ok(canvas)
 }
 
+
+// 💡 名言画像を描く（Python版quote_image_bytesに寄せる）
+// 💡 左に大きなアバターを白黒＋黒フェード、右に大きな引用文
+fn media_quote(
+    source: RgbaImage,
+    options: &Value,
+) -> Result<RgbaImage, String> {
+    let text = field_text(options, "text").trim().to_string();
+    if text.is_empty() {
+        return Err(
+            "make_quote_image には text が必要です。".to_string()
+        );
+    }
+    if text.chars().count() > 300 {
+        return Err(
+            "make_quote_image の text は300文字までに\\
+             してください。"
+                .to_string(),
+        );
+    }
+    let author = field_text(options, "author")
+        .split_whitespace()
+        .collect::<Vec<&str>>()
+        .join(" ");
+    let username = field_text(options, "username")
+        .split_whitespace()
+        .collect::<Vec<&str>>()
+        .join(" ");
+    let (width, height) = (1200usize, 675usize);
+    let mut canvas =
+        RgbaImage::filled(width, height, [0, 0, 0, 255]);
+    // 💡 アバターを正方形へ切り抜き、白黒化して右端を溶かす
+    let side = source.width.min(source.height).max(1);
+    let mut avatar = RgbaImage::filled(side, side, [0, 0, 0, 255]);
+    for y in 0..side {
+        for x in 0..side {
+            avatar.set(
+                x as i64,
+                y as i64,
+                source.get(
+                    (source.width - side) / 2 + x,
+                    (source.height - side) / 2 + y,
+                ),
+            );
+        }
+    }
+    let avatar = media_resize(&avatar, height, height);
+    let fade_start = height * 45 / 100;
+    for y in 0..height {
+        for x in 0..height {
+            let pixel = avatar.get(x, y);
+            let gray = (0.299 * pixel[0] as f64
+                + 0.587 * pixel[1] as f64
+                + 0.114 * pixel[2] as f64) as f64;
+            let keep = if x >= fade_start {
+                let ratio = (x - fade_start) as f64
+                    / (height - fade_start).max(1) as f64;
+                (1.0 - ratio).powf(1.5)
+            } else {
+                1.0
+            };
+            let value = (gray * keep) as u8;
+            canvas.set(
+                x as i64,
+                y as i64,
+                [value, value, value, 255],
+            );
+        }
+    }
+    let text_x = (width * 52 / 100) as i64;
+    let text_w = width - text_x as usize - 56;
+    // 💡 引用符を薄く大きく置く
+    media_draw_text(
+        &mut canvas,
+        text_x - 8,
+        36,
+        "\u{201c}",
+        6,
+        [90, 90, 90],
+    );
+    // 💡 本文は収まる最大の倍率を選ぶ（クラスタ単位で折り返す）
+    let wrap = |scale: usize| -> Vec<String> {
+        let mut lines: Vec<String> = Vec::new();
+        for paragraph in text.split('\n') {
+            let mut line = String::new();
+            let mut line_w = 0usize;
+            for cluster in media_clusters(paragraph) {
+                let piece = &paragraph[cluster.start..cluster.end];
+                let piece_w = cluster.width * scale;
+                if !line.is_empty() && line_w + piece_w > text_w {
+                    lines.push(line.trim_end().to_string());
+                    line = String::new();
+                    line_w = 0;
+                    if piece == " " {
+                        continue;
+                    }
+                }
+                line.push_str(piece);
+                line_w += piece_w;
+            }
+            lines.push(line);
+        }
+        lines
+    };
+    let mut chosen: Option<(usize, Vec<String>)> = None;
+    for scale in (2..=4usize).rev() {
+        let lines = wrap(scale);
+        if lines.len() * scale * 21 <= 360 {
+            chosen = Some((scale, lines));
+            break;
+        }
+    }
+    let (scale, mut lines) = match chosen {
+        Some(pair) => pair,
+        None => (2, wrap(2)),
+    };
+    lines.truncate(10);
+    let line_h = (scale * 21) as i64;
+    let block_h = line_h * lines.len() as i64;
+    let mut cursor =
+        ((height as i64 - 150 - block_h) / 2).max(120);
+    for line in &lines {
+        media_draw_text(
+            &mut canvas,
+            text_x,
+            cursor,
+            line,
+            scale,
+            [255, 255, 255],
+        );
+        cursor += line_h;
+    }
+    // 💡 名前とユーザー名は下部へ
+    let name_y = height as i64 - 132;
+    if !author.is_empty() {
+        let (fitted, fitted_scale) =
+            media_fit_text(&author, 2, text_w);
+        media_draw_text(
+            &mut canvas,
+            text_x,
+            name_y,
+            &fitted,
+            fitted_scale,
+            [255, 255, 255],
+        );
+    }
+    if !username.is_empty() {
+        let label = format!("@{}", username);
+        let (fitted, fitted_scale) =
+            media_fit_text(&label, 2, text_w);
+        media_draw_text(
+            &mut canvas,
+            text_x,
+            name_y + 52,
+            &fitted,
+            fitted_scale,
+            [160, 160, 160],
+        );
+    }
+    // 💡 ビットマップ拡大の粗さを右側だけ軽くぼかす
+    let source_pixels = canvas.pixels.clone();
+    for y in 1..height - 1 {
+        for x in (text_x as usize)..width - 1 {
+            let mut sum = [0u32; 3];
+            for dy in 0..3usize {
+                for dx in 0..3usize {
+                    let pixel = source_pixels
+                        [(y + dy - 1) * width + x + dx - 1];
+                    for channel in 0..3 {
+                        sum[channel] += pixel[channel] as u32;
+                    }
+                }
+            }
+            let center = source_pixels[y * width + x];
+            let mut pixel = [0u8; 4];
+            for channel in 0..3 {
+                pixel[channel] = ((center[channel] as u32 * 2
+                    + sum[channel] / 9)
+                    / 3) as u8;
+            }
+            pixel[3] = 255;
+            canvas.set(x as i64, y as i64, pixel);
+        }
+    }
+    Ok(canvas)
+}
+
 // 💡 実接続のメディア組み込みを実行する
 fn media_live(name: &str, args: &[Value]) -> Result<Value, String> {
     match name {
@@ -9303,6 +9490,22 @@ fn media_live(name: &str, args: &[Value]) -> Result<Value, String> {
             animation.width = animation.first().width;
             animation.height = animation.first().height;
             media_save_all(&animation, &to_text(&args[1]), &options)
+        }
+        "make_quote_image" => {
+            if args.len() < 2 {
+                return Err(
+                    "make_quote_image にはアバターと出力先が\
+                     必要です。"
+                        .to_string(),
+                );
+            }
+            let options = media_options(args, 2);
+            let (data, _) = media_source_bytes(&args[0])?;
+            media_check_max_size(&options, data.len())?;
+            let animation = media_decode_all(&data)?;
+            let image =
+                media_quote(animation.first().clone(), &options)?;
+            media_save(&image, &to_text(&args[1]), &options)
         }
         _ => Err(format!("{} に対応していません。", name)),
     }
