@@ -11,7 +11,7 @@ Discordbot専用言語。拡張子は `.saba`、コマンドは `saba` です。
 
 | 項目 | 内容 |
 |---|---|
-| バージョン | v0.38.1（最新リリース） |
+| バージョン | v0.38.2（最新リリース） |
 | 状態 | ベータ版 |
 | 実装 | Python 3.11+、Go／Rust単体バイナリ |
 | 配布 | GitHub Releases（単体バイナリ・`SHA256SUMS`）、PyPI |
@@ -140,7 +140,7 @@ saba self-update --runtime rust
 | `pipx`（おすすめ） | `pipx install "sabalang[discord]"` | 専用環境へ分離して導入 |
 | `uv` | `uv tool install "sabalang[discord]"` | `pipx` と同等 |
 | `pip`（仮想環境内） | `python -m pip install "sabalang[discord]"` | 仮想環境を作ってから実行 |
-| Git開発版 | `pipx install "sabalang[discord] @ git+https://github.com/sabalang/sabalang.git@main"` | `main` を `v0.38.1` 等のタグにすると版固定 |
+| Git開発版 | `pipx install "sabalang[discord] @ git+https://github.com/sabalang/sabalang.git@main"` | `main` を `v0.38.2` 等のタグにすると版固定 |
 
 | 開発時の追加extra | コマンド | 用途 |
 |---|---|---|

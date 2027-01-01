@@ -4,7 +4,7 @@
 # 💡 同じ最小構成で、版は Cargo.lock で固定する
 [package]
 name = "saba-rust"
-version = "0.38.1"
+version = "0.38.2"
 edition = "2021"
 license = "MIT"
 publish = false

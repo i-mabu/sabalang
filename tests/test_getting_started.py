@@ -14,8 +14,8 @@ class GettingStartedTest(unittest.TestCase):
         self.assertIn("GETTING_STARTED.md", readme_ja)
         self.assertIn("TROUBLESHOOTING.md", readme_ja)
         self.assertIn("GETTING_STARTED.en.md", readme_en)
-        self.assertIn("v0.38.1", readme_ja)
-        self.assertIn("v0.38.1", readme_en)
+        self.assertIn("v0.38.2", readme_ja)
+        self.assertIn("v0.38.2", readme_en)
 
     # 💡 導入・Discord準備・Windowsのトークン渡しが欠けないこと
     def test_getting_started_covers_first_bot(self) -> None:

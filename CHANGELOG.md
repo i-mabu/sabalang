@@ -63,6 +63,11 @@
   動作・IR・公開APIは不変で、分割前後のAST等価と
   examples 208件・dry-run一致で確認した
 
+## [0.38.2] - 2027-01-01
+
+### 改善
+- 📦 CI（`.github/workflows/ci.yml`）に `installer-and-manifests` ジョブを追加し、`ubuntu-latest` / `macos-latest` / `windows-latest` の3環境で `install.sh`・`install.ps1` の構文/ヘルプ/ドライラン/不正バージョン拒否/ローカルHTTPモック導入・SHA-256検証・異常ハッシュ拒否、`scripts/generate_package_manifests.py` による Homebrew/Scoop 定義の生成・構文検証、`runtimes/go` の `TestSelfUpdate` を自動検証するようにした。
+
 ## [0.38.1] - 2027-01-01
 
 ### 修正

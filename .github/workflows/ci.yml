@@ -683,3 +683,196 @@ jobs:
       run-tests: true
     permissions:
       contents: read
+
+  # 📦 install.sh / install.ps1・self-update・Homebrew/Scoop定義を3OSで検証する
+  installer-and-manifests:
+    name: installer and manifests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.24"
+      - name: Verify install.sh (POSIX)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh -n install.sh
+          sh install.sh --help >/dev/null
+          sh install.sh --dry-run --runtime go
+          sh install.sh --dry-run --runtime rust
+          if sh install.sh --version 'bad!ver' --dry-run >/dev/null 2>&1; then
+            echo "ERROR: invalid --version was accepted" >&2
+            exit 1
+          fi
+          TMPD="$(mktemp -d)"
+          trap 'kill "${SRV_PID:-}" 2>/dev/null || true; rm -rf "$TMPD"' EXIT
+          mkdir -p "$TMPD/srv/latest/download" "$TMPD/bin" "$TMPD/bin2"
+          OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
+          ARCH="$(uname -m)"
+          case "$ARCH" in
+            x86_64|amd64) ARCH="amd64" ;;
+            aarch64|arm64) ARCH="arm64" ;;
+          esac
+          ASSET="saba-${OS}-${ARCH}"
+          printf '#!/bin/sh\necho "saba mock"\n' > "$TMPD/srv/latest/download/$ASSET"
+          chmod +x "$TMPD/srv/latest/download/$ASSET"
+          python3 - "$TMPD/srv/latest/download" "$ASSET" <<'PY'
+          import hashlib, pathlib, sys
+          d, name = pathlib.Path(sys.argv[1]), sys.argv[2]
+          h = hashlib.sha256((d / name).read_bytes()).hexdigest()
+          (d / "SHA256SUMS").write_text(f"{h}  {name}\n", encoding="utf-8")
+          PY
+          python3 - "$TMPD/srv" "$TMPD/port" <<'PY' &
+          import functools, http.server, pathlib, sys
+          directory, port_file = sys.argv[1], pathlib.Path(sys.argv[2])
+          class QuietHandler(http.server.SimpleHTTPRequestHandler):
+              def log_message(self, format, *args): pass
+          handler = functools.partial(QuietHandler, directory=directory)
+          srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+          port_file.write_text(str(srv.server_address[1]), encoding="utf-8")
+          srv.serve_forever()
+          PY
+          SRV_PID=$!
+          for _ in $(seq 1 50); do
+            if [ -s "$TMPD/port" ]; then break; fi
+            sleep 0.1
+          done
+          PORT="$(cat "$TMPD/port")"
+          BASE_URL="http://127.0.0.1:${PORT}"
+          for _ in $(seq 1 50); do
+            if curl -fsS "${BASE_URL}/latest/download/SHA256SUMS" >/dev/null 2>&1; then break; fi
+            sleep 0.1
+          done
+          SABA_RELEASE_BASE_URL="$BASE_URL" SABA_ALLOW_INSECURE_HTTP=1 \
+            sh install.sh --install-dir "$TMPD/bin" --runtime go --no-modify-path
+          test -x "$TMPD/bin/saba"
+          "$TMPD/bin/saba" | grep -q "saba mock"
+          printf 'not-a-hex  %s\n' "$ASSET" > "$TMPD/srv/latest/download/SHA256SUMS"
+          if BAD_OUT="$(SABA_RELEASE_BASE_URL="$BASE_URL" SABA_ALLOW_INSECURE_HTTP=1 \
+              sh install.sh --install-dir "$TMPD/bin2" --runtime go --no-modify-path 2>&1)"; then
+            echo "ERROR: malformed SHA256SUMS was accepted" >&2
+            printf '%s\n' "$BAD_OUT" >&2
+            exit 1
+          fi
+          printf '%064d  %s\n' 0 "$ASSET" > "$TMPD/srv/latest/download/SHA256SUMS"
+          if BAD_OUT="$(SABA_RELEASE_BASE_URL="$BASE_URL" SABA_ALLOW_INSECURE_HTTP=1 \
+              sh install.sh --install-dir "$TMPD/bin2" --runtime go --no-modify-path 2>&1)"; then
+            echo "ERROR: mismatched SHA-256 was accepted" >&2
+            echo "=== SHA256SUMS ===" >&2
+            cat "$TMPD/srv/latest/download/SHA256SUMS" >&2
+            echo "=== BAD_OUT ===" >&2
+            printf '%s\n' "$BAD_OUT" >&2
+            echo "=== sh -x trace ===" >&2
+            SABA_RELEASE_BASE_URL="$BASE_URL" SABA_ALLOW_INSECURE_HTTP=1 \
+              sh -x install.sh --install-dir "$TMPD/bin2" --runtime go --no-modify-path 2>&1 || true
+            exit 1
+          fi
+          test ! -e "$TMPD/bin2/saba"
+      - name: Verify install.ps1 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tokens = $null; $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path "install.ps1").Path, [ref]$tokens, [ref]$errors) | Out-Null
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.ToString() }
+            exit 1
+          }
+          & ./install.ps1 -Help | Out-Null
+          & ./install.ps1 -DryRun -Runtime go
+          & ./install.ps1 -DryRun -Runtime rust
+          & pwsh -NoProfile -ExecutionPolicy Bypass -File ./install.ps1 -Version 'bad!ver' -DryRun *> $null
+          if ($LASTEXITCODE -eq 0) { throw "invalid -Version was accepted" }
+          $tmp = Join-Path ([IO.Path]::GetTempPath()) ("saba-ci-" + [Guid]::NewGuid().ToString("N"))
+          $dlDir = Join-Path $tmp "srv\latest\download"
+          $srvDir = Join-Path $tmp "srv"
+          $binDir = Join-Path $tmp "bin"
+          $binDir2 = Join-Path $tmp "bin2"
+          New-Item -ItemType Directory -Path $dlDir -Force | Out-Null
+          $mockGo = Join-Path $tmp "mock.go"
+          @'
+          package main
+          import "fmt"
+          func main() { fmt.Println("saba mock") }
+          '@ | Set-Content -Path $mockGo -Encoding UTF8
+          $asset = "saba-windows-amd64.exe"
+          $assetPath = Join-Path $dlDir $asset
+          go build -o $assetPath $mockGo
+          $hash = (Get-FileHash -LiteralPath $assetPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Path (Join-Path $dlDir "SHA256SUMS") -Value "$hash  $asset" -Encoding ASCII
+          $proc = Start-Process -FilePath "python" -ArgumentList "-m", "http.server", "18952", "--bind", "127.0.0.1", "--directory", $srvDir -PassThru -NoNewWindow
+          try {
+            $ready = $false
+            for ($i = 0; $i -lt 50; $i++) {
+              try {
+                Invoke-WebRequest -Uri "http://127.0.0.1:18952/latest/download/SHA256SUMS" -UseBasicParsing -TimeoutSec 2 | Out-Null
+                $ready = $true
+                break
+              } catch {
+                Start-Sleep -Milliseconds 100
+              }
+            }
+            if (-not $ready) { throw "mock HTTP server did not become ready" }
+            $env:SABA_RELEASE_BASE_URL = "http://127.0.0.1:18952"
+            $env:SABA_ALLOW_INSECURE_HTTP = "1"
+            & ./install.ps1 -InstallDir $binDir -Runtime go -NoModifyPath
+            if (-not (Test-Path (Join-Path $binDir "saba.exe"))) { throw "saba.exe not installed" }
+            $out = & (Join-Path $binDir "saba.exe") --version
+            if ($out -notmatch "saba mock") { throw "unexpected mock output: $out" }
+            $zeroHash = "0" * 64
+            Set-Content -Path (Join-Path $dlDir "SHA256SUMS") -Value "$zeroHash  $asset" -Encoding ASCII
+            & pwsh -NoProfile -ExecutionPolicy Bypass -File ./install.ps1 -InstallDir $binDir2 -Runtime go -NoModifyPath *> $null
+            if ($LASTEXITCODE -eq 0) { throw "mismatched SHA-256 was accepted" }
+            $global:LASTEXITCODE = 0
+          } finally {
+            Remove-Item Env:SABA_RELEASE_BASE_URL -ErrorAction SilentlyContinue
+            Remove-Item Env:SABA_ALLOW_INSECURE_HTTP -ErrorAction SilentlyContinue
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+          }
+      - name: Validate Homebrew and Scoop manifests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, pathlib, subprocess, sys, tempfile
+
+          assets = [
+              "saba-darwin-arm64", "saba-linux-amd64",
+              "saba-linux-arm64", "saba-windows-amd64.exe",
+              "saba-rust-darwin-arm64", "saba-rust-linux-amd64",
+              "saba-rust-linux-arm64", "saba-rust-windows-amd64.exe",
+          ]
+          with tempfile.TemporaryDirectory() as tmp:
+              t = pathlib.Path(tmp)
+              sums = t / "SHA256SUMS"
+              sums.write_text("".join(f"{str(i+1)*64}  {a}\n" for i, a in enumerate(assets)), encoding="utf-8")
+              out = t / "manifests"
+              subprocess.run(
+                  [sys.executable, "scripts/generate_package_manifests.py", "--version", "9.9.9", "--checksums", str(sums), "--out", str(out)],
+                  check=True,
+              )
+              for name in ("saba.json", "saba-rust.json"):
+                  data = json.loads((out / name).read_text(encoding="utf-8"))
+                  assert data["version"] == "9.9.9", name
+                  for k in ("architecture", "bin"):
+                      assert k in data, f"{name}: missing {k}"
+              if subprocess.run(["sh", "-c", "command -v ruby >/dev/null 2>&1"]).returncode == 0:
+                  for name in ("saba.rb", "saba-rust.rb"):
+                      subprocess.run(["ruby", "-c", str(out / name)], check=True)
+              print("package manifests validated OK")
+          PY
+      - name: Test Go self-update on runner OS
+        working-directory: runtimes/go
+        run: go test -v -run TestSelfUpdate ./...
