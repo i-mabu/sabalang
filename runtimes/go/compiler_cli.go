@@ -359,6 +359,8 @@ func runCompilerCLI(args []string) (int, bool) {
 		return cliReference(args[1:]), true
 	case "import-store":
 		return cliImportStore(args[1:]), true
+	case "self-update":
+		return cliSelfUpdate(args[1:]), true
 	}
 	// 💡 パスらしくない裸の単語は、打ち間違いとして案内する
 	// 💡 （IRファイルの従来形式は拡張子やパス区切りを含む）
@@ -368,7 +370,7 @@ func runCompilerCLI(args []string) (int, bool) {
 			"check", "compile", "recompile", "new", "test",
 			"doctor", "sync", "import-store", "reference",
 			"format", "lsp", "run", "voice-sidecar",
-			"migrate-store"}}
+			"migrate-store", "self-update"}}
 		suggestion, _ := compilerCall(func() interface{} {
 			return fn_errors_suggestion_suffix(
 				nil, []interface{}{args[0], candidates}, nil)
@@ -377,7 +379,8 @@ func runCompilerCLI(args []string) (int, bool) {
 			"知らないコマンド %s です。%s"+
 				"使えるコマンドは check、compile、recompile、new、"+
 				"test、doctor、sync、import-store、reference、"+
-				"format、lsp、run、voice-sidecar、migrate-store です。"+
+				"format、lsp、run、voice-sidecar、migrate-store、"+
+				"self-update です。"+
 				"saba --help で使い方を見られます。\n",
 			args[0], pyStr(suggestion))
 		return 2, true
@@ -430,6 +433,9 @@ func printCompilerHelp() {
 	fmt.Println("  import-store <file.saba> --from <移行元>")
 	fmt.Println("                               " +
 		"既存JSON / CSV / SQLiteからstoreへ取り込む")
+	fmt.Println("  self-update [--check] [--version <vX.Y.Z>] [--runtime go|rust]")
+	fmt.Println("                               " +
+		"新しいリリースを確認・検証して更新する")
 	fmt.Println("  run <file.saba> --watch       " +
 		"実接続中にソースの変更を読み直す")
 	fmt.Println("  --version                    版番号を表示する")

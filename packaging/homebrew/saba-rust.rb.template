@@ -1,0 +1,40 @@
+# 📌 SabaLang（Rust単体バイナリ版）Homebrew Formula テンプレート
+# 💡 リリース時に scripts/generate_package_manifests.py がプレースホルダーを埋める
+class SabaRust < Formula
+  desc "Beginner-friendly language for Discord bots (Rust standalone binary)"
+  homepage "https://sabalang.vercel.app"
+  version "{{VERSION}}"
+  license "MIT"
+
+  on_macos do
+    on_arm do
+      url "https://github.com/sabalang/sabalang/releases/download/v#{version}/saba-rust-darwin-arm64"
+      sha256 "{{SHA256_RUST_DARWIN_ARM64}}"
+    end
+  end
+
+  on_linux do
+    on_arm do
+      url "https://github.com/sabalang/sabalang/releases/download/v#{version}/saba-rust-linux-arm64"
+      sha256 "{{SHA256_RUST_LINUX_ARM64}}"
+    end
+
+    on_intel do
+      url "https://github.com/sabalang/sabalang/releases/download/v#{version}/saba-rust-linux-amd64"
+      sha256 "{{SHA256_RUST_LINUX_AMD64}}"
+    end
+  end
+
+  # 💡 saba（Go版）とは同じコマンド名 saba を使うため同時導入不可
+  conflicts_with "saba", because: "both install a `saba` binary"
+
+  def install
+    asset = Hardware::CPU.arm? ? "arm64" : "amd64"
+    os = OS.mac? ? "darwin" : "linux"
+    bin.install "saba-rust-#{os}-#{asset}" => "saba"
+  end
+
+  test do
+    assert_match version.to_s, shell_output("#{bin}/saba --version")
+  end
+end

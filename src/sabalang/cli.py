@@ -22,7 +22,7 @@ TARGETS = ("python", "node", "typescript", "go", "csharp", "java",
 SUBCOMMANDS = (
     "check", "compile", "recompile", "new", "test", "doctor",
     "sync", "import-store", "reference", "format", "lsp", "run",
-    "voice-sidecar",
+    "voice-sidecar", "self-update",
 )
 
 
@@ -680,6 +680,17 @@ def _cmd_format(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_self_update(args: argparse.Namespace) -> int:
+    from .self_update import run_self_update
+
+    # 💡 Python版は更新確認と導入形態ごとの更新コマンド案内に留める
+    return run_self_update(
+        check_only=args.check,
+        target_version=args.version,
+        runtime=args.runtime,
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="saba",
@@ -814,6 +825,20 @@ def build_parser() -> argparse.ArgumentParser:
         "--port", type=int, default=None,
         help="待ち受けポート（既定: 環境変数 "
              "SABA_VOICE_SIDECAR_PORT か 8791）")
+
+    self_update = sub.add_parser(
+        "self-update",
+        help="新しいリリースを確認し、更新方法を案内する"
+             "（自動上書きしない）")
+    self_update.add_argument(
+        "--check", action="store_true",
+        help="更新の有無だけを確認する")
+    self_update.add_argument(
+        "--version", default=None,
+        help="確認対象のリリース版（例: vX.Y.Z）")
+    self_update.add_argument(
+        "--runtime", choices=["go", "rust"], default=None,
+        help="単体バイナリ向けの実行系指定（Python版では注記のみ）")
 
     run = sub.add_parser("run", help="Botを実行する")
     run.add_argument("file", help=".saba ファイル")
@@ -951,6 +976,8 @@ def main(argv: list[str] | None = None) -> int:
 
             return run_sidecar_from_env(
                 host=args.host, port=args.port)
+        if args.subcommand == "self-update":
+            return _cmd_self_update(args)
         if args.subcommand == "run":
             return _cmd_run(args)
     except SabaError as exc:

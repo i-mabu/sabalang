@@ -964,6 +964,7 @@ include!("cli_sidecar_engines.rs");
 include!("cli_sidecar_voice.rs");
 include!("cli_sidecar_voice_manager.rs");
 include!("cli_sidecar.rs");
+include!("cli_self_update.rs");
 
 // 📌 test サブコマンド
 // 💡 Python版 ops.py run_tests と同じく、ready・message・
@@ -3450,6 +3451,8 @@ fn print_help() {
     println!("                               音声サイドカーを起動する");
     println!("  migrate-store <store.db> --out <store.json> [--force]");
     println!("                               SQLite storeをJSONへ移行する");
+    println!("  self-update [--check] [--version <vX.Y.Z>] [--runtime go|rust]");
+    println!("                               新しいリリースを確認・検証して更新する");
     println!("  --version                    版番号を表示する");
     println!();
     println!("実接続では環境変数DISCORD_TOKENにBotトークンを");
@@ -3491,6 +3494,7 @@ fn main() {
         "migrate-store" => cli_migrate_store(&args[1..]),
         "reference" => cli_reference(&args[1..]),
         "import-store" => cli_import_store(&args[1..]),
+        "self-update" => cli_self_update(&args[1..]),
         other => {
             // 💡 パスらしくない裸の単語は打ち間違いとして案内する
             if !other.contains(['/', '\\', '.'])
@@ -3500,7 +3504,7 @@ fn main() {
                     "知らないコマンド {} です。{}使えるコマンドは \
                      check、compile、recompile、new、test、doctor、\
                      sync、import-store、reference、format、lsp、run、\
-                     voice-sidecar、migrate-store です。\
+                     voice-sidecar、migrate-store、self-update です。\
                      saba --help で使い方を見られます。",
                     other,
                     suggestion_suffix(
@@ -3509,7 +3513,7 @@ fn main() {
                             "check", "compile", "recompile", "new",
                             "test", "doctor", "sync", "import-store",
                             "reference", "format", "lsp", "run",
-                            "voice-sidecar", "migrate-store"
+                            "voice-sidecar", "migrate-store", "self-update"
                         ]
                     )
                 );

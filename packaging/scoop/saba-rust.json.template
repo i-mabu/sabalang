@@ -1,0 +1,26 @@
+{
+  "version": "{{VERSION}}",
+  "description": "SabaLang: a beginner-friendly language for Discord bots inside a safety mechanism (Rust standalone binary)",
+  "homepage": "https://sabalang.vercel.app",
+  "license": "MIT",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/sabalang/sabalang/releases/download/v{{VERSION}}/saba-rust-windows-amd64.exe#/saba.exe",
+      "hash": "{{SHA256_RUST_WINDOWS_AMD64}}"
+    }
+  },
+  "bin": "saba.exe",
+  "checkver": {
+    "github": "https://github.com/sabalang/sabalang"
+  },
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/sabalang/sabalang/releases/download/v$version/saba-rust-windows-amd64.exe#/saba.exe",
+        "hash": {
+          "url": "$baseurl/SHA256SUMS"
+        }
+      }
+    }
+  }
+}

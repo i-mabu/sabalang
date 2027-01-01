@@ -141,6 +141,10 @@ _CLI = (
      "音声サイドカーを起動します（localhost限定）。"
      "各言語の実行系は音声操作をここへ委譲します。",
      "saba voice-sidecar"),
+    ("self-update",
+     "新しいリリースを確認し、更新します（--check で確認のみ）。"
+     "Python版では更新コマンドを案内します。",
+     "saba self-update --check"),
 )
 
 
