@@ -22,7 +22,7 @@ func TestReferenceCLI(t *testing.T) {
 	}
 	for _, want := range []string{
 		"分類（--kind で絞れます）:\n  CLI: 13 件\n",
-		"  組み込み: 220 件\n",
+		"  組み込み: 221 件\n",
 		"例: saba reference reply / saba reference --kind 組み込み\n",
 	} {
 		if !strings.Contains(stdout.String(), want) {
