@@ -321,7 +321,7 @@ func (vm *VM) liveHTTP(method, rawURL string,
 			"httpのmax_bytesは1024〜1048576で指定してください。")
 	}
 	headers := http.Header{}
-	headers.Set("User-Agent", "SabaLang/0.39.1")
+	headers.Set("User-Agent", "SabaLang/0.39.2")
 	headers.Set("Accept", "application/json, text/plain, */*")
 	forbidden := map[string]bool{
 		"host": true, "content-length": true, "connection": true,

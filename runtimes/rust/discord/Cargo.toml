@@ -3,7 +3,7 @@
 # 💡 TLS/WebSocketが要る実接続だけをこのCargoプロジェクトへ分ける
 [package]
 name = "saba-vm-rust-discord"
-version = "0.39.1"
+version = "0.39.2"
 edition = "2021"
 license = "MIT"
 publish = false

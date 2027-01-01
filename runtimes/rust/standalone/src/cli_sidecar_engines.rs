@@ -7,7 +7,7 @@ const TTS_MAX_AUDIO_BYTES: usize = 20 * 1024 * 1024;
 const TTS_TIMEOUT_SECONDS: u64 = 120;
 const STT_MAX_TEXT_BYTES: usize = 1024 * 1024;
 const STT_MAX_AUDIO_BYTES: u64 = 25_000_000;
-const ENGINE_USER_AGENT: &str = "SabaLang/0.39.1";
+const ENGINE_USER_AGENT: &str = "SabaLang/0.39.2";
 
 // 💡 環境変数を読む（無ければ空）
 fn sidecar_env(
