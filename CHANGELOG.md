@@ -2,6 +2,53 @@
 
 ## [Unreleased]
 
+## [0.39.3] - 2027-01-01
+
+- 🔊 Rust 単体版音声サイドカーの録音パイプラインを話者別独立 Ogg/Opus
+  デコーダ（`SpeakerDecoder`・上限 32 話者・話者ごとの `serial` /
+  `sequence` / `granule` と開始オフセット）へ分離し、終了時に全話者の
+  PCM を飽和加算で単一 WAV へ合成する構成へ刷新した（単一話者・0 話者の
+  既存互換維持、一時 `.pcm` ファイルは `finish` / `abort` / `Drop` で
+  破棄）。複数話者が同時に発話しても Ogg ストリームが破損しなくなり、
+  2 話者同時発話の単体テストを追加した（R-01）
+
+- 🛑 `SIGTERM` / `SIGINT` 受信時に `backend.stop()` で全ギルド退出および
+  Gateway 切断を行ってから終了コード `0` で停止するグレースフル終了を
+  実装した（R-02）
+
+- 🔁 起動時の `verify_token` に指数バックオフ付き有限リトライ
+  （最大 4 回、恒久的な HTTP 400/401/403/404 は即時失敗）を追加し、
+  失敗時や Gateway 致命的エラー時は `/v1/voice/health` を
+  `status: "error"` へ更新して終了コード `1` で終了するようにした（R-03）
+
+- 🔐 `SABA_VOICE_SIDECAR_TOKEN_PREVIOUS` による新旧デュアルトークンの
+  定数時間比較（長さ差分を含む非短絡比較）を追加し、無停止での
+  サイドカー認証トークンローテーションに対応した（R-04）
+
+- 📈 `/v1/voice/health` の応答を拡張し、既存の `ok` / `name` / `status`
+  を維持したまま `version` / `uptime_sec` / `gateway_connected` /
+  `active_guilds` / `dave_required_guilds` / `ffmpeg_available` /
+  `last_error` / `rss_bytes`（Linux の `/proc/self/status` `VmRSS`）を
+  返すようにした（R-05）
+
+- 🛡️ HTTP サーバに同時接続上限（64 接続、超過時は HTTP `503` JSON）と
+  書き込みタイムアウト（30 秒）を追加し、非対応の `Transfer-Encoding`
+  には HTTP `411`、不正な `Content-Length` には HTTP `400` を明示的に
+  返すようにした（R-06）
+
+- ⏱️ 録音 `finish` / `abort` の `ffmpeg` 終了待ちにタイムアウト
+  （5 秒 poll → `SIGKILL` → 2 秒回収）を導入し、停止した子プロセスで
+  ハングしないようにした（R-07）
+
+- 🔒 `TextToSpeech` の `list_speakers` / `request_bytes` に
+  `EngineResolver` ベースの URL・IP 検証（`metadata.google.internal` /
+  `metadata` / `169.254.169.254` / `100.100.100.200` / `fd00:ec2::254` /
+  link-local / unspecified / multicast 遮断、loopback 許可）を適用した
+  （R-08）
+
+- 🔢 全実行系・package metadata・lockfile・Go 埋め込み再コンパイルテンプレートを
+  `0.39.2` → `0.39.3`（patch）に同期した
+
 ## [0.39.2] - 2027-01-01
 
 - ⚡ `src/sabalang/store.py` のトップレベル `import asyncio` と

@@ -454,9 +454,29 @@ impl SidecarEvents {
 }
 
 // 📌 バックエンドの境界（テストで差し替える）
+// 💡 同時HTTP接続上限と起動時トークン確認のリトライ設定
+const SIDECAR_MAX_CONNECTIONS: usize = 64;
+const SIDECAR_VERIFY_TOKEN_MAX_ATTEMPTS: usize = 4;
+const SIDECAR_VERIFY_TOKEN_BASE_DELAY_SECS: u64 = 1;
+
+// 💡 /v1/voice/health の追加観測情報
+#[derive(Clone, Default)]
+struct SidecarHealthSnapshot {
+    gateway_connected: bool,
+    active_guilds: usize,
+    dave_required_guilds: usize,
+    last_error: String,
+    failed: bool,
+}
+
+// 📌 バックエンドの境界（テストで差し替える）
 trait SidecarBackend: Send + Sync {
     // 💡 Discordへ接続できているか
     fn ready(&self) -> bool;
+    // 💡 ヘルスチェック用の拡張状態（既定は最小構成）
+    fn health_snapshot(&self) -> SidecarHealthSnapshot {
+        SidecarHealthSnapshot::default()
+    }
     // 💡 要求を実行する
     fn execute(&self, request: &SidecarRequest)
         -> Result<JVal, String>;
@@ -468,6 +488,9 @@ trait SidecarBackend: Send + Sync {
 struct DiscordSidecarBackend {
     rest: std::sync::Mutex<Rest>,
     ready_flag: Arc<AtomicBool>,
+    failed_flag: Arc<AtomicBool>,
+    shutdown_flag: Arc<AtomicBool>,
+    last_error: std::sync::Mutex<String>,
     environ: HashMap<String, String>,
     audio_base: PathBuf,
     gateway: Arc<SidecarGateway>,
@@ -482,6 +505,54 @@ struct DiscordSidecarBackend {
         std::sync::Mutex<Option<std::sync::Weak<DiscordSidecarBackend>>>,
 }
 
+// 💡 verify_token の恒久エラー（認証失敗などリトライしても復旧しない）判定
+fn is_permanent_token_error(error: &str) -> bool {
+    [
+        "Discord APIエラー（GET 400）",
+        "Discord APIエラー（GET 401）",
+        "Discord APIエラー（GET 403）",
+        "Discord APIエラー（GET 404）",
+    ]
+    .iter()
+    .any(|marker| error.contains(marker))
+}
+
+// 💡 起動時 verify_token を指数バックオフ付きで有限回試す
+fn verify_token_with_retry<F, S>(
+    max_attempts: usize,
+    base_delay: std::time::Duration,
+    shutdown: &AtomicBool,
+    mut check: F,
+    mut sleep_fn: S,
+) -> Result<String, String>
+where
+    F: FnMut() -> Result<String, String>,
+    S: FnMut(std::time::Duration),
+{
+    let attempts = max_attempts.max(1);
+    let mut last_error = String::new();
+    for attempt in 0..attempts {
+        if shutdown.load(Ordering::SeqCst) {
+            return Err("停止要求により接続確認を中断しました。".to_string());
+        }
+        match check() {
+            Ok(app_id) => return Ok(app_id),
+            Err(error) => {
+                last_error = error;
+                if is_permanent_token_error(&last_error)
+                    || attempt + 1 >= attempts
+                {
+                    return Err(last_error);
+                }
+                let factor = 1u32.checked_shl(attempt as u32).unwrap_or(u32::MAX);
+                let delay = base_delay.saturating_mul(factor);
+                sleep_fn(delay);
+            }
+        }
+    }
+    Err(last_error)
+}
+
 impl DiscordSidecarBackend {
     // 💡 自己参照を取り出す（後片付けスレッド用）
     fn self_weak(
@@ -494,22 +565,47 @@ impl DiscordSidecarBackend {
     // 💡 始める。readyはGatewayのREADY受信で立つ（Python版と同じ）
     fn start(&self) {
         let rest = self.rest.lock().unwrap().clone_client();
-        match verify_token(&rest) {
+        let result = verify_token_with_retry(
+            SIDECAR_VERIFY_TOKEN_MAX_ATTEMPTS,
+            std::time::Duration::from_secs(SIDECAR_VERIFY_TOKEN_BASE_DELAY_SECS),
+            &self.shutdown_flag,
+            || verify_token(&rest),
+            |delay| {
+                let deadline = Instant::now() + delay;
+                while Instant::now() < deadline
+                    && !self.shutdown_flag.load(Ordering::SeqCst)
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            },
+        );
+        match result {
             Ok(_) => {
                 self.gateway.run();
+                let fatal = self.gateway.fatal_error();
+                if !fatal.is_empty() && !self.shutdown_flag.load(Ordering::SeqCst) {
+                    *self.last_error.lock().unwrap() = fatal;
+                    self.ready_flag.store(false, Ordering::SeqCst);
+                    self.failed_flag.store(true, Ordering::SeqCst);
+                }
             }
             Err(error) => {
-                eprintln!(
-                    "音声サイドカーのDiscord接続に失敗しました: {}",
-                    error
-                );
-                self.ready_flag.store(false, Ordering::SeqCst);
+                if !self.shutdown_flag.load(Ordering::SeqCst) {
+                    eprintln!(
+                        "音声サイドカーのDiscord接続に失敗しました: {}",
+                        error
+                    );
+                    *self.last_error.lock().unwrap() = error;
+                    self.ready_flag.store(false, Ordering::SeqCst);
+                    self.failed_flag.store(true, Ordering::SeqCst);
+                }
             }
         }
     }
 
     // 💡 終了する（全ギルド退出＋Gateway切断）
     fn stop(&self) {
+        self.shutdown_flag.store(true, Ordering::SeqCst);
         self.ready_flag.store(false, Ordering::SeqCst);
         let guild_ids: Vec<String> = self
             .voice_states
@@ -602,6 +698,36 @@ impl DiscordSidecarBackend {
 impl SidecarBackend for DiscordSidecarBackend {
     fn ready(&self) -> bool {
         self.ready_flag.load(Ordering::SeqCst)
+    }
+
+    fn health_snapshot(&self) -> SidecarHealthSnapshot {
+        let mut active_guilds = 0usize;
+        let mut dave_required_guilds = 0usize;
+        let states: Vec<Arc<GuildVoiceState>> = self
+            .voice_states
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+        for state in states {
+            let conn = state.inner.lock().unwrap().conn.clone();
+            if let Some(conn) = conn {
+                if conn.is_connected() {
+                    active_guilds += 1;
+                    if conn.dave_required() {
+                        dave_required_guilds += 1;
+                    }
+                }
+            }
+        }
+        SidecarHealthSnapshot {
+            gateway_connected: self.gateway.is_connected(),
+            active_guilds,
+            dave_required_guilds,
+            last_error: self.last_error.lock().unwrap().clone(),
+            failed: self.failed_flag.load(Ordering::SeqCst),
+        }
     }
 
     fn execute(
@@ -1013,27 +1139,60 @@ fn resolve_sidecar_path(
 // 📌 HTTPサービス
 struct SidecarService {
     token: String,
+    previous_token: String,
     backend: std::sync::Arc<dyn SidecarBackend>,
     events: std::sync::Arc<SidecarEvents>,
     recording_enabled: bool,
     allowed_guilds: std::collections::HashSet<String>,
     execute_timeout: std::time::Duration,
+    started_at: Instant,
+}
+
+// 🔐 Bearerトークンの定数時間比較
+fn constant_time_bearer_eq(header: &str, token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    let expected = format!("Bearer {}", token);
+    let max_len = header.len().max(expected.len());
+    let hb = header.as_bytes();
+    let eb = expected.as_bytes();
+    let mut diff: u8 = if header.len() == expected.len() { 0 } else { 1 };
+    for idx in 0..max_len {
+        let left = *hb.get(idx).unwrap_or(&0);
+        let right = *eb.get(idx).unwrap_or(&0);
+        diff |= left ^ right;
+    }
+    diff == 0
+}
+
+// 💡 現プロセスの常駐メモリ（Linuxの/proc/self/statusから取得）
+fn process_rss_bytes() -> Option<i64> {
+    #[cfg(target_os = "linux")]
+    {
+        let text = fs::read_to_string("/proc/self/status").ok()?;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                let kb: i64 = rest.split_whitespace().next()?.parse().ok()?;
+                return Some(kb.saturating_mul(1024));
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 impl SidecarService {
-    // 💡 認証（定数時間比較）
+    // 💡 認証（新旧デュアルトークンの定数時間比較）
     fn authorized(&self, header: &str) -> bool {
-        let expected = format!("Bearer {}", self.token);
-        if header.len() != expected.len() {
-            return false;
+        let mut ok = constant_time_bearer_eq(header, &self.token);
+        if !self.previous_token.is_empty() {
+            ok |= constant_time_bearer_eq(header, &self.previous_token);
         }
-        let mut diff = 0u8;
-        for (left, right) in
-            header.bytes().zip(expected.bytes())
-        {
-            diff |= left ^ right;
-        }
-        diff == 0
+        ok
     }
 
     // 💡 1要求を処理して (状態, 本文) を返す
@@ -1077,21 +1236,56 @@ impl SidecarService {
             );
         }
         match (method, route) {
-            ("GET", "/v1/voice/health") => (
-                200,
-                JVal::obj(vec![
-                    ("ok", JVal::Bool(true)),
-                    ("name", JVal::text("health")),
-                    (
-                        "status",
-                        JVal::text(if self.backend.ready() {
-                            "ready"
-                        } else {
-                            "starting"
-                        }),
-                    ),
-                ]),
-            ),
+            ("GET", "/v1/voice/health") => {
+                let snapshot = self.backend.health_snapshot();
+                let status = if snapshot.failed {
+                    "error"
+                } else if self.backend.ready() {
+                    "ready"
+                } else {
+                    "starting"
+                };
+                let last_error = if snapshot.last_error.is_empty() {
+                    JVal::Null
+                } else {
+                    JVal::Str(snapshot.last_error)
+                };
+                let rss = match process_rss_bytes() {
+                    Some(bytes) => JVal::int(bytes),
+                    None => JVal::Null,
+                };
+                (
+                    200,
+                    JVal::obj(vec![
+                        ("ok", JVal::Bool(true)),
+                        ("name", JVal::text("health")),
+                        ("status", JVal::text(status)),
+                        ("version", JVal::text(SABA_VERSION)),
+                        (
+                            "uptime_sec",
+                            JVal::int(self.started_at.elapsed().as_secs() as i64),
+                        ),
+                        (
+                            "gateway_connected",
+                            JVal::Bool(snapshot.gateway_connected),
+                        ),
+                        (
+                            "active_guilds",
+                            JVal::int(snapshot.active_guilds as i64),
+                        ),
+                        (
+                            "dave_required_guilds",
+                            JVal::int(snapshot.dave_required_guilds as i64),
+                        ),
+                        (
+                            "ffmpeg_available",
+                            JVal::Bool(require_ffmpeg().is_ok()),
+                        ),
+                        ("last_error", last_error),
+                        ("rss_bytes", rss),
+                    ]),
+                )
+            }
             ("GET", "/v1/voice/events") => {
                 let mut since = 0i64;
                 let mut wait_seconds = 0.0f64;
@@ -1318,6 +1512,177 @@ fn query_unescape(text: &str) -> String {
 }
 
 // 📌 `saba voice-sidecar`
+// 💡 SIGTERM/SIGINT 受信フラグ（async-signal-safeな整数storeのみ）
+#[cfg(unix)]
+static SIDECAR_SHUTDOWN_SIGNAL: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(0);
+
+#[cfg(unix)]
+extern "C" fn sidecar_signal_handler(sig: i32) {
+    SIDECAR_SHUTDOWN_SIGNAL.store(sig, Ordering::SeqCst);
+}
+
+#[cfg(unix)]
+extern "C" {
+    fn signal(signum: i32, handler: usize) -> usize;
+}
+
+#[cfg(unix)]
+fn install_sidecar_signal_handlers() {
+    SIDECAR_SHUTDOWN_SIGNAL.store(0, Ordering::SeqCst);
+    const SIGINT: i32 = 2;
+    const SIGTERM: i32 = 15;
+    unsafe {
+        signal(SIGINT, sidecar_signal_handler as *const () as usize);
+        signal(SIGTERM, sidecar_signal_handler as *const () as usize);
+    }
+}
+
+#[cfg(not(unix))]
+fn install_sidecar_signal_handlers() {}
+
+fn sidecar_shutdown_signal() -> i32 {
+    #[cfg(unix)]
+    {
+        SIDECAR_SHUTDOWN_SIGNAL.load(Ordering::SeqCst)
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
+// 💡 同時接続スロットを原子的に確保し、上限超過なら拒否する
+struct SidecarConnectionGuard {
+    active: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Drop for SidecarConnectionGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn try_acquire_sidecar_connection(
+    active: &Arc<std::sync::atomic::AtomicUsize>,
+    limit: usize,
+) -> Option<SidecarConnectionGuard> {
+    loop {
+        let current = active.load(Ordering::SeqCst);
+        if current >= limit {
+            return None;
+        }
+        if active
+            .compare_exchange(
+                current,
+                current + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+        {
+            return Some(SidecarConnectionGuard {
+                active: active.clone(),
+            });
+        }
+    }
+}
+
+// 💡 JSONエラー応答を書き込む
+fn write_sidecar_json_response(
+    stream: &mut std::net::TcpStream,
+    status: u16,
+    payload: &JVal,
+) {
+    use io::Write;
+    let text = payload.to_canonical_py_text();
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        411 => "Length Required",
+        413 => "Payload Too Large",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "Error",
+    };
+    let _ = stream.write_all(
+        format!(
+            "HTTP/1.1 {} {}\r\n\
+             Content-Type: application/json; charset=utf-8\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+            status,
+            reason,
+            text.len(),
+            text
+        )
+        .as_bytes(),
+    );
+}
+
+// 💡 接続上限・停止フラグ・起動失敗フラグ付き accept ループ
+fn run_sidecar_accept_loop<F>(
+    listener: std::net::TcpListener,
+    service: Arc<SidecarService>,
+    failed_flag: Arc<AtomicBool>,
+    max_connections: usize,
+    mut should_shutdown: F,
+) -> i32
+where
+    F: FnMut() -> bool,
+{
+    if let Err(error) = listener.set_nonblocking(true) {
+        eprintln!("エラー: {}", error);
+        return 1;
+    }
+    let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    loop {
+        if should_shutdown() {
+            return 0;
+        }
+        if failed_flag.load(Ordering::SeqCst) {
+            return 1;
+        }
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                let guard =
+                    match try_acquire_sidecar_connection(&active, max_connections) {
+                        Some(guard) => guard,
+                        None => {
+                            let _ = stream.set_write_timeout(Some(
+                                std::time::Duration::from_secs(5),
+                            ));
+                            write_sidecar_json_response(
+                                &mut stream,
+                                503,
+                                &error_body(
+                                    "音声サイドカーの同時接続数が上限に達しています。",
+                                ),
+                            );
+                            continue;
+                        }
+                    };
+                let service = service.clone();
+                std::thread::spawn(move || {
+                    let _guard = guard;
+                    serve_sidecar_connection(stream, &service);
+                });
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(_) => {
+                return 1;
+            }
+        }
+    }
+}
+
 fn cli_voice_sidecar(args: &[String]) -> i32 {
     let mut host_arg = String::new();
     let mut port_arg = String::new();
@@ -1355,6 +1720,9 @@ fn cli_voice_sidecar(args: &[String]) -> i32 {
         );
         return 1;
     }
+    let previous_token = sidecar_env(&environ, "SABA_VOICE_SIDECAR_TOKEN_PREVIOUS")
+        .trim()
+        .to_string();
     let host = if !host_arg.is_empty() {
         host_arg
     } else {
@@ -1435,6 +1803,8 @@ fn cli_voice_sidecar(args: &[String]) -> i32 {
     };
     let events = std::sync::Arc::new(SidecarEvents::new());
     let ready_flag = Arc::new(AtomicBool::new(false));
+    let failed_flag = Arc::new(AtomicBool::new(false));
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
     let gateway = Arc::new(SidecarGateway::new(
         discord_token.trim().to_string(),
         Rest::new(discord_token.trim().to_string()),
@@ -1445,6 +1815,9 @@ fn cli_voice_sidecar(args: &[String]) -> i32 {
             discord_token.trim().to_string(),
         )),
         ready_flag,
+        failed_flag: failed_flag.clone(),
+        shutdown_flag,
+        last_error: std::sync::Mutex::new(String::new()),
         environ,
         audio_base,
         gateway,
@@ -1461,14 +1834,16 @@ fn cli_voice_sidecar(args: &[String]) -> i32 {
     }
     let service = std::sync::Arc::new(SidecarService {
         token,
+        previous_token,
         backend: backend
-            as std::sync::Arc<dyn SidecarBackend>,
+            .clone() as std::sync::Arc<dyn SidecarBackend>,
         events,
         recording_enabled,
         allowed_guilds,
         execute_timeout: std::time::Duration::from_secs(
             SIDECAR_EXECUTE_TIMEOUT,
         ),
+        started_at: Instant::now(),
     });
     let bind_host = if host == "localhost" {
         "127.0.0.1"
@@ -1490,23 +1865,29 @@ fn cli_voice_sidecar(args: &[String]) -> i32 {
             return 1;
         }
     };
+    install_sidecar_signal_handlers();
     println!(
         "音声サイドカーを http://{}:{} で待ち受けます\
          （localhost限定）。",
         host, port
     );
-    for stream in listener.incoming() {
-        match stream {
-            Ok(stream) => {
-                let service = service.clone();
-                std::thread::spawn(move || {
-                    serve_sidecar_connection(stream, &service);
-                });
-            }
-            Err(_) => break,
-        }
+    let exit_code = run_sidecar_accept_loop(
+        listener,
+        service,
+        failed_flag,
+        SIDECAR_MAX_CONNECTIONS,
+        || sidecar_shutdown_signal() != 0,
+    );
+    let sig = sidecar_shutdown_signal();
+    if sig != 0 {
+        println!(
+            "終了シグナル（{}）を受け取ったため、音声サイドカーを\
+             停止します。",
+            sig
+        );
     }
-    0
+    backend.stop();
+    exit_code
 }
 
 // 💡 1接続を処理する（要求1件で閉じる）
@@ -1514,8 +1895,11 @@ fn serve_sidecar_connection(
     mut stream: std::net::TcpStream,
     service: &SidecarService,
 ) {
-    use io::{Read, Write};
+    use io::Read;
     let _ = stream.set_read_timeout(Some(
+        std::time::Duration::from_secs(30),
+    ));
+    let _ = stream.set_write_timeout(Some(
         std::time::Duration::from_secs(30),
     ));
     let mut raw: Vec<u8> = Vec::new();
@@ -1544,6 +1928,8 @@ fn serve_sidecar_connection(
     let target = parts.next().unwrap_or_default().to_string();
     let mut authorization = String::new();
     let mut content_length = 0usize;
+    let mut content_length_invalid = false;
+    let mut has_transfer_encoding = false;
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
             let name = name.trim().to_lowercase();
@@ -1551,23 +1937,42 @@ fn serve_sidecar_connection(
             if name == "authorization" {
                 authorization = value;
             } else if name == "content-length" {
-                content_length = value.parse().unwrap_or(0);
+                match value.parse::<usize>() {
+                    Ok(parsed) => content_length = parsed,
+                    Err(_) => content_length_invalid = true,
+                }
+            } else if name == "transfer-encoding" {
+                let lowered = value.to_lowercase();
+                if !lowered.is_empty() && lowered != "identity" {
+                    has_transfer_encoding = true;
+                }
             }
         }
     }
+    if has_transfer_encoding {
+        write_sidecar_json_response(
+            &mut stream,
+            411,
+            &error_body(
+                "Transfer-Encoding: chunked には対応していません。\
+                 Content-Length を指定してください。",
+            ),
+        );
+        return;
+    }
+    if content_length_invalid {
+        write_sidecar_json_response(
+            &mut stream,
+            400,
+            &error_body("Content-Length の書き方が正しくありません。"),
+        );
+        return;
+    }
     if content_length > SIDECAR_MAX_BODY {
-        // 💡 数値は正準表記（1.0は1、指数はJSと同じ形）
-        let body = error_body("音声サイドカーへの要求が大きすぎます。")
-            .to_canonical_py_text();
-        let _ = stream.write_all(
-            format!(
-                "HTTP/1.1 413 Payload Too Large\r\n\
-                 Content-Type: application/json; charset=utf-8\r\n\
-                 Content-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            )
-            .as_bytes(),
+        write_sidecar_json_response(
+            &mut stream,
+            413,
+            &error_body("音声サイドカーへの要求が大きすぎます。"),
         );
         return;
     }
@@ -1582,32 +1987,7 @@ fn serve_sidecar_connection(
     body.truncate(content_length);
     let (status, payload) =
         service.handle(&method, &target, &authorization, &body);
-    let text = payload.to_canonical_py_text();
-    let reason = match status {
-        200 => "OK",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        409 => "Conflict",
-        413 => "Payload Too Large",
-        500 => "Internal Server Error",
-        503 => "Service Unavailable",
-        _ => "Error",
-    };
-    let _ = stream.write_all(
-        format!(
-            "HTTP/1.1 {} {}\r\n\
-             Content-Type: application/json; charset=utf-8\r\n\
-             Content-Length: {}\r\nConnection: close\r\n\r\n{}",
-            status,
-            reason,
-            text.len(),
-            text
-        )
-        .as_bytes(),
-    );
+    write_sidecar_json_response(&mut stream, status, &payload);
 }
 
 // 🧪 音声サイドカーの単体テスト
@@ -1637,11 +2017,13 @@ mod sidecar_tests {
     fn service(recording: bool) -> SidecarService {
         SidecarService {
             token: "secret".to_string(),
+            previous_token: String::new(),
             backend: std::sync::Arc::new(FakeBackend),
             events: std::sync::Arc::new(SidecarEvents::new()),
             recording_enabled: recording,
             allowed_guilds: std::collections::HashSet::new(),
             execute_timeout: std::time::Duration::from_secs(5),
+            started_at: Instant::now(),
         }
     }
 
@@ -1753,5 +2135,228 @@ mod sidecar_tests {
         assert_eq!(parts.len(), 5);
         assert_eq!(parts[4], "{output}");
         assert!(split_command("my-tts 'open").is_err());
+    }
+
+    #[test]
+    fn sidecar_dual_token_rotation() {
+        let mut svc = service(false);
+        svc.previous_token = "old-secret".to_string();
+        let (s_new, _) = svc.handle(
+            "GET",
+            "/v1/voice/health",
+            "Bearer secret",
+            &[],
+        );
+        let (s_old, _) = svc.handle(
+            "GET",
+            "/v1/voice/health",
+            "Bearer old-secret",
+            &[],
+        );
+        let (s_bad, _) = svc.handle(
+            "GET",
+            "/v1/voice/health",
+            "Bearer wrong",
+            &[],
+        );
+        let (s_empty, _) = svc.handle(
+            "GET",
+            "/v1/voice/health",
+            "Bearer ",
+            &[],
+        );
+        assert_eq!(s_new, 200);
+        assert_eq!(s_old, 200);
+        assert_eq!(s_bad, 401);
+        assert_eq!(s_empty, 401);
+        // 💡 previous_token が空なら旧トークンは無効
+        let svc_single = service(false);
+        let (s_none, _) = svc_single.handle(
+            "GET",
+            "/v1/voice/health",
+            "Bearer old-secret",
+            &[],
+        );
+        assert_eq!(s_none, 401);
+    }
+
+    #[test]
+    fn sidecar_health_extended_fields() {
+        struct DetailedBackend;
+        impl SidecarBackend for DetailedBackend {
+            fn ready(&self) -> bool {
+                false
+            }
+            fn health_snapshot(&self) -> SidecarHealthSnapshot {
+                SidecarHealthSnapshot {
+                    gateway_connected: true,
+                    active_guilds: 2,
+                    dave_required_guilds: 1,
+                    last_error: "Discord APIエラー（GET 401）: 401: Unauthorized".to_string(),
+                    failed: true,
+                }
+            }
+            fn execute(&self, _request: &SidecarRequest) -> Result<JVal, String> {
+                Ok(JVal::obj(vec![]))
+            }
+        }
+        let svc = SidecarService {
+            token: "secret".to_string(),
+            previous_token: String::new(),
+            backend: Arc::new(DetailedBackend),
+            events: Arc::new(SidecarEvents::new()),
+            recording_enabled: false,
+            allowed_guilds: std::collections::HashSet::new(),
+            execute_timeout: std::time::Duration::from_secs(5),
+            started_at: Instant::now(),
+        };
+        let (status, body) = svc.handle(
+            "GET",
+            "/v1/voice/health",
+            "Bearer secret",
+            &[],
+        );
+        assert_eq!(status, 200);
+        assert_eq!(body.get("ok"), Some(&JVal::Bool(true)));
+        assert_eq!(body.get("name").and_then(|v| v.as_str()), Some("health"));
+        assert_eq!(body.get("status").and_then(|v| v.as_str()), Some("error"));
+        assert_eq!(body.get("version").and_then(|v| v.as_str()), Some(SABA_VERSION));
+        assert_eq!(body.get("gateway_connected"), Some(&JVal::Bool(true)));
+        assert_eq!(body.get("active_guilds").and_then(|v| v.as_f64()), Some(2.0));
+        assert_eq!(body.get("dave_required_guilds").and_then(|v| v.as_f64()), Some(1.0));
+        assert!(body.get("uptime_sec").is_some());
+        assert!(body.get("ffmpeg_available").is_some());
+        assert!(body
+            .get("last_error")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .contains("401"));
+        assert!(body.get("rss_bytes").is_some());
+    }
+
+    #[test]
+    fn sidecar_verify_token_retry_policy() {
+        let shutdown = AtomicBool::new(false);
+        let mut calls = 0usize;
+        let mut delays = Vec::new();
+        // 💡 恒久エラー（401）は即時終了しリトライしない
+        let err = verify_token_with_retry(
+            4,
+            std::time::Duration::from_millis(10),
+            &shutdown,
+            || {
+                calls += 1;
+                Err("Discord APIエラー（GET 401）: 401: Unauthorized".to_string())
+            },
+            |d| delays.push(d),
+        )
+        .unwrap_err();
+        assert_eq!(calls, 1);
+        assert!(delays.is_empty());
+        assert!(err.contains("401"));
+        // 💡 一時エラーは指数バックオフで有限回リトライし回復できる
+        let mut calls = 0usize;
+        let mut delays = Vec::new();
+        let ok = verify_token_with_retry(
+            4,
+            std::time::Duration::from_millis(10),
+            &shutdown,
+            || {
+                calls += 1;
+                if calls < 3 {
+                    Err("Discord APIへ接続できません: timeout".to_string())
+                } else {
+                    Ok("12345".to_string())
+                }
+            },
+            |d| delays.push(d),
+        )
+        .unwrap();
+        assert_eq!(ok, "12345");
+        assert_eq!(calls, 3);
+        assert_eq!(
+            delays,
+            vec![
+                std::time::Duration::from_millis(10),
+                std::time::Duration::from_millis(20),
+            ]
+        );
+        // 💡 有限回数すべて失敗した場合はErrを返す
+        let mut calls = 0usize;
+        let err = verify_token_with_retry(
+            3,
+            std::time::Duration::from_millis(1),
+            &shutdown,
+            || {
+                calls += 1;
+                Err("Discord APIエラー（GET 503）: unavailable".to_string())
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(calls, 3);
+        assert!(err.contains("503"));
+    }
+
+    #[test]
+    fn sidecar_connection_limit_and_chunked_rejection() {
+        use io::{Read, Write};
+        // 💡 接続上限ガードが上限で拒否しDropで解放すること
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let g1 = try_acquire_sidecar_connection(&active, 2).unwrap();
+        let g2 = try_acquire_sidecar_connection(&active, 2).unwrap();
+        assert!(try_acquire_sidecar_connection(&active, 2).is_none());
+        drop(g1);
+        let g3 = try_acquire_sidecar_connection(&active, 2).unwrap();
+        drop(g2);
+        drop(g3);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+
+        // 💡 Transfer-Encoding: chunked は 411 を返すこと
+        let svc = Arc::new(service(false));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = {
+            let svc = svc.clone();
+            std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                serve_sidecar_connection(stream, &svc);
+            })
+        };
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        client
+            .write_all(
+                b"POST /v1/voice HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+                  Authorization: Bearer secret\r\n\
+                  Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            )
+            .unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        server.join().unwrap();
+        assert!(response.starts_with("HTTP/1.1 411 "), "{}", response);
+
+        // 💡 起動失敗フラグ立上時に accept ループが終了コード 1 を返すこと
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let failed = Arc::new(AtomicBool::new(true));
+        let code = run_sidecar_accept_loop(
+            listener,
+            svc.clone(),
+            failed,
+            4,
+            || false,
+        );
+        assert_eq!(code, 1);
+        // 💡 停止要求時に accept ループが終了コード 0 を返すこと
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let failed = Arc::new(AtomicBool::new(false));
+        let code = run_sidecar_accept_loop(
+            listener,
+            svc,
+            failed,
+            4,
+            || true,
+        );
+        assert_eq!(code, 0);
     }
 }

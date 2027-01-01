@@ -1287,7 +1287,7 @@ internal sealed partial class Vm
                 request.Headers.TryAddWithoutValidation(
                     "Authorization", "Bearer " + token);
                 request.Headers.TryAddWithoutValidation(
-                    "User-Agent", "SabaLang/0.39.2");
+                    "User-Agent", "SabaLang/0.39.3");
                 if (method == "POST")
                 {
                     request.Content = new StringContent(
@@ -2425,7 +2425,7 @@ internal sealed partial class Vm
         }
         if (!plan.Headers.ContainsKey("User-Agent"))
         {
-            plan.Headers["User-Agent"] = "SabaLang/0.39.2";
+            plan.Headers["User-Agent"] = "SabaLang/0.39.3";
         }
         if (!plan.Headers.ContainsKey("Accept"))
         {

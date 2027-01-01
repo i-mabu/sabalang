@@ -18,6 +18,27 @@ struct VoiceTrack {
 }
 
 // 📌 録音セッション1件
+// 💡 同時話者ごとのデコーダ上限と終了待ち上限
+const VOICE_MAX_SPEAKER_DECODERS: usize = 32;
+const VOICE_DECODER_WAIT_TIMEOUT_SECS: u64 = 5;
+const VOICE_DECODER_KILL_WAIT_SECS: u64 = 2;
+const VOICE_PCM_SAMPLE_RATE: u32 = 48000;
+const VOICE_PCM_CHANNELS: u16 = 2;
+const VOICE_PCM_FRAME_SAMPLES: usize = VOICE_FRAME_SAMPLES as usize * VOICE_PCM_CHANNELS as usize;
+const VOICE_MAX_OFFSET_FRAMES: usize = 180_000; // 💡 最大1時間（20ms刻み）
+
+// 💡 話者ごとの独立Ogg Opus→PCM(s16le)復号器
+struct SpeakerDecoder {
+    serial: u32,
+    sequence: u32,
+    frames: usize,
+    offset_frames: usize,
+    pcm_path: PathBuf,
+    stdin: Option<std::process::ChildStdin>,
+    child: Option<std::process::Child>,
+}
+
+// 📌 録音セッション1件
 struct VoiceRecording {
     path: PathBuf, // 💡 絶対パス
     relative: String, // 💡 audio_baseからの相対パス
@@ -31,11 +52,60 @@ struct VoiceRecording {
 struct VoiceRecordingInner {
     frames: HashMap<String, usize>, // 💡 user_id→フレーム数
     members: std::collections::HashSet<String>,
-    stdin: Option<std::process::ChildStdin>,
-    child: Option<std::process::Child>,
+    tracks: HashMap<String, SpeakerDecoder>, // 💡 user_id→独立Ogg復号器
+    next_serial: u32,
+    first_frame_at: Option<Instant>,
+    closed: bool,
+    overflow_logged: bool,
+}
+
+impl Drop for VoiceRecording {
+    // 💡 予期せぬ早期離脱時でも子プロセスと一時PCMを片付ける
+    fn drop(&mut self) {
+        let tracks = {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner.closed = true;
+            std::mem::take(&mut inner.tracks)
+        };
+        stop_speaker_decoders(
+            tracks,
+            Duration::from_secs(VOICE_DECODER_WAIT_TIMEOUT_SECS),
+            true,
+        );
+    }
 }
 
 impl VoiceRecording {
+    // 💡 空の録音セッションを作る
+    fn new(
+        path: PathBuf,
+        relative: String,
+        channel_id: String,
+        channel_name: String,
+        options: JVal,
+    ) -> VoiceRecording {
+        VoiceRecording {
+            path,
+            relative,
+            channel_id,
+            channel_name,
+            started_at: Instant::now(),
+            options,
+            inner: std::sync::Mutex::new(VoiceRecordingInner {
+                frames: HashMap::new(),
+                members: std::collections::HashSet::new(),
+                tracks: HashMap::new(),
+                next_serial: 1,
+                first_frame_at: None,
+                closed: false,
+                overflow_logged: false,
+            }),
+        }
+    }
+
     // 💡 合計フレーム数
     fn total_frames(&self) -> usize {
         self.inner
@@ -46,81 +116,425 @@ impl VoiceRecording {
             .sum()
     }
 
-    // 💡 ffmpeg復号器（Ogg Opus→WAV）を起動する
+    // 💡 話者ごとの最大フレーム数（同時発話時の録音長に使う）
+    fn max_speaker_frames(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap()
+            .frames
+            .values()
+            .copied()
+            .max()
+            .unwrap_or(0)
+    }
+
+    // 💡 録音開始時にffmpegの存在だけ先に確認する（話者ごとに起動）
     fn start_decoder(&self) -> Result<(), String> {
-        let mut child = std::process::Command::new("ffmpeg")
-            .args([
-                "-v",
-                "error",
-                "-f",
-                "ogg",
-                "-i",
-                "pipe:0",
-                "-ar",
-                "48000",
-                "-ac",
-                "2",
-                "-y",
-            ])
-            .arg(&self.path)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map_err(|_| {
-                "録音を開始できませんでした。ffmpeg を\
-                 確認してください。"
-                    .to_string()
-            })?;
-        let mut stdin = child.stdin.take().ok_or_else(|| {
+        require_ffmpeg().map_err(|_| {
             "録音を開始できませんでした。ffmpeg を\
              確認してください。"
                 .to_string()
         })?;
-        // 💡 Ogg Opusヘッダを先に書く
-        use io::Write;
-        stdin
-            .write_all(&ogg_opus_header_page())
-            .map_err(|error| error.to_string())?;
-        let mut inner = self.inner.lock().unwrap();
-        inner.stdin = Some(stdin);
-        inner.child = Some(child);
         Ok(())
     }
 
-    // 💡 受信フレームをOggページとして復号器へ渡す
+    // 💡 受信フレームを話者別の独立Oggストリームへ渡す
     fn write_frame(&self, user_id: &str, opus: &[u8]) {
         use io::Write;
         let mut inner = self.inner.lock().unwrap();
-        if inner.stdin.is_none() {
+        if inner.closed {
             return;
+        }
+        if !inner.tracks.contains_key(user_id) {
+            if inner.tracks.len() >= VOICE_MAX_SPEAKER_DECODERS {
+                if !inner.overflow_logged {
+                    inner.overflow_logged = true;
+                    eprintln!(
+                        "録音の同時話者数が上限（{}人）に達したため、\
+                         追加の話者をスキップします。",
+                        VOICE_MAX_SPEAKER_DECODERS
+                    );
+                }
+                return;
+            }
+            let serial = inner.next_serial;
+            inner.next_serial = inner.next_serial.saturating_add(1);
+            let now = Instant::now();
+            let offset_frames = match inner.first_frame_at {
+                None => {
+                    inner.first_frame_at = Some(now);
+                    0
+                }
+                Some(first) => {
+                    let elapsed_ms =
+                        now.saturating_duration_since(first).as_millis();
+                    ((elapsed_ms / VOICE_FRAME_MILLIS as u128) as usize)
+                        .min(VOICE_MAX_OFFSET_FRAMES)
+                }
+            };
+            let pcm_path = speaker_pcm_path(&self.path, serial);
+            match spawn_speaker_decoder(serial, &pcm_path) {
+                Ok((stdin, child)) => {
+                    inner.tracks.insert(
+                        user_id.to_string(),
+                        SpeakerDecoder {
+                            serial,
+                            sequence: 2,
+                            frames: 0,
+                            offset_frames,
+                            pcm_path,
+                            stdin: Some(stdin),
+                            child: Some(child),
+                        },
+                    );
+                }
+                Err(error) => {
+                    eprintln!(
+                        "話者別録音デコーダの起動に失敗しました: {}",
+                        error
+                    );
+                    return;
+                }
+            }
         }
         *inner.frames.entry(user_id.to_string()).or_insert(0) += 1;
         inner.members.insert(user_id.to_string());
-        let total: usize = inner.frames.values().sum();
+        let track = match inner.tracks.get_mut(user_id) {
+            Some(track) => track,
+            None => return,
+        };
+        track.frames += 1;
+        let sequence = track.sequence;
+        track.sequence = track.sequence.wrapping_add(1);
         let page = ogg_page(
             opus,
-            1,
-            total as u64 * VOICE_FRAME_SAMPLES as u64,
-            total as u32 + 1,
+            track.serial,
+            track.frames as u64 * VOICE_FRAME_SAMPLES as u64,
+            sequence,
             0,
         );
-        if let Some(stdin) = inner.stdin.as_mut() {
+        if let Some(stdin) = track.stdin.as_mut() {
             let _ = stdin.write_all(&page);
         }
     }
 
-    // 💡 復号器を止める（ファイルは呼び出し側で扱う）
-    fn abort(&self) {
-        let (stdin, mut child) = {
+    // 💡 全話者の復号器を終了し、単一WAVへミックスして確定する
+    fn finish(&self) -> Result<(), String> {
+        let tracks = {
             let mut inner = self.inner.lock().unwrap();
-            (inner.stdin.take(), inner.child.take())
+            inner.closed = true;
+            std::mem::take(&mut inner.tracks)
         };
+        let inputs = stop_speaker_decoders(
+            tracks,
+            Duration::from_secs(VOICE_DECODER_WAIT_TIMEOUT_SECS),
+            false,
+        );
+        let result = mix_pcm_tracks_to_wav(&inputs, &self.path);
+        for (_, path) in &inputs {
+            let _ = fs::remove_file(path);
+        }
+        result
+    }
+
+    // 💡 復号器をタイムアウト付きで中断し、一時PCMを破棄する
+    fn abort(&self) {
+        let tracks = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.closed = true;
+            std::mem::take(&mut inner.tracks)
+        };
+        stop_speaker_decoders(
+            tracks,
+            Duration::from_secs(VOICE_DECODER_WAIT_TIMEOUT_SECS),
+            true,
+        );
+    }
+}
+
+// 💡 話者ごとの一時PCMファイルパスを作る
+fn speaker_pcm_path(wav_path: &Path, serial: u32) -> PathBuf {
+    let stem = wav_path
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or("recording");
+    let name = format!("{}.spk-{}.pcm", stem, serial);
+    match wav_path.parent() {
+        Some(parent) => parent.join(name),
+        None => PathBuf::from(name),
+    }
+}
+
+// 💡 話者1人分のffmpeg復号器（Ogg Opus→s16le PCM）を起動する
+fn spawn_speaker_decoder(
+    serial: u32,
+    pcm_path: &Path,
+) -> Result<(std::process::ChildStdin, std::process::Child), String> {
+    use io::Write;
+    let mut child = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "ogg",
+            "-i",
+            "pipe:0",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-f",
+            "s16le",
+            "-y",
+        ])
+        .arg(pcm_path)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|_| {
+            "録音を開始できませんでした。ffmpeg を\
+             確認してください。"
+                .to_string()
+        })?;
+    let mut stdin = match child.stdin.take() {
+        Some(stdin) => stdin,
+        None => {
+            stop_child_with_timeout(
+                &mut child,
+                Duration::from_secs(VOICE_DECODER_WAIT_TIMEOUT_SECS),
+            );
+            let _ = fs::remove_file(pcm_path);
+            return Err(
+                "録音を開始できませんでした。ffmpeg を\
+                 確認してください。"
+                    .to_string(),
+            );
+        }
+    };
+    // 💡 話者固有のserialでOgg Opusヘッダを先に書く
+    if let Err(error) = stdin.write_all(&ogg_opus_header_page_with_serial(serial)) {
         drop(stdin);
-        if let Some(child) = child.as_mut() {
-            let _ = child.wait();
+        stop_child_with_timeout(
+            &mut child,
+            Duration::from_secs(VOICE_DECODER_WAIT_TIMEOUT_SECS),
+        );
+        let _ = fs::remove_file(pcm_path);
+        return Err(error.to_string());
+    }
+    Ok((stdin, child))
+}
+
+// 💡 子プロセスを有限時間待ち、超過したら強制終了して回収する
+fn stop_child_with_timeout(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => break,
         }
     }
+    let _ = child.kill();
+    let kill_deadline =
+        Instant::now() + Duration::from_secs(VOICE_DECODER_KILL_WAIT_SECS);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => break,
+            Ok(None) if Instant::now() < kill_deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(None) => break,
+        }
+    }
+    false
+}
+
+// 💡 全話者の復号器stdinを先に閉じて並列終了を待ち、必要なら破棄する
+fn stop_speaker_decoders(
+    mut tracks: HashMap<String, SpeakerDecoder>,
+    timeout: Duration,
+    remove_files: bool,
+) -> Vec<(usize, PathBuf)> {
+    let mut pending: Vec<(u32, usize, PathBuf, Option<std::process::Child>)> =
+        Vec::with_capacity(tracks.len());
+    for (_, mut track) in tracks.drain() {
+        drop(track.stdin.take());
+        pending.push((
+            track.serial,
+            track.offset_frames,
+            track.pcm_path,
+            track.child.take(),
+        ));
+    }
+    pending.sort_by_key(|item| item.0);
+    let mut outputs: Vec<(usize, PathBuf)> = Vec::new();
+    for (_, offset_frames, pcm_path, child) in pending {
+        if let Some(mut child) = child {
+            stop_child_with_timeout(&mut child, timeout);
+        }
+        if remove_files {
+            let _ = fs::remove_file(&pcm_path);
+        } else if pcm_path.is_file() {
+            outputs.push((offset_frames, pcm_path));
+        }
+    }
+    outputs
+}
+
+// 💡 48kHzステレオ16bit PCMの標準44バイトWAVヘッダを作る
+fn wav_header(data_len: u32) -> [u8; 44] {
+    let byte_rate =
+        VOICE_PCM_SAMPLE_RATE * VOICE_PCM_CHANNELS as u32 * 2;
+    let block_align = VOICE_PCM_CHANNELS * 2;
+    let mut header = [0u8; 44];
+    header[0..4].copy_from_slice(b"RIFF");
+    header[4..8]
+        .copy_from_slice(&(36u32.saturating_add(data_len)).to_le_bytes());
+    header[8..12].copy_from_slice(b"WAVE");
+    header[12..16].copy_from_slice(b"fmt ");
+    header[16..20].copy_from_slice(&16u32.to_le_bytes());
+    header[20..22].copy_from_slice(&1u16.to_le_bytes()); // 💡 PCM
+    header[22..24].copy_from_slice(&VOICE_PCM_CHANNELS.to_le_bytes());
+    header[24..28].copy_from_slice(&VOICE_PCM_SAMPLE_RATE.to_le_bytes());
+    header[28..32].copy_from_slice(&byte_rate.to_le_bytes());
+    header[32..34].copy_from_slice(&block_align.to_le_bytes());
+    header[34..36].copy_from_slice(&16u16.to_le_bytes());
+    header[36..40].copy_from_slice(b"data");
+    header[40..44].copy_from_slice(&data_len.to_le_bytes());
+    header
+}
+
+// 💡 話者ごとのraw PCM(s16le)を飽和加算で1本のWAVへ合成する
+fn mix_pcm_tracks_to_wav(
+    inputs: &[(usize, PathBuf)],
+    output_path: &Path,
+) -> Result<(), String> {
+    use io::{Read, Write};
+    let mut out = fs::File::create(output_path)
+        .map_err(|error| error.to_string())?;
+    if inputs.is_empty() {
+        out.write_all(&wav_header(0))
+            .map_err(|error| error.to_string())?;
+        return Ok(());
+    }
+    // 💡 単一話者・先頭オフセットなしは再計算せずそのままWAV化する
+    if inputs.len() == 1 && inputs[0].0 == 0 {
+        let src = fs::File::open(&inputs[0].1)
+            .map_err(|error| error.to_string())?;
+        let raw_len = src
+            .metadata()
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        let aligned_len = (raw_len & !3u64).min(u32::MAX as u64);
+        out.write_all(&wav_header(aligned_len as u32))
+            .map_err(|error| error.to_string())?;
+        let mut limited = src.take(aligned_len);
+        io::copy(&mut limited, &mut out)
+            .map_err(|error| error.to_string())?;
+        return Ok(());
+    }
+    struct PcmReader {
+        skip_samples: usize,
+        file: fs::File,
+        eof: bool,
+    }
+    let mut readers: Vec<PcmReader> = Vec::with_capacity(inputs.len());
+    let mut max_samples: usize = 0;
+    for (offset_frames, path) in inputs {
+        let file = match fs::File::open(path) {
+            Ok(file) => file,
+            Err(_) => continue,
+        };
+        let raw_samples = file
+            .metadata()
+            .map(|meta| (meta.len() / 4) as usize * 2)
+            .unwrap_or(0);
+        if raw_samples == 0 {
+            continue;
+        }
+        let skip_samples =
+            offset_frames.saturating_mul(VOICE_PCM_FRAME_SAMPLES);
+        let end_samples = skip_samples.saturating_add(raw_samples);
+        if end_samples > max_samples {
+            max_samples = end_samples;
+        }
+        readers.push(PcmReader {
+            skip_samples,
+            file,
+            eof: false,
+        });
+    }
+    // 💡 WAVの32bit dataサイズ上限（約4GiB）へ収める
+    let max_bytes =
+        (max_samples.saturating_mul(2) & !3usize).min(u32::MAX as usize);
+    let max_samples = max_bytes / 2;
+    out.write_all(&wav_header(max_bytes as u32))
+        .map_err(|error| error.to_string())?;
+    if max_samples == 0 {
+        return Ok(());
+    }
+    const CHUNK_SAMPLES: usize = 16_384;
+    let mut mix_buf = vec![0i32; CHUNK_SAMPLES];
+    let mut byte_buf = vec![0u8; CHUNK_SAMPLES * 2];
+    let mut out_buf = vec![0u8; CHUNK_SAMPLES * 2];
+    let mut remaining_total = max_samples;
+    while remaining_total > 0 {
+        let chunk = remaining_total.min(CHUNK_SAMPLES);
+        mix_buf[..chunk].fill(0);
+        for reader in &mut readers {
+            if reader.eof {
+                continue;
+            }
+            let start = if reader.skip_samples >= chunk {
+                reader.skip_samples -= chunk;
+                continue;
+            } else {
+                let start = reader.skip_samples;
+                reader.skip_samples = 0;
+                start
+            };
+            let want_bytes = (chunk - start) * 2;
+            let mut filled = 0usize;
+            while filled < want_bytes {
+                match reader.file.read(&mut byte_buf[filled..want_bytes]) {
+                    Ok(0) => {
+                        reader.eof = true;
+                        break;
+                    }
+                    Ok(read) => filled += read,
+                    Err(_) => {
+                        reader.eof = true;
+                        break;
+                    }
+                }
+            }
+            let sample_count = filled / 2;
+            for idx in 0..sample_count {
+                let sample = i16::from_le_bytes([
+                    byte_buf[idx * 2],
+                    byte_buf[idx * 2 + 1],
+                ]);
+                mix_buf[start + idx] += sample as i32;
+            }
+        }
+        for idx in 0..chunk {
+            let clamped =
+                mix_buf[idx].clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            let bytes = clamped.to_le_bytes();
+            out_buf[idx * 2] = bytes[0];
+            out_buf[idx * 2 + 1] = bytes[1];
+        }
+        out.write_all(&out_buf[..chunk * 2])
+            .map_err(|error| error.to_string())?;
+        remaining_total -= chunk;
+    }
+    Ok(())
 }
 
 // 📌 サーバーごとの音声状態
@@ -1060,20 +1474,13 @@ impl DiscordSidecarBackend {
                 .map(|byte| format!("{:02x}", byte))
                 .collect::<String>()
         );
-        let recording = Arc::new(VoiceRecording {
-            path: recordings.join(&filename),
-            relative: format!("recordings/{}", filename),
+        let recording = Arc::new(VoiceRecording::new(
+            recordings.join(&filename),
+            format!("recordings/{}", filename),
             channel_id,
             channel_name,
-            started_at: Instant::now(),
-            options: request.options.clone(),
-            inner: std::sync::Mutex::new(VoiceRecordingInner {
-                frames: HashMap::new(),
-                members: std::collections::HashSet::new(),
-                stdin: None,
-                child: None,
-            }),
-        });
+            request.options.clone(),
+        ));
         recording.start_decoder()?;
         {
             let mut inner = state.inner.lock().unwrap();
@@ -1157,7 +1564,9 @@ impl DiscordSidecarBackend {
         if let Some(conn) = &conn {
             *conn.on_frame.lock().unwrap() = None;
         }
-        recording.abort();
+        if let Err(error) = recording.finish() {
+            eprintln!("録音ファイルの確定に失敗しました: {}", error);
+        }
         // 💡 録音後は通常参加（self_deaf=true）へ戻す
         if let Some(conn) = &conn {
             if conn.is_connected()
@@ -1186,7 +1595,7 @@ impl DiscordSidecarBackend {
         let size = fs::metadata(&recording.path)
             .map(|meta| meta.len() as i64)
             .unwrap_or(0);
-        let frame_count = recording.total_frames();
+        let frame_count = recording.max_speaker_frames();
         let duration = if frame_count > 0 {
             // 💡 実フレーム数から長さを出す（20ms刻み）
             frame_count as f64 * VOICE_FRAME_MILLIS as f64 / 1000.0
@@ -1600,7 +2009,13 @@ fn annex_b_starts(data: &[u8]) -> Vec<(usize, usize)> {
 }
 
 // 💡 Ogg Opusヘッダページ（OpusHead＋OpusTags）
+#[cfg(test)]
 fn ogg_opus_header_page() -> Vec<u8> {
+    ogg_opus_header_page_with_serial(1)
+}
+
+// 💡 話者ごとのserial付きOgg Opusヘッダページ（OpusHead＋OpusTags）
+fn ogg_opus_header_page_with_serial(serial: u32) -> Vec<u8> {
     let mut head = b"OpusHead".to_vec();
     head.extend_from_slice(&[1, 2]); // 💡 版・チャンネル数
     head.extend_from_slice(&[0x38, 0x01]); // 💡 pre-skip 312
@@ -1608,8 +2023,8 @@ fn ogg_opus_header_page() -> Vec<u8> {
     head.extend_from_slice(&[0, 0, 0]); // 💡 gain・mapping
     let mut tags = b"OpusTags".to_vec();
     tags.extend_from_slice(&[0u8; 8]);
-    let mut page = ogg_page(&head, 1, 0, 0, 0x02);
-    page.extend_from_slice(&ogg_page(&tags, 1, 0, 1, 0));
+    let mut page = ogg_page(&head, serial, 0, 0, 0x02);
+    page.extend_from_slice(&ogg_page(&tags, serial, 0, 1, 0));
     page
 }
 
@@ -1664,4 +2079,214 @@ fn ogg_crc_table_entry(index: u8) -> u32 {
         }
     }
     value
+}
+
+// 🧪 録音（話者別Ogg分離・PCMミックス・タイムアウト終了）の単体テスト
+#[cfg(test)]
+mod voice_recording_tests {
+    use super::*;
+
+    fn temp_recording_dir(tag: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!(
+            "saba-voice-rec-{}-{}-{}",
+            tag,
+            std::process::id(),
+            recording_stamp()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn ogg_opus_packets_for_test(freq_hz: u32) -> Vec<Vec<u8>> {
+        let expr = format!(
+            "sin(2*PI*{}*t)*0.25",
+            freq_hz
+        );
+        let output = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("aevalsrc={}:s=48000:c=stereo:d=0.4", expr),
+                "-c:a",
+                "libopus",
+                "-b:a",
+                "64k",
+                "-frame_duration",
+                "20",
+                "-f",
+                "ogg",
+                "pipe:1",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "ffmpeg encode failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // 💡 OggページからOpusHead/OpusTagsを除いた音声パケットを取り出す
+        let data = output.stdout;
+        let mut packets = Vec::new();
+        let mut pos = 0usize;
+        while pos + 27 <= data.len() {
+            if &data[pos..pos + 4] != b"OggS" {
+                break;
+            }
+            let seg_count = data[pos + 26] as usize;
+            let header_end = pos + 27 + seg_count;
+            if header_end > data.len() {
+                break;
+            }
+            let segs = &data[pos + 27..header_end];
+            let mut body_pos = header_end;
+            let mut current = Vec::new();
+            for &seg in segs {
+                current.extend_from_slice(
+                    &data[body_pos..body_pos + seg as usize],
+                );
+                body_pos += seg as usize;
+                if seg < 255 {
+                    if !current.starts_with(b"OpusHead")
+                        && !current.starts_with(b"OpusTags")
+                        && !current.is_empty()
+                    {
+                        packets.push(current.clone());
+                    }
+                    current.clear();
+                }
+            }
+            pos = body_pos;
+        }
+        assert!(!packets.is_empty());
+        packets
+    }
+
+    #[test]
+    fn recording_two_speakers_simultaneous_produces_valid_wav() {
+        if require_ffmpeg().is_err() {
+            return;
+        }
+        let dir = temp_recording_dir("multi");
+        let wav_path = dir.join("recording-multi.wav");
+        let rec = VoiceRecording::new(
+            wav_path.clone(),
+            "recordings/recording-multi.wav".to_string(),
+            "1".to_string(),
+            "vc".to_string(),
+            JVal::obj(vec![]),
+        );
+        rec.start_decoder().unwrap();
+        let spk_a = ogg_opus_packets_for_test(440);
+        let spk_b = ogg_opus_packets_for_test(880);
+        let count = spk_a.len().min(spk_b.len());
+        // 💡 2話者のフレームを交互に同時投入する
+        for i in 0..count {
+            rec.write_frame("user-a", &spk_a[i]);
+            rec.write_frame("user-b", &spk_b[i]);
+        }
+        assert_eq!(rec.total_frames(), count * 2);
+        assert_eq!(rec.max_speaker_frames(), count);
+        rec.finish().unwrap();
+        // 💡 一時PCMファイルが残っていないこと
+        let pcm_left: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.path()
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    == Some("pcm")
+            })
+            .collect();
+        assert!(pcm_left.is_empty());
+        // 💡 出力WAVがffmpegでエラーなく読め、非無音サンプルを持つこと
+        let probe = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&wav_path)
+            .args(["-f", "null", "-"])
+            .output()
+            .unwrap();
+        assert!(
+            probe.status.success(),
+            "ffmpeg decode error: {}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        assert!(
+            probe.stderr.is_empty(),
+            "unexpected ffmpeg stderr: {}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        let raw = fs::read(&wav_path).unwrap();
+        assert!(raw.len() > 44);
+        assert_eq!(&raw[0..4], b"RIFF");
+        assert_eq!(&raw[8..12], b"WAVE");
+        let peak = raw[44..]
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        assert!(peak > 1000, "expected audible mixed signal, peak={}", peak);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recording_single_speaker_and_empty_produce_valid_wav() {
+        if require_ffmpeg().is_err() {
+            return;
+        }
+        let dir = temp_recording_dir("single");
+        // 💡 0話者でも有効な空WAVを作る
+        let empty_path = dir.join("empty.wav");
+        let empty = VoiceRecording::new(
+            empty_path.clone(),
+            "recordings/empty.wav".to_string(),
+            "1".to_string(),
+            "vc".to_string(),
+            JVal::obj(vec![]),
+        );
+        empty.start_decoder().unwrap();
+        empty.finish().unwrap();
+        assert_eq!(fs::read(&empty_path).unwrap().len(), 44);
+        // 💡 単一話者の互換パス
+        let single_path = dir.join("single.wav");
+        let single = VoiceRecording::new(
+            single_path.clone(),
+            "recordings/single.wav".to_string(),
+            "1".to_string(),
+            "vc".to_string(),
+            JVal::obj(vec![]),
+        );
+        single.start_decoder().unwrap();
+        for packet in ogg_opus_packets_for_test(440) {
+            single.write_frame("user-a", &packet);
+        }
+        single.finish().unwrap();
+        let raw = fs::read(&single_path).unwrap();
+        assert!(raw.len() > 44);
+        assert_eq!(&raw[0..4], b"RIFF");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_child_with_timeout_kills_stuck_process() {
+        #[cfg(unix)]
+        {
+            let mut child = std::process::Command::new("sh")
+                .args(["-c", "sleep 30"])
+                .spawn()
+                .unwrap();
+            let started = Instant::now();
+            let exited_cleanly = stop_child_with_timeout(
+                &mut child,
+                Duration::from_millis(120),
+            );
+            assert!(!exited_cleanly);
+            assert!(started.elapsed() < Duration::from_secs(3));
+            assert!(child.try_wait().unwrap().is_some());
+        }
+    }
 }

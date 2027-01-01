@@ -674,11 +674,11 @@ mod self_update_tests {
     #[test]
     fn version_compare_works() {
         assert_eq!(
-            su_compare_versions("0.39.2", "v0.39.2").unwrap(),
+            su_compare_versions("0.39.3", "v0.39.3").unwrap(),
             std::cmp::Ordering::Equal
         );
         assert_eq!(
-            su_compare_versions("0.39.2", "v0.40.0").unwrap(),
+            su_compare_versions("0.39.3", "v0.40.0").unwrap(),
             std::cmp::Ordering::Less
         );
         assert_eq!(

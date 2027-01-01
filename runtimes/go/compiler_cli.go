@@ -15,7 +15,7 @@ import (
 )
 
 // 💡 版番号。リリース時はタグから -ldflags で上書きする
-var sabaVersion = "0.39.2"
+var sabaVersion = "0.39.3"
 
 // 📌 import の上限（loader.py と同じ）
 const (

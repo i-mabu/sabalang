@@ -7,7 +7,7 @@ const TTS_MAX_AUDIO_BYTES: usize = 20 * 1024 * 1024;
 const TTS_TIMEOUT_SECONDS: u64 = 120;
 const STT_MAX_TEXT_BYTES: usize = 1024 * 1024;
 const STT_MAX_AUDIO_BYTES: u64 = 25_000_000;
-const ENGINE_USER_AGENT: &str = "SabaLang/0.39.2";
+const ENGINE_USER_AGENT: &str = "SabaLang/0.39.3";
 
 // 💡 環境変数を読む（無ければ空）
 fn sidecar_env(
@@ -271,38 +271,41 @@ impl TextToSpeech {
     }
 
     // 💡 エンジンURLの検査（認証情報の埋め込みは受け付けない）
-    fn check_url(&self) -> Result<(), String> {
-        let (scheme, rest) = match self.url.split_once("://") {
-            Some(pair) => pair,
-            None => {
-                return Err(
-                    "SABA_TTS_URL は http:// か https:// で始まる\
-                     エンジンの場所にしてください。"
-                        .to_string(),
-                )
-            }
-        };
-        let authority = rest.split('/').next().unwrap_or_default();
-        if (scheme != "http" && scheme != "https")
-            || authority.is_empty()
-        {
-            return Err(
-                "SABA_TTS_URL は http:// か https:// で始まる\
-                 エンジンの場所にしてください。"
-                    .to_string(),
-            );
-        }
-        if authority.contains('@') {
+    fn parse_and_check_url(&self) -> Result<(String, u16), String> {
+        let parsed = parse_engine_url(&self.url).ok_or_else(|| {
+            "SABA_TTS_URL は http:// か https:// で始まる\
+             エンジンの場所にしてください。"
+                .to_string()
+        })?;
+        if parsed.userinfo {
             return Err(
                 "SABA_TTS_URL へ認証情報を埋め込まないでください。"
                     .to_string(),
             );
         }
-        Ok(())
+        if parsed.fragment {
+            return Err(
+                "SABA_TTS_URL に # 以降は書けません。".to_string(),
+            );
+        }
+        let host = parsed.host.trim_end_matches('.').to_lowercase();
+        if host == "metadata.google.internal" || host == "metadata" {
+            return Err(
+                "SABA_TTS_URL の送信先が許可されていません。"
+                    .to_string(),
+            );
+        }
+        Ok((host, parsed.port))
     }
 
-    // 💡 HTTPクライアント
-    fn agent(&self) -> ureq::Agent {
+    // 💡 エンジンURLの検査のみ実行する
+    fn check_url(&self) -> Result<(), String> {
+        self.parse_and_check_url().map(|_| ())
+    }
+
+    // 🔐 解決先IP検査付きHTTPクライアント（メタデータ・リンクローカル遮断）
+    fn validated_agent(&self) -> Result<ureq::Agent, String> {
+        let (host, port) = self.parse_and_check_url()?;
         let config = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .max_redirects(0)
@@ -310,7 +313,11 @@ impl TextToSpeech {
                 TTS_TIMEOUT_SECONDS,
             )))
             .build();
-        ureq::Agent::new_with_config(config)
+        Ok(ureq::Agent::with_parts(
+            config,
+            ureq::unversioned::transport::DefaultConnector::default(),
+            EngineResolver { host, port },
+        ))
     }
 
     // 💡 エンジンへPOSTして本文を読む（上限付き）
@@ -321,7 +328,7 @@ impl TextToSpeech {
         content_type: &str,
     ) -> Result<Vec<u8>, String> {
         let mut builder = self
-            .agent()
+            .validated_agent()?
             .post(endpoint)
             .header("Accept", "application/json, audio/wav")
             .header("User-Agent", ENGINE_USER_AGENT);
@@ -377,7 +384,7 @@ impl TextToSpeech {
         }
         self.check_url()?;
         let mut response = self
-            .agent()
+            .validated_agent()?
             .get(&format!("{}/speakers", self.url))
             .header("Accept", "application/json")
             .header("User-Agent", ENGINE_USER_AGENT)
@@ -1287,4 +1294,52 @@ fn parse_stt_response(raw: &[u8]) -> (String, String, f64) {
         .unwrap_or(0.0)
         .max(0.0);
     (transcript, language, duration)
+}
+
+// 🧪 外部音声エンジンのURL検証・IP制限テスト
+#[cfg(test)]
+mod sidecar_engine_tests {
+    use super::*;
+
+    #[test]
+    fn tts_url_validation_and_metadata_blocking() {
+        let tts = |url: &str| TextToSpeech {
+            url: url.to_string(),
+            command: String::new(),
+            default_speaker: 1,
+        };
+        // 🔐 userinfo・fragment・メタデータホストは事前に拒否
+        assert!(tts("http://user:pass@127.0.0.1:50021").check_url().is_err());
+        assert!(tts("http://127.0.0.1:50021#frag").check_url().is_err());
+        assert!(tts("http://metadata.google.internal").check_url().is_err());
+        assert!(tts("http://metadata/computeMetadata").check_url().is_err());
+        assert!(tts("ftp://127.0.0.1:50021").check_url().is_err());
+        // 🔐 メタデータIP（169.254.169.254）はEngineResolverで解決失敗
+        assert!(tts("http://169.254.169.254/latest/meta-data")
+            .list_speakers()
+            .is_err());
+        // 💡 ローカルループバック（127.0.0.1）は許可される
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            use io::{Read, Write};
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let body = r#"[{"name":"Test","styles":[{"id":1,"name":"Normal"}]}]"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let speakers = tts(&format!("http://{}", addr))
+            .list_speakers()
+            .unwrap();
+        assert_eq!(speakers.len(), 1);
+        let _ = handle.join();
+    }
 }
