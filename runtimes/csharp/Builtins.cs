@@ -1,9 +1,9 @@
 // 📌 純粋組み込み（文字列・数値・レコード・リスト・日時）
 // 💡 Node.js実行系のpureBuiltinと意味論・上限・エラー文を
-// そろえる。対応しない名前・引数の数ではnullを返し、
-// 呼び出し側がユーザー関数・未知組み込みとして扱う。
+// 💡 そろえる。対応しない名前・引数の数ではnullを返し、
+// 💡 呼び出し側がユーザー関数・未知組み込みとして扱う。
 // 💡 逃げ道は作らない: ファイル・ネットワーク・プロセス・
-// 環境変数へは触れず、結果の大きさにも上限を付ける。
+// 💡 環境変数へは触れず、結果の大きさにも上限を付ける。
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -1198,8 +1198,8 @@ internal static class PureBuiltins
     }
 
     // 💡 日時文字列・数値・レコードを瞬間へ変える
-    // （Node.js版parseMomentに合わせ、日付だけの文字列は
-    // 日本時間の0時として読む）
+    // 💡 （Node.js版parseMomentに合わせ、日付だけの文字列は
+    // 💡 日本時間の0時として読む）
     private static DateTimeOffset ParseMoment(Value value,
         string zone = "Asia/Tokyo")
     {

@@ -2402,7 +2402,9 @@ internal sealed partial class DiscordBot
                             Util.ToText(options.Get("content"))),
                         "payload", payload);
                     body["message"] =
-                        DiscordMessageJson(synthetic, _currentContext ?? new EventContext());
+                        DiscordMessageJson(
+                            synthetic,
+                            _currentContext ?? new EventContext());
                     Value? tags = options.Get("tags");
                     if (tags != null &&
                         tags.Kind == ValueKind.List)
@@ -3647,7 +3649,10 @@ internal sealed partial class DiscordBot
                 RestMessageSync("POST", "/channels/" + RequireId(
                     dmChannel, "DMチャンネル", line) +
                     "/messages", payload,
-                    DiscordMessageJson(synthetic, _currentContext ?? new EventContext()), "DMの送信",
+                    DiscordMessageJson(
+                        synthetic,
+                        _currentContext ?? new EventContext()),
+                    "DMの送信",
                     line);
                 return;
             }
@@ -3899,7 +3904,9 @@ internal sealed partial class DiscordBot
                         "text", Value.FromText(text),
                         "payload", payload);
                     JsonObject body =
-                        DiscordMessageJson(synthetic, _currentContext ?? new EventContext());
+                        DiscordMessageJson(
+                            synthetic,
+                            _currentContext ?? new EventContext());
                     if (username.Length > 0)
                     {
                         body["username"] = username;

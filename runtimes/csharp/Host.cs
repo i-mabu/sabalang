@@ -3511,7 +3511,7 @@ internal sealed partial class Vm
     }
 
     // 💡 store列挙・集計。Python実接続と同じ意味論で、範囲・項目・
-    // shared振り分け・現在サーバー絞り込みを行う
+    // 💡 shared振り分け・現在サーバー絞り込みを行う
     private Value StoreBuiltin(string name, List<Value> args,
         Dictionary<string, Value> context, int line)
     {
