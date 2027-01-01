@@ -1,4 +1,4 @@
-# 📝 v0.39.1 リリースノート（下書き）
+# 📝 v0.39.2 リリースノート（下書き）
 
 > 状態: 未公開の次回リリース用下書きです。リリース日とタグは
 > 未確定です。公開前に [CHANGELOG.md](../CHANGELOG.md) の
@@ -48,7 +48,7 @@
   実行します。Windows/macOSではインストーラーのnative dry-run、
   Python/Go/Rustのself-updateテスト、生成したHomebrew Ruby Formulaと
   Scoop JSONの構文検証も行うようにしました
-- 🔢 リリース候補の版は v0.39.1 です。Python・Go・Rust・Node.js・
+- 🔢 リリース候補の版は v0.39.2 です。Python・Go・Rust・Node.js・
   TypeScript・Java・C#の実行系とRust／TypeScriptのpackage metadata、
   lockfileで版をそろえます
 
@@ -64,8 +64,8 @@
 
 ### Assets（公開時の予定）
 
-- wheel（`sabalang-0.39.1-py3-none-any.whl`）
-- sdist（`sabalang-0.39.1.tar.gz`）
+- wheel（`sabalang-0.39.2-py3-none-any.whl`）
+- sdist（`sabalang-0.39.2.tar.gz`）
 - Go単体バイナリ（`saba-<os>-<arch>`、4プラットフォーム）
 - Rust単体バイナリ（`saba-rust-<os>-<arch>`、4プラットフォーム）
 - `SHA256SUMS` と Homebrew / Scoop の生成定義

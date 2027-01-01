@@ -1,9 +1,9 @@
 # 📌 保存領域
 """store の保存先（メモリ / SQLite）と範囲ビュー。"""
 
-import asyncio
+from __future__ import annotations
+
 import math
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from functools import partial
 import os
@@ -11,7 +11,7 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from . import ast_nodes as ast
 from .env_config import normalize_env_override
@@ -19,6 +19,9 @@ from .errors import SabaError
 from .numfmt import (
     canonical_json_dumps, canonical_json_loads,
     canonical_number_text, normalize_number, normalize_value)
+
+if TYPE_CHECKING:
+    from concurrent.futures import ThreadPoolExecutor
 
 # 📌 上限
 MAX_STRING_LENGTH = 4000
@@ -658,6 +661,7 @@ class SqliteStore:
     def _get_executor(self) -> ThreadPoolExecutor:
         with self._executor_lock:
             if self._executor is None:
+                from concurrent.futures import ThreadPoolExecutor
                 self._executor = ThreadPoolExecutor(
                     max_workers=1,
                     thread_name_prefix="sabalang-store")
@@ -672,6 +676,7 @@ class SqliteStore:
         （Discordのheartbeat）で待たないための分離で、
         専用スレッド1本なので実行順序は呼び出し順に保たれる。
         """
+        import asyncio
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
             self._get_executor(), partial(func, *args, **kwargs))

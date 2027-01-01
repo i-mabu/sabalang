@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+## [0.39.2] - 2027-01-01
+
+- ⚡ `src/sabalang/store.py` のトップレベル `import asyncio` と
+  `from concurrent.futures import ThreadPoolExecutor` を
+  `SqliteStore._get_executor()` および `SqliteStore.run_async()` 内へ
+  遅延 import 化し、型注釈は `from __future__ import annotations` と
+  `if TYPE_CHECKING:` で解決した。これにより `FakeDiscord` 起動時に
+  不要な `asyncio` / `concurrent.futures` が読み込まれなくなった
+  （実測: 起動 126.4 ms → 108.1 ms / -14.5%、アイドル RSS
+  26.1 MB → 23.3 MB / -10.7%、`sys.modules` 200 → 159 / -41件）
+
+- 🔢 全実行系・package metadata・lockfile・Go 埋め込み再コンパイルテンプレートを
+  `0.39.1` → `0.39.2`（patch）に同期した
+
 ## [0.39.1] - 2027-01-01
 
 - 🐞 `v0.39.0` タグの Release ワークフローで `Generate release notes` が
